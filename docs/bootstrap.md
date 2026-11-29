@@ -1,5 +1,11 @@
 # Linux x86-64 bootstrap
 
+## macOS arm64 stage 1
+
+On macOS, the build uses the owned Darwin SDK's Clang and Clang++ for the C++ bridge, with Xcode's SDK 27.2 for system headers, libSystem and libc++. The seed's Mach-O linker adds a direct libobjc dependency when resolving Apple frameworks, so the build replays its compiler link with the owned SDK's ld64.lld and the Xcode libc++ stub. The SDK provides no musl or compiler-rt; the native platform supplies the system runtime. The deployment target is 13.0, matching both producer manifests. Clang's directory watcher requires the CoreServices and CoreFoundation frameworks. The source and development archive manifests must agree on the producer revision, source lock, SDK and deployment versions, and each archive is checked against its manifest before extraction.
+
+On an arm64 Mac with Xcode SDK 27.2 installed, run `make fetch` followed by `make build-stage1 LLVM_RELEASE_DIR=/path/to/llvm-release LLVM_PRODUCER_REVISION=<full-producer-revision>`. The resulting path is printed as `stage1`; its compiler is checked for the permitted system dylibs and its exact version.
+
 Run `make fetch` to acquire the source archive, seed compiler, musl headers, and owned build tools. The buildlib bootstrap lock selects Python. The tools lock selects CMake and Gluon, whose archive supplies Ninja.
 
 Build and verify the x86-64 packages in the LLVM producer checkout. Then run the local Zig build with the producer's artifact directory and full commit ID.

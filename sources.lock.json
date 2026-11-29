@@ -35,6 +35,16 @@
       "purpose": "Official Linux arm64 seed compiler and behavior oracle."
     },
     {
+      "name": "zig-oracle-aarch64-macos",
+      "version": "0.17.1",
+      "url": "https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz",
+      "sha256": "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d",
+      "size": 54001240,
+      "target": "aarch64-apple-darwin",
+      "role": "bootstrap-oracle",
+      "purpose": "Official macOS arm64 seed compiler and behavior oracle."
+    },
+    {
       "name": "musl",
       "version": "1.2.6",
       "url": "https://musl.libc.org/releases/musl-1.2.6.tar.gz",

@@ -1,0 +1,22 @@
+--- a/build.zig
++++ b/build.zig
+@@ -1025,7 +1025,18 @@
+     addCMakeLibraryList(mod, cfg.lld_libraries);
+     addCMakeLibraryList(mod, cfg.llvm_libraries);
+ 
++    if (target.os.tag == .macos) {
++        const frameworks = b.option([]const u8, "owned-framework-path", "Apple SDK frameworks") orelse
++            std.process.fatal("Apple SDK framework path is required", .{});
++        mod.addSystemFrameworkPath(.{ .cwd_relative = frameworks });
++        mod.linkFramework("CoreServices", .{});
++        mod.linkFramework("CoreFoundation", .{});
++    }
+-    if (owned_runtimes) {
++    if (target.os.tag == .macos) {
++        const libcxx = b.option([]const u8, "owned-libcxx", "Apple SDK libc++ stub") orelse
++            std.process.fatal("Apple SDK libc++ stub is required", .{});
++        mod.addObjectFile(.{ .cwd_relative = libcxx });
++    } else if (owned_runtimes) {
+         assert(!use_zig_libcxx);
+     } else if (use_zig_libcxx) {
+         mod.link_libcpp = true;

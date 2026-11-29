@@ -30,6 +30,8 @@ def check_sdk_archive_digest(work: Path) -> None:
         "source_revision": revision,
         "build_dirty": False,
         "musl_version": musl_version,
+        "sdk_version": "27.2",
+        "deployment_target": "13.0",
         "sources_lock_sha256": "2" * 64,
         "sha256": "3" * 64,
         "size": 4,

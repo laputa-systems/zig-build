@@ -55,12 +55,26 @@ for target in x86_64-linux-musl aarch64-linux-musl; do
     check_feature_diagnostics "$work/$target-c.log"
 done
 
-compile x86_64-linux-musl -mcpu=baseline+amx_tf32 >"$work/explicit.log" 2>&1
-diagnostic=$(cat "$work/explicit.log")
-case "$diagnostic" in
-    *"'+amx-tf32' is not a recognized feature for this target"*) ;;
-    *) printf '%s\n' 'LLVM did not diagnose the explicitly enabled unavailable feature' >&2; exit 1 ;;
-esac
+for model in x86_64-linux-musl:x86_64_v3 x86_64-linux-musl:diamondrapids aarch64-linux-musl:apple_m3; do
+    target=${model%%:*}
+    cpu=${model#*:}
+    if ! compile "$target" "-mcpu=$cpu" >"$work/$cpu.log" 2>&1; then
+        cat "$work/$cpu.log" >&2
+        exit 1
+    fi
+    check_feature_diagnostics "$work/$cpu.log"
+    ir=$(cat "$work/$target.ll")
+    case "$cpu:$ir" in
+        x86_64_v3:*'+false-deps-lzcnt,'*'+false-deps-tzcnt,'*) ;;
+        x86_64_v3:*) printf '%s\n' 'x86_64_v3 lost the split LZCNT and TZCNT false-dependency tuning' >&2; exit 1 ;;
+    esac
+    if ! "$zig" cc -target "$target" "-mcpu=$cpu" -c "$work/answer.c" -o "$work/$cpu-c.o" \
+        >"$work/$cpu-c.log" 2>&1; then
+        cat "$work/$cpu-c.log" >&2
+        exit 1
+    fi
+    check_feature_diagnostics "$work/$cpu-c.log"
+done
 
 target=riscv64-linux-musl
 if compile "$target" >"$work/rejected.log" 2>&1 || [ -e "$work/$target.o" ]; then

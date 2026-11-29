@@ -1,0 +1,92 @@
+diff --git a/src/Compilation.zig b/src/Compilation.zig
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -6824,12 +6824,16 @@
+                         // Ignore these until we figure out how to handle the concept of omitting features.
+                         // See https://github.com/ziglang/zig/issues/23539
+                         if (target_util.isDynamicAMDGCNFeature(target, feature)) continue;
+-                        if (!is_enabled and target_util.isUnavailableLlvmFeature(target.cpu.arch, feature)) continue;
+ 
+-                        argv.appendSliceAssumeCapacity(&[_][]const u8{ xclang, "-target-feature", xclang });
+-                        const plus_or_minus = "-+"[@intFromBool(is_enabled)];
+-                        const arg = try std.fmt.allocPrint(arena, "{c}{s}", .{ plus_or_minus, llvm_name });
+-                        argv.appendAssumeCapacity(arg);
++                        const unchanged: []const u8 = llvm_name;
++                        const names = target_util.llvmFeatureReplacement(target.cpu.arch, feature) orelse (&unchanged)[0..1];
++                        try argv.ensureUnusedCapacity(names.len * 4);
++                        for (names) |name| {
++                            argv.appendSliceAssumeCapacity(&[_][]const u8{ xclang, "-target-feature", xclang });
++                            const plus_or_minus = "-+"[@intFromBool(is_enabled)];
++                            const arg = try std.fmt.allocPrint(arena, "{c}{s}", .{ plus_or_minus, name });
++                            argv.appendAssumeCapacity(arg);
++                        }
+                     }
+                 }
+             }
+diff --git a/src/Module.zig b/src/Module.zig
+--- a/src/Module.zig
++++ b/src/Module.zig
+@@ -383,17 +383,20 @@
+                     is_enabled = !omit_frame_pointer;
+                 }
+ 
+-                if (is_enabled) {
+-                    try buf.ensureUnusedCapacity(2 + llvm_name.len);
+-                    buf.appendAssumeCapacity('+');
+-                    buf.appendSliceAssumeCapacity(llvm_name);
+-                    buf.appendAssumeCapacity(',');
+-                } else {
+-                    if (target_util.isUnavailableLlvmFeature(target.cpu.arch, feature)) continue;
+-                    try disabled_features.ensureUnusedCapacity(2 + llvm_name.len);
+-                    disabled_features.appendAssumeCapacity('-');
+-                    disabled_features.appendSliceAssumeCapacity(llvm_name);
+-                    disabled_features.appendAssumeCapacity(',');
++                const unchanged: []const u8 = llvm_name;
++                const names = target_util.llvmFeatureReplacement(target.cpu.arch, feature) orelse (&unchanged)[0..1];
++                for (names) |name| {
++                    if (is_enabled) {
++                        try buf.ensureUnusedCapacity(2 + name.len);
++                        buf.appendAssumeCapacity('+');
++                        buf.appendSliceAssumeCapacity(name);
++                        buf.appendAssumeCapacity(',');
++                    } else {
++                        try disabled_features.ensureUnusedCapacity(2 + name.len);
++                        disabled_features.appendAssumeCapacity('-');
++                        disabled_features.appendSliceAssumeCapacity(name);
++                        disabled_features.appendAssumeCapacity(',');
++                    }
+                 }
+             }
+         }
+diff --git a/src/target.zig b/src/target.zig
+--- a/src/target.zig
++++ b/src/target.zig
+@@ -671,18 +671,21 @@
+     };
+ }
+ 
+-// LLVM 23.1.5 has no matching feature bits for these flags.
+-pub fn isUnavailableLlvmFeature(arch: std.Target.Cpu.Arch, feature: std.Target.Cpu.Feature) bool {
++/// Returns the LLVM 23.1.5 feature names that replace `feature`, or null when its
++/// `llvm_name` is unchanged. LLVM 23 split `false-deps-lzcnt-tzcnt` and removed the
++/// features that map to an empty list, which it would otherwise ignore with a warning.
++pub fn llvmFeatureReplacement(arch: std.Target.Cpu.Arch, feature: std.Target.Cpu.Feature) ?[]const []const u8 {
+     return switch (arch) {
+         .x86, .x86_64 => switch (@as(std.Target.x86.Feature, @fromBackingInt(@intCast(feature.index)))) {
+-            .amx_tf32, .false_deps_lzcnt_tzcnt => true,
+-            else => false,
++            .amx_tf32 => &.{},
++            .false_deps_lzcnt_tzcnt => &.{ "false-deps-lzcnt", "false-deps-tzcnt" },
++            else => null,
+         },
+         .aarch64, .aarch64_be => switch (@as(std.Target.aarch64.Feature, @fromBackingInt(@intCast(feature.index)))) {
+-            .cmh, .hcx, .mpamv2, .pcdphint => true,
+-            else => false,
++            .cmh, .hcx, .mpamv2, .pcdphint => &.{},
++            else => null,
+         },
+-        else => false,
++        else => null,
+     };
+ }
+ 

@@ -261,7 +261,7 @@ def compile_stage(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
-                *(["--sysroot", sysroot, f"-Downed-framework-path={sysroot}/System/Library/Frameworks"]
+                *(["--sysroot", sysroot, "-Downed-framework-path=/System/Library/Frameworks"]
                   if darwin else []),
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",

@@ -12,4 +12,6 @@ The functional child processes use umask `022`. The upstream tar test checks gro
 
 Run `make qualify-extracted` separately for the relocated installation and glibc consumer fixtures.
 
-The downstream consumer checkout is `joshuarli/big-pile-of-zig@c3890acf91b00b5b9f766c7ae620aaa29cb56068`. Its `./zig` launcher verifies its bundled archive and extracted payload and selects that compiler unconditionally. Candidate qualification requires a verified compiler input through the launcher.
+The downstream consumer baseline is `joshuarli/big-pile-of-zig@c3890acf91b00b5b9f766c7ae620aaa29cb56068`. Use the launcher change at `03ea7fea9e9b3349fb4d0c16c722ba0817effb03` for the candidate. Verify and extract the stage 2 archive, then set `ZIG_CANDIDATE_PREFIX` and `ZIG_CANDIDATE_PAYLOAD_SHA256` as described in the consumer's `docs/commands.md`. The launcher verifies the extracted file contents and the compiler's version before executing the command with matching `ZIG_EXE` and `ZIG_LIB_DIR`.
+
+Run `VERIFY_EXECUTION=native ./zig build verify` on the same host with independent caches for the bundled compiler and the owned candidate. Compare reported test failures by lane. Confirm which compiler each gate used, including any isolated consumer it constructs.

@@ -4,12 +4,12 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **State:** `active` (preflight complete, campaign ready to execute).
+- **State:** `active`.
 - **Campaign:** `zig` — owned Zig 0.17.1 toolchain with the pinned `laputa-systems/llvm-prebuilt-musl` LLVM/Clang/LLD implementation.
-- **Slice in progress:** none. **Next:** `Z0`.
-- **Last accepted revision:** `0e4059c` (`init`) on `master`; no checks exist yet, so the integration branch is **unqualified**, not green.
+- **Slice in progress:** none. **Next:** `L1`.
+- **Last accepted revision:** `master` HEAD (`Z0` accepted); no build checks exist yet, so the integration branch is **unqualified**, not green.
 - **Red / parked:** none.
-- **First command:** `sh sync tools zig` is the delivery target, not a starting step; start with `gh repo view laputa-systems/zig-build` in `Z0`.
+- **First command:** `L1` reads `cmake/llvm-musl-distribution.cmake` in `../llvm-prebuilt-musl` and adds the dev-SDK fixtures; `sh sync tools zig` is the delivery target, not a starting step.
 - **Resume prompt:** "resume the roadmap".
 
 ## Charter
@@ -144,6 +144,9 @@ Verified at the cited revisions during preflight:
 - `laputa-systems/stuff@4eac20aa3ae558e3cadd6f8d87494455b687e0f4`: `repomod/buildlib_pins.py` (`TOOLS_LOCK_TOOLS`).
 - `joshuarli/usr@f7fc582e526bf2858758c81c6faaa78cb0416df4`: `docs/sync.md`, `tools/sync/installer.py`, `tools/sync/tools.lock.json` (three target triples per asset).
 - Codeberg `ziglang/zig` tag `0.17.1` → peeled commit `be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`.
+- Stuff `docs/zig-standard.md` Z1–Z6 apply if `zig-build` is catalogued `zig`: exactly `0.17.1` in `.zig-version` and `minimum_zig_version`, no formatter gate, immutable dependency URLs with `.hash`, and a fixed documented optimize mode/target/CPU baseline for every published artifact.
+- `joshuarli/big-pile-of-zig` is **private** on `main` and builds/tests only through `./zig` (`docs/commands.md`); its consumer gate in `Q2` needs authenticated access and compiler injection through that wrapper.
+- Node-build's fast controller gate (`make controller-test`) and buildlib's `make test`/`make lint` (7.5 s / under 1 s warm) are the loop examples; expense is kept in explicit, resumable native build milestones.
 - The draft's requirements are mapped into **Decisions**, **Sequence**, and **Acceptance** above. The ChatGPT shared-library link to the original prompt is non-durable and superseded by this roadmap; no requirement was dropped in preflight.
 
 ## Later

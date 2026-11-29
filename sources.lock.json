@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "inputs": [
+    {
+      "name": "zig",
+      "version": "0.17.1",
+      "url": "https://ziglang.org/download/0.17.1/zig-0.17.1.tar.xz",
+      "sha256": "1e89bf06610b769a8c77676c6c8d54b093a0db60f4891f2f91014829012f0e24",
+      "size": 23183076,
+      "role": "source",
+      "license": "MIT",
+      "purpose": "The official Zig compiler, standard library, runtime sources, and functional tests.",
+      "tag": "0.17.1",
+      "tag_object": "4fe56ac80cdd98e7cfb267acfebaaf9fc5255279",
+      "revision": "be248cc1fdc3cc654f9ec8ba68514bcb93b204fe"
+    }
+  ]
+}

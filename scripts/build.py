@@ -249,6 +249,7 @@ def compile_stage(
     link_inputs, resource = configure_bridge(native, cmake, ninja, sdk, headers, source, bridge, env)
     libc = work / "libc.txt"
     darwin = native.triple == "aarch64-apple-darwin"
+    sysroot = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True, env=env).strip() if darwin else ""
     if not darwin:
         libc.write_text(
             f"include_dir={headers}\nsys_include_dir={headers}\ncrt_dir={sdk / 'lib' / 'musl'}\n"
@@ -260,7 +261,7 @@ def compile_stage(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
-                *(["--sysroot", subprocess.check_output(["xcrun", "--show-sdk-path"], text=True, env=env).strip()]
+                *(["--sysroot", sysroot, f"-Downed-framework-path={sysroot}/System/Library/Frameworks"]
                   if darwin else []),
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",

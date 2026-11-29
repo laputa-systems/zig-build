@@ -5,9 +5,9 @@
      addCMakeLibraryList(mod, cfg.llvm_libraries);
  
 +    if (target.os.tag == .macos) {
-+        if (b.graph.sysroot) |sysroot| {
-+            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
-+        }
++        const frameworks = b.option([]const u8, "owned-framework-path", "Apple SDK frameworks") orelse
++            std.process.fatal("Apple SDK framework path is required", .{});
++        mod.addSystemFrameworkPath(.{ .cwd_relative = frameworks });
 +        mod.linkFramework("CoreServices", .{});
 +        mod.linkFramework("CoreFoundation", .{});
 +    }

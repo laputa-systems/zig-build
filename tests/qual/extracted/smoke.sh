@@ -11,15 +11,16 @@ cd "$work"
 unset ZIG_LIB_DIR ZIG_LOCAL_CACHE_DIR
 export ZIG_GLOBAL_CACHE_DIR="$work/cache"
 
-case "$(uname -m)" in
-    x86_64)
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64)
         arch=x86_64 cross=aarch64 cross_machine=AArch64 platform=linux/amd64
         debian=sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
         ;;
-    aarch64)
+    Linux:aarch64)
         arch=aarch64 cross=x86_64 cross_machine=X86-64 platform=linux/arm64
         debian=sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b
         ;;
+    Darwin:arm64) arch=aarch64 cross=x86_64 cross_machine=X86-64 ;;
     *) printf 'no extracted smoke for host %s\n' "$(uname -m)" >&2; exit 1 ;;
 esac
 
@@ -27,9 +28,14 @@ cat > fixture.c <<'C'
 #include <stdio.h>
 int main(void) { return puts("42") < 0; }
 C
-"$zig" cc -target "$arch-linux-musl" -static fixture.c -o fixture-musl
-test "$(./fixture-musl)" = 42
-"$zig" cc -target "$arch-linux-gnu.2.28" fixture.c -o fixture-glibc
+if [ "$(uname -s)" = Darwin ]; then
+    "$zig" cc fixture.c -o fixture-native
+    test "$(./fixture-native)" = 42
+else
+    "$zig" cc -target "$arch-linux-musl" -static fixture.c -o fixture-musl
+    test "$(./fixture-musl)" = 42
+    "$zig" cc -target "$arch-linux-gnu.2.28" fixture.c -o fixture-glibc
+fi
 
 cat > unwind.cc <<'CPP'
 static void raise_answer() { throw 42; }
@@ -39,7 +45,11 @@ int main() {
     return 2;
 }
 CPP
-"$zig" c++ -target "$arch-linux-musl" -static unwind.cc -o unwind
+if [ "$(uname -s)" = Darwin ]; then
+    "$zig" c++ unwind.cc -o unwind
+else
+    "$zig" c++ -target "$arch-linux-musl" -static unwind.cc -o unwind
+fi
 ./unwind
 
 printf '%s\n' 'static inline int answer(void) { return 42; }' > fixture.h
@@ -104,6 +114,7 @@ case "$header" in
     *) printf '%s\n' "$header" >&2; exit 1 ;;
 esac
 
+if [ "$(uname -s)" = Linux ]; then
 image=docker.io/library/debian@$debian
 docker run --rm --platform "$platform" --network none --read-only --user "$(id -u):$(id -g)" \
     -v "$prefix:/opt/zig candidate:ro" -v "$work:/consumer:ro" "$image" sh -ec '
@@ -112,3 +123,4 @@ docker run --rm --platform "$platform" --network none --read-only --user "$(id -
         test "$(/consumer/fixture-glibc)" = 42
         test "$(/consumer/fixture-musl)" = 42
     ' sh "$version"
+fi

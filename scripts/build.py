@@ -129,6 +129,20 @@ def build_environment() -> dict[str, str]:
     }
 
 
+def check_macho_dependencies(output: str) -> None:
+    dependencies = {line.strip().split(" (", 1)[0] for line in output.splitlines()[1:]}
+    allowed = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib",
+               "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+               "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"}
+    if not dependencies <= allowed or not {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib"} <= dependencies:
+        raise ValueError(f"unexpected Mach-O dependencies: {sorted(dependencies)}")
+
+
+def verify_macho_dependencies(compiler: Path, env: dict[str, str]) -> None:
+    output = subprocess.check_output(["otool", "-L", compiler], text=True, env=env)
+    check_macho_dependencies(output)
+
+
 def write_json(path: Path, data: dict[str, object]) -> None:
     with NamedTemporaryFile(mode="w", encoding="utf-8", prefix=f".{path.name}.", dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
@@ -294,13 +308,7 @@ def compile_stage(
         args = [arg for index, arg in enumerate(args)
                 if not (arg == "-l" and index + 1 < len(args) and args[index + 1].startswith("/"))]
         run_owned([sdk / "bin" / "ld64.lld", "-arch", "arm64", *args], env=env)
-        output = subprocess.check_output(["otool", "-L", compiler], text=True, env=env)
-        dependencies = {line.strip().split(" (", 1)[0] for line in output.splitlines()[1:]}
-        allowed = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib",
-                   "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
-                   "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"}
-        if not dependencies <= allowed or not {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib"} <= dependencies:
-            raise ValueError(f"unexpected Mach-O dependencies: {sorted(dependencies)}")
+        verify_macho_dependencies(compiler, env)
     elif elf.interpreter(compiler) is not None or elf.dependencies(compiler):
         raise ValueError("the owned Linux compiler must be statically linked")
     if subprocess.check_output([compiler, "version"], env=env) != (version + "\n").encode():

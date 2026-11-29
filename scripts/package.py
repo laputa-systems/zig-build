@@ -53,8 +53,6 @@ def pack(prefix: Path, identity: dict[str, str], directory: Path) -> Path:
         for asset in directory.iterdir():
             if asset.name in {filename, manifest_name, "SHA256SUMS"}:
                 continue
-            if asset.is_symlink() or not asset.is_file():
-                raise ValueError(f"release asset is not a regular file: {asset}")
             os.link(asset, staged / asset.name, follow_symlinks=False)
         sums = release.write_sha256sums(staged)
         check_interrupted()

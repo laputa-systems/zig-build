@@ -79,6 +79,18 @@ def check_deterministic_package(work: Path, version: str) -> None:
     release.verify_sha256sums(first)
     if extra.read_text() != "release notes fixture\n":
         raise ValueError("packaging changed an existing release asset")
+    symlink = first / "release-notes-link.txt"
+    symlink.symlink_to(extra)
+    try:
+        pack(source, fields, first)
+    except release.ReleaseError as error:
+        if symlink.name not in str(error):
+            raise
+    else:
+        raise ValueError("packaging accepted a symlink as a release asset")
+    finally:
+        symlink.unlink()
+    release.verify_sha256sums(first)
     with tarfile.open(archive) as payload:
         expected = f"{archive.name.removesuffix('.tar.xz')}/bin/zig"
         contents = payload.extractfile(expected)

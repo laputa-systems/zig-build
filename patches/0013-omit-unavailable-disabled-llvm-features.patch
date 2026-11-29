@@ -1,0 +1,23 @@
+diff --git a/src/Module.zig b/src/Module.zig
+--- a/src/Module.zig
++++ b/src/Module.zig
+@@ -389,6 +389,19 @@
+                     buf.appendSliceAssumeCapacity(llvm_name);
+                     buf.appendAssumeCapacity(',');
+                 } else {
++                    // LLVM 23.1.5 has no matching feature bits for these flags.
++                    const unsupported = switch (target.cpu.arch) {
++                        .x86, .x86_64 => switch (@as(std.Target.x86.Feature, @fromBackingInt(@intCast(feature.index)))) {
++                            .amx_tf32, .false_deps_lzcnt_tzcnt => true,
++                            else => false,
++                        },
++                        .aarch64, .aarch64_be => switch (@as(std.Target.aarch64.Feature, @fromBackingInt(@intCast(feature.index)))) {
++                            .cmh, .hcx, .mpamv2, .pcdphint => true,
++                            else => false,
++                        },
++                        else => false,
++                    };
++                    if (unsupported) continue;
+                     try disabled_features.ensureUnusedCapacity(2 + llvm_name.len);
+                     disabled_features.appendAssumeCapacity('-');
+                     disabled_features.appendSliceAssumeCapacity(llvm_name);

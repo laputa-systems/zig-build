@@ -8,20 +8,34 @@ trap 'rm -rf -- "$work"' EXIT
 printf '%s\n' 'export fn answer() u32 { return 42; }' >"$work/answer.zig"
 
 compile() {
-    "$zig" build-obj "$work/answer.zig" -target "$1" -O ReleaseSmall -fllvm -flibllvm \
+    target=$1
+    shift
+    "$zig" build-obj "$work/answer.zig" -target "$target" -O ReleaseSmall -fllvm -flibllvm \
         --cache-dir "$work/cache" --global-cache-dir "$work/global-cache" \
-        "-femit-bin=$work/$1.o" "-femit-llvm-ir=$work/$1.ll"
+        "-femit-bin=$work/$target.o" "-femit-llvm-ir=$work/$target.ll" "$@"
 }
 
 for target in x86_64-linux-musl aarch64-linux-musl bpfel-freestanding wasm32-wasi; do
-    compile "$target"
+    if ! compile "$target" >"$work/$target.log" 2>&1; then
+        cat "$work/$target.log" >&2
+        exit 1
+    fi
     test -s "$work/$target.o"
+    case $(cat "$work/$target.log") in
+        *'is not a recognized feature for this target'*) cat "$work/$target.log" >&2; exit 1 ;;
+    esac
     ir=$(cat "$work/$target.ll")
     case "$ir" in
         *minsize*) ;;
         *) printf 'missing ReleaseSmall minsize attribute for %s\n' "$target" >&2; exit 1 ;;
     esac
 done
+
+compile x86_64-linux-musl -mcpu=baseline+amx_tf32 >"$work/explicit.log" 2>&1
+case $(cat "$work/explicit.log") in
+    *"'+amx-tf32' is not a recognized feature for this target"*) ;;
+    *) printf '%s\n' 'LLVM did not diagnose the explicitly enabled unavailable feature' >&2; exit 1 ;;
+esac
 
 target=riscv64-linux-musl
 if compile "$target" >"$work/rejected.log" 2>&1 || [ -e "$work/$target.o" ]; then

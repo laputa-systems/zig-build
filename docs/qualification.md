@@ -6,7 +6,9 @@ The qualification step inherits the tests in the pinned Zig 0.17.1 `test` aggreg
 
 The Linux run retains the X86, AArch64, BPF, and WebAssembly target markers and every optimize mode. The upstream target matrices apply the Darwin, FreeBSD, NetBSD, OpenBSD, SPIR-V, and Windows exclusions. The same target filters omit the standalone `compile_asm` and `install_raw_hex` cases, which need LLVM's ARM32 backend. Standalone Windows entry and resource cases still exercise the retained x86 code generator and COFF tooling. The command does not accept fixture-name filters, skip-LLVM switches, or reduced optimization matrices.
 
-The official x86-64 Zig 0.17.1 archive supplies the oracle. Both compilers run the same patched test source and platform selection with independent local and global caches. The report records the archive and debugger digests, exact options, compiler digests, exit statuses, and test counts. A missing summary, empty run, failure, or differing summary leaves the matrix open for review.
+The official x86-64 Zig 0.17.1 archive supplies the oracle. Both compilers run the same patched test source and platform selection with independent local and global caches.
+
+Each lane writes `<lane>-inputs.json` before it starts: compiler, archive, fixture tree, and debugger digests, options, umask, and start time. When the lane ends, `<lane>.json` adds its exit status, test counts, failed step and test names, and finish time, so an interrupted comparison keeps every finished lane's result. `results.json` follows the candidate lane and lists any candidate-only failures. A missing summary, empty run, failure, differing summary, or differing set of failed steps and tests leaves the matrix open for review. Matching counts alone never pass: a candidate can trade one failure for another.
 
 The functional child processes use umask `022`. The upstream tar test checks group and other execute bits on extracted files.
 

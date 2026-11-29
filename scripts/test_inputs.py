@@ -14,7 +14,7 @@ from build import FLEET_TARGET, LLVM_VERSION, open_sdk
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
-from qualify import run_matrix
+from qualify import failed_steps, run_matrix
 
 
 def check_sdk_archive_digest(work: Path) -> None:
@@ -143,11 +143,41 @@ def check_functional_permissions(work: Path) -> None:
     compiler.chmod(0o700)
     previous = os.umask(0o077)
     try:
-        status, _ = run_matrix(compiler=compiler, source=work, args=[], work=work / "matrix")
+        run = run_matrix(compiler=compiler, source=work, args=[], work=work / "matrix")
     finally:
         os.umask(previous)
-    if status or (work / "compiled-fixture").stat().st_mode & 0o777 != 0o755:
+    if run["exit_code"] or (work / "compiled-fixture").stat().st_mode & 0o777 != 0o755:
         raise ValueError("the functional fixture did not get group and other execute permission")
+
+
+def check_failed_step_names(work: Path) -> None:
+    log = work / "failures.log"
+    log.write_text(
+        "test-functional\n"
+        "+- test-c-abi\n"
+        "   +- run test c-abi-v3\n"
+        "      +- compile test c-abi-v3 debug x86_64-linux-musl failure\n"
+        "error: '+false-deps-lzcnt-tzcnt' is not a recognized feature for this target (ignoring feature)\n"
+        "Build Summary: 3/6 steps succeeded (1 skipped); 9/11 tests passed\n"
+        "test-functional transitive failure\n"
+        "+- test-cases success\n"
+        "|  +- run exe safety.exact division failure - vectors success 10ms\n"
+        "|  +- compile exe safety.exact division failure - vectors debug x86_64-linux success 1s MaxRSS:163M\n"
+        "+- test-c-abi transitive failure\n"
+        "|  +- run test c-abi-v3 transitive failure\n"
+        "|     +- compile test c-abi-v3 debug x86_64-linux-musl failure 2s MaxRSS:90M\n"
+        "+- test-modules\n"
+        "   +- run test std-debug 3365 pass, 38 skip, 1 fail (3404 total) 4m MaxRSS:1G\n"
+        "error: 'tar.test.executable bit' failed:\n"
+        "       lib/std/testing.zig:584:14: 0x6daa99 in expect (test)\n"
+    )
+    expected = [
+        "test-functional > test-c-abi > run test c-abi-v3 > compile test c-abi-v3 debug x86_64-linux-musl",
+        "test-functional > test-modules > run test std-debug",
+        "test-functional > test-modules > run test std-debug > tar.test.executable bit",
+    ]
+    if failed_steps(log) != expected:
+        raise ValueError(f"failed step names differ: {failed_steps(log)}")
 
 
 def main() -> int:
@@ -163,6 +193,7 @@ def main() -> int:
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)
             check_functional_permissions(Path(work))
+            check_failed_step_names(Path(work))
             source = prepare_source(fetch_source(source_lock.get("zig")), Path(work) / "source")
             subprocess.run(
                 ["sh", ROOT / "tests" / "llvm-version.sh", cmake, ninja, source],

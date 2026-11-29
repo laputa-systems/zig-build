@@ -232,14 +232,14 @@ def compile_stage(
     return compiler, link_inputs
 
 
-def build_native(directory: Path, revision: str) -> None:
+def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> None:
     target = targets.native_target()
     if target.triple != FLEET_TARGET:
         raise ValueError("the native build path requires Linux x86-64")
     work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
     print(f"build directory: {work}", flush=True)
     try:
-        build_into(directory, revision, target, work)
+        build_into(directory, revision, target, work, stages)
     except BaseException:
         try:
             try:
@@ -254,7 +254,9 @@ def build_native(directory: Path, revision: str) -> None:
         raise
 
 
-def build_into(directory: Path, revision: str, target: targets.Target, work: Path) -> None:
+def build_into(
+    directory: Path, revision: str, target: targets.Target, work: Path, stages: tuple[str, ...]
+) -> None:
     sources = locks.load_sources(ROOT / "sources.lock.json")
     tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
     source_pin = sources.get("zig")
@@ -305,10 +307,10 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
         },
     }
     host = {"os": target.os, "machine": target.machine, "target": target.triple}
-    stages = []
+    built = []
     builder = seed
     builder_sha256 = hashing.sha256_file(builder)
-    for name in ("stage1", "stage2"):
+    for name in stages:
         check_interrupted()
         build_recipe = {
             "stage": name,
@@ -349,7 +351,7 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
             "compiler_sha256": compiler_sha256,
         }
         write_json(provenance_path, identity)
-        stages.append({
+        built.append({
             "stage": name,
             "build_id": build_id,
             "builder_sha256": builder_sha256,
@@ -366,8 +368,8 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
         "source_sha256": source_pin.sha256,
         "seed_sha256": seed_pin.sha256,
         "llvm": sdk_receipt,
-        "stages": stages,
-        "packaged_stage": "stage2",
+        "stages": built,
+        **({"packaged_stage": "stage2"} if "stage2" in stages else {}),
         "build_tools": tool_receipts,
     }
     write_json(work / "build-receipt.json", receipt)
@@ -375,10 +377,13 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
 
 def main() -> int:
     try:
-        directory, revision = sys.argv[1:]
+        directory, revision, *mode = sys.argv[1:]
         if not directory:
             raise ValueError("set LLVM_RELEASE_DIR to the verified local producer artifact directory")
-        build_native(Path(directory).resolve(strict=True), revision)
+        if mode not in ([], ["--stage1-only"]):
+            raise ValueError(f"unknown build mode {' '.join(mode)}")
+        stages = ("stage1",) if mode else ("stage1", "stage2")
+        build_native(Path(directory).resolve(strict=True), revision, stages)
     except (
         locks.LockError, locks.FetchError, tools.ToolError, targets.UnsupportedTargetError, elf.ELFError,
         OSError, ValueError, tarfile.TarError, subprocess.SubprocessError,
@@ -389,4 +394,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(main, usage="Usage: build.py LLVM_RELEASE_DIR LLVM_PRODUCER_REVISION"))
+    raise SystemExit(run_cli(main, usage="Usage: build.py LLVM_RELEASE_DIR LLVM_PRODUCER_REVISION [--stage1-only]"))

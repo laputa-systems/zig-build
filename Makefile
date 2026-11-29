@@ -4,12 +4,16 @@ PYTHON := env -u BUILDLIB_SRC -u PYTHONPATH sh bootstrap/buildlib-run -- -B
 OUT_DIR ?= $(CURDIR)/dist/release
 TARGET ?= x86_64-linux-musl
 
-.PHONY: build clean fetch lint package qualify qualify-extracted repro test verify
+.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test verify
 .DEFAULT_GOAL := build
 
 build:
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)"
+
+build-stage1:
+	mkdir -p "$(TMPDIR)"
+	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" --stage1-only
 
 fetch:
 	mkdir -p "$(TMPDIR)"

@@ -19,6 +19,8 @@ The build checks that both producer manifests name the same clean revision, targ
 | Link into the Zig executable | Static LLVM, Clang, LLD, libc++, libunwind, compiler-rt, zlib, and musl from the LLVM producer |
 | Compile programs with the Zig executable | Target headers, libc, compiler-rt, and libc++ sources in the Zig release's resource tree |
 
+For diagnosis, `make build-stage1` with the same arguments builds only stage 1. Packaging rejects that build because it has no stage 2. Run the full build once a candidate is selected.
+
 Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts with freshly extracted and patched source, a fresh CMake build, and independent local and global Zig caches. Both stages use the same SDK and build flags. Stage 2 is the packaging input.
 
 With the owned musl SDK, the compiler evaluates `f32` `@exp` and `@log` at compile time using Zig's compiler-rt implementations. This preserves official 0.17.1 rounding where musl's `expf` or `logf` differs from the Zig runtime. The C++ bridge uses the SDK's libm.

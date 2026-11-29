@@ -6,10 +6,10 @@ This is the single plan for this repository: all current and future work, and th
 
 - **State:** `active`.
 - **Campaign:** `zig` — owned Zig 0.17.1 toolchain with the pinned `laputa-systems/llvm-prebuilt-musl` LLVM/Clang/LLD implementation.
-- **Slice in progress:** the refreshed `zig-build@2a753eb` stage 2 archive is running the extracted smoke tests and full functional matrix against the official oracle. Both matrix inputs use the same fixture digest and test options. The pinned consumer's bundled baseline is complete, and the candidate is running through the verified launcher at `big-pile-of-zig@03ea7fe`.
-- **Last accepted revision:** `zig-build@2a753eb` has local x86-64 bootstrap, backend, independent rebuild, repacking, and runtime scan proof. `llvm-prebuilt-musl@185796c` passed 232 x86-64 package checks and the pinned player passed 24 Linux audit checks with the compiler archive. `LLVM-1` was closed at `llvm-prebuilt-musl@456cf68`. Published-input, consumer, and multi-host gates remain open.
+- **Slice in progress:** the refreshed `zig-build@2a753eb` stage 2 archive is running the full functional matrix against the official oracle. Both matrix inputs use the same fixture digest and test options. The pinned consumer's bundled baseline is complete, and the candidate is running through the verified launcher at `big-pile-of-zig@03ea7fe`.
+- **Last accepted revision:** `zig-build@2a753eb` has local x86-64 bootstrap, backend, independent rebuild, repacking, runtime scans, and extracted smoke proof on Alpine and Debian. `llvm-prebuilt-musl@185796c` passed 232 x86-64 package checks and the pinned player passed 24 Linux audit checks with the compiler archive. `LLVM-1` was closed at `llvm-prebuilt-musl@456cf68`. Published-input, consumer, and multi-host gates remain open.
 - **Red / parked:** `L2` and `Q4` need an arm64 macOS runner. `Q3` needs a native Linux arm64 runner. `L5` still needs published producer inputs for both Linux targets. A positive `@cImport` fixture in `Q5` conflicts with official 0.17.1 behavior and the no-semantics-change boundary. The local fixture checks the oracle's rejection and exercises the supported C translation paths.
-- **First command:** Check the `2a753eb` matrix and consumer comparisons, independent bootstrap, and extracted archive smoke. Inspect terminal status before retrying. Reproduction commands and exact input and output digests are recorded in [Evidence](evidence.md).
+- **First command:** Check the `2a753eb` matrix and consumer comparisons. Inspect terminal status before retrying. Reproduction commands and exact input and output digests are recorded in [Evidence](evidence.md).
 - **Resume prompt:** "resume the roadmap".
 
 ## Charter

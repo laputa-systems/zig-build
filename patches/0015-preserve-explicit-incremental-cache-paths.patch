@@ -1,0 +1,39 @@
+diff --git a/src/main.zig b/src/main.zig
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -288,16 +288,14 @@
+         (std.zig.resolveGlobalCacheDir(arena, options.environ_map) catch |err|
+             fatal("unable to resolve zig cache directory: {t}", .{err}));
+     scoped.override_global_cache = owned.cachePath(arena, global_cache) catch @panic("out of memory");
+-    const local_cache = switch (options.local_cache_strat) {
+-        .override => |path| path,
+-        .search => std.zig.resolveSuitableLocalCacheDir(arena, io, options.cwd) catch @panic("out of memory"),
+-        .global => null,
+-    };
+-    scoped.local_cache_strat = if (local_cache) |path|
+-        .{ .override = owned.cachePath(arena, path) catch @panic("out of memory") }
+-    else
+-        .global;
++    if (options.local_cache_strat == .search) {
++        const local_cache = std.zig.resolveSuitableLocalCacheDir(arena, io, options.cwd) catch @panic("out of memory");
++        scoped.local_cache_strat = if (local_cache) |path|
++            .{ .override = owned.cachePath(arena, path) catch @panic("out of memory") }
++        else
++            .global;
++    }
+     return .init(arena, io, scoped);
+ }
+ 
+ fn mainArgs(
+diff --git a/src/Zcu/PerThread.zig b/src/Zcu/PerThread.zig
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -491,6 +491,8 @@
+         // As well as the file path, we also include the compiler version in case of backwards-incompatible ZIR changes.
+         file.path.addToHasher(&h.hasher);
+         h.addBytes(build_options.version);
++        const owned_build_id = @import("../owned.zig").build_id;
++        if (owned_build_id.len != 0) h.addBytes(owned_build_id);
+         h.add(builtin.zig_backend);
+         break :d h.final();
+     };

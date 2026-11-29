@@ -60,9 +60,17 @@ check_stage() {
     (cd "$work" && "$zig" build --cache-dir "$work/local")
     test -d "$work/local/$id/h"
     test -d "$work/global/$id/o"
+    "$zig" build-exe "$work/main.zig" -fno-llvm --cache-dir "$work/explicit" \
+        "-femit-bin=$work/explicit-program"
+    "$work/explicit-program"
 }
 
 check_stage "$stage1" stage1
 id1=$id
 check_stage "$stage2" stage2
 test "$id1" != "$id"
+set -- "$work/explicit/z/"*
+if [ "$#" -ne 2 ] || [ ! -s "$1" ] || [ ! -s "$2" ]; then
+    printf '%s\n' 'expected distinct ZIR entries within the same explicit cache directory' >&2
+    exit 1
+fi

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from buildlib import hashing, locks, release, targets, tools
 
-from build import LLVM_VERSION, native_build_target, open_sdk
+from build import LLVM_VERSION, native_build_target, open_sdk, require_no_build_paths
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
@@ -177,6 +177,22 @@ def check_release_assembly(work: Path, version: str) -> None:
     rejects("a missing qualified target", "one archive per target")
 
 
+def check_build_path_scan(work: Path) -> None:
+    prefix = work / "path-scan"
+    identity = prefix / "share" / "zig-build" / "identity.json"
+    identity.parent.mkdir(parents=True)
+    identity.write_text(json.dumps({"tools": {"clang": "3" * 64}}))
+    require_no_build_paths(prefix, ROOT)
+    (prefix / "share" / "zig-build" / "notes.txt").write_bytes(b"built in " + str(ROOT / ".work").encode())
+    try:
+        require_no_build_paths(prefix, ROOT)
+    except ValueError as error:
+        if "notes.txt" not in str(error):
+            raise
+    else:
+        raise ValueError("the build accepted an installed file that records the checkout path")
+
+
 def check_build_cancellation(signum: signal.Signals) -> None:
     command = """
 import os
@@ -280,6 +296,7 @@ def main() -> int:
             check_release_assembly(Path(work), source_lock.get("zig").version)
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)
+            check_build_path_scan(Path(work))
             check_functional_permissions(Path(work))
             check_failed_step_names(Path(work))
             check_native_matrix_options()

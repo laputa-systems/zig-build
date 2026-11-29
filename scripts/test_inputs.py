@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from buildlib import hashing, locks, release, targets, tools
 
-from build import FLEET_TARGET, LLVM_VERSION, open_sdk
+from build import LLVM_VERSION, native_build_target, open_sdk
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
@@ -18,7 +18,7 @@ from qualify import compare_native, failed_steps, native_matrix_args, run_matrix
 
 
 def check_sdk_archive_digest(work: Path) -> None:
-    target = targets.target_for_triple(FLEET_TARGET)
+    target = targets.target_for_triple(native_build_target().triple)
     stem = f"llvm-{LLVM_VERSION}-{target.triple}"
     revision = "1" * 40
     musl_version = "1.2.6"
@@ -61,7 +61,7 @@ def check_deterministic_package(work: Path, version: str) -> None:
         "schema_version": 1,
         "build": {"stage": "stage2"},
         "upstream": {"version": version},
-        "host": {"target": FLEET_TARGET},
+        "host": {"target": native_build_target().triple},
         "downstream": {"revision": "1" * 40, "sources_lock_sha256": "2" * 64, "dirty": False},
         "build_id": "3" * 64,
         "compiler_sha256": hashing.sha256_file(compiler),

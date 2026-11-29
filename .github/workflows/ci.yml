@@ -39,10 +39,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq musl
-          mkdir -p "$RUNNER_TEMP/bin"
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            "repos/laputa-systems/llvm-prebuilt-musl/contents/scripts/install-jaq.sh?ref=$JAQ_INSTALLER_REVISION" > "$RUNNER_TEMP/install-jaq.sh"
-          sh "$RUNNER_TEMP/install-jaq.sh" "$RUNNER_TEMP/bin"
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/producer-tools"
+          for file in install-jaq.sh sha256.sh; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/laputa-systems/llvm-prebuilt-musl/contents/scripts/$file?ref=$JAQ_INSTALLER_REVISION" > "$RUNNER_TEMP/producer-tools/$file"
+          done
+          sh "$RUNNER_TEMP/producer-tools/install-jaq.sh" "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: make lint
       - run: make test

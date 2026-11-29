@@ -6,10 +6,10 @@ This is the single plan for this repository: all current and future work, and th
 
 - **State:** `active`.
 - **Campaign:** `zig` — owned Zig 0.17.1 toolchain with the pinned `laputa-systems/llvm-prebuilt-musl` LLVM/Clang/LLD implementation.
-- **Slice in progress:** the `2a753eb` consumer run found a compile-time `f32` `@exp` mismatch. Both bootstrap stages use the SDK's musl `expf` to fold that expression while compiled user programs use the bundled Zig runtime. The repair shares the Zig compiler-rt implementation with the compiler's evaluator. Verify a fresh native bootstrap and repeat the exact release and consumer comparisons.
+- **Slice in progress:** the consumer found compile-time `f32` `@exp` and `@log` differences between the SDK's musl libm and Zig's runtime. The exponent-only bootstrap passes the reduced test but leaves the logarithm difference in the JPEG XL test. A controlled trial with both compiler-rt routines passes that test. Verify both routines in a fresh bootstrap and repeat the exact archive and consumer comparisons.
 - **Last accepted revision:** `zig-build@2a753eb` has local x86-64 bootstrap, backend, independent rebuild, repacking, runtime scans, and extracted smoke proof on Alpine and Debian. `llvm-prebuilt-musl@185796c` passed 232 x86-64 package checks and the pinned player passed 24 Linux audit checks with the compiler archive. `LLVM-1` was closed at `llvm-prebuilt-musl@456cf68`. Published-input, consumer, and multi-host gates remain open.
 - **Red / parked:** `L2` and `Q4` need an arm64 macOS runner. `Q3` needs a native Linux arm64 runner. `L5` still needs published producer inputs for both Linux targets. A positive `@cImport` fixture in `Q5` conflicts with official 0.17.1 behavior and the no-semantics-change boundary. The local fixture checks the oracle's rejection and exercises the supported C translation paths.
-- **First command:** Check the active exponent-repair builds and the `2a753eb` diagnostic comparisons. Inspect terminal status before retrying. Reproduction commands and exact input and output digests are recorded in [Evidence](evidence.md).
+- **First command:** Check the active float-math repair and the `2a753eb` diagnostic matrices. Inspect terminal status before retrying. Reproduction commands and exact input and output digests are recorded in [Evidence](evidence.md).
 - **Resume prompt:** "resume the roadmap".
 
 ## Charter

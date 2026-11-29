@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
 }
 ZIG
 printf '%s\n' 'pub fn main() void {}' >"$work/main.zig"
-cat >"$work/exp-f32.zig" <<'ZIG'
+cat >"$work/math-f32.zig" <<'ZIG'
 const std = @import("std");
 
 test "f32 exp agrees at compile time and run time" {
@@ -45,6 +45,15 @@ test "f32 exp agrees at compile time and run time" {
     std.mem.doNotOptimizeAway(&runtime_input);
     try std.testing.expectEqual(@as(u32, 0x3f734590), @as(u32, @bitCast(folded)));
     try std.testing.expectEqual(folded, @exp(runtime_input));
+}
+
+test "f32 log agrees at compile time and run time" {
+    const input: f32 = @bitCast(@as(u32, 0x3ed55555));
+    const folded: f32 = comptime @log(input);
+    var runtime_input = input;
+    std.mem.doNotOptimizeAway(&runtime_input);
+    try std.testing.expectEqual(@as(u32, 0xbf601eb8), @as(u32, @bitCast(folded)));
+    try std.testing.expectEqual(folded, @log(runtime_input));
 }
 ZIG
 
@@ -75,7 +84,7 @@ check_stage() {
     "$zig" build-exe "$work/main.zig" -fno-llvm --cache-dir "$work/explicit" \
         "-femit-bin=$work/explicit-program"
     "$work/explicit-program"
-    "$zig" test "$work/exp-f32.zig" -fno-llvm --cache-dir "$work/math"
+    "$zig" test "$work/math-f32.zig" -fno-llvm --cache-dir "$work/math"
 }
 
 check_stage "$stage1" stage1

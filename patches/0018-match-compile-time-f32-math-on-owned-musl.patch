@@ -4,10 +4,10 @@
      exe_options.addOption(u32, "mem_leak_frames", mem_leak_frames);
      exe_options.addOption(bool, "have_llvm", enable_llvm);
      exe_options.addOption([]const u8, "owned_build_id", owned_build_id);
-+    exe_options.addOption(bool, "use_compiler_rt_exp_f32", owned_libc_file != null);
++    exe_options.addOption(bool, "use_compiler_rt_math_f32", owned_libc_file != null);
 +    if (owned_libc_file != null) {
-+        exe.root_module.addAnonymousImport("compiler_rt_exp_f32", .{
-+            .root_source_file = b.path("lib/compiler_rt/exp_f32.zig"),
++        exe.root_module.addAnonymousImport("compiler_rt_math_f32", .{
++            .root_source_file = b.path("lib/compiler_rt/math_f32.zig"),
 +        });
 +    }
      exe_options.addOption(bool, "llvm_has_m68k", llvm_has_m68k);
@@ -15,21 +15,42 @@
      exe_options.addOption(bool, "llvm_has_arc", llvm_has_arc);
 --- a/src/Value.zig
 +++ b/src/Value.zig
-@@ -1252,7 +1252,13 @@
+@@ -1,4 +1,5 @@
+ const build_options = @import("build_options");
++const use_compiler_rt_math_f32 = @hasDecl(build_options, "use_compiler_rt_math_f32") and build_options.use_compiler_rt_math_f32;
+ const builtin = @import("builtin");
+ 
+ const std = @import("std");
+@@ -1252,7 +1253,13 @@
      const target = zcu.getTarget();
      const storage: InternPool.Key.Float.Storage = switch (float_type.floatBits(target)) {
          16 => .{ .f16 = @exp(val.toFloat(f16, zcu)) },
 -        32 => .{ .f32 = @exp(val.toFloat(f32, zcu)) },
 +        32 => .{ .f32 = result: {
 +            const x = val.toFloat(f32, zcu);
-+            if (@hasDecl(build_options, "use_compiler_rt_exp_f32") and build_options.use_compiler_rt_exp_f32) {
-+                break :result @import("compiler_rt_exp_f32").exp(x, .ignore);
++            if (use_compiler_rt_math_f32) {
++                break :result @import("compiler_rt_math_f32").exp(x, .ignore);
 +            }
 +            break :result @exp(x);
 +        } },
          64 => .{ .f64 = @exp(val.toFloat(f64, zcu)) },
          80 => .{ .f80 = @exp(val.toFloat(f80, zcu)) },
          128 => .{ .f128 = @exp(val.toFloat(f128, zcu)) },
+@@ -1314,7 +1321,13 @@
+     const target = zcu.getTarget();
+     const storage: InternPool.Key.Float.Storage = switch (float_type.floatBits(target)) {
+         16 => .{ .f16 = @log(val.toFloat(f16, zcu)) },
+-        32 => .{ .f32 = @log(val.toFloat(f32, zcu)) },
++        32 => .{ .f32 = result: {
++            const x = val.toFloat(f32, zcu);
++            if (use_compiler_rt_math_f32) {
++                break :result @import("compiler_rt_math_f32").log(x, .ignore);
++            }
++            break :result @log(x);
++        } },
+         64 => .{ .f64 = @log(val.toFloat(f64, zcu)) },
+         80 => .{ .f80 = @log(val.toFloat(f80, zcu)) },
+         128 => .{ .f128 = @log(val.toFloat(f128, zcu)) },
 --- a/lib/compiler_rt/exp.zig
 +++ b/lib/compiler_rt/exp.zig
 @@ -36,79 +36,8 @@
@@ -110,23 +131,87 @@
 -        return math.scalbn(y, k);
 -    }
 +pub fn exp_f32(x: f32) f32 {
-+    return @import("exp_f32.zig").exp(x, if (compiler_rt.want_float_exceptions) .signal else .ignore);
++    return @import("math_f32.zig").exp(x, if (compiler_rt.want_float_exceptions) .signal else .ignore);
  }
  
  fn exp(x: compiler_rt.f64.Abi) callconv(.c) compiler_rt.f64.Abi {
+--- a/lib/compiler_rt/log.zig
++++ b/lib/compiler_rt/log.zig
+@@ -33,56 +33,8 @@
+ fn logf(a: compiler_rt.f32.Abi) callconv(.c) compiler_rt.f32.Abi {
+     return compiler_rt.f32.toAbi(log_f32(compiler_rt.f32.fromAbi(a)));
+ }
+-pub fn log_f32(x_: f32) f32 {
+-    const ln2_hi: f32 = 6.9313812256e-01;
+-    const ln2_lo: f32 = 9.0580006145e-06;
+-    const Lg1: f32 = 0xaaaaaa.0p-24;
+-    const Lg2: f32 = 0xccce13.0p-25;
+-    const Lg3: f32 = 0x91e9ee.0p-25;
+-    const Lg4: f32 = 0xf89e26.0p-26;
+-
+-    var x = x_;
+-    var ix: u32 = @bitCast(x);
+-    var k: i32 = 0;
+-
+-    // x < 2^(-126)
+-    if (ix < 0x00800000 or ix >> 31 != 0) {
+-        // log(+-0) = -inf
+-        if (ix << 1 == 0) {
+-            return if (compiler_rt.want_float_exceptions) -1 / (x * x) else -std.math.inf(f64);
+-        }
+-        // log(-#) = nan
+-        if (ix >> 31 != 0) {
+-            return if (compiler_rt.want_float_exceptions) (x - x) / 0.0 else math.nan(f64);
+-        }
+-
+-        // subnormal, scale x
+-        k -= 25;
+-        x *= 0x1.0p25;
+-        ix = @bitCast(x);
+-    } else if (ix >= 0x7F800000) {
+-        return x;
+-    } else if (ix == 0x3F800000) {
+-        return 0;
+-    }
+-
+-    // x into [sqrt(2) / 2, sqrt(2)]
+-    ix += 0x3F800000 - 0x3F3504F3;
+-    k += @as(i32, @intCast(ix >> 23)) - 0x7F;
+-    ix = (ix & 0x007FFFFF) + 0x3F3504F3;
+-    x = @bitCast(ix);
+-
+-    const f = x - 1.0;
+-    const s = f / (2.0 + f);
+-    const z = s * s;
+-    const w = z * z;
+-    const t1 = w * (Lg2 + w * Lg4);
+-    const t2 = z * (Lg1 + w * Lg3);
+-    const R = t2 + t1;
+-    const hfsq = 0.5 * f * f;
+-    const dk: f32 = @floatFromInt(k);
+-
+-    return s * (hfsq + R) + dk * ln2_lo - hfsq + f + dk * ln2_hi;
++pub fn log_f32(x: f32) f32 {
++    return @import("math_f32.zig").log(x, if (compiler_rt.want_float_exceptions) .signal else .ignore);
+ }
+ 
+ fn log(a: compiler_rt.f64.Abi) callconv(.c) compiler_rt.f64.Abi {
 --- /dev/null
-+++ b/lib/compiler_rt/exp_f32.zig
-@@ -0,0 +1,83 @@
++++ b/lib/compiler_rt/math_f32.zig
+@@ -0,0 +1,138 @@
 +// Ported from musl, which is licensed under the MIT license:
 +// https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT
 +//
 +// https://git.musl-libc.org/cgit/musl/tree/src/math/expf.c
++// https://git.musl-libc.org/cgit/musl/tree/src/math/logf.c?h=2d7d05f031e014068a61d3076c6178513395d2ae
 +
 +const std = @import("std");
 +const math = std.math;
 +const mem = std.mem;
 +
-+pub fn exp(x_: f32, comptime exceptions: enum { ignore, signal }) f32 {
++const ExceptionMode = enum { ignore, signal };
++
++pub fn exp(x_: f32, comptime exceptions: ExceptionMode) f32 {
 +    const half = [_]f32{ 0.5, -0.5 };
 +    const ln2hi = 6.9314575195e-1;
 +    const ln2lo = 1.4286067653e-6;
@@ -199,4 +284,56 @@
 +    } else {
 +        return math.scalbn(y, k);
 +    }
++}
++
++pub fn log(x_: f32, comptime exceptions: ExceptionMode) f32 {
++    const ln2_hi: f32 = 6.9313812256e-01;
++    const ln2_lo: f32 = 9.0580006145e-06;
++    const Lg1: f32 = 0xaaaaaa.0p-24;
++    const Lg2: f32 = 0xccce13.0p-25;
++    const Lg3: f32 = 0x91e9ee.0p-25;
++    const Lg4: f32 = 0xf89e26.0p-26;
++
++    var x = x_;
++    var ix: u32 = @bitCast(x);
++    var k: i32 = 0;
++
++    // x < 2^(-126)
++    if (ix < 0x00800000 or ix >> 31 != 0) {
++        // log(+-0) = -inf
++        if (ix << 1 == 0) {
++            return if (exceptions == .signal) -1 / (x * x) else -math.inf(f32);
++        }
++        // log(-#) = nan
++        if (ix >> 31 != 0) {
++            return if (exceptions == .signal) (x - x) / 0.0 else math.nan(f32);
++        }
++
++        // subnormal, scale x
++        k -= 25;
++        x *= 0x1.0p25;
++        ix = @bitCast(x);
++    } else if (ix >= 0x7F800000) {
++        return x;
++    } else if (ix == 0x3F800000) {
++        return 0;
++    }
++
++    // x into [sqrt(2) / 2, sqrt(2)]
++    ix += 0x3F800000 - 0x3F3504F3;
++    k += @as(i32, @intCast(ix >> 23)) - 0x7F;
++    ix = (ix & 0x007FFFFF) + 0x3F3504F3;
++    x = @bitCast(ix);
++
++    const f = x - 1.0;
++    const s = f / (2.0 + f);
++    const z = s * s;
++    const w = z * z;
++    const t1 = w * (Lg2 + w * Lg4);
++    const t2 = z * (Lg1 + w * Lg3);
++    const R = t2 + t1;
++    const hfsq = 0.5 * f * f;
++    const dk: f32 = @floatFromInt(k);
++
++    return s * (hfsq + R) + dk * ln2_lo - hfsq + f + dk * ln2_hi;
 +}

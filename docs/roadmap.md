@@ -6,10 +6,10 @@ This is the single plan for this repository: all current and future work, and th
 
 - **State:** `active`.
 - **Campaign:** `zig` — owned Zig 0.17.1 toolchain with the pinned `laputa-systems/llvm-prebuilt-musl` LLVM/Clang/LLD implementation.
-- **Slice in progress:** the consumer found compile-time `f32` `@exp` and `@log` differences between the SDK's musl libm and Zig's runtime. The exponent-only bootstrap passes the reduced test but leaves the logarithm difference in the JPEG XL test. A controlled trial with both compiler-rt routines passes that test. Verify both routines in a fresh bootstrap and repeat the exact archive and consumer comparisons.
+- **Slice in progress:** the two `ebdbf07` stage 1 binaries match. The integrated compiler-rt `f32` repair passes the reduced exponent and logarithm tests, the sampled oracle comparisons, and the original JPEG XL test through the verified launcher. Both stage 2 builds and the refreshed oracle matrix are running. Next, qualify the exact archive and compare the consumer with its bundled baseline.
 - **Last accepted revision:** `zig-build@2a753eb` has local x86-64 bootstrap, backend, independent rebuild, repacking, runtime scans, and extracted smoke proof on Alpine and Debian. `llvm-prebuilt-musl@185796c` passed 232 x86-64 package checks and the pinned player passed 24 Linux audit checks with the compiler archive. `LLVM-1` was closed at `llvm-prebuilt-musl@456cf68`. Published-input, consumer, and multi-host gates remain open.
 - **Red / parked:** `L2` and `Q4` need an arm64 macOS runner. `Q3` needs a native Linux arm64 runner. `L5` still needs published producer inputs for both Linux targets. A positive `@cImport` fixture in `Q5` conflicts with official 0.17.1 behavior and the no-semantics-change boundary. The local fixture checks the oracle's rejection and exercises the supported C translation paths.
-- **First command:** Check the active float-math repair and the `2a753eb` diagnostic matrices. Inspect terminal status before retrying. Reproduction commands and exact input and output digests are recorded in [Evidence](evidence.md).
+- **First command:** Check the active `ebdbf07` stage 2 builds, matrix, and pending archive and consumer comparisons. Inspect terminal status before retrying. Reproduction commands and exact input and output digests are recorded in [Evidence](evidence.md).
 - **Resume prompt:** "resume the roadmap".
 
 ## Charter

@@ -1,0 +1,202 @@
+--- a/build.zig
++++ b/build.zig
+@@ -252,6 +252,12 @@
+     exe_options.addOption(u32, "mem_leak_frames", mem_leak_frames);
+     exe_options.addOption(bool, "have_llvm", enable_llvm);
+     exe_options.addOption([]const u8, "owned_build_id", owned_build_id);
++    exe_options.addOption(bool, "use_compiler_rt_exp_f32", owned_libc_file != null);
++    if (owned_libc_file != null) {
++        exe.root_module.addAnonymousImport("compiler_rt_exp_f32", .{
++            .root_source_file = b.path("lib/compiler_rt/exp_f32.zig"),
++        });
++    }
+     exe_options.addOption(bool, "llvm_has_m68k", llvm_has_m68k);
+     exe_options.addOption(bool, "llvm_has_csky", llvm_has_csky);
+     exe_options.addOption(bool, "llvm_has_arc", llvm_has_arc);
+--- a/src/Value.zig
++++ b/src/Value.zig
+@@ -1252,7 +1252,13 @@
+     const target = zcu.getTarget();
+     const storage: InternPool.Key.Float.Storage = switch (float_type.floatBits(target)) {
+         16 => .{ .f16 = @exp(val.toFloat(f16, zcu)) },
+-        32 => .{ .f32 = @exp(val.toFloat(f32, zcu)) },
++        32 => .{ .f32 = result: {
++            const x = val.toFloat(f32, zcu);
++            if (@hasDecl(build_options, "use_compiler_rt_exp_f32") and build_options.use_compiler_rt_exp_f32) {
++                break :result @import("compiler_rt_exp_f32").exp(x, .ignore);
++            }
++            break :result @exp(x);
++        } },
+         64 => .{ .f64 = @exp(val.toFloat(f64, zcu)) },
+         80 => .{ .f80 = @exp(val.toFloat(f80, zcu)) },
+         128 => .{ .f128 = @exp(val.toFloat(f128, zcu)) },
+--- a/lib/compiler_rt/exp.zig
++++ b/lib/compiler_rt/exp.zig
+@@ -36,79 +36,8 @@
+ fn expf(x: compiler_rt.f32.Abi) callconv(.c) compiler_rt.f32.Abi {
+     return compiler_rt.f32.toAbi(exp_f32(compiler_rt.f32.fromAbi(x)));
+ }
+-pub fn exp_f32(x_: f32) f32 {
+-    const half = [_]f32{ 0.5, -0.5 };
+-    const ln2hi = 6.9314575195e-1;
+-    const ln2lo = 1.4286067653e-6;
+-    const invln2 = 1.4426950216e+0;
+-    const P1 = 1.6666625440e-1;
+-    const P2 = -2.7667332906e-3;
+-
+-    var x = x_;
+-    var hx: u32 = @bitCast(x);
+-    const sign: i32 = @intCast(hx >> 31);
+-    hx &= 0x7FFFFFFF;
+-
+-    if (math.isNan(x)) {
+-        return x;
+-    }
+-
+-    // |x| >= -87.33655 or nan
+-    if (hx >= 0x42AEAC50) {
+-        // nan
+-        if (hx > 0x7F800000) {
+-            return x;
+-        }
+-        // x >= 88.722839
+-        if (hx >= 0x42b17218 and sign == 0) {
+-            return x * 0x1.0p127;
+-        }
+-        if (sign != 0) {
+-            if (compiler_rt.want_float_exceptions) mem.doNotOptimizeAway(-0x1.0p-149 / x); // overflow
+-            // x <= -103.972084
+-            if (hx >= 0x42CFF1B5) {
+-                return 0;
+-            }
+-        }
+-    }
+-
+-    var k: i32 = undefined;
+-    var hi: f32 = undefined;
+-    var lo: f32 = undefined;
+-
+-    // |x| > 0.5 * ln2
+-    if (hx > 0x3EB17218) {
+-        // |x| > 1.5 * ln2
+-        if (hx > 0x3F851592) {
+-            k = @intFromFloat(invln2 * x + half[@intCast(sign)]);
+-        } else {
+-            k = 1 - sign - sign;
+-        }
+-
+-        const fk: f32 = @floatFromInt(k);
+-        hi = x - fk * ln2hi;
+-        lo = fk * ln2lo;
+-        x = hi - lo;
+-    }
+-    // |x| > 2^(-14)
+-    else if (hx > 0x39000000) {
+-        k = 0;
+-        hi = x;
+-        lo = 0;
+-    } else {
+-        if (compiler_rt.want_float_exceptions) mem.doNotOptimizeAway(0x1.0p127 + x); // inexact
+-        return 1 + x;
+-    }
+-
+-    const xx = x * x;
+-    const c = x - xx * (P1 + xx * P2);
+-    const y = 1 + (x * c / (2 - c) - lo + hi);
+-
+-    if (k == 0) {
+-        return y;
+-    } else {
+-        return math.scalbn(y, k);
+-    }
++pub fn exp_f32(x: f32) f32 {
++    return @import("exp_f32.zig").exp(x, if (compiler_rt.want_float_exceptions) .signal else .ignore);
+ }
+ 
+ fn exp(x: compiler_rt.f64.Abi) callconv(.c) compiler_rt.f64.Abi {
+--- /dev/null
++++ b/lib/compiler_rt/exp_f32.zig
+@@ -0,0 +1,83 @@
++// Ported from musl, which is licensed under the MIT license:
++// https://git.musl-libc.org/cgit/musl/tree/COPYRIGHT
++//
++// https://git.musl-libc.org/cgit/musl/tree/src/math/expf.c
++
++const std = @import("std");
++const math = std.math;
++const mem = std.mem;
++
++pub fn exp(x_: f32, comptime exceptions: enum { ignore, signal }) f32 {
++    const half = [_]f32{ 0.5, -0.5 };
++    const ln2hi = 6.9314575195e-1;
++    const ln2lo = 1.4286067653e-6;
++    const invln2 = 1.4426950216e+0;
++    const P1 = 1.6666625440e-1;
++    const P2 = -2.7667332906e-3;
++
++    var x = x_;
++    var hx: u32 = @bitCast(x);
++    const sign: i32 = @intCast(hx >> 31);
++    hx &= 0x7FFFFFFF;
++
++    if (math.isNan(x)) {
++        return x;
++    }
++
++    // |x| >= -87.33655 or nan
++    if (hx >= 0x42AEAC50) {
++        // nan
++        if (hx > 0x7F800000) {
++            return x;
++        }
++        // x >= 88.722839
++        if (hx >= 0x42b17218 and sign == 0) {
++            return x * 0x1.0p127;
++        }
++        if (sign != 0) {
++            if (exceptions == .signal) mem.doNotOptimizeAway(-0x1.0p-149 / x); // overflow
++            // x <= -103.972084
++            if (hx >= 0x42CFF1B5) {
++                return 0;
++            }
++        }
++    }
++
++    var k: i32 = undefined;
++    var hi: f32 = undefined;
++    var lo: f32 = undefined;
++
++    // |x| > 0.5 * ln2
++    if (hx > 0x3EB17218) {
++        // |x| > 1.5 * ln2
++        if (hx > 0x3F851592) {
++            k = @intFromFloat(invln2 * x + half[@intCast(sign)]);
++        } else {
++            k = 1 - sign - sign;
++        }
++
++        const fk: f32 = @floatFromInt(k);
++        hi = x - fk * ln2hi;
++        lo = fk * ln2lo;
++        x = hi - lo;
++    }
++    // |x| > 2^(-14)
++    else if (hx > 0x39000000) {
++        k = 0;
++        hi = x;
++        lo = 0;
++    } else {
++        if (exceptions == .signal) mem.doNotOptimizeAway(0x1.0p127 + x); // inexact
++        return 1 + x;
++    }
++
++    const xx = x * x;
++    const c = x - xx * (P1 + xx * P2);
++    const y = 1 + (x * c / (2 - c) - lo + hi);
++
++    if (k == 0) {
++        return y;
++    } else {
++        return math.scalbn(y, k);
++    }
++}

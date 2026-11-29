@@ -1,5 +1,7 @@
 import json
 import os
+import selectors
+import signal
 import subprocess
 import sys
 import tarfile
@@ -83,6 +85,41 @@ def check_deterministic_package(work: Path, version: str) -> None:
                 raise ValueError("the archive does not preserve stage 2's compiler")
 
 
+def check_build_cancellation() -> None:
+    command = """
+import os
+import sys
+from process import run_cli, run_owned
+
+child = "import os, signal; print(os.getpid(), flush=True); signal.pause()"
+raise SystemExit(run_cli(lambda: run_owned([sys.executable, "-c", child], env=dict(os.environ))))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-B", "-c", command],
+        cwd=ROOT / "scripts",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as controller:
+        assert controller.stdout is not None
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(controller.stdout, selectors.EVENT_READ)
+                if not selector.select(timeout=15):
+                    raise ValueError("the cancellation fixture did not start")
+                child_pid = int(controller.stdout.readline())
+        finally:
+            controller.terminate()
+        _, diagnostic = controller.communicate(timeout=15)
+        if controller.returncode != -signal.SIGTERM or "interrupted" not in diagnostic:
+            raise ValueError(f"the build did not cleanly propagate SIGTERM: {diagnostic}")
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            return
+        raise ValueError("the cancelled build left its child process running")
+
+
 def main() -> int:
     try:
         target = targets.native_target()
@@ -90,6 +127,7 @@ def main() -> int:
         tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
         cmake = install_tool(tool_lock, "cmake", target) / "cmake"
         ninja = install_tool(tool_lock, "gluon", target) / "ninja"
+        check_build_cancellation()
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)

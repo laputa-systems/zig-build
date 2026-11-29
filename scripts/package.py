@@ -1,3 +1,4 @@
+import filecmp
 import os
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ from buildlib import elf, hashing, locks, release, targets
 from build import build_environment
 from fetch import ROOT, WORK
 from prepare import unpack
+from process import run_cli, run_owned
 from qualify import compare_native
 
 
@@ -98,8 +100,8 @@ def verify(
         stdout=subprocess.DEVNULL,
         check=True,
     )
-    env = build_environment()
     with TemporaryDirectory(prefix="verify-zig-", dir=WORK) as work:
+        env = {**build_environment(), "TMPDIR": work}
         staged = unpack(archive, Path(work) / "relocated prefix")
         if staged.name != archive.name.removesuffix(".tar.xz"):
             raise ValueError("archive prefix differs from the release asset name")
@@ -116,19 +118,17 @@ def verify(
             raise ValueError("expected one LLVM SDK prefix in the build directory")
         nm = sdk_roots[0] / "bin" / "llvm-nm"
         test_dir = ROOT / "tests"
-        subprocess.run(["sh", test_dir / "llvm-backends.sh", zig], env=env, check=True)
-        subprocess.run(["sh", test_dir / "clang-bridge.sh", zig, nm], env=env, check=True)
-        subprocess.run(
+        run_owned(["sh", test_dir / "llvm-backends.sh", zig], env=env)
+        run_owned(["sh", test_dir / "clang-bridge.sh", zig, nm], env=env)
+        run_owned(
             ["sh", test_dir / "provenance.sh", build / "stage1" / "stage", staged, version],
             env=env,
-            check=True,
         )
         if extracted_smoke:
-            subprocess.run(
+            run_owned(
                 ["sh", test_dir / "qual" / "extracted" / "smoke.sh",
                  staged, sdk_roots[0] / "bin" / "llvm-readelf", version],
                 env=env,
-                check=True,
             )
         if debugger is not None:
             compare_native(compiler=zig, archive_sha256=sha256, version=version, debugger=debugger)
@@ -139,17 +139,17 @@ def repro(build: Path, other: Path) -> None:
     if build == other:
         raise ValueError("repro requires separate build directories")
     prefix, identity = stage2(build)
-    _, other_identity = stage2(other)
+    other_prefix, other_identity = stage2(other)
     if identity["build_id"] != other_identity["build_id"]:
         raise ValueError("stage 2 build input identities differ")
-    binary_match = identity["compiler_sha256"] == other_identity["compiler_sha256"]
+    binary_match = filecmp.cmp(prefix / "bin" / "zig", other_prefix / "bin" / "zig", shallow=False)
     with TemporaryDirectory(prefix="repro-zig-", dir=WORK) as work:
         first, second = Path(work) / "first", Path(work) / "second"
         first.mkdir()
         second.mkdir()
         first_archive = pack(prefix, identity, first)
         second_archive = pack(prefix, identity, second)
-        archive_match = hashing.sha256_file(first_archive) == hashing.sha256_file(second_archive)
+        archive_match = filecmp.cmp(first_archive, second_archive, shallow=False)
     print(f"independent compiler bytes match: {binary_match}")
     print(f"repacking one build matches: {archive_match}")
     if not binary_match or not archive_match:
@@ -203,4 +203,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli(main))

@@ -20,3 +20,5 @@ The build checks that both producer manifests name the same clean revision, targ
 Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts with freshly extracted and patched source, a fresh CMake build, and independent local and global Zig caches. Both stages use the same SDK and build flags. Stage 2 is the packaging input.
 
 The build prints a scratch directory that holds each executable, build log, and receipt. The receipt lists each builder and output digest, the producer commit, SDK archive digests, and CMake's static link inputs. A local producer build has no release tag. The build checks each executable's version, ELF interpreter, and dynamic dependencies before it writes the receipt.
+
+A failed or interrupted build preserves any compiler logs and removes its partial installation and caches. Retry the command to use the same pinned inputs in a fresh build directory.

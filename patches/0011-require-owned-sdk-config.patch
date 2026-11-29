@@ -1,0 +1,24 @@
+diff --git a/build.zig b/build.zig
+index 88f2141..bf61124 100644
+--- a/build.zig
++++ b/build.zig
+@@ -358,6 +358,9 @@ pub fn build(b: *std.Build) !void {
+     const version = try arena.dupeSentinel(u8, version_slice, 0);
+     exe_options.addOption([:0]const u8, "version", version);
+ 
++    if (owned_libc_file != null and (!enable_llvm or static_llvm or use_zig_libcxx or config_h_path_option == null)) {
++        std.process.fatal("owned build requires the SDK config.h and its native runtimes", .{});
++    }
+     if (enable_llvm) {
+         const cmake_cfg = if (static_llvm) null else blk: {
+             const io = b.graph.io;
+@@ -372,6 +375,9 @@ pub fn build(b: *std.Build) !void {
+             }
+         };
+ 
++        if (owned_libc_file != null and cmake_cfg == null) {
++            std.process.fatal("owned SDK config.h could not be loaded", .{});
++        }
+         if (cmake_cfg) |cfg| {
+             // Inside this code path, we have to coordinate with system packaged LLVM, Clang, and LLD.
+             // That means we also have to rely on stage1 compiled c++ files. We parse config.h to find

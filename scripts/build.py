@@ -8,12 +8,13 @@ import subprocess
 import sys
 import tarfile
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 
 from buildlib import elf, hashing, locks, targets, tools
 
 from fetch import ROOT, WORK, fetch_source, install_tool
 from prepare import prepare_source, unpack
+from process import run_cli, run_owned
 
 
 LLVM_VERSION = "23.1.5"
@@ -91,6 +92,17 @@ def build_environment() -> dict[str, str]:
     }
 
 
+def write_json(path: Path, data: dict[str, object]) -> None:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", prefix=f".{path.name}.", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(json.dumps(data, indent=2) + "\n")
+            output.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def musl_headers(
     item: locks.Input, sdk: Path, work: Path, env: dict[str, str]
 ) -> Path:
@@ -98,14 +110,13 @@ def musl_headers(
     build = work / "musl-build"
     build.mkdir()
     destination = work / "musl-headers"
-    subprocess.run(
+    run_owned(
         [source / "configure", "--prefix=/usr", "--disable-shared", "--target=x86_64"],
         cwd=build,
         env={**env, "CC": str(sdk / "bin" / "clang"), "LIBCC": " "},
-        check=True,
     )
-    subprocess.run(
-        ["make", f"DESTDIR={destination}", "install-headers"], cwd=build, env=env, check=True
+    run_owned(
+        ["make", f"DESTDIR={destination}", "install-headers"], cwd=build, env=env
     )
     return destination / "usr" / "include"
 
@@ -129,7 +140,7 @@ def configure_bridge(
         sdk_lib / "libunwind.a",
         sdk_runtime / "libclang_rt.builtins-x86_64.a",
     ]
-    subprocess.run(
+    run_owned(
         [
             cmake, "-S", source, "-B", build, "-G", "Ninja",
             f"-DCMAKE_MAKE_PROGRAM={ninja}",
@@ -158,7 +169,6 @@ def configure_bridge(
             "-DCMAKE_REQUIRE_FIND_PACKAGE_lld=ON",
         ],
         env=env,
-        check=True,
     )
     link_inputs = (build / "llvm-link-inputs.txt").read_text().split(";")
     for entry in link_inputs:
@@ -171,7 +181,7 @@ def configure_bridge(
     required = {"libLLVMCore.a", "libclangBasic.a", "liblldELF.a", "libz.a"}
     if missing := required - names:
         raise ValueError(f"missing LLVM link inputs: {sorted(missing)}")
-    subprocess.run([cmake, "--build", build, "--target", "zigcpp"], env=env, check=True)
+    run_owned([cmake, "--build", build, "--target", "zigcpp"], env=env)
     return link_inputs, resource
 
 
@@ -199,7 +209,7 @@ def compile_stage(
     )
     stage = work / "stage"
     with (work / "zig-build.log").open("wb") as log:
-        subprocess.run(
+        run_owned(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
@@ -210,9 +220,7 @@ def compile_stage(
             ],
             cwd=source,
             env={**env, "ZIG_GLOBAL_CACHE_DIR": str(work / "global-cache")},
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            check=True,
+            log=log,
         )
     compiler = stage / "bin" / "zig"
     if elf.interpreter(compiler) is not None or elf.dependencies(compiler):
@@ -220,6 +228,7 @@ def compile_stage(
     if subprocess.check_output([compiler, "version"], env=env) != (version + "\n").encode():
         raise ValueError("the built compiler reports a different Zig version")
     shutil.copyfile(source / "LICENSE", stage / "LICENSE")
+    shutil.copytree(ROOT / "licenses", stage / "share" / "licenses")
     return compiler, link_inputs
 
 
@@ -229,6 +238,23 @@ def build_native(directory: Path, revision: str) -> None:
         raise ValueError("the native build path requires Linux x86-64")
     work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
     print(f"build directory: {work}", flush=True)
+    try:
+        build_into(directory, revision, target, work)
+    except BaseException:
+        try:
+            try:
+                for log in work.glob("stage*/zig-build.log"):
+                    preserved = WORK / f"{work.name}-{log.parent.name}.log"
+                    shutil.copyfile(log, preserved)
+                    print(f"preserved compiler log: {preserved}", file=sys.stderr)
+            finally:
+                shutil.rmtree(work)
+        except OSError as error:
+            print(f"could not retire failed build directory {work}: {error}", file=sys.stderr)
+        raise
+
+
+def build_into(directory: Path, revision: str, target: targets.Target, work: Path) -> None:
     sources = locks.load_sources(ROOT / "sources.lock.json")
     tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
     source_pin = sources.get("zig")
@@ -315,7 +341,7 @@ def build_native(directory: Path, revision: str) -> None:
             "build_id": build_id,
             "compiler_sha256": compiler_sha256,
         }
-        provenance_path.write_text(json.dumps(identity, indent=2) + "\n")
+        write_json(provenance_path, identity)
         stages.append({
             "stage": name,
             "build_id": build_id,
@@ -336,7 +362,7 @@ def build_native(directory: Path, revision: str) -> None:
         "packaged_stage": "stage2",
         "build_tools": tool_receipts,
     }
-    (work / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    write_json(work / "build-receipt.json", receipt)
 
 
 def main() -> int:
@@ -355,4 +381,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli(main))

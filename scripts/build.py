@@ -45,7 +45,10 @@ def native_build_target() -> NativeTarget:
     if triple not in NATIVE_TARGETS:
         raise ValueError(f"no native Zig build path for {triple}")
     return NATIVE_TARGETS[triple]
-ZIG_BUILD_FLAGS = ("-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true")
+ZIG_BUILD_FLAGS = (
+    "-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true",
+    "-Dno-langref=true",
+)
 
 
 def open_sdk(
@@ -307,6 +310,13 @@ def compile_stage(
     return compiler, link_inputs
 
 
+def require_no_build_paths(prefix: Path, root: Path) -> None:
+    needle = str(root).encode()
+    for path in sorted(prefix.rglob("*")):
+        if path.is_file() and not path.is_symlink() and needle in path.read_bytes():
+            raise ValueError(f"{path} records the build checkout path {root}")
+
+
 def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> None:
     native = native_build_target()
     work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
@@ -424,11 +434,11 @@ def build_into(
         provenance_path.parent.mkdir(parents=True)
         identity = {
             **recipe,
-            "build": {**build_recipe, "tools": tool_receipts},
             "build_id": build_id,
             "compiler_sha256": compiler_sha256,
         }
         write_json(provenance_path, identity)
+        require_no_build_paths(compiler.parent.parent, ROOT)
         built.append({
             "stage": name,
             "build_id": build_id,

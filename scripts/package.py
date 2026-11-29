@@ -165,10 +165,10 @@ def repro(build: Path, other: Path) -> None:
         first.mkdir()
         second.mkdir()
         first_archive = pack(prefix, identity, first)
-        second_archive = pack(prefix, identity, second)
+        second_archive = pack(other_prefix, other_identity, second)
         archive_match = filecmp.cmp(first_archive, second_archive, shallow=False)
     print(f"independent compiler bytes match: {binary_match}")
-    print(f"repacking one build matches: {archive_match}")
+    print(f"independent archive bytes match: {archive_match}")
     if not binary_match or not archive_match:
         raise ValueError("reproducibility check failed")
 

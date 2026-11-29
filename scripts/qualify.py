@@ -81,6 +81,14 @@ def failed_steps(log: Path) -> list[str]:
     return sorted(failures)
 
 
+def native_matrix_args(version: str, debugger: Path) -> list[str]:
+    return [
+        "-j2", "-Denable-llvm=true", f"-Dversion-string={version}", f"-Dgdb={debugger}",
+        *(f"-Dtest-target-filter={arch}" for arch in RETAINED_ARCHITECTURES),
+        *(f"-Dskip-{platform}=true" for platform in EXCLUDED_PLATFORMS),
+    ]
+
+
 def run_matrix(*, compiler: Path, source: Path, args: list[str], work: Path) -> MatrixRun:
     work.mkdir()
     env = {**build_environment(), "ZIG_GLOBAL_CACHE_DIR": str(work / "global-cache")}

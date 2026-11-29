@@ -14,7 +14,7 @@ from build import FLEET_TARGET, LLVM_VERSION, open_sdk
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
-from qualify import failed_steps, run_matrix
+from qualify import compare_native, failed_steps, native_matrix_args, run_matrix
 
 
 def check_sdk_archive_digest(work: Path) -> None:
@@ -150,6 +150,18 @@ def check_functional_permissions(work: Path) -> None:
         raise ValueError("the functional fixture did not get group and other execute permission")
 
 
+def check_native_matrix_options() -> None:
+    args = native_matrix_args("0.17.1", Path("/gdb"))
+    expected = [
+        "-j2", "-Denable-llvm=true", "-Dversion-string=0.17.1", "-Dgdb=/gdb",
+        "-Dtest-target-filter=x86", "-Dtest-target-filter=aarch64", "-Dtest-target-filter=bpf",
+        "-Dtest-target-filter=wasm", "-Dskip-darwin=true", "-Dskip-freebsd=true", "-Dskip-netbsd=true",
+        "-Dskip-openbsd=true", "-Dskip-spirv=true", "-Dskip-windows=true",
+    ]
+    if args != expected or not callable(compare_native):
+        raise ValueError(f"the native matrix options changed: {args}")
+
+
 def check_failed_step_names(work: Path) -> None:
     log = work / "failures.log"
     log.write_text(
@@ -194,6 +206,7 @@ def main() -> int:
             check_deterministic_package(Path(work), source_lock.get("zig").version)
             check_functional_permissions(Path(work))
             check_failed_step_names(Path(work))
+            check_native_matrix_options()
             source = prepare_source(fetch_source(source_lock.get("zig")), Path(work) / "source")
             subprocess.run(
                 ["sh", ROOT / "tests" / "llvm-version.sh", cmake, ninja, source],

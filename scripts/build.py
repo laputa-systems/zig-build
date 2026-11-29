@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, mkdtemp
 
@@ -19,8 +20,30 @@ from process import check_interrupted, run_cli, run_owned
 
 LLVM_VERSION = "23.1.5"
 LLVM_REPOSITORY = "laputa-systems/llvm-prebuilt-musl"
-FLEET_TARGET = "x86_64-unknown-linux-musl"
-ZIG_TARGET = "x86_64-linux-musl"
+
+
+@dataclass(frozen=True)
+class NativeTarget:
+    triple: str
+    zig: str
+    machine: str
+    oracle_pin: str
+
+
+NATIVE_TARGETS = {
+    target.triple: target
+    for target in (
+        NativeTarget("x86_64-unknown-linux-musl", "x86_64-linux-musl", "x86_64", "zig-oracle-x86_64-linux"),
+        NativeTarget("aarch64-unknown-linux-musl", "aarch64-linux-musl", "aarch64", "zig-oracle-aarch64-linux"),
+    )
+}
+
+
+def native_build_target() -> NativeTarget:
+    triple = targets.native_target().triple
+    if triple not in NATIVE_TARGETS:
+        raise ValueError(f"no native Zig build path for {triple}")
+    return NATIVE_TARGETS[triple]
 ZIG_BUILD_FLAGS = ("-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true")
 
 
@@ -104,14 +127,14 @@ def write_json(path: Path, data: dict[str, object]) -> None:
 
 
 def musl_headers(
-    item: locks.Input, sdk: Path, work: Path, env: dict[str, str]
+    item: locks.Input, native: NativeTarget, sdk: Path, work: Path, env: dict[str, str]
 ) -> Path:
     source = unpack(fetch_source(item), work / "musl-source")
     build = work / "musl-build"
     build.mkdir()
     destination = work / "musl-headers"
     run_owned(
-        [source / "configure", "--prefix=/usr", "--disable-shared", "--target=x86_64"],
+        [source / "configure", "--prefix=/usr", "--disable-shared", f"--target={native.machine}"],
         cwd=build,
         env={**env, "CC": str(sdk / "bin" / "clang"), "LIBCC": " "},
     )
@@ -122,7 +145,7 @@ def musl_headers(
 
 
 def configure_bridge(
-    cmake: Path, ninja: Path, sdk: Path, headers: Path, source: Path, build: Path,
+    native: NativeTarget, cmake: Path, ninja: Path, sdk: Path, headers: Path, source: Path, build: Path,
     env: dict[str, str],
 ) -> tuple[list[str], str]:
     resource = subprocess.check_output(
@@ -138,7 +161,7 @@ def configure_bridge(
     runtime_libraries = [
         sdk_lib / "libc++.a",
         sdk_lib / "libunwind.a",
-        sdk_runtime / "libclang_rt.builtins-x86_64.a",
+        sdk_runtime / f"libclang_rt.builtins-{native.machine}.a",
     ]
     run_owned(
         [
@@ -146,8 +169,8 @@ def configure_bridge(
             f"-DCMAKE_MAKE_PROGRAM={ninja}",
             f"-DCMAKE_C_COMPILER={sdk / 'bin' / 'clang'}",
             f"-DCMAKE_CXX_COMPILER={sdk / 'bin' / 'clang++'}",
-            f"-DCMAKE_C_COMPILER_TARGET={FLEET_TARGET}",
-            f"-DCMAKE_CXX_COMPILER_TARGET={FLEET_TARGET}",
+            f"-DCMAKE_C_COMPILER_TARGET={native.triple}",
+            f"-DCMAKE_CXX_COMPILER_TARGET={native.triple}",
             f"-DCMAKE_LINKER={sdk / 'bin' / 'ld.lld'}",
             f"-DCMAKE_AR={sdk / 'bin' / 'llvm-ar'}",
             f"-DCMAKE_RANLIB={sdk / 'bin' / 'llvm-ranlib'}",
@@ -158,7 +181,7 @@ def configure_bridge(
             f"-DCMAKE_PROJECT_INCLUDE={ROOT / 'cmake' / 'owned-sdk.cmake'}",
             f"-DZIG_LLVM_SDK={sdk}",
             f"-DZIG_OWNED_RUNTIME_LIBRARIES={';'.join(str(lib) for lib in runtime_libraries)}",
-            f"-DZIG_TARGET_TRIPLE={ZIG_TARGET}",
+            f"-DZIG_TARGET_TRIPLE={native.zig}",
             "-DZIG_TARGET_MCPU=baseline",
             "-DZIG_USE_LLVM_CONFIG=ON",
             "-DZIG_STATIC_LLVM=ON",
@@ -187,6 +210,7 @@ def configure_bridge(
 
 def compile_stage(
     *,
+    native: NativeTarget,
     builder: Path,
     source_archive: Path,
     version: str,
@@ -201,7 +225,7 @@ def compile_stage(
     work.mkdir()
     source = prepare_source(source_archive, work / "source")
     bridge = work / "bridge"
-    link_inputs, resource = configure_bridge(cmake, ninja, sdk, headers, source, bridge, env)
+    link_inputs, resource = configure_bridge(native, cmake, ninja, sdk, headers, source, bridge, env)
     libc = work / "libc.txt"
     libc.write_text(
         f"include_dir={headers}\nsys_include_dir={headers}\ncrt_dir={sdk / 'lib' / 'musl'}\n"
@@ -213,7 +237,7 @@ def compile_stage(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
-                f"-Dversion-string={version}", f"-Dtarget={ZIG_TARGET}",
+                f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",
                 f"-Dconfig_h={bridge / 'config.h'}", f"-Downed-libc-file={libc}",
                 "--verbose-link",
@@ -233,13 +257,11 @@ def compile_stage(
 
 
 def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> None:
-    target = targets.native_target()
-    if target.triple != FLEET_TARGET:
-        raise ValueError("the native build path requires Linux x86-64")
+    native = native_build_target()
     work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
     print(f"build directory: {work}", flush=True)
     try:
-        build_into(directory, revision, target, work, stages)
+        build_into(directory, revision, native, work, stages)
     except BaseException:
         try:
             try:
@@ -255,13 +277,14 @@ def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> Non
 
 
 def build_into(
-    directory: Path, revision: str, target: targets.Target, work: Path, stages: tuple[str, ...]
+    directory: Path, revision: str, native: NativeTarget, work: Path, stages: tuple[str, ...]
 ) -> None:
+    target = targets.target_for_triple(native.triple)
     sources = locks.load_sources(ROOT / "sources.lock.json")
     tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
     source_pin = sources.get("zig")
     musl = sources.get("musl")
-    seed_pin = sources.get("zig-oracle-x86_64-linux")
+    seed_pin = sources.get(native.oracle_pin)
     sdk, sdk_receipt = open_sdk(directory, revision, target, musl.version, work)
     check_interrupted()
     source_archive = fetch_source(source_pin)
@@ -276,7 +299,7 @@ def build_into(
     cmake = install_tool(tool_lock, "cmake", target) / "cmake"
     check_interrupted()
     ninja = install_tool(tool_lock, "gluon", target) / "ninja"
-    headers = musl_headers(musl, sdk, work, env)
+    headers = musl_headers(musl, native, sdk, work, env)
     downstream_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     downstream_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT).strip())
     executables = {
@@ -330,6 +353,7 @@ def build_into(
         }
         build_id = hashlib.sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         compiler, link_inputs = compile_stage(
+            native=native,
             builder=builder,
             source_archive=source_archive,
             version=source_pin.version,

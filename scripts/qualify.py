@@ -9,7 +9,7 @@ from typing import TypedDict
 
 from buildlib import hashing, locks
 
-from build import build_environment, write_json
+from build import build_environment, native_build_target, write_json
 from fetch import ROOT, WORK, fetch_source
 from prepare import prepare_source, unpack
 from process import check_interrupted, run_owned
@@ -121,7 +121,8 @@ def compare_native(
     print(f"native matrix directory: {work}", flush=True)
     sources = locks.load_sources(ROOT / "sources.lock.json")
     source_archive = fetch_source(sources.get("zig"))
-    oracle = unpack(fetch_source(sources.get("zig-oracle-x86_64-linux")), work / "oracle-binary") / "zig"
+    oracle_pin = sources.get(native_build_target().oracle_pin)
+    oracle = unpack(fetch_source(oracle_pin), work / "oracle-binary") / "zig"
     if subprocess.check_output([oracle, "version"]) != (version + "\n").encode():
         raise ValueError("the behavior oracle reports a different Zig version")
     args = native_matrix_args(version, debugger)

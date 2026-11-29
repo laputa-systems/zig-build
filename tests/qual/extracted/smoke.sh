@@ -11,13 +11,25 @@ cd "$work"
 unset ZIG_LIB_DIR ZIG_LOCAL_CACHE_DIR
 export ZIG_GLOBAL_CACHE_DIR="$work/cache"
 
+case "$(uname -m)" in
+    x86_64)
+        arch=x86_64 cross=aarch64 cross_machine=AArch64 platform=linux/amd64
+        debian=sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+        ;;
+    aarch64)
+        arch=aarch64 cross=x86_64 cross_machine=X86-64 platform=linux/arm64
+        debian=sha256:65d15c0ac2dd6639a130a05ffaf36b9d60697ef8d07125d79aecaaa9871bc97b
+        ;;
+    *) printf 'no extracted smoke for host %s\n' "$(uname -m)" >&2; exit 1 ;;
+esac
+
 cat > fixture.c <<'C'
 #include <stdio.h>
 int main(void) { return puts("42") < 0; }
 C
-"$zig" cc -target x86_64-linux-musl -static fixture.c -o fixture-musl
+"$zig" cc -target "$arch-linux-musl" -static fixture.c -o fixture-musl
 test "$(./fixture-musl)" = 42
-"$zig" cc -target x86_64-linux-gnu.2.28 fixture.c -o fixture-glibc
+"$zig" cc -target "$arch-linux-gnu.2.28" fixture.c -o fixture-glibc
 
 cat > unwind.cc <<'CPP'
 static void raise_answer() { throw 42; }
@@ -27,7 +39,7 @@ int main() {
     return 2;
 }
 CPP
-"$zig" c++ -target x86_64-linux-musl -static unwind.cc -o unwind
+"$zig" c++ -target "$arch-linux-musl" -static unwind.cc -o unwind
 ./unwind
 
 printf '%s\n' 'static inline int answer(void) { return 42; }' > fixture.h
@@ -85,15 +97,15 @@ case "$diagnostic" in
 esac
 
 printf '%s\n' 'export fn answer() u32 { return 42; }' > cross.zig
-"$zig" build-obj cross.zig -target aarch64-linux-musl -O ReleaseFast -fllvm -flibllvm
+"$zig" build-obj cross.zig -target "$cross-linux-musl" -O ReleaseFast -fllvm -flibllvm
 header=$(LC_ALL=C "$readelf" -h cross.o)
 case "$header" in
-    *'Machine:'*'AArch64'*) ;;
+    *'Machine:'*"$cross_machine"*) ;;
     *) printf '%s\n' "$header" >&2; exit 1 ;;
 esac
 
-image=docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
-docker run --rm --platform linux/amd64 --network none --read-only --user "$(id -u):$(id -g)" \
+image=docker.io/library/debian@$debian
+docker run --rm --platform "$platform" --network none --read-only --user "$(id -u):$(id -g)" \
     -v "$prefix:/opt/zig candidate:ro" -v "$work:/consumer:ro" "$image" sh -ec '
         getconf GNU_LIBC_VERSION
         test "$("/opt/zig candidate/bin/zig" version)" = "$1"

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from buildlib import elf, hashing, locks, release, targets
 
-from build import build_environment
+from build import build_environment, native_build_target
 from fetch import ROOT, WORK
 from prepare import unpack
 from process import check_interrupted, run_cli, run_owned
@@ -198,8 +198,9 @@ def main() -> int:
                 gdb = os.environ.get("QUALIFY_GDB")
                 if not gdb or not Path(gdb).is_absolute() or not os.access(gdb, os.X_OK):
                     raise ValueError("set GDB to the absolute path of the native debugger")
-                if os.environ.get("QUALIFY_TARGET") != "x86_64-linux-musl":
-                    raise ValueError("the native qualification path requires TARGET=x86_64-linux-musl")
+                native = native_build_target().zig
+                if os.environ.get("QUALIFY_TARGET") != native:
+                    raise ValueError(f"the native qualification path on this host requires TARGET={native}")
                 verify(build, Path(argument).resolve(strict=True), debugger=Path(gdb))
             case "repro":
                 if not argument:

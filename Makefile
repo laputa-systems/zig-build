@@ -2,7 +2,7 @@ export TMPDIR := $(CURDIR)/.work/tmp
 export BUILDLIB_CACHE := $(TMPDIR)/buildlib
 PYTHON := env -u BUILDLIB_SRC -u PYTHONPATH sh bootstrap/buildlib-run -- -B
 OUT_DIR ?= $(CURDIR)/dist/release
-TARGET ?= x86_64-linux-musl
+TARGET ?= $(shell uname -m)-linux-musl
 
 .PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test verify
 .DEFAULT_GOAL := build

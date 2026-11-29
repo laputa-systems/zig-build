@@ -262,7 +262,7 @@ def compile_stage(
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
                 *(["--sysroot", sysroot, "-Downed-framework-path=/System/Library/Frameworks",
-                   f"-Downed-libcxx={sysroot}/usr/lib/libc++.tbd"]
+                   f"-Downed-libcxx={sysroot}/usr/lib/libc++.tbd", "-Downed-macos-deployment-target=true"]
                   if darwin else []),
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",

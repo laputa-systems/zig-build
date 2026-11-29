@@ -4,10 +4,11 @@ set -eu
 cmake=${1:?pass the absolute path to owned CMake}
 ninja=${2:?pass the absolute path to owned Ninja}
 source=${3:?pass the absolute path to the patched Zig source tree}
+repo=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:?set TMPDIR to the campaign scratch directory}/zig-llvm-version.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
-mkdir -p "$work/sdk/bin"
+mkdir -p "$work/sdk/bin" "$work/ambient/bin"
 cat >"$work/sdk/bin/llvm-config" <<'SH'
 #!/bin/sh
 case "$1" in
@@ -23,15 +24,19 @@ case "$1" in
 esac
 SH
 chmod +x "$work/sdk/bin/llvm-config"
+cat >"$work/ambient/bin/llvm-config" <<'SH'
+#!/bin/sh
+FAKE_LLVM_VERSION=23.1.5
+export FAKE_LLVM_VERSION
+exec "${0%/ambient/bin/llvm-config}/sdk/bin/llvm-config" "$@"
+SH
+chmod +x "$work/ambient/bin/llvm-config"
 
 cat >"$work/CMakeLists.txt" <<'CMAKE'
 cmake_minimum_required(VERSION 3.15)
 project(zig_sdk_version NONE)
 list(PREPEND CMAKE_MODULE_PATH "${ZIG_SOURCE}/cmake")
-set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH FALSE)
-set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH FALSE)
-set(CMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH FALSE)
-set(CMAKE_FIND_USE_INSTALL_PREFIX FALSE)
+include("${OWNED_SDK_CONFIG}")
 set(ZIG_USE_LLVM_CONFIG ON)
 set(ZIG_STATIC_LLVM ON)
 find_package(llvm 23 REQUIRED)
@@ -39,7 +44,9 @@ CMAKE
 
 configure() {
     FAKE_LLVM_VERSION=$1 "$cmake" -S "$work" -B "$work/$1" -G Ninja \
-        "-DCMAKE_MAKE_PROGRAM=$ninja" "-DZIG_SOURCE=$source" "-DCMAKE_PROGRAM_PATH=$work/sdk/bin"
+        "-DCMAKE_MAKE_PROGRAM=$ninja" "-DZIG_SOURCE=$source" \
+        "-DZIG_LLVM_SDK=$work/sdk" "-DOWNED_SDK_CONFIG=$repo/cmake/owned-sdk.cmake" \
+        "-DCMAKE_PROGRAM_PATH=$work/ambient/bin"
 }
 
 configure 23.1.5

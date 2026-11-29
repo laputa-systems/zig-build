@@ -1,0 +1,227 @@
+diff --git a/lib/compiler/Maker.zig b/lib/compiler/Maker.zig
+index 526ab12..06e9a8a 100644
+--- a/lib/compiler/Maker.zig
++++ b/lib/compiler/Maker.zig
+@@ -211,6 +211,18 @@ pub fn main(init: process.Init.Minimal) !void {
+     const zig_exe_arg = prefixedArgOrFatal(args, &arg_i, "--zig=");
+     const global_cache_arg = prefixedArgOrFatal(args, &arg_i, "--global-cache=");
+     const seed_arg = prefixedArgOrFatal(args, &arg_i, "--seed=");
++    var owned_cache_id: []const u8 = "";
++    if (arg_i < args.len) {
++        if (mem.cutPrefix(u8, args[arg_i], "--owned-cache=")) |id| {
++            if (id.len != 64) fatal("owned cache ID must be a SHA-256 digest", .{});
++            for (id) |byte| switch (byte) {
++                '0'...'9', 'a'...'f' => {},
++                else => fatal("owned cache ID must be a lowercase SHA-256 digest", .{}),
++            };
++            owned_cache_id = id;
++            arg_i += 1;
++        }
++    }
+ 
+     const cwd: Dir = .cwd();
+ 
+@@ -242,7 +254,7 @@ pub fn main(init: process.Init.Minimal) !void {
+     switch (cmd) {
+         .libc => return cmdLibC(gpa, &graph, args[arg_i..]),
+         .init => return cmdInit(gpa, &graph, args[arg_i..]),
+-        .fetch => return cmdFetch(gpa, &graph, args[arg_i..]),
++        .fetch => return cmdFetch(gpa, &graph, args[arg_i..], owned_cache_id),
+         .@"cache-cat" => return cmdCacheCat(gpa, &graph, args[arg_i..]),
+         .build => {},
+     }
+@@ -609,16 +621,15 @@ pub fn main(init: process.Init.Minimal) !void {
+     defer build_root.deinit(io);
+ 
+     graph.build_root_directory = build_root.directory;
+-    graph.local_cache_root = if (override_local_cache_dir) |unresolved_path| std.zig.Directories.openUnresolved(
++    const local_cache = override_local_cache_dir orelse
++        try build_root.directory.join(arena, &.{default_local_zig_cache_basename});
++    graph.local_cache_root = std.zig.Directories.openUnresolved(
+         arena,
+         io,
+         cwd_path,
+-        unresolved_path,
++        try ownedCachePath(arena, local_cache, owned_cache_id),
+         .@"local cache",
+-    ) else .{
+-        .path = try build_root.directory.join(arena, &.{default_local_zig_cache_basename}),
+-        .handle = try build_root.directory.handle.createDirPathOpen(io, default_local_zig_cache_basename, .{}),
+-    };
++    );
+     graph.cache = .{
+         .io = io,
+         .gpa = gpa,
+@@ -639,6 +650,7 @@ pub fn main(init: process.Init.Minimal) !void {
+     comptime assert(@typeInfo(std.zig.Server.Message.PathPrefix).@"enum".field_names.len == 5);
+ 
+     graph.cache.hash.addBytes(builtin.zig_version_string);
++    if (owned_cache_id.len != 0) graph.cache.hash.addBytes(owned_cache_id);
+ 
+     const NO_COLOR = EnvVar.NO_COLOR.isSet(&graph.environ_map);
+     const CLICOLOR_FORCE = EnvVar.CLICOLOR_FORCE.isSet(&graph.environ_map);
+@@ -1693,7 +1705,12 @@ fn configure(graph: *Graph, options: ConfigureOptions) !ScannedConfig {
+     };
+ }
+ 
+-fn cmdFetch(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
++fn ownedCachePath(arena: Allocator, path: []const u8, build_id: []const u8) ![]const u8 {
++    if (build_id.len == 0 or mem.eql(u8, std.fs.path.basename(path), build_id)) return path;
++    return std.fs.path.join(arena, &.{ path, build_id });
++}
++
++fn cmdFetch(gpa: Allocator, graph: *Graph, args: []const []const u8, owned_cache_id: []const u8) !void {
+     const environ_map = &graph.environ_map;
+     const io = graph.io;
+     const arena = graph.arena;
+@@ -1767,9 +1784,11 @@ fn cmdFetch(gpa: Allocator, graph: *Graph, args: []const []const u8) !void {
+             build_root_initialized = true;
+ 
+             local_storage = .{
+-                .cache_root = if (override_local_cache_dir) |p| .initCwd(p) else .{
++                .cache_root = if (override_local_cache_dir) |p|
++                    .initCwd(try ownedCachePath(arena, p, owned_cache_id))
++                else .{
+                     .root_dir = build_root.directory,
+-                    .sub_path = ".zig-cache",
++                    .sub_path = try ownedCachePath(arena, default_local_zig_cache_basename, owned_cache_id),
+                 },
+                 .pkg_root = if (override_pkg_dir) |p| .initCwd(p) else .{
+                     .root_dir = build_root.directory,
+diff --git a/src/Compilation.zig b/src/Compilation.zig
+index 46083d9..d740d25 100644
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -1990,6 +1990,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
+ 
+         // This is shared hasher state common to zig source and all C source files.
+         cache.hash.addBytes(build_options.version);
++        const owned_build_id = @import("owned.zig").build_id;
++        if (owned_build_id.len != 0) cache.hash.addBytes(owned_build_id);
+         cache.hash.add(builtin.zig_backend);
+         cache.hash.add(options.config.pie);
+         cache.hash.add(options.config.lto);
+diff --git a/src/main.zig b/src/main.zig
+index 58ccce8..efbabb5 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -276,6 +276,30 @@ const Cmd = enum {
+     @"dump-zir",
+ };
+ 
++fn initCompilerDirectories(
++    arena: Allocator,
++    io: Io,
++    options: std.zig.Directories.InitOptions,
++) std.zig.Directories {
++    if (owned.build_id.len == 0 or native_os == .wasi) return .init(arena, io, options);
++
++    var scoped = options;
++    const global_cache = options.override_global_cache orelse
++        (std.zig.resolveGlobalCacheDir(arena, options.environ_map) catch |err|
++            fatal("unable to resolve zig cache directory: {t}", .{err}));
++    scoped.override_global_cache = owned.cachePath(arena, global_cache) catch @panic("out of memory");
++    const local_cache = switch (options.local_cache_strat) {
++        .override => |path| path,
++        .search => std.zig.resolveSuitableLocalCacheDir(arena, io, options.cwd) catch @panic("out of memory"),
++        .global => null,
++    };
++    scoped.local_cache_strat = if (local_cache) |path|
++        .{ .override = owned.cachePath(arena, path) catch @panic("out of memory") }
++    else
++        .global;
++    return .init(arena, io, scoped);
++}
++
+ fn mainArgs(
+     gpa: Allocator,
+     arena: Allocator,
+@@ -358,7 +382,7 @@ fn mainArgs(
+                 .prepend_zig_lib_dir_path = true,
+                 .prepend_global_cache_path = true,
+                 .prepend_zig_exe_path = true,
+-                .prepend_seed = true,
++                .prepend_maker_context = true,
+                 .release_mode = .safe,
+             });
+         },
+@@ -423,7 +447,7 @@ fn mainArgs(
+                 .wasi => {},
+                 else => process.executablePathAlloc(io, arena) catch |err| fatal("unable to find zig self exe path: {t}", .{err}),
+             };
+-            var dirs: std.zig.Directories = .init(arena, io, .{
++            var dirs = initCompilerDirectories(arena, io, .{
+                 .override_zig_lib = EnvVar.ZIG_LIB_DIR.get(environ_map),
+                 .override_global_cache = EnvVar.ZIG_GLOBAL_CACHE_DIR.get(environ_map),
+                 .build_root = null,
+@@ -457,7 +481,7 @@ fn mainArgs(
+                 .wasi => args[0],
+                 else => process.executablePathAlloc(io, arena) catch |err| fatal("unable to find zig self exe path: {t}", .{err}),
+             };
+-            var dirs: std.zig.Directories = .init(arena, io, .{
++            var dirs = initCompilerDirectories(arena, io, .{
+                 .override_zig_lib = EnvVar.ZIG_LIB_DIR.get(environ_map),
+                 .override_global_cache = EnvVar.ZIG_GLOBAL_CACHE_DIR.get(environ_map),
+                 .build_root = null,
+@@ -3318,7 +3342,7 @@ fn buildOutputType(
+     std.log.debug("cwd_path={s}", .{cwd_path});
+ 
+     // This `init` calls `fatal` on error.
+-    var dirs: std.zig.Directories = .init(arena, io, .{
++    var dirs = initCompilerDirectories(arena, io, .{
+         .override_zig_lib = override_lib_dir,
+         .override_global_cache = override_global_cache_dir,
+         .build_root = build_root_path,
+@@ -4995,7 +5019,7 @@ const JitCmdOptions = struct {
+     prepend_zig_lib_dir_path: bool = false,
+     prepend_global_cache_path: bool = false,
+     prepend_zig_exe_path: bool = false,
+-    prepend_seed: bool = false,
++    prepend_maker_context: bool = false,
+     depend_on_aro: bool = false,
+     capture: ?*[]u8 = null,
+     /// Send error bundles via std.zig.Server over stdout
+@@ -5077,7 +5101,7 @@ fn jitCmdInner(
+     const cwd_path = try std.zig.getResolvedCwd(io, arena);
+ 
+     // This `init` calls `fatal` on error.
+-    var dirs: std.zig.Directories = .init(arena, io, .{
++    var dirs = initCompilerDirectories(arena, io, .{
+         .override_zig_lib = override_lib_dir,
+         .override_global_cache = override_global_cache_dir,
+         .build_root = null,
+@@ -5090,7 +5114,7 @@ fn jitCmdInner(
+     defer dirs.deinit(io);
+ 
+     var child_argv: std.ArrayList([]const u8) = .empty;
+-    try child_argv.ensureUnusedCapacity(arena, (args.len - args_i) + 6);
++    try child_argv.ensureUnusedCapacity(arena, (args.len - args_i) + 7);
+ 
+     // We want to release all the locks before executing the child process, so we make a nice
+     // big block here to ensure the cleanup gets run when we extract out our argv.
+@@ -5199,8 +5223,11 @@ fn jitCmdInner(
+         child_argv.appendAssumeCapacity(try arena.print("--zig={s}", .{self_exe_path}));
+     if (options.prepend_global_cache_path)
+         child_argv.appendAssumeCapacity(try arena.print("--global-cache={s}", .{dirs.global_cache.path orelse "."}));
+-    if (options.prepend_seed)
++    if (options.prepend_maker_context) {
+         child_argv.appendAssumeCapacity(try arena.print("--seed=0x{x}", .{randInt(io, u32)}));
++        if (owned.build_id.len != 0)
++            child_argv.appendAssumeCapacity("--owned-cache=" ++ owned.build_id);
++    }
+ 
+     child_argv.appendSliceAssumeCapacity(args[args_i..]);
+ 
+diff --git a/src/owned.zig b/src/owned.zig
+index 30bb899..eaa0434 100644
+--- a/src/owned.zig
++++ b/src/owned.zig
+@@ -20,3 +20,8 @@ pub fn provenancePath(arena: std.mem.Allocator, executable: []const u8) ![]const
+     const prefix = std.fs.path.dirname(bin) orelse return error.MissingInstallPrefix;
+     return std.fs.path.join(arena, &.{ prefix, provenance_file });
+ }
++
++pub fn cachePath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
++    if (build_id.len == 0 or std.mem.eql(u8, std.fs.path.basename(path), build_id)) return path;
++    return std.fs.path.join(arena, &.{ path, build_id });
++}

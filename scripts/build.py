@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ LLVM_VERSION = "23.1.5"
 LLVM_REPOSITORY = "laputa-systems/llvm-prebuilt-musl"
 FLEET_TARGET = "x86_64-unknown-linux-musl"
 ZIG_TARGET = "x86_64-linux-musl"
+ZIG_BUILD_FLAGS = ("-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true")
 
 
 def open_sdk(
@@ -33,23 +35,27 @@ def open_sdk(
     for product in ("llvm", "llvm-dev"):
         stem = f"{product}-{LLVM_VERSION}-{target.triple}"
         manifest = directory / f"{stem}.manifest.json"
-        digest = subprocess.check_output(
+        manifest_fields = subprocess.check_output(
             [
                 "jaq", "-er", "--arg", "product", product, "--arg", "version", LLVM_VERSION,
                 "--arg", "target", target.triple, "--arg", "revision", revision,
                 "--arg", "musl", musl_version,
                 "select(.schema_version == 1 and .product == $product and .version == $version "
                 "and .target == $target and .source_revision == $revision and .build_dirty == false "
-                "and .musl_version == $musl) | .sources_lock_sha256",
+                "and .musl_version == $musl and (.size | type) == \"number\") "
+                "| [.sources_lock_sha256, .sha256, .size] | @tsv",
                 manifest,
             ],
             text=True,
         ).strip()
-        if not hashing.is_sha256(digest):
-            raise ValueError(f"{manifest}: invalid producer lock digest")
-        lock_digests.add(digest)
+        lock_digest, expected_sha256, expected_size = manifest_fields.split("\t")
+        if not hashing.is_sha256(lock_digest) or not hashing.is_sha256(expected_sha256):
+            raise ValueError(f"{manifest}: invalid archive or producer lock digest")
+        lock_digests.add(lock_digest)
         archive = directory / f"{stem}.tar.xz"
         sha256, size = hashing.digest_file(archive)
+        if sha256 != expected_sha256 or size != int(expected_size):
+            raise ValueError(f"{archive}: bytes do not match the producer manifest")
         archive_receipts.append({"name": archive.name, "size": size, "sha256": sha256})
         if sdk is None:
             sdk = unpack(archive, sdk_directory)
@@ -169,27 +175,21 @@ def configure_bridge(
     return link_inputs, resource
 
 
-def build_stage(directory: Path, revision: str) -> None:
-    target = targets.native_target()
-    if target.triple != FLEET_TARGET:
-        raise ValueError("the native build path requires Linux x86-64")
-    work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
-    print(f"build directory: {work}", flush=True)
-    sources = locks.load_sources(ROOT / "sources.lock.json")
-    tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
-    source_pin = sources.get("zig")
-    musl = sources.get("musl")
-    seed_pin = sources.get("zig-oracle-x86_64-linux")
-    sdk, sdk_receipt = open_sdk(directory, revision, target, musl.version, work)
-    source = prepare_source(fetch_source(source_pin), work / "source")
-    seed = unpack(fetch_source(seed_pin), work / "seed") / "zig"
-    env = build_environment()
-    expected_version = (source_pin.version + "\n").encode()
-    if subprocess.check_output([seed, "version"], env=env) != expected_version:
-        raise ValueError("the pinned seed reports a different Zig version")
-    cmake = install_tool(tool_lock, "cmake", target) / "cmake"
-    ninja = install_tool(tool_lock, "gluon", target) / "ninja"
-    headers = musl_headers(musl, sdk, work, env)
+def compile_stage(
+    *,
+    builder: Path,
+    source_archive: Path,
+    version: str,
+    build_id: str,
+    sdk: Path,
+    headers: Path,
+    cmake: Path,
+    ninja: Path,
+    work: Path,
+    env: dict[str, str],
+) -> tuple[Path, list[str]]:
+    work.mkdir()
+    source = prepare_source(source_archive, work / "source")
     bridge = work / "bridge"
     link_inputs, resource = configure_bridge(cmake, ninja, sdk, headers, source, bridge, env)
     libc = work / "libc.txt"
@@ -201,15 +201,15 @@ def build_stage(directory: Path, revision: str) -> None:
     with (work / "zig-build.log").open("wb") as log:
         subprocess.run(
             [
-                seed, "build", "install", "--zig-lib", source / "lib", "--prefix", stage,
-                "--cache-dir", work / "zig-cache", "--global-cache-dir", work / "global-cache",
-                f"-Dversion-string={source_pin.version}", f"-Dtarget={ZIG_TARGET}",
-                "-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true",
-                "-Duse-llvm=true", f"-Dconfig_h={bridge / 'config.h'}", f"-Downed-libc-file={libc}",
+                builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
+                "--cache-dir", work / "zig-cache",
+                f"-Dversion-string={version}", f"-Dtarget={ZIG_TARGET}",
+                *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",
+                f"-Dconfig_h={bridge / 'config.h'}", f"-Downed-libc-file={libc}",
                 "--verbose-link",
             ],
             cwd=source,
-            env=env,
+            env={**env, "ZIG_GLOBAL_CACHE_DIR": str(work / "global-cache")},
             stdout=log,
             stderr=subprocess.STDOUT,
             check=True,
@@ -217,24 +217,126 @@ def build_stage(directory: Path, revision: str) -> None:
     compiler = stage / "bin" / "zig"
     if elf.interpreter(compiler) is not None or elf.dependencies(compiler):
         raise ValueError("the owned Linux compiler must be statically linked")
-    if subprocess.check_output([compiler, "version"], env=env) != expected_version:
+    if subprocess.check_output([compiler, "version"], env=env) != (version + "\n").encode():
         raise ValueError("the built compiler reports a different Zig version")
     shutil.copyfile(source / "LICENSE", stage / "LICENSE")
+    return compiler, link_inputs
+
+
+def build_native(directory: Path, revision: str) -> None:
+    target = targets.native_target()
+    if target.triple != FLEET_TARGET:
+        raise ValueError("the native build path requires Linux x86-64")
+    work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
+    print(f"build directory: {work}", flush=True)
+    sources = locks.load_sources(ROOT / "sources.lock.json")
+    tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
+    source_pin = sources.get("zig")
+    musl = sources.get("musl")
+    seed_pin = sources.get("zig-oracle-x86_64-linux")
+    sdk, sdk_receipt = open_sdk(directory, revision, target, musl.version, work)
+    source_archive = fetch_source(source_pin)
+    seed = unpack(fetch_source(seed_pin), work / "seed") / "zig"
+    env = build_environment()
+    if subprocess.check_output([seed, "version"], env=env) != (source_pin.version + "\n").encode():
+        raise ValueError("the pinned seed reports a different Zig version")
+    cmake = install_tool(tool_lock, "cmake", target) / "cmake"
+    ninja = install_tool(tool_lock, "gluon", target) / "ninja"
+    headers = musl_headers(musl, sdk, work, env)
+    downstream_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    downstream_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT).strip())
+    executables = {
+        "cmake": cmake,
+        "ninja": ninja,
+        "python": Path(sys.executable),
+        "clang": sdk / "bin" / "clang",
+        "lld": sdk / "bin" / "ld.lld",
+        "llvm_config": sdk / "bin" / "llvm-config",
+    }
+    tool_digests = {name: hashing.sha256_file(path) for name, path in executables.items()}
+    tool_receipts = {
+        name: {"path": str(path), "sha256": tool_digests[name]} for name, path in executables.items()
+    }
+    upstream = {
+        "version": source_pin.version,
+        "tag": source_pin.extra["tag"],
+        "tag_object": source_pin.extra["tag_object"],
+        "revision": source_pin.extra["revision"],
+        "archive_sha256": source_pin.sha256,
+    }
+    downstream = {
+        "revision": downstream_revision,
+        "sources_lock_sha256": hashing.sha256_file(ROOT / "sources.lock.json"),
+        "dirty": downstream_dirty,
+        "patches": {
+            patch.name: hashing.sha256_file(patch) for patch in sorted((ROOT / "patches").glob("*.patch"))
+        },
+    }
+    host = {"os": target.os, "machine": target.machine, "target": target.triple}
+    stages = []
+    builder = seed
+    builder_sha256 = hashing.sha256_file(builder)
+    for name in ("stage1", "stage2"):
+        build_recipe = {
+            "stage": name,
+            "builder_sha256": builder_sha256,
+            "musl_headers_sha256": musl.sha256,
+            "flags": ZIG_BUILD_FLAGS,
+            "bridge_build_type": "Release",
+            "tools": tool_digests,
+        }
+        recipe = {
+            "schema_version": 1,
+            "upstream": upstream,
+            "downstream": downstream,
+            "llvm": sdk_receipt,
+            "host": host,
+            "build": build_recipe,
+        }
+        build_id = hashlib.sha256(json.dumps(recipe, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        compiler, link_inputs = compile_stage(
+            builder=builder,
+            source_archive=source_archive,
+            version=source_pin.version,
+            build_id=build_id,
+            sdk=sdk,
+            headers=headers,
+            cmake=cmake,
+            ninja=ninja,
+            work=work / name,
+            env=env,
+        )
+        compiler_sha256 = hashing.sha256_file(compiler)
+        provenance_path = compiler.parent.parent / "share" / "zig-build" / "identity.json"
+        provenance_path.parent.mkdir(parents=True)
+        identity = {
+            **recipe,
+            "build": {**build_recipe, "tools": tool_receipts},
+            "build_id": build_id,
+            "compiler_sha256": compiler_sha256,
+        }
+        provenance_path.write_text(json.dumps(identity, indent=2) + "\n")
+        stages.append({
+            "stage": name,
+            "build_id": build_id,
+            "builder_sha256": builder_sha256,
+            "compiler_sha256": compiler_sha256,
+            "llvm_link_inputs": link_inputs,
+        })
+        print(f"{name}: {compiler}", flush=True)
+        builder = compiler
+        builder_sha256 = compiler_sha256
     receipt = {
         "schema_version": 1,
         "target": target.triple,
         "source_sha256": source_pin.sha256,
         "seed_sha256": seed_pin.sha256,
-        "compiler_sha256": hashing.sha256_file(compiler),
         "llvm": sdk_receipt,
-        "llvm_link_inputs": link_inputs,
-        "build_tools": {
-            tool: {"path": str(executable), "sha256": hashing.sha256_file(executable)}
-            for tool, executable in (("cmake", cmake), ("ninja", ninja), ("python", Path(sys.executable)))
-        },
+        "stages": stages,
+        "packaged_stage": "stage2",
+        "build_tools": tool_receipts,
     }
     (work / "build-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(f"candidate: {compiler}")
 
 
 def main() -> int:
@@ -242,7 +344,7 @@ def main() -> int:
         directory, revision = sys.argv[1:]
         if not directory:
             raise ValueError("set LLVM_RELEASE_DIR to the verified local producer artifact directory")
-        build_stage(Path(directory).resolve(strict=True), revision)
+        build_native(Path(directory).resolve(strict=True), revision)
     except (
         locks.LockError, locks.FetchError, tools.ToolError, targets.UnsupportedTargetError, elf.ELFError,
         OSError, ValueError, tarfile.TarError, subprocess.SubprocessError,

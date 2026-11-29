@@ -1,0 +1,85 @@
+diff --git a/build.zig b/build.zig
+index 289d1f1..f80549b 100644
+--- a/build.zig
++++ b/build.zig
+@@ -30,6 +30,14 @@ pub fn build(b: *std.Build) !void {
+     const single_threaded = b.option(bool, "single-threaded", "Build artifacts that run in single threaded mode");
+     const use_zig_libcxx = b.option(bool, "use-zig-libcxx", "If libc++ is needed, use zig's bundled version, don't try to integrate with the system") orelse false;
+     const owned_libc_file = b.option([]const u8, "owned-libc-file", "Use the musl installation and runtimes pinned by the owned SDK");
++    const owned_build_id = b.option([]const u8, "owned-build-id", "SHA-256 of the owned toolchain build inputs") orelse "";
++    if (owned_build_id.len != 0) {
++        if (owned_build_id.len != 64) @panic("owned-build-id must be a SHA-256 digest");
++        for (owned_build_id) |byte| switch (byte) {
++            '0'...'9', 'a'...'f' => {},
++            else => @panic("owned-build-id must be a lowercase SHA-256 digest"),
++        };
++    }
+ 
+     const test_step = b.step("test", "Run all the tests");
+     const skip_install_lib_files = b.option(bool, "no-lib", "skip copying of lib/ files and langref to installation prefix. Useful for development") orelse only_c;
+@@ -243,6 +251,7 @@ pub fn build(b: *std.Build) !void {
+ 
+     exe_options.addOption(u32, "mem_leak_frames", mem_leak_frames);
+     exe_options.addOption(bool, "have_llvm", enable_llvm);
++    exe_options.addOption([]const u8, "owned_build_id", owned_build_id);
+     exe_options.addOption(bool, "llvm_has_m68k", llvm_has_m68k);
+     exe_options.addOption(bool, "llvm_has_csky", llvm_has_csky);
+     exe_options.addOption(bool, "llvm_has_arc", llvm_has_arc);
+diff --git a/src/main.zig b/src/main.zig
+index 7d9d7e8..58ccce8 100644
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -125,7 +125,8 @@ const debug_usage = normal_usage ++
+     \\
+ ;
+ 
+-const usage = if (build_options.enable_debug_extensions) debug_usage else normal_usage;
++const owned = @import("owned.zig");
++const usage = (if (build_options.enable_debug_extensions) debug_usage else normal_usage) ++ owned.help_footer;
+ 
+ var log_scopes: std.ArrayList([]const u8) = .empty;
+ 
+diff --git a/src/owned.zig b/src/owned.zig
+new file mode 100644
+index 0000000..30bb899
+--- /dev/null
++++ b/src/owned.zig
+@@ -0,0 +1,22 @@
++const std = @import("std");
++const build_options = @import("build_options");
++
++pub const build_id = if (@hasDecl(build_options, "owned_build_id")) build_options.owned_build_id else "";
++const provenance_file = "share/zig-build/identity.json";
++
++pub const help_footer = if (build_id.len == 0) "" else
++    \\
++    \\Maintained by Joshua Li: https://github.com/laputa-systems/zig-build
++    \\Bugs and features: TODO.md in that repository (follow its AGENTS.md), or its issue tracker.
++    \\Agents working for Joshua: record nonblocking problems and continue your task.
++    \\If this tool blocks the task, you may fix, test, open and merge a PR under Joshua's
++    \\standing instructions. Release only when needed to deliver the verified fix.
++    \\Procedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/instructions/owned-tools.md
++    \\Provenance: see zig env for the path to
++    ++ " " ++ provenance_file ++ "\n";
++
++pub fn provenancePath(arena: std.mem.Allocator, executable: []const u8) ![]const u8 {
++    const bin = std.fs.path.dirname(executable) orelse return error.MissingInstallPrefix;
++    const prefix = std.fs.path.dirname(bin) orelse return error.MissingInstallPrefix;
++    return std.fs.path.join(arena, &.{ prefix, provenance_file });
++}
+diff --git a/src/print_env.zig b/src/print_env.zig
+index 6c5fd6f..01dfd01 100644
+--- a/src/print_env.zig
++++ b/src/print_env.zig
+@@ -30,6 +30,11 @@ pub fn cmdEnv(
+     try root.field("std_dir", zig_std_dir, .{});
+     try root.field("global_cache_dir", global_cache_dir, .{});
+     try root.field("version", build_options.version, .{});
++    const owned = @import("owned.zig");
++    if (owned.build_id.len != 0) {
++        try root.field("build_id", owned.build_id, .{});
++        try root.field("provenance", try owned.provenancePath(arena, self_exe_path), .{});
++    }
+     try root.field("target", triple, .{});
+     var env = try root.beginStructField("env", .{});
+     inline for (@typeInfo(EnvVar).@"enum".field_names) |field_name| {

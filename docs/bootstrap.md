@@ -9,7 +9,7 @@ make build LLVM_RELEASE_DIR=../llvm-prebuilt-musl/dist/release \
     LLVM_PRODUCER_REVISION="$(git -C ../llvm-prebuilt-musl rev-parse HEAD)"
 ```
 
-The build checks that both producer manifests name the same clean revision, target, LLVM version, musl version, and source lock. It extracts the compiler and development archives together. The official Zig seed builds the compiler with LLVM enabled and links it to the extracted SDK. The producer's Clang compiles the C++ bridge with the pinned musl headers.
+The build checks that both producer manifests name the same clean revision, target, LLVM version, musl version, and source lock. It verifies each archive's digest and size before extracting the compiler and development archives together. The official Zig seed builds the compiler with LLVM enabled and links it to the extracted SDK. The producer's Clang compiles the C++ bridge with the pinned musl headers.
 
 | Role | Input |
 | --- | --- |
@@ -17,4 +17,6 @@ The build checks that both producer manifests name the same clean revision, targ
 | Link into the Zig executable | Static LLVM, Clang, LLD, libc++, libunwind, compiler-rt, zlib, and musl from the LLVM producer |
 | Compile programs with the Zig executable | Target headers, libc, compiler-rt, and libc++ sources in the Zig release's resource tree |
 
-The build prints a scratch directory that holds the executable, build log, and receipt. The receipt lists the producer commit, SDK archive digests, and CMake's static link inputs. A local producer build has no release tag. The build checks the executable's version, ELF interpreter, and dynamic dependencies before it writes the receipt.
+Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts with freshly extracted and patched source, a fresh CMake build, and independent local and global Zig caches. Both stages use the same SDK and build flags. Stage 2 is the packaging input.
+
+The build prints a scratch directory that holds each executable, build log, and receipt. The receipt lists each builder and output digest, the producer commit, SDK archive digests, and CMake's static link inputs. A local producer build has no release tag. The build checks each executable's version, ELF interpreter, and dynamic dependencies before it writes the receipt.

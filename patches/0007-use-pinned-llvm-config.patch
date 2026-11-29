@@ -1,0 +1,89 @@
+diff --git a/cmake/Findllvm.cmake b/cmake/Findllvm.cmake
+index 9bf7fbe..e35b711 100644
+--- a/cmake/Findllvm.cmake
++++ b/cmake/Findllvm.cmake
+@@ -15,21 +15,28 @@ if(ZIG_USE_LLVM_CONFIG)
+     # If this variable is not unset, the same result is returned even though
+     # the ignore list has changed, causing the configure process to not
+     # terminate when the right LLVM version is not found.
+-    unset(LLVM_CONFIG_EXE CACHE)
+-    find_program(LLVM_CONFIG_EXE
+-        NAMES llvm-config-23 llvm-config-23.1 llvm-config231 llvm-config23 llvm-config NAMES_PER_DIR
+-        PATHS
+-            "/mingw64/bin"
+-            "/c/msys64/mingw64/bin"
+-            "c:/msys64/mingw64/bin"
+-            "C:/Libraries/llvm-23.1.5/bin")
++    if(DEFINED ZIG_LLVM_SDK)
++      set(LLVM_CONFIG_EXE "${ZIG_LLVM_SDK}/bin/llvm-config")
++      if(NOT EXISTS "${LLVM_CONFIG_EXE}")
++        message(FATAL_ERROR "Missing pinned LLVM tool: ${LLVM_CONFIG_EXE}")
++      endif()
++    else()
++      unset(LLVM_CONFIG_EXE CACHE)
++      find_program(LLVM_CONFIG_EXE
++          NAMES llvm-config-23 llvm-config-23.1 llvm-config231 llvm-config23 llvm-config NAMES_PER_DIR
++          PATHS
++              "/mingw64/bin"
++              "/c/msys64/mingw64/bin"
++              "c:/msys64/mingw64/bin"
++              "C:/Libraries/llvm-23.1.5/bin")
+ 
+-    if ("${LLVM_CONFIG_EXE}" STREQUAL "LLVM_CONFIG_EXE-NOTFOUND")
+-      if (NOT LLVM_CONFIG_ERROR_MESSAGES STREQUAL "")
+-        list(JOIN LLVM_CONFIG_ERROR_MESSAGES "\n" LLVM_CONFIG_ERROR_MESSAGE)
+-        message(FATAL_ERROR ${LLVM_CONFIG_ERROR_MESSAGE})
+-      else()
+-        message(FATAL_ERROR "unable to find llvm-config")
++      if ("${LLVM_CONFIG_EXE}" STREQUAL "LLVM_CONFIG_EXE-NOTFOUND")
++        if (NOT LLVM_CONFIG_ERROR_MESSAGES STREQUAL "")
++          list(JOIN LLVM_CONFIG_ERROR_MESSAGES "\n" LLVM_CONFIG_ERROR_MESSAGE)
++          message(FATAL_ERROR ${LLVM_CONFIG_ERROR_MESSAGE})
++        else()
++          message(FATAL_ERROR "unable to find llvm-config")
++        endif()
+       endif()
+     endif()
+ 
+@@ -42,7 +49,11 @@ if(ZIG_USE_LLVM_CONFIG)
+     get_filename_component(LLVM_CONFIG_DIR "${LLVM_CONFIG_EXE}" DIRECTORY)
+     if("${LLVM_CONFIG_VERSION}" VERSION_LESS 23 OR NOT "${LLVM_CONFIG_VERSION}" VERSION_LESS 24)
+       # Save the error message, in case this is the last llvm-config we find
+-      list(APPEND LLVM_CONFIG_ERROR_MESSAGES "expected LLVM 23.x but found ${LLVM_CONFIG_VERSION} using ${LLVM_CONFIG_EXE}")
++      set(llvm_version_error "expected LLVM 23.x but found ${LLVM_CONFIG_VERSION} using ${LLVM_CONFIG_EXE}")
++      if(DEFINED ZIG_LLVM_SDK)
++        message(FATAL_ERROR "${llvm_version_error}")
++      endif()
++      list(APPEND LLVM_CONFIG_ERROR_MESSAGES "${llvm_version_error}")
+ 
+       # Ignore this directory and try the search again
+       list(APPEND CMAKE_IGNORE_PATH "${LLVM_CONFIG_DIR}")
+@@ -60,10 +71,14 @@ if(ZIG_USE_LLVM_CONFIG)
+       execute_process(
+         COMMAND ${LLVM_CONFIG_EXE} --libs ${STATIC_OR_SHARED_LINK}
+         OUTPUT_QUIET
++        RESULT_VARIABLE LLVM_CONFIG_RESULT
+         ERROR_VARIABLE LLVM_CONFIG_ERROR
+         ERROR_STRIP_TRAILING_WHITESPACE)
+ 
+-      if (LLVM_CONFIG_ERROR)
++      if (NOT LLVM_CONFIG_RESULT STREQUAL "0" OR LLVM_CONFIG_ERROR)
++        if(DEFINED ZIG_LLVM_SDK)
++          message(FATAL_ERROR "Pinned LLVM SDK cannot link ${STATIC_OR_SHARED_LINK}: ${LLVM_CONFIG_ERROR}")
++        endif()
+         # Save the error message, in case this is the last llvm-config we find
+         if (ZIG_SHARED_LLVM)
+           list(APPEND LLVM_CONFIG_ERROR_MESSAGES "LLVM 23.x found at ${LLVM_CONFIG_EXE} does not support linking as a shared library")
+@@ -90,7 +105,11 @@ if(ZIG_USE_LLVM_CONFIG)
+       list (FIND LLVM_TARGETS_BUILT "${TARGET_NAME}" _index)
+       if (${_index} EQUAL -1)
+         # Save the error message, in case this is the last llvm-config we find
+-        list(APPEND LLVM_CONFIG_ERROR_MESSAGES "LLVM (according to ${LLVM_CONFIG_EXE}) is missing target ${TARGET_NAME}. The owned Zig build requires this LLVM target.")
++        set(llvm_target_error "LLVM (according to ${LLVM_CONFIG_EXE}) is missing target ${TARGET_NAME}.")
++        if(DEFINED ZIG_LLVM_SDK)
++          message(FATAL_ERROR "${llvm_target_error}")
++        endif()
++        list(APPEND LLVM_CONFIG_ERROR_MESSAGES "${llvm_target_error}")
+ 
+         # Ignore this directory and try the search again
+         list(APPEND CMAKE_IGNORE_PATH "${LLVM_CONFIG_DIR}")

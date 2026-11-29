@@ -35,6 +35,7 @@ NATIVE_TARGETS = {
     for target in (
         NativeTarget("x86_64-unknown-linux-musl", "x86_64-linux-musl", "x86_64", "zig-oracle-x86_64-linux"),
         NativeTarget("aarch64-unknown-linux-musl", "aarch64-linux-musl", "aarch64", "zig-oracle-aarch64-linux"),
+        NativeTarget("aarch64-apple-darwin", "aarch64-macos", "aarch64", "zig-oracle-aarch64-macos"),
     )
 }
 
@@ -56,9 +57,14 @@ def open_sdk(
     sdk: Path | None = None
     archive_receipts = []
     lock_digests: set[str] = set()
+    apple_versions: set[tuple[str, str]] = set()
     for product in ("llvm", "llvm-dev"):
         stem = f"{product}-{LLVM_VERSION}-{target.triple}"
         manifest = directory / f"{stem}.manifest.json"
+        platform_check = (
+            'and .sdk_version == "27.2" and .deployment_target == "13.0" '
+            if target.triple == "aarch64-apple-darwin" else 'and .musl_version == $musl '
+        )
         manifest_fields = subprocess.check_output(
             [
                 "jaq", "-er", "--arg", "product", product, "--arg", "version", LLVM_VERSION,
@@ -66,13 +72,16 @@ def open_sdk(
                 "--arg", "musl", musl_version,
                 "select(.schema_version == 1 and .product == $product and .version == $version "
                 "and .target == $target and .source_revision == $revision and .build_dirty == false "
-                "and .musl_version == $musl and (.size | type) == \"number\") "
-                "| [.sources_lock_sha256, .sha256, .size] | @tsv",
+                + platform_check + 'and (.size | type) == "number") '
+                + '| [.sources_lock_sha256, .sha256, .size, (.sdk_version // ""), (.deployment_target // "")] | @tsv',
                 manifest,
             ],
             text=True,
         ).strip()
-        lock_digest, expected_sha256, expected_size = manifest_fields.split("\t")
+        fields = manifest_fields.split("\t")
+        lock_digest, expected_sha256, expected_size = fields[:3]
+        if target.triple == "aarch64-apple-darwin":
+            apple_versions.add((fields[3], fields[4]))
         if not hashing.is_sha256(lock_digest) or not hashing.is_sha256(expected_sha256):
             raise ValueError(f"{manifest}: invalid archive or producer lock digest")
         lock_digests.add(lock_digest)
@@ -93,6 +102,8 @@ def open_sdk(
             raise ValueError(f"{archive}: archive changed during extraction")
     if sdk is None or len(lock_digests) != 1:
         raise ValueError("the LLVM compiler and development artifacts must share a source lock")
+    if target.triple == "aarch64-apple-darwin" and apple_versions != {("27.2", "13.0")}:
+        raise ValueError("the LLVM artifacts must share the Apple SDK and deployment versions")
     sdk_version = subprocess.check_output([sdk / "bin" / "llvm-config", "--version"], text=True).strip()
     if sdk_version != LLVM_VERSION:
         raise ValueError(f"expected LLVM {LLVM_VERSION}, resolved LLVM {sdk_version}")
@@ -145,7 +156,7 @@ def musl_headers(
 
 
 def configure_bridge(
-    native: NativeTarget, cmake: Path, ninja: Path, sdk: Path, headers: Path, source: Path, build: Path,
+    native: NativeTarget, cmake: Path, ninja: Path, sdk: Path, headers: Path | None, source: Path, build: Path,
     env: dict[str, str],
 ) -> tuple[list[str], str]:
     resource = subprocess.check_output(
@@ -163,6 +174,15 @@ def configure_bridge(
         sdk_lib / "libunwind.a",
         sdk_runtime / f"libclang_rt.builtins-{native.machine}.a",
     ]
+    darwin = native.triple == "aarch64-apple-darwin"
+    if darwin:
+        sysroot = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True, env=env).strip()
+        sdk_version = subprocess.check_output(["xcrun", "--show-sdk-version"], text=True, env=env).strip()
+        if sdk_version != "27.2":
+            raise ValueError(f"expected Apple SDK 27.2, found {sdk_version}")
+        cc_flags = ("-isysroot", sysroot)
+        cxx_flags = cc_flags
+        runtime_libraries = []
     run_owned(
         [
             cmake, "-S", source, "-B", build, "-G", "Ninja",
@@ -171,11 +191,12 @@ def configure_bridge(
             f"-DCMAKE_CXX_COMPILER={sdk / 'bin' / 'clang++'}",
             f"-DCMAKE_C_COMPILER_TARGET={native.triple}",
             f"-DCMAKE_CXX_COMPILER_TARGET={native.triple}",
-            f"-DCMAKE_LINKER={sdk / 'bin' / 'ld.lld'}",
+            f"-DCMAKE_LINKER={sdk / 'bin' / ('ld64.lld' if darwin else 'ld.lld')}",
             f"-DCMAKE_AR={sdk / 'bin' / 'llvm-ar'}",
             f"-DCMAKE_RANLIB={sdk / 'bin' / 'llvm-ranlib'}",
             "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_EXE_LINKER_FLAGS=-static",
+            *([f"-DCMAKE_OSX_SYSROOT={sysroot}", "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"]
+              if darwin else ["-DCMAKE_EXE_LINKER_FLAGS=-static"]),
             f"-DCMAKE_C_FLAGS={shlex.join(cc_flags)}",
             f"-DCMAKE_CXX_FLAGS={shlex.join(cxx_flags)}",
             f"-DCMAKE_PROJECT_INCLUDE={ROOT / 'cmake' / 'owned-sdk.cmake'}",
@@ -196,7 +217,7 @@ def configure_bridge(
     link_inputs = (build / "llvm-link-inputs.txt").read_text().split(";")
     for entry in link_inputs:
         archive = Path(entry)
-        if entry in {"-lc", "-lm", "-lrt", "-ldl", "-lpthread"}:
+        if entry in {"-lc", "-lm", "-lrt", "-ldl", "-lpthread"} or (darwin and entry == "-lc++"):
             continue
         if archive.suffix != ".a" or not archive.is_file() or not archive.resolve().is_relative_to(sdk):
             raise ValueError(f"link input outside the LLVM SDK: {entry}")
@@ -216,7 +237,7 @@ def compile_stage(
     version: str,
     build_id: str,
     sdk: Path,
-    headers: Path,
+    headers: Path | None,
     cmake: Path,
     ninja: Path,
     work: Path,
@@ -227,10 +248,12 @@ def compile_stage(
     bridge = work / "bridge"
     link_inputs, resource = configure_bridge(native, cmake, ninja, sdk, headers, source, bridge, env)
     libc = work / "libc.txt"
-    libc.write_text(
-        f"include_dir={headers}\nsys_include_dir={headers}\ncrt_dir={sdk / 'lib' / 'musl'}\n"
-        f"cc_dir={Path(resource) / 'lib' / 'linux'}\nmsvc_lib_dir=\nkernel32_lib_dir=\ndarwin_sdk_dir=\n"
-    )
+    darwin = native.triple == "aarch64-apple-darwin"
+    if not darwin:
+        libc.write_text(
+            f"include_dir={headers}\nsys_include_dir={headers}\ncrt_dir={sdk / 'lib' / 'musl'}\n"
+            f"cc_dir={Path(resource) / 'lib' / 'linux'}\nmsvc_lib_dir=\nkernel32_lib_dir=\ndarwin_sdk_dir=\n"
+        )
     stage = work / "stage"
     with (work / "zig-build.log").open("wb") as log:
         run_owned(
@@ -239,7 +262,7 @@ def compile_stage(
                 "--cache-dir", work / "zig-cache",
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",
-                f"-Dconfig_h={bridge / 'config.h'}", f"-Downed-libc-file={libc}",
+                f"-Dconfig_h={bridge / 'config.h'}", *([] if darwin else [f"-Downed-libc-file={libc}"]),
                 "--verbose-link",
             ],
             cwd=source,
@@ -247,7 +270,15 @@ def compile_stage(
             log=log,
         )
     compiler = stage / "bin" / "zig"
-    if elf.interpreter(compiler) is not None or elf.dependencies(compiler):
+    if darwin:
+        output = subprocess.check_output(["otool", "-L", compiler], text=True, env=env)
+        dependencies = {line.strip().split(" (", 1)[0] for line in output.splitlines()[1:]}
+        allowed = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib",
+                   "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+                   "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"}
+        if not dependencies <= allowed or not {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib"} <= dependencies:
+            raise ValueError(f"unexpected Mach-O dependencies: {sorted(dependencies)}")
+    elif elf.interpreter(compiler) is not None or elf.dependencies(compiler):
         raise ValueError("the owned Linux compiler must be statically linked")
     if subprocess.check_output([compiler, "version"], env=env) != (version + "\n").encode():
         raise ValueError("the built compiler reports a different Zig version")
@@ -299,7 +330,10 @@ def build_into(
     cmake = install_tool(tool_lock, "cmake", target) / "cmake"
     check_interrupted()
     ninja = install_tool(tool_lock, "gluon", target) / "ninja"
-    headers = musl_headers(musl, native, sdk, work, env)
+    darwin = native.triple == "aarch64-apple-darwin"
+    if darwin:
+        env["MACOSX_DEPLOYMENT_TARGET"] = "13.0"
+    headers = None if darwin else musl_headers(musl, native, sdk, work, env)
     downstream_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     downstream_dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT).strip())
     executables = {
@@ -307,7 +341,7 @@ def build_into(
         "ninja": ninja,
         "python": Path(sys.executable),
         "clang": sdk / "bin" / "clang",
-        "lld": sdk / "bin" / "ld.lld",
+        "lld": sdk / "bin" / ("ld64.lld" if darwin else "ld.lld"),
         "llvm_config": sdk / "bin" / "llvm-config",
     }
     tool_digests = {name: hashing.sha256_file(path) for name, path in executables.items()}

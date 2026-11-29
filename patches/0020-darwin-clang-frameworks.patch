@@ -1,0 +1,13 @@
+--- a/build.zig
++++ b/build.zig
+@@ -989,6 +989,10 @@
+     addCMakeLibraryList(mod, cfg.lld_libraries);
+     addCMakeLibraryList(mod, cfg.llvm_libraries);
+ 
++    if (target.os.tag == .macos) {
++        mod.linkFramework("CoreServices", .{});
++        mod.linkFramework("CoreFoundation", .{});
++    }
+     if (owned_runtimes) {
+         assert(!use_zig_libcxx);
+     } else if (use_zig_libcxx) {

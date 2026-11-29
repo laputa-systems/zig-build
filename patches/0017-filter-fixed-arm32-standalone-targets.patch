@@ -1,0 +1,85 @@
+diff --git a/build.zig b/build.zig
+--- a/build.zig
++++ b/build.zig
+@@ -653,13 +653,12 @@
+     unit_tests.root_module.addOptions("build_options", exe_options);
+     unit_tests_step.dependOn(&b.addRunArtifact(unit_tests).step);
+ 
+-    test_step.dependOn(tests.addStandaloneTests(
+-        b,
+-        optimize_modes,
+-        enable_macos_sdk,
+-        enable_ios_sdk,
+-        enable_symlinks_windows,
+-    ));
++    test_step.dependOn(tests.addStandaloneTests(b, optimize_modes, .{
++        .enable_macos_sdk = enable_macos_sdk,
++        .enable_ios_sdk = enable_ios_sdk,
++        .enable_symlinks_windows = enable_symlinks_windows,
++        .test_target_filters = test_target_filters,
++    }));
+     test_step.dependOn(tests.addCAbiTests(b, .{
+         .test_target_filters = test_target_filters,
+         .optimize_modes = optimize_modes,
+diff --git a/test/tests.zig b/test/tests.zig
+--- a/test/tests.zig
++++ b/test/tests.zig
+@@ -2546,16 +2546,20 @@
+ pub fn addStandaloneTests(
+     b: *std.Build,
+     optimize_modes: []const OptimizeMode,
+-    enable_macos_sdk: bool,
+-    enable_ios_sdk: bool,
+-    enable_symlinks_windows: bool,
++    options: struct {
++        enable_macos_sdk: bool,
++        enable_ios_sdk: bool,
++        enable_symlinks_windows: bool,
++        test_target_filters: []const []const u8,
++    },
+ ) *Step {
+     const step = b.step("test-standalone", "Run the standalone tests");
+     const test_cases_dep_name = "standalone_test_cases";
+     const test_cases_dep = b.dependency(test_cases_dep_name, .{
+-        .enable_ios_sdk = enable_ios_sdk,
+-        .enable_macos_sdk = enable_macos_sdk,
+-        .enable_symlinks_windows = enable_symlinks_windows,
++        .enable_ios_sdk = options.enable_ios_sdk,
++        .enable_macos_sdk = options.enable_macos_sdk,
++        .enable_symlinks_windows = options.enable_symlinks_windows,
++        .test_target_filters = options.test_target_filters,
+         .simple_skip_debug = mem.findScalar(OptimizeMode, optimize_modes, .debug) == null,
+         .simple_skip_release_safe = mem.findScalar(OptimizeMode, optimize_modes, .safe) == null,
+         .simple_skip_release_fast = mem.findScalar(OptimizeMode, optimize_modes, .fast) == null,
+diff --git a/test/standalone/build.zig b/test/standalone/build.zig
+--- a/test/standalone/build.zig
++++ b/test/standalone/build.zig
+@@ -9,6 +9,7 @@
+     const enable_macos_sdk = b.option(bool, "enable_macos_sdk", "Run tests requiring presence of macOS SDK and frameworks") orelse enable_ios_sdk;
+     const enable_symlinks_windows = b.option(bool, "enable_symlinks_windows", "Run tests requiring presence of symlinks on Windows") orelse false;
+     const omit_symlinks = builtin.os.tag == .windows and !enable_symlinks_windows;
++    const test_target_filters = b.option([]const []const u8, "test_target_filters", "Target filters for fixed-target standalone tests") orelse &.{};
+ 
+     const simple_skip_debug = b.option(bool, "simple_skip_debug", "Simple tests skip debug builds") orelse false;
+     const simple_skip_release_safe = b.option(bool, "simple_skip_release_safe", "Simple tests skip release-safe builds") orelse false;
+@@ -102,6 +103,20 @@
+         // The 'simple' dependency was already handled manually above.
+         if (std.mem.eql(u8, dep_name, "simple")) continue;
+ 
++        const fixed_target: ?[]const u8 = if (std.mem.eql(u8, dep_name, "compile_asm"))
++            "arm-freestanding"
++        else if (std.mem.eql(u8, dep_name, "install_raw_hex"))
++            "thumb-freestanding-gnueabihf"
++        else
++            null;
++        if (fixed_target) |triple| {
++            if (test_target_filters.len > 0) {
++                for (test_target_filters) |filter| {
++                    if (std.mem.find(u8, triple, filter) != null) break;
++                } else continue :add_dep_steps;
++            }
++        }
++
+         const all_pkgs = @import("root").dependencies.packages;
+         inline for (@typeInfo(all_pkgs).@"struct".decl_names) |pkg_hash| {
+             if (std.mem.eql(u8, dep_hash, pkg_hash)) {

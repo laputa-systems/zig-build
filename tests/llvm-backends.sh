@@ -21,8 +21,9 @@ for target in x86_64-linux-musl aarch64-linux-musl bpfel-freestanding wasm32-was
         exit 1
     fi
     test -s "$work/$target.o"
-    case $(cat "$work/$target.log") in
-        *'is not a recognized feature for this target'*) cat "$work/$target.log" >&2; exit 1 ;;
+    output=$(cat "$work/$target.log")
+    case "$output" in
+        *'is not a recognized feature for this target'*) printf '%s\n' "$output" >&2; exit 1 ;;
     esac
     ir=$(cat "$work/$target.ll")
     case "$ir" in
@@ -32,7 +33,8 @@ for target in x86_64-linux-musl aarch64-linux-musl bpfel-freestanding wasm32-was
 done
 
 compile x86_64-linux-musl -mcpu=baseline+amx_tf32 >"$work/explicit.log" 2>&1
-case $(cat "$work/explicit.log") in
+diagnostic=$(cat "$work/explicit.log")
+case "$diagnostic" in
     *"'+amx-tf32' is not a recognized feature for this target"*) ;;
     *) printf '%s\n' 'LLVM did not diagnose the explicitly enabled unavailable feature' >&2; exit 1 ;;
 esac

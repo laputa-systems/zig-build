@@ -1,10 +1,13 @@
 --- a/build.zig
 +++ b/build.zig
-@@ -989,6 +989,10 @@
+@@ -989,6 +989,13 @@
      addCMakeLibraryList(mod, cfg.lld_libraries);
      addCMakeLibraryList(mod, cfg.llvm_libraries);
  
 +    if (target.os.tag == .macos) {
++        if (b.graph.sysroot) |sysroot| {
++            mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sysroot, "System/Library/Frameworks" }) });
++        }
 +        mod.linkFramework("CoreServices", .{});
 +        mod.linkFramework("CoreFoundation", .{});
 +    }

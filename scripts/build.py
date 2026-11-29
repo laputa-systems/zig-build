@@ -260,6 +260,8 @@ def compile_stage(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
+                *(["--sysroot", subprocess.check_output(["xcrun", "--show-sdk-path"], text=True, env=env).strip()]
+                  if darwin else []),
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",
                 f"-Dconfig_h={bridge / 'config.h'}", *([] if darwin else [f"-Downed-libc-file={libc}"]),

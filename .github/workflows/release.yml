@@ -1,0 +1,150 @@
+name: release
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: "${{ github.workflow }}-${{ github.head_ref || github.run_id }}"
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+jobs:
+  preflight:
+    name: Validate release ref and qualification
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      default_branch: ${{ steps.ref.outputs.default_branch }}
+      source: ${{ steps.lock.outputs.source }}
+      producer: ${{ steps.lock.outputs.producer }}
+    steps:
+      - name: Require the default branch
+        id: ref
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          default_branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
+          [[ "$EVENT_NAME" == workflow_dispatch && "$REF" == "refs/heads/$default_branch" ]]
+          echo "default_branch=$default_branch" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read lock from dispatch commit
+        id: lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          lock=$(gh api "repos/$GITHUB_REPOSITORY/contents/qualified.lock.json?ref=$GITHUB_SHA" --jq '.content | @base64d | fromjson | select(.schema_version == 1 and (.archives | length) == 3) | [.source_revision, .producer_revision, (.archives | map(.target) | unique | sort | join(","))] | @tsv')
+          IFS=$'\t' read -r source producer targets <<< "$lock"
+          [[ "$source" =~ ^[0-9a-f]{40}$ && "$producer" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$targets" == 'aarch64-apple-darwin,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl' ]]
+          git merge-base --is-ancestor "$source" "$GITHUB_SHA"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "producer=$producer" >> "$GITHUB_OUTPUT"
+      - name: Require green CI for dispatch commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: sh .github/workflows/scripts/require-green-ci.sh
+  build:
+    name: Build (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: xcode-27
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.preflight.outputs.source }}
+          path: source
+          persist-credentials: false
+      - uses: ./.github/actions/build
+        with:
+          target: ${{ matrix.target }}
+          producer_revision: ${{ needs.preflight.outputs.producer }}
+  release:
+    name: Create pre-release
+    needs: [preflight, build]
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Check qualified archives and assemble checksums
+        run: make release-check DIST="$PWD/dist" QUALIFIED_LOCK="$PWD/qualified.lock.json"
+      - name: Write release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.preflight.outputs.source }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          previous=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')
+          if [[ -z "$previous" ]]; then
+            printf 'Initial release at %s.\n' "$SOURCE" > "$notes"
+            exit 0
+          fi
+          compare="repos/$GITHUB_REPOSITORY/compare/$previous...$SOURCE"
+          status=$(gh api "$compare" --jq '.status')
+          [[ "$status" == ahead ]]
+          {
+            printf '## Changes since %s\n\n' "$previous"
+            gh api --paginate "$compare?per_page=100" --jq '.commits[] | "- \(.sha[0:12]) \(.commit.message | split("\n")[0])"'
+            printf '\n**Full changelog**: %s/%s/compare/%s...%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$SOURCE"
+          } > "$notes"
+      - name: Recheck release ref and create tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ needs.preflight.outputs.default_branch }}
+          SOURCE: ${{ needs.preflight.outputs.source }}
+        run: |
+          default_branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.default_branch')
+          [[ "$EVENT_NAME" == workflow_dispatch && "$REF" == "refs/heads/$default_branch" && "$DEFAULT_BRANCH" == "$default_branch" ]]
+          tag="release-$SOURCE"
+          if response=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
+            echo "Release publication rejected: tag $tag already exists" >&2
+            exit 1
+          elif [[ "$response" != *'HTTP 404'* ]]; then
+            printf 'Could not verify tag %s: %s\n' "$tag" "$response" >&2
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$SOURCE"
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ needs.preflight.outputs.source }}
+        run: gh release create "release-$SOURCE" dist/*.tar.xz dist/*.manifest.json dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --verify-tag --notes-file "$RUNNER_TEMP/release-notes.md" --title "release-$SOURCE"

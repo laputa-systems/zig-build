@@ -1,0 +1,118 @@
+name: Build Zig
+description: Build a native Zig package from a pinned LLVM producer release
+inputs:
+  target:
+    description: Native release target
+    required: true
+  producer_revision:
+    description: LLVM producer revision
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Select Xcode 27.2
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        echo 'DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer' >> "$GITHUB_ENV"
+        DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer xcrun --show-sdk-version | grep -x '27.2'
+
+    - name: Install existing build prerequisites
+      shell: bash -euo pipefail {0}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PRODUCER: ${{ inputs.producer_revision }}
+      run: |
+        mkdir -p source/.work/tmp/bin source/.work/tmp/producer-tools
+        for file in install-jaq.sh sha256.sh; do
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/laputa-systems/llvm-prebuilt-musl/contents/scripts/$file?ref=$PRODUCER" > "source/.work/tmp/producer-tools/$file"
+        done
+        sh source/.work/tmp/producer-tools/install-jaq.sh "$PWD/source/.work/tmp/bin"
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          printf '#!/bin/sh\nexec shasum -a 256 "$@"\n' > source/.work/tmp/bin/sha256sum
+          chmod +x source/.work/tmp/bin/sha256sum
+        fi
+        echo "$PWD/source/.work/tmp/bin" >> "$GITHUB_PATH"
+
+    - name: Download and verify LLVM producer release
+      shell: bash -euo pipefail {0}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TARGET: ${{ inputs.target }}
+        PRODUCER: ${{ inputs.producer_revision }}
+      run: |
+        [[ "$PRODUCER" =~ ^[0-9a-f]{40}$ ]]
+        mkdir -p source/.work/tmp/llvm
+        printf '.work/\n' >> source/.git/info/exclude
+        tag="release-$PRODUCER"
+        repo=laputa-systems/llvm-prebuilt-musl
+        version=$(awk -F'"' '/^LLVM_VERSION = / {print $2}' source/scripts/build.py)
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        gh release download "$tag" --repo "$repo" --dir source/.work/tmp/llvm --pattern SHA256SUMS
+        for product in llvm llvm-dev; do
+          stem="$product-$version-$TARGET"
+          for suffix in tar.xz manifest.json; do
+            name="$stem.$suffix"
+            gh release download "$tag" --repo "$repo" --dir source/.work/tmp/llvm --pattern "$name"
+            awk -v name="$name" '$2 == name { print }' source/.work/tmp/llvm/SHA256SUMS > source/.work/tmp/sum
+            [[ $(wc -l < source/.work/tmp/sum) -eq 1 ]]
+            (cd source/.work/tmp/llvm && shasum -a 256 -c ../sum)
+          done
+        done
+
+    - name: Prepare Linux producer container
+      if: runner.os == 'Linux'
+      shell: bash -euo pipefail {0}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PRODUCER: ${{ inputs.producer_revision }}
+      run: |
+        gh api -H 'Accept: application/vnd.github.raw+json' "repos/laputa-systems/llvm-prebuilt-musl/contents/docker/build.Dockerfile?ref=$PRODUCER" > source/.work/tmp/build.Dockerfile
+        docker build -f source/.work/tmp/build.Dockerfile -t zig-build-producer source/.work/tmp
+        printf 'FROM zig-build-producer\nRUN apk add --no-cache curl=8.23.0-r0\n' |
+          docker build -t zig-build-linux -
+        cd source
+        docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+          -e HOME="$PWD/.work/tmp" -e TMPDIR="$PWD/.work/tmp" zig-build-linux make fetch
+
+    - name: Fetch build inputs on macOS
+      if: runner.os == 'macOS'
+      shell: bash -euo pipefail {0}
+      run: cd source && make fetch
+
+    - name: Build and package
+      shell: bash -euo pipefail {0}
+      env:
+        PRODUCER: ${{ inputs.producer_revision }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        cd source
+        export TMPDIR="$PWD/.work/tmp"
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \
+            -e HOME="$TMPDIR" -e TMPDIR -e LLVM_RELEASE_DIR="$TMPDIR/llvm" -e LLVM_PRODUCER_REVISION="$PRODUCER" \
+            zig-build-linux bash -euo pipefail -c 'make build | tee "$TMPDIR/build.log"; build=$(awk "/^build directory: / {print \$3}" "$TMPDIR/build.log"); test -n "$build"; make package BUILD_DIR="$build"'
+        else
+          make build LLVM_RELEASE_DIR="$TMPDIR/llvm" LLVM_PRODUCER_REVISION="$PRODUCER" | tee "$TMPDIR/build.log"
+          build=$(awk '/^build directory: / {print $3}' "$TMPDIR/build.log")
+          test -n "$build"
+          make package BUILD_DIR="$build"
+        fi
+        archive=(dist/release/*.tar.xz)
+        [[ ${#archive[@]} -eq 1 ]]
+        mkdir -p "$TMPDIR/smoke"
+        tar -xf "${archive[0]}" -C "$TMPDIR/smoke"
+        zig="$TMPDIR/smoke/$(basename "${archive[0]}" .tar.xz)/bin/zig"
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" zig-build-linux "$zig" version
+        else
+          "$zig" version
+        fi
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: release-${{ inputs.target }}
+        path: |
+          source/dist/release/*.tar.xz
+          source/dist/release/*.manifest.json
+        if-no-files-found: error

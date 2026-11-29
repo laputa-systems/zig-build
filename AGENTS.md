@@ -10,5 +10,6 @@ See [Linux x86-64 bootstrap](docs/bootstrap.md) for the SDK and compiler build c
 See [compiler provenance](docs/provenance.md) for the installed identity and cache namespace.
 See [packaging](docs/packaging.md) for archive creation, verification, and reproducibility.
 See [qualification](docs/qualification.md) for native matrix and oracle checks.
+See [release](docs/release.md) for the qualification lock and prerelease procedure.
 
 The backlog, [TODO.md](TODO.md), holds deferred items; file and close them with the `todo` CLI, not by hand.

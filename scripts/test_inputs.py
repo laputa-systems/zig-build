@@ -15,6 +15,7 @@ from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
 from qualify import compare_native, failed_steps, native_matrix_args, run_matrix
+from release import TARGETS, assemble
 
 
 def check_sdk_archive_digest(work: Path) -> None:
@@ -102,6 +103,78 @@ def check_deterministic_package(work: Path, version: str) -> None:
         with contents:
             if contents.read() != compiler.read_bytes():
                 raise ValueError("the archive does not preserve stage 2's compiler")
+
+
+def check_release_assembly(work: Path, version: str) -> None:
+    dist = work / "release-fixture"
+    dist.mkdir()
+    lock_path = work / "qualified.lock.json"
+    source, dispatch = "1" * 40, "2" * 40
+    lock = {"schema_version": 1, "source_revision": source, "producer_revision": "3" * 40, "archives": []}
+    for target in sorted(TARGETS):
+        name = release.archive_name("zig", version, target)
+        archive = dist / name
+        archive.write_bytes(f"qualified {target}".encode())
+        digest, size = hashing.digest_file(archive)
+        lock["archives"].append({"target": target, "archive": name, "sha256": digest, "size": size})
+        manifest = release.build_manifest(
+            product="zig", version=version, target=target, source_revision=source,
+            sources_lock_sha256="4" * 64,
+            extra={"sha256": digest, "size": size, "build_dirty": False, "packaged_stage": "stage2"},
+        )
+        release.write_manifest(dist, manifest)
+    lock_path.write_text(json.dumps(lock))
+    assemble(dist, lock_path)
+    release.verify_sha256sums(dist)
+    (dist / "SHA256SUMS").unlink()
+
+    def rejects(reason: str, diagnostic: str) -> None:
+        try:
+            assemble(dist, lock_path)
+        except ValueError as error:
+            if diagnostic not in str(error):
+                raise
+            if (dist / "SHA256SUMS").exists():
+                raise ValueError(f"{reason} wrote checksums before rejecting")
+        else:
+            raise ValueError(f"release assembly accepted {reason}")
+
+    archive = dist / lock["archives"][0]["archive"]
+    data = archive.read_bytes()
+    archive.unlink()
+    rejects("a missing asset", "release inventory differs")
+    archive.write_bytes(data)
+    extra = dist / "unexpected"
+    extra.write_text("extra")
+    rejects("an extra asset", "release inventory differs")
+    extra.unlink()
+    manifest_path = dist / (archive.name.removesuffix(".tar.xz") + ".manifest.json")
+    original = manifest_path.read_text()
+    manifest = json.loads(original)
+    manifest["source_revision"] = dispatch
+    manifest_path.write_text(json.dumps(manifest))
+    rejects("a manifest naming the dispatch commit", "manifest does not match")
+    manifest["source_revision"] = source
+    manifest["build_dirty"] = True
+    manifest_path.write_text(json.dumps(manifest))
+    rejects("a dirty manifest", "manifest does not match")
+    manifest_path.write_text(original)
+    archive.write_bytes(b"x" * len(data))
+    rejects("an archive with a different digest", "archive differs from qualification")
+    archive.unlink()
+    real = work / "symlink-payload"
+    real.write_bytes(data)
+    archive.symlink_to(real)
+    rejects("a symlinked asset", "must be regular files")
+    archive.unlink()
+    archive.write_bytes(data)
+    lock["source_revision"] = None
+    lock_path.write_text(json.dumps(lock))
+    rejects("a null source revision", "requires a full source_revision")
+    lock["source_revision"] = source
+    lock["archives"].pop()
+    lock_path.write_text(json.dumps(lock))
+    rejects("a missing qualified target", "one archive per target")
 
 
 def check_build_cancellation(signum: signal.Signals) -> None:
@@ -204,6 +277,7 @@ def main() -> int:
         check_build_cancellation(signal.SIGINT)
         check_build_cancellation(signal.SIGTERM)
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
+            check_release_assembly(Path(work), source_lock.get("zig").version)
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)
             check_functional_permissions(Path(work))

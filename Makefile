@@ -1,10 +1,11 @@
 export TMPDIR := $(CURDIR)/.work/tmp
 export BUILDLIB_CACHE := $(TMPDIR)/buildlib
 PYTHON := env -u BUILDLIB_SRC -u PYTHONPATH sh bootstrap/buildlib-run -- -B
+QUALIFIED_LOCK ?= $(CURDIR)/qualified.lock.json
 OUT_DIR ?= $(CURDIR)/dist/release
 TARGET ?= $(shell uname -m)-linux-musl
 
-.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test verify
+.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test verify release-check
 .DEFAULT_GOAL := build
 
 build:
@@ -45,3 +46,6 @@ clean:
 test:
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) scripts/test_inputs.py
+
+release-check:
+	$(PYTHON) scripts/release.py "$(DIST)" "$(QUALIFIED_LOCK)"

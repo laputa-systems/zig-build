@@ -1,0 +1,67 @@
+name: build
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/**
+      - Makefile
+      - bootstrap/**
+      - cmake/**
+      - locks/**
+      - patches/**
+      - scripts/**
+      - sources.lock.json
+      - qualified.lock.json
+      - tests/**
+permissions: {}
+concurrency:
+  group: "${{ github.workflow }}-${{ github.head_ref || github.run_id }}"
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-musl
+          - runner: xcode-27
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: source
+      - name: Read LLVM producer revision
+        id: pin
+        run: |
+          producer=$(gh api "repos/$GITHUB_REPOSITORY/contents/qualified.lock.json?ref=$GITHUB_SHA" --jq '.content | @base64d | fromjson | .producer_revision // ""')
+          if [[ ! "$producer" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'qualified.lock.json has no producer_revision; set it to a published llvm-prebuilt-musl release revision' >&2
+            exit 1
+          fi
+          echo "producer=$producer" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: ./.github/actions/build
+        with:
+          target: ${{ matrix.target }}
+          producer_revision: ${{ steps.pin.outputs.producer }}
+      - name: Test and lint
+        if: runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-musl'
+        run: cd source && make lint && make test

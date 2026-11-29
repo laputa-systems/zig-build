@@ -1,0 +1,20 @@
+# Linux x86-64 bootstrap
+
+Run `make fetch` to acquire the source archive, seed compiler, musl headers, and owned build tools. The buildlib bootstrap lock selects Python. The tools lock selects CMake and Gluon, whose archive supplies Ninja.
+
+Build and verify the x86-64 packages in the LLVM producer checkout. Then run the local Zig build with the producer's artifact directory and full commit ID.
+
+```sh
+make build LLVM_RELEASE_DIR=../llvm-prebuilt-musl/dist/release \
+    LLVM_PRODUCER_REVISION="$(git -C ../llvm-prebuilt-musl rev-parse HEAD)"
+```
+
+The build checks that both producer manifests name the same clean revision, target, LLVM version, musl version, and source lock. It extracts the compiler and development archives together. The official Zig seed builds the compiler with LLVM enabled and links it to the extracted SDK. The producer's Clang compiles the C++ bridge with the pinned musl headers.
+
+| Role | Input |
+| --- | --- |
+| Build the Zig executable | Official Zig 0.17.1 seed, owned Clang and LLD, CMake, Gluon/Ninja, and Python |
+| Link into the Zig executable | Static LLVM, Clang, LLD, libc++, libunwind, compiler-rt, zlib, and musl from the LLVM producer |
+| Compile programs with the Zig executable | Target headers, libc, compiler-rt, and libc++ sources in the Zig release's resource tree |
+
+The build prints a scratch directory that holds the executable, build log, and receipt. The receipt lists the producer commit, SDK archive digests, and CMake's static link inputs. A local producer build has no release tag. The build checks the executable's version, ELF interpreter, and dynamic dependencies before it writes the receipt.

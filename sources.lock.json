@@ -13,6 +13,36 @@
       "tag": "0.17.1",
       "tag_object": "4fe56ac80cdd98e7cfb267acfebaaf9fc5255279",
       "revision": "be248cc1fdc3cc654f9ec8ba68514bcb93b204fe"
+    },
+    {
+      "name": "zig-oracle-x86_64-linux",
+      "version": "0.17.1",
+      "url": "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz",
+      "sha256": "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a",
+      "size": 57411036,
+      "target": "x86_64-unknown-linux-musl",
+      "role": "bootstrap-oracle",
+      "purpose": "Official Linux x86-64 seed compiler and behavior oracle."
+    },
+    {
+      "name": "musl",
+      "version": "1.2.6",
+      "url": "https://musl.libc.org/releases/musl-1.2.6.tar.gz",
+      "sha256": "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a",
+      "size": 1082499,
+      "role": "build",
+      "license": "MIT",
+      "purpose": "Headers matching the pinned LLVM producer's static musl runtime. Zig's bundled headers for user programs are a separate input."
+    },
+    {
+      "name": "laputa-buildlib",
+      "version": "0.3.2",
+      "url": "https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.3.2-py3-none-any.whl",
+      "sha256": "fb42251cc9ba6c9dd74e1d1050e66bde2571de8307e27be40cb66f026ef92024",
+      "size": 33576,
+      "role": "build",
+      "license": "Apache-2.0",
+      "purpose": "Shared lock validation, downloads, and owned-tool acquisition."
     }
   ]
 }

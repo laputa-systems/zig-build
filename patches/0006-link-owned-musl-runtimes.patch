@@ -1,0 +1,79 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index aeb152b..09df617 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -137,6 +137,18 @@ find_package(llvm 23)
+ find_package(clang 23)
+ find_package(lld 23)
+ 
++if(DEFINED ZIG_OWNED_RUNTIME_LIBRARIES)
++    if(NOT LLVM_LINK_MODE STREQUAL "static")
++        message(FATAL_ERROR "The owned SDK requires static LLVM linkage")
++    endif()
++    foreach(runtime IN LISTS ZIG_OWNED_RUNTIME_LIBRARIES)
++        if(NOT IS_ABSOLUTE "${runtime}" OR NOT EXISTS "${runtime}")
++            message(FATAL_ERROR "Missing static SDK runtime: ${runtime}")
++        endif()
++    endforeach()
++    list(APPEND LLVM_LIBRARIES ${ZIG_OWNED_RUNTIME_LIBRARIES})
++endif()
++
+ if(ZIG_STATIC_ZLIB)
+     if (MSVC)
+         list(REMOVE_ITEM LLVM_LIBRARIES "z.lib")
+@@ -148,6 +160,11 @@ if(ZIG_STATIC_ZLIB)
+     list(APPEND LLVM_LIBRARIES "${ZLIB}")
+ endif()
+ 
++if(DEFINED ZIG_OWNED_RUNTIME_LIBRARIES)
++    file(WRITE "${CMAKE_BINARY_DIR}/llvm-link-inputs.txt"
++        "${CLANG_LIBRARIES};${LLD_LIBRARIES};${LLVM_LIBRARIES}")
++endif()
++
+ if(ZIG_STATIC_ZSTD)
+     if (MSVC)
+         list(REMOVE_ITEM LLVM_LIBRARIES "zstd.lib")
+diff --git a/build.zig b/build.zig
+index 5cd5eda..289d1f1 100644
+--- a/build.zig
++++ b/build.zig
+@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) !void {
+     const flat = b.option(bool, "flat", "Put files into the installation prefix in a manner suited for upstream distribution rather than a posix file system hierarchy standard") orelse false;
+     const single_threaded = b.option(bool, "single-threaded", "Build artifacts that run in single threaded mode");
+     const use_zig_libcxx = b.option(bool, "use-zig-libcxx", "If libc++ is needed, use zig's bundled version, don't try to integrate with the system") orelse false;
++    const owned_libc_file = b.option([]const u8, "owned-libc-file", "Use the musl installation and runtimes pinned by the owned SDK");
+ 
+     const test_step = b.step("test", "Run all the tests");
+     const skip_install_lib_files = b.option(bool, "no-lib", "skip copying of lib/ files and langref to installation prefix. Useful for development") orelse only_c;
+@@ -373,7 +374,11 @@ pub fn build(b: *std.Build) !void {
+                 }
+             }
+ 
+-            try addCmakeCfgOptionsToExe(b, cfg, exe, use_zig_libcxx);
++            if (owned_libc_file) |libc_file| {
++                exe.setLibCFile(.{ .cwd_relative = libc_file });
++                exe.linkage = .static;
++            }
++            try addCmakeCfgOptionsToExe(b, cfg, exe, use_zig_libcxx, owned_libc_file != null);
+         } else {
+             // Here we are -Denable-llvm but no cmake integration.
+             try addStaticLlvmOptionsToModule(exe.root_module, .{
+@@ -961,6 +966,7 @@ fn addCmakeCfgOptionsToExe(
+     cfg: CMakeConfig,
+     exe: *std.Build.Step.Compile,
+     use_zig_libcxx: bool,
++    owned_runtimes: bool,
+ ) !void {
+     const mod = exe.root_module;
+     const target = &mod.resolved_target.?.result;
+@@ -987,7 +993,9 @@ fn addCmakeCfgOptionsToExe(
+     addCMakeLibraryList(mod, cfg.lld_libraries);
+     addCMakeLibraryList(mod, cfg.llvm_libraries);
+ 
+-    if (use_zig_libcxx) {
++    if (owned_runtimes) {
++        assert(!use_zig_libcxx);
++    } else if (use_zig_libcxx) {
+         mod.link_libcpp = true;
+     } else {
+         // System -lc++ must be used because in this code path we are attempting to link

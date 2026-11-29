@@ -1,0 +1,15 @@
+diff --git a/lib/include/immintrin.h b/lib/include/immintrin.h
+--- a/lib/include/immintrin.h
++++ b/lib/include/immintrin.h
+@@ -479,8 +479,11 @@
+ 
+ #include <amxavx512intrin.h>
+ 
++/* Clang 23 removed the AMX-TF32 builtins. */
++#if __clang_major__ < 23
+ #include <amxtf32intrin.h>
++#endif
+ 
+ #include <avx512vp2intersectintrin.h>
+ 
+ #include <avx512vlvp2intersectintrin.h>

@@ -36,7 +36,14 @@ for target in x86_64-linux-musl aarch64-linux-musl bpfel-freestanding wasm32-was
     esac
 done
 
-printf '%s\n' 'int answer(void) { return 42; }' >"$work/answer.c"
+cat >"$work/answer.c" <<'C'
+#ifdef __x86_64__
+#include <immintrin.h>
+int answer(void) { return _mm_cvtsi128_si32(_mm_set1_epi32(42)); }
+#else
+int answer(void) { return 42; }
+#endif
+C
 export ZIG_GLOBAL_CACHE_DIR="$work/global-cache"
 for target in x86_64-linux-musl aarch64-linux-musl; do
     if ! "$zig" cc -target "$target" -mcpu=baseline -c "$work/answer.c" -o "$work/$target-c.o" \

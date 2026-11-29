@@ -40,9 +40,15 @@ for digest in "$python_sha" "$wheel_sha" "$uv_sha"; do
     case "$digest" in *[!0-9a-f]*) fail 'invalid sha256' ;; esac
 done
 case "$uv_python" in ''|*[!0-9.]*) fail 'invalid uv Python version' ;; esac
-command -v sha256sum >/dev/null 2>&1 || fail 'install sha256sum'
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1"; }
+else
+    fail 'install sha256sum or shasum'
+fi
 hash() {
-    output=$(sha256sum "$1") || return
+    output=$(sha256 "$1") || return
     printf '%s\n' "$output" | cut -d ' ' -f 1
 }
 cache=${BUILDLIB_CACHE:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/laputa-buildlib}

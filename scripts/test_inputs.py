@@ -14,7 +14,7 @@ from build import LLVM_VERSION, native_build_target, open_sdk, require_no_build_
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
-from qualify import compare_native, failed_steps, native_matrix_args, run_matrix
+from qualify import compare_native, failed_steps, native_matrix_args, native_os, run_matrix
 from release import TARGETS, assemble
 
 
@@ -242,15 +242,27 @@ def check_functional_permissions(work: Path) -> None:
 
 
 def check_native_matrix_options() -> None:
-    args = native_matrix_args("0.17.1", Path("/gdb"))
-    expected = [
-        "-j2", "-Denable-llvm=true", "-Dversion-string=0.17.1", "-Dgdb=/gdb",
+    filters = [
         "-Dtest-target-filter=x86", "-Dtest-target-filter=aarch64", "-Dtest-target-filter=bpf",
-        "-Dtest-target-filter=wasm", "-Dskip-darwin=true", "-Dskip-freebsd=true", "-Dskip-netbsd=true",
-        "-Dskip-openbsd=true", "-Dskip-spirv=true", "-Dskip-windows=true",
+        "-Dtest-target-filter=wasm",
     ]
-    if args != expected or not callable(compare_native):
-        raise ValueError(f"the native matrix options changed: {args}")
+    expected = {
+        "x86_64-linux-musl": [
+            "-j2", "-Denable-llvm=true", "-Dversion-string=0.17.1", "-Dgdb=/gdb", *filters,
+            "-Dskip-darwin=true", "-Dskip-freebsd=true", "-Dskip-netbsd=true",
+            "-Dskip-openbsd=true", "-Dskip-spirv=true", "-Dskip-windows=true",
+        ],
+        "aarch64-macos": [
+            "-j2", "-Denable-llvm=true", "-Dversion-string=0.17.1", "-Dlldb=/lldb", *filters,
+            "-Dskip-freebsd=true", "-Dskip-linux=true", "-Dskip-netbsd=true",
+            "-Dskip-openbsd=true", "-Dskip-spirv=true", "-Dskip-windows=true",
+        ],
+    }
+    debuggers = {"x86_64-linux-musl": Path("/gdb"), "aarch64-macos": Path("/lldb")}
+    for zig_target, options in expected.items():
+        args = native_matrix_args("0.17.1", debuggers[zig_target], native_os(zig_target))
+        if args != options or not callable(compare_native):
+            raise ValueError(f"the native matrix options changed for {zig_target}: {args}")
 
 
 def check_failed_step_names(work: Path) -> None:

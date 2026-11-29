@@ -35,7 +35,7 @@ qualify-extracted:
 	$(PYTHON) scripts/package.py qualify-extracted "$(BUILD_DIR)" "$(OUT_DIR)"
 
 qualify:
-	QUALIFY_GDB="$(GDB)" QUALIFY_TARGET="$(TARGET)" $(PYTHON) scripts/package.py qualify "$(BUILD_DIR)" "$(OUT_DIR)"
+	QUALIFY_DEBUGGER="$(DEBUGGER)" QUALIFY_TARGET="$(TARGET)" $(PYTHON) scripts/package.py qualify "$(BUILD_DIR)" "$(OUT_DIR)"
 
 repro:
 	$(PYTHON) scripts/package.py repro "$(BUILD_DIR)" "$(REPRO_BUILD_DIR)"

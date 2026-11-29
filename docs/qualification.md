@@ -1,6 +1,6 @@
 # Qualify the Linux x86-64 compiler
 
-Run `make qualify BUILD_DIR=<build-directory> TARGET=x86_64-linux-musl GDB=<absolute-gdb-path>` after packaging. The command verifies the archive and runs the upstream functional test graph with the compiler extracted from those bytes.
+Run `make qualify BUILD_DIR=<build-directory> TARGET=<native-zig-target> DEBUGGER=<absolute-debugger-path>` after packaging. The debugger is GDB on Linux and LLDB on macOS. Each host skips the other host's OS and the remaining non-native operating systems. The command verifies the archive and runs the upstream functional test graph with the compiler extracted from those bytes.
 
 The qualification step inherits the tests in the pinned Zig 0.17.1 `test` aggregate. It omits the formatter gate and the prerequisite that would build another compiler. The upstream test graph uses the invoking executable through `b.graph.zig_exe`.
 

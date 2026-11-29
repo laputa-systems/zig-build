@@ -16,7 +16,11 @@ from process import check_interrupted, run_owned
 
 
 RETAINED_ARCHITECTURES = ("x86", "aarch64", "bpf", "wasm")
-EXCLUDED_PLATFORMS = ("darwin", "freebsd", "netbsd", "openbsd", "spirv", "windows")
+EXCLUDED_PLATFORMS = {
+    "linux": ("darwin", "freebsd", "netbsd", "openbsd", "spirv", "windows"),
+    "macos": ("freebsd", "linux", "netbsd", "openbsd", "spirv", "windows"),
+}
+DEBUGGER_OPTIONS = {"linux": "gdb", "macos": "lldb"}
 SUMMARY = re.compile(
     r"^Build Summary: (?P<steps_passed>\d+)/(?P<steps_total>\d+) steps succeeded.*"
     r"; (?P<tests_passed>\d+)/(?P<tests_total>\d+) tests passed"
@@ -81,11 +85,16 @@ def failed_steps(log: Path) -> list[str]:
     return sorted(failures)
 
 
-def native_matrix_args(version: str, debugger: Path) -> list[str]:
+def native_os(zig_target: str) -> str:
+    return zig_target.split("-")[1]
+
+
+def native_matrix_args(version: str, debugger: Path, host_os: str) -> list[str]:
     return [
-        "-j2", "-Denable-llvm=true", f"-Dversion-string={version}", f"-Dgdb={debugger}",
+        "-j2", "-Denable-llvm=true", f"-Dversion-string={version}",
+        f"-D{DEBUGGER_OPTIONS[host_os]}={debugger}",
         *(f"-Dtest-target-filter={arch}" for arch in RETAINED_ARCHITECTURES),
-        *(f"-Dskip-{platform}=true" for platform in EXCLUDED_PLATFORMS),
+        *(f"-Dskip-{platform}=true" for platform in EXCLUDED_PLATFORMS[host_os]),
     ]
 
 
@@ -133,7 +142,7 @@ def compare_native(
     oracle = unpack(fetch_source(oracle_pin), work / "oracle-binary") / "zig"
     if subprocess.check_output([oracle, "version"]) != (version + "\n").encode():
         raise ValueError("the behavior oracle reports a different Zig version")
-    args = native_matrix_args(version, debugger)
+    args = native_matrix_args(version, debugger, native_os(native_build_target().zig))
     debugger_sha256 = hashing.sha256_file(debugger)
     runs: dict[str, MatrixRun] = {}
     for name, zig in (("oracle", oracle), ("candidate", compiler)):
@@ -176,4 +185,4 @@ def compare_native(
     write_json(path, report)
     print(path)
     if not passed:
-        raise ValueError("the x86-64 functional matrix is incomplete or differs from the oracle")
+        raise ValueError("the native functional matrix is incomplete or differs from the oracle")

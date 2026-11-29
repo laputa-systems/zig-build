@@ -195,13 +195,13 @@ def main() -> int:
             case "qualify-extracted":
                 verify(build, Path(argument).resolve(strict=True), extracted_smoke=True)
             case "qualify":
-                gdb = os.environ.get("QUALIFY_GDB")
-                if not gdb or not Path(gdb).is_absolute() or not os.access(gdb, os.X_OK):
-                    raise ValueError("set GDB to the absolute path of the native debugger")
+                debugger = os.environ.get("QUALIFY_DEBUGGER")
+                if not debugger or not Path(debugger).is_absolute() or not os.access(debugger, os.X_OK):
+                    raise ValueError("set DEBUGGER to the absolute path of the native debugger")
                 native = native_build_target().zig
                 if os.environ.get("QUALIFY_TARGET") != native:
                     raise ValueError(f"the native qualification path on this host requires TARGET={native}")
-                verify(build, Path(argument).resolve(strict=True), debugger=Path(gdb))
+                verify(build, Path(argument).resolve(strict=True), debugger=Path(debugger))
             case "repro":
                 if not argument:
                     raise ValueError("set REPRO_BUILD_DIR to a second independent build")

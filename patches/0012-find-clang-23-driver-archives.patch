@@ -1,0 +1,23 @@
+diff --git a/cmake/Findclang.cmake b/cmake/Findclang.cmake
+--- a/cmake/Findclang.cmake
++++ b/cmake/Findclang.cmake
+@@ -39,11 +39,19 @@ else()
+     )
+     if(CLANG_${_prettylibname_}_LIB)
+       set(CLANG_LIBRARIES ${CLANG_LIBRARIES} ${CLANG_${_prettylibname_}_LIB})
++    elseif(DEFINED ZIG_LLVM_SDK)
++      message(FATAL_ERROR "The owned LLVM SDK is missing ${_libname_}")
+     endif()
+   endmacro(FIND_AND_ADD_CLANG_LIB)
+ 
+   FIND_AND_ADD_CLANG_LIB(clangFrontendTool)
++  FIND_AND_ADD_CLANG_LIB(clangDependencyScanning)
++  FIND_AND_ADD_CLANG_LIB(clangScalableStaticAnalysisFrontend)
++  FIND_AND_ADD_CLANG_LIB(clangScalableStaticAnalysisAnalyses)
++  FIND_AND_ADD_CLANG_LIB(clangScalableStaticAnalysisSourceTransformation)
++  FIND_AND_ADD_CLANG_LIB(clangScalableStaticAnalysisCore)
++  FIND_AND_ADD_CLANG_LIB(clangUnifiedSymbolResolution)
+   FIND_AND_ADD_CLANG_LIB(clangCodeGen)
+   FIND_AND_ADD_CLANG_LIB(clangStaticAnalyzerFrontend)
+   FIND_AND_ADD_CLANG_LIB(clangStaticAnalyzerCheckers)
+   FIND_AND_ADD_CLANG_LIB(clangStaticAnalyzerCore)

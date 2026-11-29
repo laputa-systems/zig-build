@@ -6,10 +6,10 @@ This is the single plan for this repository: all current and future work, and th
 
 - **State:** `active`.
 - **Campaign:** `zig` — owned Zig 0.17.1 toolchain with the pinned `laputa-systems/llvm-prebuilt-musl` LLVM/Clang/LLD implementation.
-- **Slice in progress:** none. **Next:** `L1`.
-- **Last accepted revision:** `master` HEAD (`Z0` accepted); no build checks exist yet, so the integration branch is **unqualified**, not green.
-- **Red / parked:** none.
-- **First command:** `L1` reads `cmake/llvm-musl-distribution.cmake` in `../llvm-prebuilt-musl` and adds the dev-SDK fixtures; `sh sync tools zig` is the delivery target, not a starting step.
+- **Slice in progress:** none. **Next:** `L3` (backend inventory); `L2` needs a macOS arm64 runner and `L4` can follow `L3`.
+- **Last accepted revision:** `zig-build@df8c643` (`Z0`) and `llvm-prebuilt-musl@9e4f0f0` (`L1`); both integration branches are green for their local gates, but no native LLVM build has run, so no release input is qualified yet.
+- **Red / parked:** none. `L1`'s expensive milestone (`make build && make verify`) is not run; recorded under Needs environment.
+- **First command:** `L3` reads `cmake/llvm-musl-distribution.cmake` in `../llvm-prebuilt-musl` and adds the excluded-target diagnostic; `sh sync tools zig` is the delivery target, not a starting step.
 - **Resume prompt:** "resume the roadmap".
 
 ## Charter

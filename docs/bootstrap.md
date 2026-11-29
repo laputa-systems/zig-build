@@ -22,3 +22,5 @@ Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts wit
 The build prints a scratch directory that holds each executable, build log, and receipt. The receipt lists each builder and output digest, the producer commit, SDK archive digests, and CMake's static link inputs. A local producer build has no release tag. The build checks each executable's version, ELF interpreter, and dynamic dependencies before it writes the receipt.
 
 A failed or interrupted build preserves any compiler logs and removes its partial installation and caches. Retry the command to use the same pinned inputs in a fresh build directory.
+
+Ctrl-C cancels the active compiler subprocess or stops after the current file operation. A second Ctrl-C forces exit. The shell reports 130 after Ctrl-C and 143 after SIGTERM.

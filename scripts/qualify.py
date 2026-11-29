@@ -9,7 +9,7 @@ from buildlib import hashing, locks
 from build import build_environment, write_json
 from fetch import ROOT, WORK, fetch_source
 from prepare import prepare_source, unpack
-from process import run_owned
+from process import check_interrupted, run_owned
 
 
 RETAINED_ARCHITECTURES = ("x86", "aarch64", "bpf", "wasm")
@@ -71,6 +71,7 @@ def compare_native(
     args = native_matrix_args(version, debugger)
     runs: dict[str, MatrixRun] = {}
     for name, zig in (("oracle", oracle), ("candidate", compiler)):
+        check_interrupted()
         print(f"running the {name} matrix", flush=True)
         source = prepare_source(source_archive, work / f"{name}-source")
         exit_code, summary = run_matrix(compiler=zig, source=source, args=args, work=work / name)

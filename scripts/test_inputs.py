@@ -85,7 +85,7 @@ def check_deterministic_package(work: Path, version: str) -> None:
                 raise ValueError("the archive does not preserve stage 2's compiler")
 
 
-def check_build_cancellation() -> None:
+def check_build_cancellation(signum: signal.Signals) -> None:
     command = """
 import os
 import sys
@@ -109,15 +109,15 @@ raise SystemExit(run_cli(lambda: run_owned([sys.executable, "-c", child], env=di
                     raise ValueError("the cancellation fixture did not start")
                 child_pid = int(controller.stdout.readline())
         finally:
-            controller.terminate()
+            controller.send_signal(signum)
         _, diagnostic = controller.communicate(timeout=15)
-        if controller.returncode != -signal.SIGTERM or "interrupted" not in diagnostic:
-            raise ValueError(f"the build did not cleanly propagate SIGTERM: {diagnostic}")
+        if controller.returncode != -signum or "interrupted" not in diagnostic:
+            raise ValueError(f"the build did not cleanly propagate {signum.name}: {diagnostic}")
         try:
             os.kill(child_pid, 0)
         except ProcessLookupError:
             return
-        raise ValueError("the cancelled build left its child process running")
+        raise ValueError("the cancelled build left an unreaped child process")
 
 
 def main() -> int:
@@ -127,7 +127,8 @@ def main() -> int:
         tool_lock = tools.load_lock(ROOT / "locks" / "tools.lock.json")
         cmake = install_tool(tool_lock, "cmake", target) / "cmake"
         ninja = install_tool(tool_lock, "gluon", target) / "ninja"
-        check_build_cancellation()
+        check_build_cancellation(signal.SIGINT)
+        check_build_cancellation(signal.SIGTERM)
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)

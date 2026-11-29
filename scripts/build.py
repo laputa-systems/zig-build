@@ -14,7 +14,7 @@ from buildlib import elf, hashing, locks, targets, tools
 
 from fetch import ROOT, WORK, fetch_source, install_tool
 from prepare import prepare_source, unpack
-from process import run_cli, run_owned
+from process import check_interrupted, run_cli, run_owned
 
 
 LLVM_VERSION = "23.1.5"
@@ -261,12 +261,15 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
     musl = sources.get("musl")
     seed_pin = sources.get("zig-oracle-x86_64-linux")
     sdk, sdk_receipt = open_sdk(directory, revision, target, musl.version, work)
+    check_interrupted()
     source_archive = fetch_source(source_pin)
     seed = unpack(fetch_source(seed_pin), work / "seed") / "zig"
+    check_interrupted()
     env = build_environment()
     if subprocess.check_output([seed, "version"], env=env) != (source_pin.version + "\n").encode():
         raise ValueError("the pinned seed reports a different Zig version")
     cmake = install_tool(tool_lock, "cmake", target) / "cmake"
+    check_interrupted()
     ninja = install_tool(tool_lock, "gluon", target) / "ninja"
     headers = musl_headers(musl, sdk, work, env)
     downstream_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -303,6 +306,7 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
     builder = seed
     builder_sha256 = hashing.sha256_file(builder)
     for name in ("stage1", "stage2"):
+        check_interrupted()
         build_recipe = {
             "stage": name,
             "builder_sha256": builder_sha256,
@@ -352,6 +356,7 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
         print(f"{name}: {compiler}", flush=True)
         builder = compiler
         builder_sha256 = compiler_sha256
+    check_interrupted()
     receipt = {
         "schema_version": 1,
         "target": target.triple,
@@ -381,4 +386,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(main))
+    raise SystemExit(run_cli(main, usage="Usage: build.py LLVM_RELEASE_DIR LLVM_PRODUCER_REVISION"))

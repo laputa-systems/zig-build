@@ -12,7 +12,7 @@ from buildlib import elf, hashing, locks, release, targets
 from build import build_environment
 from fetch import ROOT, WORK
 from prepare import unpack
-from process import run_cli, run_owned
+from process import check_interrupted, run_cli, run_owned
 from qualify import compare_native
 
 
@@ -41,6 +41,7 @@ def stage2(build: Path) -> tuple[Path, dict[str, str]]:
 
 
 def pack(prefix: Path, identity: dict[str, str], directory: Path) -> Path:
+    check_interrupted()
     version = identity["version"]
     target = identity["target"]
     filename = release.archive_name("zig", version, target)
@@ -203,4 +204,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(main))
+    raise SystemExit(run_cli(main, usage="Usage: package.py OPERATION BUILD_DIR ARGUMENT"))

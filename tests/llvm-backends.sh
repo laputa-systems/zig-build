@@ -15,21 +15,37 @@ compile() {
         "-femit-bin=$work/$target.o" "-femit-llvm-ir=$work/$target.ll" "$@"
 }
 
+check_feature_diagnostics() {
+    output=$(cat "$1") || return
+    case "$output" in
+        *'is not a recognized feature for this target'*) printf '%s\n' "$output" >&2; return 1 ;;
+    esac
+}
+
 for target in x86_64-linux-musl aarch64-linux-musl bpfel-freestanding wasm32-wasi; do
     if ! compile "$target" >"$work/$target.log" 2>&1; then
         cat "$work/$target.log" >&2
         exit 1
     fi
     test -s "$work/$target.o"
-    output=$(cat "$work/$target.log")
-    case "$output" in
-        *'is not a recognized feature for this target'*) printf '%s\n' "$output" >&2; exit 1 ;;
-    esac
+    check_feature_diagnostics "$work/$target.log"
     ir=$(cat "$work/$target.ll")
     case "$ir" in
         *minsize*) ;;
         *) printf 'missing ReleaseSmall minsize attribute for %s\n' "$target" >&2; exit 1 ;;
     esac
+done
+
+printf '%s\n' 'int answer(void) { return 42; }' >"$work/answer.c"
+export ZIG_GLOBAL_CACHE_DIR="$work/global-cache"
+for target in x86_64-linux-musl aarch64-linux-musl; do
+    if ! "$zig" cc -target "$target" -mcpu=baseline -c "$work/answer.c" -o "$work/$target-c.o" \
+        >"$work/$target-c.log" 2>&1; then
+        cat "$work/$target-c.log" >&2
+        exit 1
+    fi
+    test -s "$work/$target-c.o"
+    check_feature_diagnostics "$work/$target-c.log"
 done
 
 compile x86_64-linux-musl -mcpu=baseline+amx_tf32 >"$work/explicit.log" 2>&1

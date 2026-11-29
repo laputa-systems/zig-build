@@ -1,0 +1,64 @@
+diff --git a/src/Compilation.zig b/src/Compilation.zig
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -6824,6 +6824,7 @@
+                         // Ignore these until we figure out how to handle the concept of omitting features.
+                         // See https://github.com/ziglang/zig/issues/23539
+                         if (target_util.isDynamicAMDGCNFeature(target, feature)) continue;
++                        if (!is_enabled and target_util.isUnavailableLlvmFeature(target.cpu.arch, feature)) continue;
+ 
+                         argv.appendSliceAssumeCapacity(&[_][]const u8{ xclang, "-target-feature", xclang });
+                         const plus_or_minus = "-+"[@intFromBool(is_enabled)];
+diff --git a/src/Module.zig b/src/Module.zig
+--- a/src/Module.zig
++++ b/src/Module.zig
+@@ -389,19 +389,7 @@
+                     buf.appendSliceAssumeCapacity(llvm_name);
+                     buf.appendAssumeCapacity(',');
+                 } else {
+-                    // LLVM 23.1.5 has no matching feature bits for these flags.
+-                    const unsupported = switch (target.cpu.arch) {
+-                        .x86, .x86_64 => switch (@as(std.Target.x86.Feature, @fromBackingInt(@intCast(feature.index)))) {
+-                            .amx_tf32, .false_deps_lzcnt_tzcnt => true,
+-                            else => false,
+-                        },
+-                        .aarch64, .aarch64_be => switch (@as(std.Target.aarch64.Feature, @fromBackingInt(@intCast(feature.index)))) {
+-                            .cmh, .hcx, .mpamv2, .pcdphint => true,
+-                            else => false,
+-                        },
+-                        else => false,
+-                    };
+-                    if (unsupported) continue;
++                    if (target_util.isUnavailableLlvmFeature(target.cpu.arch, feature)) continue;
+                     try disabled_features.ensureUnusedCapacity(2 + llvm_name.len);
+                     disabled_features.appendAssumeCapacity('-');
+                     disabled_features.appendSliceAssumeCapacity(llvm_name);
+diff --git a/src/target.zig b/src/target.zig
+--- a/src/target.zig
++++ b/src/target.zig
+@@ -666,10 +666,25 @@
+         .output,
+         .uniform,
+         .push_constant,
+         => true,
+         else => unreachable,
++    };
++}
++
++// LLVM 23.1.5 has no matching feature bits for these flags.
++pub fn isUnavailableLlvmFeature(arch: std.Target.Cpu.Arch, feature: std.Target.Cpu.Feature) bool {
++    return switch (arch) {
++        .x86, .x86_64 => switch (@as(std.Target.x86.Feature, @fromBackingInt(@intCast(feature.index)))) {
++            .amx_tf32, .false_deps_lzcnt_tzcnt => true,
++            else => false,
++        },
++        .aarch64, .aarch64_be => switch (@as(std.Target.aarch64.Feature, @fromBackingInt(@intCast(feature.index)))) {
++            .cmh, .hcx, .mpamv2, .pcdphint => true,
++            else => false,
++        },
++        else => false,
+     };
+ }
+ 
+ pub fn isDynamicAMDGCNFeature(target: *const std.Target, feature: std.Target.Cpu.Feature) bool {
+     if (target.cpu.arch != .amdgcn) return false;

@@ -9,6 +9,8 @@ make build LLVM_RELEASE_DIR=../llvm-prebuilt-musl/dist/release \
     LLVM_PRODUCER_REVISION="$(git -C ../llvm-prebuilt-musl rev-parse HEAD)"
 ```
 
+For an existing SDK, use the commit recorded in its verified manifests as `LLVM_PRODUCER_REVISION`. The producer checkout may have advanced since packaging.
+
 The build checks that both producer manifests name the same clean revision, target, LLVM version, musl version, and source lock. It verifies each archive's digest and size before extracting the compiler and development archives together. The official Zig seed builds the compiler with LLVM enabled and links it to the extracted SDK. The producer's Clang compiles the C++ bridge with the pinned musl headers.
 
 | Role | Input |

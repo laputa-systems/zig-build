@@ -28,6 +28,7 @@ def run_owned(
     env: dict[str, str],
     log: BinaryIO | None = None,
     check: bool = True,
+    umask: int = -1,
 ) -> int:
     check_interrupted()
     with subprocess.Popen(
@@ -37,6 +38,7 @@ def run_owned(
         stdout=log,
         stderr=subprocess.STDOUT if log is not None else None,
         start_new_session=True,
+        umask=umask,
     ) as child:
         try:
             while True:

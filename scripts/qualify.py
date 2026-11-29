@@ -50,6 +50,7 @@ def run_matrix(
             env=env,
             log=output,
             check=False,
+            umask=0o022,
         )
     with log.open(errors="replace") as output:
         for line in output:

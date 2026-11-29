@@ -14,6 +14,7 @@ from build import FLEET_TARGET, LLVM_VERSION, open_sdk
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
+from qualify import run_matrix
 
 
 def check_sdk_archive_digest(work: Path) -> None:
@@ -136,6 +137,19 @@ raise SystemExit(run_cli(lambda: run_owned([sys.executable, "-c", child], env=di
         raise ValueError("the cancelled build left an unreaped child process")
 
 
+def check_functional_permissions(work: Path) -> None:
+    compiler = work / "matrix-compiler"
+    compiler.write_text("#!/bin/sh\nmkdir compiled-fixture\n")
+    compiler.chmod(0o700)
+    previous = os.umask(0o077)
+    try:
+        status, _ = run_matrix(compiler=compiler, source=work, args=[], work=work / "matrix")
+    finally:
+        os.umask(previous)
+    if status or (work / "compiled-fixture").stat().st_mode & 0o777 != 0o755:
+        raise ValueError("the functional fixture did not get group and other execute permission")
+
+
 def main() -> int:
     try:
         target = targets.native_target()
@@ -148,6 +162,7 @@ def main() -> int:
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)
+            check_functional_permissions(Path(work))
             source = prepare_source(fetch_source(source_lock.get("zig")), Path(work) / "source")
             subprocess.run(
                 ["sh", ROOT / "tests" / "llvm-version.sh", cmake, ninja, source],

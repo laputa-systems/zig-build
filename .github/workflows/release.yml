@@ -103,6 +103,10 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
+      - name: Install the musl loader for the buildlib bootstrap
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl
       - name: Check qualified archives and assemble checksums
         run: make release-check DIST="$PWD/dist" QUALIFIED_LOCK="$PWD/qualified.lock.json"
       - name: Write release notes

@@ -7,5 +7,8 @@ The roadmap, [docs/roadmap.md](docs/roadmap.md), holds all current and future wo
 See [evidence](docs/evidence.md) for qualification results.
 See [Zig source identity](docs/source-identity.md) for the upstream tag and release archive.
 See [Linux x86-64 bootstrap](docs/bootstrap.md) for the SDK and compiler build commands.
+See [compiler provenance](docs/provenance.md) for the installed identity and cache namespace.
+See [packaging](docs/packaging.md) for archive creation, verification, and reproducibility.
+See [qualification](docs/qualification.md) for native matrix and oracle checks.
 
 The backlog, [TODO.md](TODO.md), holds deferred items; file and close them with the `todo` CLI, not by hand.

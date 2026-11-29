@@ -1,0 +1,23 @@
+diff --git a/build.zig b/build.zig
+index f80549b..88f2141 100644
+--- a/build.zig
++++ b/build.zig
+@@ -827,6 +827,18 @@ pub fn build(b: *std.Build) !void {
+         try tests.addRunnerTests(b, runner, test_debugger_step, "test/debugger", tests.debugger_matrix, runner_opts);
+         test_step.dependOn(test_debugger_step);
+     }
++
++    const functional_tests = b.step("test-functional", "Run functional tests with the invoking Zig executable");
++    if (test_filters.len != 0 or no_matrix or fuzz_only or skip_debug or skip_release_small or
++        skip_release_fast or skip_release_safe or skip_non_native or skip_libc or
++        skip_single_threaded or skip_compile_errors or skip_llvm or skip_linux or skip_wasm or !enable_llvm)
++    {
++        functional_tests.dependOn(&b.addFail("test-functional requires the full functional and optimization-mode matrix").step);
++    } else {
++        for (test_step.dependencies.items) |step| {
++            if (step != check_fmt and step != &exe.step) functional_tests.dependOn(step);
++        }
++    }
+ }
+ 
+ fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8) !void {

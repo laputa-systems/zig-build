@@ -1,8 +1,10 @@
 export TMPDIR := $(CURDIR)/.work/tmp
 export BUILDLIB_CACHE := $(TMPDIR)/buildlib
 PYTHON := env -u BUILDLIB_SRC -u PYTHONPATH sh bootstrap/buildlib-run -- -B
+OUT_DIR ?= $(CURDIR)/dist/release
+TARGET ?= x86_64-linux-musl
 
-.PHONY: build fetch test
+.PHONY: build clean fetch lint package qualify qualify-extracted repro test verify
 .DEFAULT_GOAL := build
 
 build:
@@ -12,6 +14,29 @@ build:
 fetch:
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) scripts/fetch.py
+
+lint:
+	mkdir -p "$(TMPDIR)"
+	PYTHONPYCACHEPREFIX="$(TMPDIR)/pycache" $(PYTHON) -m py_compile scripts/*.py
+	shellcheck -S warning tests/*.sh tests/qual/extracted/*.sh
+
+package:
+	$(PYTHON) scripts/package.py package "$(BUILD_DIR)" "$(OUT_DIR)"
+
+verify:
+	$(PYTHON) scripts/package.py verify "$(BUILD_DIR)" "$(OUT_DIR)"
+
+qualify-extracted:
+	$(PYTHON) scripts/package.py qualify-extracted "$(BUILD_DIR)" "$(OUT_DIR)"
+
+qualify:
+	QUALIFY_GDB="$(GDB)" QUALIFY_TARGET="$(TARGET)" $(PYTHON) scripts/package.py qualify "$(BUILD_DIR)" "$(OUT_DIR)"
+
+repro:
+	$(PYTHON) scripts/package.py repro "$(BUILD_DIR)" "$(REPRO_BUILD_DIR)"
+
+clean:
+	$(PYTHON) scripts/package.py clean "$(BUILD_DIR)" ""
 
 test:
 	mkdir -p "$(TMPDIR)"

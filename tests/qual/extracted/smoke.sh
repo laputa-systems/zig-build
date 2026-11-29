@@ -1,0 +1,102 @@
+#!/bin/sh
+set -eu
+
+prefix=${1:?pass the absolute extracted Zig prefix}
+readelf=${2:?pass the absolute path to the SDK llvm-readelf}
+version=${3:?pass the expected Zig version}
+zig=$prefix/bin/zig
+work=$(mktemp -d "${TMPDIR:?set TMPDIR to the campaign scratch directory}/zig-extracted.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cd "$work"
+unset ZIG_LIB_DIR ZIG_LOCAL_CACHE_DIR
+export ZIG_GLOBAL_CACHE_DIR="$work/cache"
+
+cat > fixture.c <<'C'
+#include <stdio.h>
+int main(void) { return puts("42") < 0; }
+C
+"$zig" cc -target x86_64-linux-musl -static fixture.c -o fixture-musl
+test "$(./fixture-musl)" = 42
+"$zig" cc -target x86_64-linux-gnu.2.28 fixture.c -o fixture-glibc
+
+cat > unwind.cc <<'CPP'
+static void raise_answer() { throw 42; }
+int main() {
+    try { raise_answer(); }
+    catch (int answer) { return answer == 42 ? 0 : 1; }
+    return 2;
+}
+CPP
+"$zig" c++ -target x86_64-linux-musl -static unwind.cc -o unwind
+./unwind
+
+printf '%s\n' 'static inline int answer(void) { return 42; }' > fixture.h
+"$zig" translate-c fixture.h > translated.zig
+cat > fixture.zig <<'ZIG'
+const std = @import("std");
+const translated = @import("translated.zig");
+test "translated C function" {
+    try std.testing.expectEqual(@as(c_int, 42), translated.answer());
+}
+pub fn main() void {
+    if (translated.answer() != 42) @panic("unexpected C result");
+}
+ZIG
+"$zig" test fixture.zig
+"$zig" run fixture.zig
+
+cat > build.zig <<'ZIG'
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.graph.host;
+    const translation = b.addTranslateC(.{
+        .root_source_file = b.path("fixture.h"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = false,
+    });
+    const module = b.createModule(.{
+        .root_source_file = b.path("build-test.zig"),
+        .target = target,
+        .imports = &.{.{ .name = "translated", .module = translation.createModule() }},
+    });
+    const test_exe = b.addTest(.{ .root_module = module });
+    b.default_step.dependOn(&b.addRunArtifact(test_exe).step);
+}
+ZIG
+cat > build-test.zig <<'ZIG'
+const std = @import("std");
+test "build-driven translation" {
+    try std.testing.expectEqual(@as(c_int, 42), @import("translated").answer());
+}
+ZIG
+"$zig" build
+
+printf '%s\n' 'export fn legacy() void { _ = @cImport({}); }' > legacy.zig
+if "$zig" build-obj legacy.zig > legacy.log 2>&1; then
+    printf '%s\n' 'Zig accepted a builtin removed from the oracle' >&2
+    exit 1
+fi
+diagnostic=$(cat legacy.log)
+case "$diagnostic" in
+    *"invalid builtin function: '@cImport'"*) ;;
+    *) printf '%s\n' "$diagnostic" >&2; exit 1 ;;
+esac
+
+printf '%s\n' 'export fn answer() u32 { return 42; }' > cross.zig
+"$zig" build-obj cross.zig -target aarch64-linux-musl -O ReleaseFast -fllvm -flibllvm
+header=$(LC_ALL=C "$readelf" -h cross.o)
+case "$header" in
+    *'Machine:'*'AArch64'*) ;;
+    *) printf '%s\n' "$header" >&2; exit 1 ;;
+esac
+
+image=docker.io/library/debian@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+docker run --rm --platform linux/amd64 --network none --read-only --user "$(id -u):$(id -g)" \
+    -v "$prefix:/opt/zig candidate:ro" -v "$work:/consumer:ro" "$image" sh -ec '
+        getconf GNU_LIBC_VERSION
+        test "$("/opt/zig candidate/bin/zig" version)" = "$1"
+        test "$(/consumer/fixture-glibc)" = 42
+        test "$(/consumer/fixture-musl)" = 42
+    ' sh "$version"

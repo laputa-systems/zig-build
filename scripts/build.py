@@ -261,7 +261,8 @@ def compile_stage(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
-                *(["--sysroot", sysroot, "-Downed-framework-path=/System/Library/Frameworks"]
+                *(["--sysroot", sysroot, "-Downed-framework-path=/System/Library/Frameworks",
+                   f"-Downed-libcxx={sysroot}/usr/lib/libc++.tbd"]
                   if darwin else []),
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
                 *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",
@@ -274,6 +275,22 @@ def compile_stage(
         )
     compiler = stage / "bin" / "zig"
     if darwin:
+        commands = [line.strip().removeprefix("error: ") for line in (work / "zig-build.log").read_text().splitlines()
+                    if "zig ld " in line and "zig_zcu.o" in line]
+        if len(commands) != 1:
+            raise ValueError(f"expected one compiler link command, found {len(commands)}")
+        args = shlex.split(commands[0])
+        if args[:2] != ["zig", "ld"]:
+            raise ValueError("unexpected compiler link command")
+        args = args[2:]
+        platform_index = args.index("-platform_version")
+        if args[platform_index + 1] != "macos":
+            raise ValueError("unexpected compiler link platform")
+        args[platform_index + 2] = "13.0"
+        args[args.index("-o") + 1] = str(compiler)
+        args = [arg for index, arg in enumerate(args)
+                if not (arg == "-l" and index + 1 < len(args) and args[index + 1].startswith("/"))]
+        run_owned([sdk / "bin" / "ld64.lld", "-arch", "arm64", *args], env=env)
         output = subprocess.check_output(["otool", "-L", compiler], text=True, env=env)
         dependencies = {line.strip().split(" (", 1)[0] for line in output.splitlines()[1:]}
         allowed = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libc++.1.dylib",

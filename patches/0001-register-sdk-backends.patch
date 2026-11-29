@@ -1,0 +1,444 @@
+diff --git a/cmake/Findllvm.cmake b/cmake/Findllvm.cmake
+index 7c3b347..e21313a 100644
+--- a/cmake/Findllvm.cmake
++++ b/cmake/Findllvm.cmake
+@@ -83,14 +83,14 @@ if(ZIG_USE_LLVM_CONFIG)
+       OUTPUT_STRIP_TRAILING_WHITESPACE)
+     string(REPLACE " " ";" LLVM_TARGETS_BUILT "${LLVM_TARGETS_BUILT_SPACES}")
+ 
+-    set(ZIG_LLVM_REQUIRED_TARGETS "AArch64;AMDGPU;ARM;AVR;BPF;Hexagon;Lanai;LoongArch;Mips;MSP430;NVPTX;PowerPC;RISCV;SPIRV;Sparc;SystemZ;VE;WebAssembly;X86;XCore")
++    set(ZIG_LLVM_REQUIRED_TARGETS "AArch64;BPF;WebAssembly;X86")
+ 
+     set(ZIG_LLVM_REQUIRED_TARGETS_ENABLED TRUE)
+     foreach(TARGET_NAME IN LISTS ZIG_LLVM_REQUIRED_TARGETS)
+       list (FIND LLVM_TARGETS_BUILT "${TARGET_NAME}" _index)
+       if (${_index} EQUAL -1)
+         # Save the error message, in case this is the last llvm-config we find
+-        list(APPEND LLVM_CONFIG_ERROR_MESSAGES "LLVM (according to ${LLVM_CONFIG_EXE}) is missing target ${TARGET_NAME}. Zig requires LLVM to be built with all default targets enabled.")
++        list(APPEND LLVM_CONFIG_ERROR_MESSAGES "LLVM (according to ${LLVM_CONFIG_EXE}) is missing target ${TARGET_NAME}. The owned Zig build requires this LLVM target.")
+ 
+         # Ignore this directory and try the search again
+         list(APPEND CMAKE_IGNORE_PATH "${LLVM_CONFIG_DIR}")
+diff --git a/src/codegen/llvm.zig b/src/codegen/llvm.zig
+index 69fc2e3..9d00edb 100644
+--- a/src/codegen/llvm.zig
++++ b/src/codegen/llvm.zig
+@@ -554,7 +554,7 @@ pub const Object = struct {
+                 return diags.fail("emitting without libllvm not implemented", .{});
+             }
+ 
+-            initializeLLVMTarget(io, comp.root_mod.resolved_target.result.cpu.arch);
++            bindings.ZigLLVMInitializeTargets();
+ 
+             const context: *bindings.Context = .create();
+             errdefer context.dispose();
+@@ -581,7 +581,7 @@ pub const Object = struct {
+         var error_message: [*:0]const u8 = undefined;
+         if (bindings.Target.getFromTriple(target_triple_sentinel, &target, &error_message).toBool()) {
+             defer bindings.disposeMessage(error_message);
+-            return diags.fail("LLVM failed to parse '{s}': {s}", .{ target_triple_sentinel, error_message });
++            return diags.fail("LLVM backend unavailable for '{s}': {s}", .{ target_triple_sentinel, error_message });
+         }
+ 
+         const optimize_mode = comp.root_mod.optimize_mode;
+@@ -4532,212 +4532,3 @@ const struct_layout_version = 2;
+ // TODO: Restore the non_null field to i1 once
+ //       https://github.com/llvm/llvm-project/issues/56585/ is fixed
+ pub const optional_layout_version = 3;
+-
+-var target_registry_mutex: std.Io.Mutex = .init;
+-
+-pub fn initializeLLVMTarget(io: Io, arch: std.Target.Cpu.Arch) void {
+-    // Repeated initialization is safe, as targets which have already been registered will be skipped.
+-    // It is however the client's responsibility to synchronize registry access.
+-    target_registry_mutex.lockUncancelable(io);
+-    defer target_registry_mutex.unlock(io);
+-
+-    switch (arch) {
+-        .aarch64, .aarch64_be => {
+-            bindings.LLVMInitializeAArch64Target();
+-            bindings.LLVMInitializeAArch64TargetInfo();
+-            bindings.LLVMInitializeAArch64TargetMC();
+-            bindings.LLVMInitializeAArch64AsmPrinter();
+-            bindings.LLVMInitializeAArch64AsmParser();
+-        },
+-        .amdgcn => {
+-            bindings.LLVMInitializeAMDGPUTarget();
+-            bindings.LLVMInitializeAMDGPUTargetInfo();
+-            bindings.LLVMInitializeAMDGPUTargetMC();
+-            bindings.LLVMInitializeAMDGPUAsmPrinter();
+-            bindings.LLVMInitializeAMDGPUAsmParser();
+-        },
+-        .thumb, .thumbeb, .arm, .armeb => {
+-            bindings.LLVMInitializeARMTarget();
+-            bindings.LLVMInitializeARMTargetInfo();
+-            bindings.LLVMInitializeARMTargetMC();
+-            bindings.LLVMInitializeARMAsmPrinter();
+-            bindings.LLVMInitializeARMAsmParser();
+-        },
+-        .avr => {
+-            bindings.LLVMInitializeAVRTarget();
+-            bindings.LLVMInitializeAVRTargetInfo();
+-            bindings.LLVMInitializeAVRTargetMC();
+-            bindings.LLVMInitializeAVRAsmPrinter();
+-            bindings.LLVMInitializeAVRAsmParser();
+-        },
+-        .bpfel, .bpfeb => {
+-            bindings.LLVMInitializeBPFTarget();
+-            bindings.LLVMInitializeBPFTargetInfo();
+-            bindings.LLVMInitializeBPFTargetMC();
+-            bindings.LLVMInitializeBPFAsmPrinter();
+-            bindings.LLVMInitializeBPFAsmParser();
+-        },
+-        .hexagon => {
+-            bindings.LLVMInitializeHexagonTarget();
+-            bindings.LLVMInitializeHexagonTargetInfo();
+-            bindings.LLVMInitializeHexagonTargetMC();
+-            bindings.LLVMInitializeHexagonAsmPrinter();
+-            bindings.LLVMInitializeHexagonAsmParser();
+-        },
+-        .lanai => {
+-            bindings.LLVMInitializeLanaiTarget();
+-            bindings.LLVMInitializeLanaiTargetInfo();
+-            bindings.LLVMInitializeLanaiTargetMC();
+-            bindings.LLVMInitializeLanaiAsmPrinter();
+-            bindings.LLVMInitializeLanaiAsmParser();
+-        },
+-        .mips, .mipsel, .mips64, .mips64el => {
+-            bindings.LLVMInitializeMipsTarget();
+-            bindings.LLVMInitializeMipsTargetInfo();
+-            bindings.LLVMInitializeMipsTargetMC();
+-            bindings.LLVMInitializeMipsAsmPrinter();
+-            bindings.LLVMInitializeMipsAsmParser();
+-        },
+-        .msp430 => {
+-            bindings.LLVMInitializeMSP430Target();
+-            bindings.LLVMInitializeMSP430TargetInfo();
+-            bindings.LLVMInitializeMSP430TargetMC();
+-            bindings.LLVMInitializeMSP430AsmPrinter();
+-            bindings.LLVMInitializeMSP430AsmParser();
+-        },
+-        .nvptx, .nvptx64 => {
+-            bindings.LLVMInitializeNVPTXTarget();
+-            bindings.LLVMInitializeNVPTXTargetInfo();
+-            bindings.LLVMInitializeNVPTXTargetMC();
+-            bindings.LLVMInitializeNVPTXAsmPrinter();
+-            // There is no LLVMInitializeNVPTXAsmParser function available.
+-        },
+-        .powerpc, .powerpcle, .powerpc64, .powerpc64le => {
+-            bindings.LLVMInitializePowerPCTarget();
+-            bindings.LLVMInitializePowerPCTargetInfo();
+-            bindings.LLVMInitializePowerPCTargetMC();
+-            bindings.LLVMInitializePowerPCAsmPrinter();
+-            bindings.LLVMInitializePowerPCAsmParser();
+-        },
+-        .riscv32, .riscv32be, .riscv64, .riscv64be => {
+-            bindings.LLVMInitializeRISCVTarget();
+-            bindings.LLVMInitializeRISCVTargetInfo();
+-            bindings.LLVMInitializeRISCVTargetMC();
+-            bindings.LLVMInitializeRISCVAsmPrinter();
+-            bindings.LLVMInitializeRISCVAsmParser();
+-        },
+-        .sparc, .sparc64 => {
+-            bindings.LLVMInitializeSparcTarget();
+-            bindings.LLVMInitializeSparcTargetInfo();
+-            bindings.LLVMInitializeSparcTargetMC();
+-            bindings.LLVMInitializeSparcAsmPrinter();
+-            bindings.LLVMInitializeSparcAsmParser();
+-        },
+-        .s390x => {
+-            bindings.LLVMInitializeSystemZTarget();
+-            bindings.LLVMInitializeSystemZTargetInfo();
+-            bindings.LLVMInitializeSystemZTargetMC();
+-            bindings.LLVMInitializeSystemZAsmPrinter();
+-            bindings.LLVMInitializeSystemZAsmParser();
+-        },
+-        .wasm32, .wasm64 => {
+-            bindings.LLVMInitializeWebAssemblyTarget();
+-            bindings.LLVMInitializeWebAssemblyTargetInfo();
+-            bindings.LLVMInitializeWebAssemblyTargetMC();
+-            bindings.LLVMInitializeWebAssemblyAsmPrinter();
+-            bindings.LLVMInitializeWebAssemblyAsmParser();
+-        },
+-        .x86, .x86_64 => {
+-            bindings.LLVMInitializeX86Target();
+-            bindings.LLVMInitializeX86TargetInfo();
+-            bindings.LLVMInitializeX86TargetMC();
+-            bindings.LLVMInitializeX86AsmPrinter();
+-            bindings.LLVMInitializeX86AsmParser();
+-        },
+-        .xtensa => {
+-            if (build_options.llvm_has_xtensa) {
+-                bindings.LLVMInitializeXtensaTarget();
+-                bindings.LLVMInitializeXtensaTargetInfo();
+-                bindings.LLVMInitializeXtensaTargetMC();
+-                bindings.LLVMInitializeXtensaAsmPrinter();
+-                bindings.LLVMInitializeXtensaAsmParser();
+-            }
+-        },
+-        .xcore => {
+-            bindings.LLVMInitializeXCoreTarget();
+-            bindings.LLVMInitializeXCoreTargetInfo();
+-            bindings.LLVMInitializeXCoreTargetMC();
+-            bindings.LLVMInitializeXCoreAsmPrinter();
+-            // There is no LLVMInitializeXCoreAsmParser function.
+-        },
+-        .m68k => {
+-            if (build_options.llvm_has_m68k) {
+-                bindings.LLVMInitializeM68kTarget();
+-                bindings.LLVMInitializeM68kTargetInfo();
+-                bindings.LLVMInitializeM68kTargetMC();
+-                bindings.LLVMInitializeM68kAsmPrinter();
+-                bindings.LLVMInitializeM68kAsmParser();
+-            }
+-        },
+-        .csky => {
+-            if (build_options.llvm_has_csky) {
+-                bindings.LLVMInitializeCSKYTarget();
+-                bindings.LLVMInitializeCSKYTargetInfo();
+-                bindings.LLVMInitializeCSKYTargetMC();
+-                // There is no LLVMInitializeCSKYAsmPrinter function.
+-                bindings.LLVMInitializeCSKYAsmParser();
+-            }
+-        },
+-        .ve => {
+-            bindings.LLVMInitializeVETarget();
+-            bindings.LLVMInitializeVETargetInfo();
+-            bindings.LLVMInitializeVETargetMC();
+-            bindings.LLVMInitializeVEAsmPrinter();
+-            bindings.LLVMInitializeVEAsmParser();
+-        },
+-        .arc => {
+-            if (build_options.llvm_has_arc) {
+-                bindings.LLVMInitializeARCTarget();
+-                bindings.LLVMInitializeARCTargetInfo();
+-                bindings.LLVMInitializeARCTargetMC();
+-                bindings.LLVMInitializeARCAsmPrinter();
+-                // There is no LLVMInitializeARCAsmParser function.
+-            }
+-        },
+-        .loongarch32, .loongarch64 => {
+-            bindings.LLVMInitializeLoongArchTarget();
+-            bindings.LLVMInitializeLoongArchTargetInfo();
+-            bindings.LLVMInitializeLoongArchTargetMC();
+-            bindings.LLVMInitializeLoongArchAsmPrinter();
+-            bindings.LLVMInitializeLoongArchAsmParser();
+-        },
+-        .spirv32,
+-        .spirv64,
+-        => {
+-            bindings.LLVMInitializeSPIRVTarget();
+-            bindings.LLVMInitializeSPIRVTargetInfo();
+-            bindings.LLVMInitializeSPIRVTargetMC();
+-            bindings.LLVMInitializeSPIRVAsmPrinter();
+-        },
+-
+-        // LLVM does does not have a backend for these.
+-        .alpha,
+-        .arceb,
+-        .ez80,
+-        .hppa,
+-        .hppa64,
+-        .kalimba,
+-        .kvx,
+-        .m88k,
+-        .microblaze,
+-        .microblazeel,
+-        .or1k,
+-        .propeller,
+-        .sh,
+-        .sheb,
+-        .spork8,
+-        .x86_16,
+-        .xtensaeb,
+-        => unreachable,
+-    }
+-}
+diff --git a/src/codegen/llvm/bindings.zig b/src/codegen/llvm/bindings.zig
+index a312285..cf585a7 100644
+--- a/src/codegen/llvm/bindings.zig
++++ b/src/codegen/llvm/bindings.zig
+@@ -187,125 +187,7 @@ pub const Target = opaque {
+     extern fn LLVMGetTargetFromTriple(Triple: [*:0]const u8, T: **Target, ErrorMessage: *[*:0]const u8) Bool;
+ };
+ 
+-pub extern fn LLVMInitializeAArch64TargetInfo() void;
+-pub extern fn LLVMInitializeAMDGPUTargetInfo() void;
+-pub extern fn LLVMInitializeARMTargetInfo() void;
+-pub extern fn LLVMInitializeAVRTargetInfo() void;
+-pub extern fn LLVMInitializeBPFTargetInfo() void;
+-pub extern fn LLVMInitializeHexagonTargetInfo() void;
+-pub extern fn LLVMInitializeLanaiTargetInfo() void;
+-pub extern fn LLVMInitializeMipsTargetInfo() void;
+-pub extern fn LLVMInitializeMSP430TargetInfo() void;
+-pub extern fn LLVMInitializeNVPTXTargetInfo() void;
+-pub extern fn LLVMInitializePowerPCTargetInfo() void;
+-pub extern fn LLVMInitializeRISCVTargetInfo() void;
+-pub extern fn LLVMInitializeSparcTargetInfo() void;
+-pub extern fn LLVMInitializeSystemZTargetInfo() void;
+-pub extern fn LLVMInitializeWebAssemblyTargetInfo() void;
+-pub extern fn LLVMInitializeX86TargetInfo() void;
+-pub extern fn LLVMInitializeXCoreTargetInfo() void;
+-pub extern fn LLVMInitializeXtensaTargetInfo() void;
+-pub extern fn LLVMInitializeM68kTargetInfo() void;
+-pub extern fn LLVMInitializeCSKYTargetInfo() void;
+-pub extern fn LLVMInitializeVETargetInfo() void;
+-pub extern fn LLVMInitializeARCTargetInfo() void;
+-pub extern fn LLVMInitializeLoongArchTargetInfo() void;
+-pub extern fn LLVMInitializeSPIRVTargetInfo() void;
+-
+-pub extern fn LLVMInitializeAArch64Target() void;
+-pub extern fn LLVMInitializeAMDGPUTarget() void;
+-pub extern fn LLVMInitializeARMTarget() void;
+-pub extern fn LLVMInitializeAVRTarget() void;
+-pub extern fn LLVMInitializeBPFTarget() void;
+-pub extern fn LLVMInitializeHexagonTarget() void;
+-pub extern fn LLVMInitializeLanaiTarget() void;
+-pub extern fn LLVMInitializeMipsTarget() void;
+-pub extern fn LLVMInitializeMSP430Target() void;
+-pub extern fn LLVMInitializeNVPTXTarget() void;
+-pub extern fn LLVMInitializePowerPCTarget() void;
+-pub extern fn LLVMInitializeRISCVTarget() void;
+-pub extern fn LLVMInitializeSparcTarget() void;
+-pub extern fn LLVMInitializeSystemZTarget() void;
+-pub extern fn LLVMInitializeWebAssemblyTarget() void;
+-pub extern fn LLVMInitializeX86Target() void;
+-pub extern fn LLVMInitializeXCoreTarget() void;
+-pub extern fn LLVMInitializeXtensaTarget() void;
+-pub extern fn LLVMInitializeM68kTarget() void;
+-pub extern fn LLVMInitializeVETarget() void;
+-pub extern fn LLVMInitializeCSKYTarget() void;
+-pub extern fn LLVMInitializeARCTarget() void;
+-pub extern fn LLVMInitializeLoongArchTarget() void;
+-pub extern fn LLVMInitializeSPIRVTarget() void;
+-
+-pub extern fn LLVMInitializeAArch64TargetMC() void;
+-pub extern fn LLVMInitializeAMDGPUTargetMC() void;
+-pub extern fn LLVMInitializeARMTargetMC() void;
+-pub extern fn LLVMInitializeAVRTargetMC() void;
+-pub extern fn LLVMInitializeBPFTargetMC() void;
+-pub extern fn LLVMInitializeHexagonTargetMC() void;
+-pub extern fn LLVMInitializeLanaiTargetMC() void;
+-pub extern fn LLVMInitializeMipsTargetMC() void;
+-pub extern fn LLVMInitializeMSP430TargetMC() void;
+-pub extern fn LLVMInitializeNVPTXTargetMC() void;
+-pub extern fn LLVMInitializePowerPCTargetMC() void;
+-pub extern fn LLVMInitializeRISCVTargetMC() void;
+-pub extern fn LLVMInitializeSparcTargetMC() void;
+-pub extern fn LLVMInitializeSystemZTargetMC() void;
+-pub extern fn LLVMInitializeWebAssemblyTargetMC() void;
+-pub extern fn LLVMInitializeX86TargetMC() void;
+-pub extern fn LLVMInitializeXCoreTargetMC() void;
+-pub extern fn LLVMInitializeXtensaTargetMC() void;
+-pub extern fn LLVMInitializeM68kTargetMC() void;
+-pub extern fn LLVMInitializeCSKYTargetMC() void;
+-pub extern fn LLVMInitializeVETargetMC() void;
+-pub extern fn LLVMInitializeARCTargetMC() void;
+-pub extern fn LLVMInitializeLoongArchTargetMC() void;
+-pub extern fn LLVMInitializeSPIRVTargetMC() void;
+-
+-pub extern fn LLVMInitializeAArch64AsmPrinter() void;
+-pub extern fn LLVMInitializeAMDGPUAsmPrinter() void;
+-pub extern fn LLVMInitializeARMAsmPrinter() void;
+-pub extern fn LLVMInitializeAVRAsmPrinter() void;
+-pub extern fn LLVMInitializeBPFAsmPrinter() void;
+-pub extern fn LLVMInitializeHexagonAsmPrinter() void;
+-pub extern fn LLVMInitializeLanaiAsmPrinter() void;
+-pub extern fn LLVMInitializeMipsAsmPrinter() void;
+-pub extern fn LLVMInitializeMSP430AsmPrinter() void;
+-pub extern fn LLVMInitializeNVPTXAsmPrinter() void;
+-pub extern fn LLVMInitializePowerPCAsmPrinter() void;
+-pub extern fn LLVMInitializeRISCVAsmPrinter() void;
+-pub extern fn LLVMInitializeSparcAsmPrinter() void;
+-pub extern fn LLVMInitializeSystemZAsmPrinter() void;
+-pub extern fn LLVMInitializeWebAssemblyAsmPrinter() void;
+-pub extern fn LLVMInitializeX86AsmPrinter() void;
+-pub extern fn LLVMInitializeXCoreAsmPrinter() void;
+-pub extern fn LLVMInitializeXtensaAsmPrinter() void;
+-pub extern fn LLVMInitializeM68kAsmPrinter() void;
+-pub extern fn LLVMInitializeVEAsmPrinter() void;
+-pub extern fn LLVMInitializeARCAsmPrinter() void;
+-pub extern fn LLVMInitializeLoongArchAsmPrinter() void;
+-pub extern fn LLVMInitializeSPIRVAsmPrinter() void;
+-
+-pub extern fn LLVMInitializeAArch64AsmParser() void;
+-pub extern fn LLVMInitializeAMDGPUAsmParser() void;
+-pub extern fn LLVMInitializeARMAsmParser() void;
+-pub extern fn LLVMInitializeAVRAsmParser() void;
+-pub extern fn LLVMInitializeBPFAsmParser() void;
+-pub extern fn LLVMInitializeHexagonAsmParser() void;
+-pub extern fn LLVMInitializeLanaiAsmParser() void;
+-pub extern fn LLVMInitializeMipsAsmParser() void;
+-pub extern fn LLVMInitializeMSP430AsmParser() void;
+-pub extern fn LLVMInitializePowerPCAsmParser() void;
+-pub extern fn LLVMInitializeRISCVAsmParser() void;
+-pub extern fn LLVMInitializeSparcAsmParser() void;
+-pub extern fn LLVMInitializeSystemZAsmParser() void;
+-pub extern fn LLVMInitializeWebAssemblyAsmParser() void;
+-pub extern fn LLVMInitializeX86AsmParser() void;
+-pub extern fn LLVMInitializeXtensaAsmParser() void;
+-pub extern fn LLVMInitializeM68kAsmParser() void;
+-pub extern fn LLVMInitializeCSKYAsmParser() void;
+-pub extern fn LLVMInitializeVEAsmParser() void;
+-pub extern fn LLVMInitializeLoongArchAsmParser() void;
++pub extern fn ZigLLVMInitializeTargets() void;
+ 
+ extern fn ZigLLDLinkCOFF(argc: c_int, argv: [*:null]const ?[*:0]const u8, can_exit_early: bool, disable_output: bool) bool;
+ extern fn ZigLLDLinkELF(argc: c_int, argv: [*:null]const ?[*:0]const u8, can_exit_early: bool, disable_output: bool) bool;
+diff --git a/src/link/Lld.zig b/src/link/Lld.zig
+index 2c6b138..755564f 100644
+--- a/src/link/Lld.zig
++++ b/src/link/Lld.zig
+@@ -338,9 +338,8 @@ fn linkAsArchive(lld: *Lld, arena: Allocator) link.Error!void {
+     }
+ 
+     const llvm_bindings = @import("../codegen/llvm/bindings.zig");
+-    const llvm = @import("../codegen/llvm.zig");
+     const target = &comp.root_mod.resolved_target.result;
+-    llvm.initializeLLVMTarget(comp.io, target.cpu.arch);
++    llvm_bindings.ZigLLVMInitializeTargets();
+     var err_file_index: usize = undefined;
+     var err_msg: [*:0]u8 = undefined;
+     if (llvm_bindings.WriteArchive(
+diff --git a/src/zig_llvm.cpp b/src/zig_llvm.cpp
+index 6b3ff4a..1b1b892 100644
+--- a/src/zig_llvm.cpp
++++ b/src/zig_llvm.cpp
+@@ -43,6 +43,7 @@
+ #include <llvm/Support/CommandLine.h>
+ #include <llvm/Support/FileSystem.h>
+ #include <llvm/Support/Process.h>
++#include <llvm/Support/TargetSelect.h>
+ #include <llvm/Support/TimeProfiler.h>
+ #include <llvm/Support/Timer.h>
+ #include <llvm/Support/raw_ostream.h>
+@@ -468,6 +469,17 @@ bool ZigLLVMGetBrokenDebugInfo(LLVMContextRef context_ref) {
+         unwrap(context_ref)->getDiagHandlerPtr())->BrokenDebugInfo;
+ }
+ 
++void ZigLLVMInitializeTargets() {
++    static const bool initialized = [] {
++        llvm::InitializeAllTargets();
++        llvm::InitializeAllTargetMCs();
++        llvm::InitializeAllAsmPrinters();
++        llvm::InitializeAllAsmParsers();
++        return true;
++    }();
++    (void)initialized;
++}
++
+ void ZigLLVMParseCommandLineOptions(size_t argc, const char *const *argv) {
+     cl::ParseCommandLineOptions(argc, argv);
+ }
+diff --git a/src/zig_llvm.h b/src/zig_llvm.h
+index 79ba027..27f5947 100644
+--- a/src/zig_llvm.h
++++ b/src/zig_llvm.h
+@@ -115,6 +115,7 @@ ZIG_EXTERN_C void ZigLLVMSetOptBisectLimit(LLVMContextRef context_ref, int limit
+ ZIG_EXTERN_C void ZigLLVMEnableBrokenDebugInfoCheck(LLVMContextRef context_ref);
+ ZIG_EXTERN_C bool ZigLLVMGetBrokenDebugInfo(LLVMContextRef context_ref);
+ 
++ZIG_EXTERN_C void ZigLLVMInitializeTargets(void);
+ ZIG_EXTERN_C void ZigLLVMParseCommandLineOptions(size_t argc, const char *const *argv);
+ 
+ ZIG_EXTERN_C bool ZigLLDLinkCOFF(int argc, const char **argv, bool can_exit_early, bool disable_output);

@@ -68,6 +68,8 @@ def check_deterministic_package(work: Path, version: str) -> None:
     first, second = work / "package-first", work / "package-second"
     first.mkdir()
     second.mkdir()
+    extra = first / "release-notes.txt"
+    extra.write_text("release notes fixture\n")
     source, fields = stage2(build)
     archive = pack(source, fields, first)
     os.utime(compiler, (42, 42))
@@ -75,6 +77,8 @@ def check_deterministic_package(work: Path, version: str) -> None:
     if hashing.sha256_file(archive) != hashing.sha256_file(repacked):
         raise ValueError("repacking changed archive bytes after a timestamp-only change")
     release.verify_sha256sums(first)
+    if extra.read_text() != "release notes fixture\n":
+        raise ValueError("packaging changed an existing release asset")
     with tarfile.open(archive) as payload:
         expected = f"{archive.name.removesuffix('.tar.xz')}/bin/zig"
         contents = payload.extractfile(expected)

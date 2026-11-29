@@ -263,7 +263,10 @@ def build_into(directory: Path, revision: str, target: targets.Target, work: Pat
     sdk, sdk_receipt = open_sdk(directory, revision, target, musl.version, work)
     check_interrupted()
     source_archive = fetch_source(source_pin)
-    seed = unpack(fetch_source(seed_pin), work / "seed") / "zig"
+    check_interrupted()
+    seed_archive = fetch_source(seed_pin)
+    check_interrupted()
+    seed = unpack(seed_archive, work / "seed") / "zig"
     check_interrupted()
     env = build_environment()
     if subprocess.check_output([seed, "version"], env=env) != (source_pin.version + "\n").encode():

@@ -45,13 +45,33 @@ def pack(prefix: Path, identity: dict[str, str], directory: Path) -> Path:
     version = identity["version"]
     target = identity["target"]
     filename = release.archive_name("zig", version, target)
-    archive = directory / filename
-    release.create_archive(prefix, archive, mtime=0, prefix=filename.removesuffix(".tar.xz"))
+    manifest_name = release.manifest_name("zig", version, target)
+    with TemporaryDirectory(prefix=".package-zig-", dir=directory.parent) as work:
+        staged = Path(work)
+        stage_archive(prefix, identity, staged / filename)
+        check_interrupted()
+        for asset in directory.iterdir():
+            if asset.name in {filename, manifest_name, "SHA256SUMS"}:
+                continue
+            if asset.is_symlink() or not asset.is_file():
+                raise ValueError(f"release asset is not a regular file: {asset}")
+            os.link(asset, staged / asset.name, follow_symlinks=False)
+        sums = release.write_sha256sums(staged)
+        check_interrupted()
+        for artifact in (staged / filename, staged / manifest_name, sums):
+            artifact.replace(directory / artifact.name)
+    return directory / filename
+
+
+def stage_archive(prefix: Path, identity: dict[str, str], archive: Path) -> None:
+    release.create_archive(prefix, archive, mtime=0, prefix=archive.name.removesuffix(".tar.xz"))
+    check_interrupted()
     sha256, size = hashing.digest_file(archive)
+    check_interrupted()
     manifest = release.build_manifest(
         product="zig",
-        version=version,
-        target=target,
+        version=identity["version"],
+        target=identity["target"],
         source_revision=identity["revision"],
         sources_lock_sha256=identity["source_lock"],
         extra={
@@ -63,9 +83,7 @@ def pack(prefix: Path, identity: dict[str, str], directory: Path) -> Path:
             "packaged_stage": "stage2",
         },
     )
-    release.write_manifest(directory, manifest)
-    release.write_sha256sums(directory)
-    return archive
+    release.write_manifest(archive.parent, manifest)
 
 
 def package(build: Path, output: Path) -> None:

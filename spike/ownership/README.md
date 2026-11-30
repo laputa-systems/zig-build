@@ -13,7 +13,7 @@ Every standalone fixture begins with four `// key: value` lines:
 - `expect`: `accepted`, `rejected`, or `unproven` under the ownership model. These are checker expectations, not Zig compiler verdicts.
 - `pair`: the counterpart's basename without `.zig`; pairs must point to each other.
 - `property`: `none` for accepted fixtures; the violated rule for rejected fixtures. An unproven case must name the missing contract.
-- `runtime`: `clean` requires exit zero without a safety or allocator report; any other text requires that substring in combined output; `invisible: reason` means Debug does not reliably detect the bug and records the actual exit status without treating it as proof of safety. Every program emits a start marker; compilation errors and failure to reach `main` always fail.
+- `runtime`: `clean` requires exit zero without a safety or allocator report; any other text requires that substring in combined output; `invisible: reason` means Debug runtime checks cannot see the bug: the run must exit zero with no safety or allocator report, so a fixture that Debug does catch has to declare that diagnostic instead. Debug's allocator unmaps freed pages, so a stale heap read declares `Segmentation fault at address`. Every program emits a start marker; compilation errors and failure to reach `main` always fail.
 
 The expected verdicts are the model's ground truth; the runtime result is supporting evidence, not an ownership checker. Accessing dead storage can crash or happen to succeed, depending on allocator and platform. Fixtures use `std.heap.DebugAllocator` and do not depend on a particular value from invalid memory.
 
@@ -27,5 +27,5 @@ The expected verdicts are the model's ground truth; the runtime result is suppor
 | `calls` | Indirect freeing call |
 | `arena` | Deinit and reset invalidation |
 | `container` | Element pointer and slice across a growing ArrayList |
-| `disjoint` | Alternating writes to disjoint fields |
+| `disjoint` | Alternating writes to disjoint fields (accepted), and writes through two runtime-indexed elements, which are `unproven` without an index-disjointness contract |
 | `constness` | Mutable value pointer from a const receiver |

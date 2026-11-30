@@ -1,7 +1,7 @@
 // expect: rejected
 // pair: slice_valid
 // property: slice invalidated by append reallocation
-// runtime: invisible: Debug does not reliably diagnose a stale pointer read
+// runtime: Segmentation fault at address
 const std = @import("std");
 fn consume(p: *u8) void { std.debug.print("value={d}\n", .{p.*}); }
 pub fn main() !void {

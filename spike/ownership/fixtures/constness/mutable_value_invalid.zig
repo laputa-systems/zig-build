@@ -1,7 +1,7 @@
 // expect: rejected
 // pair: mutable_value_valid
 // property: mutable pointer returned from const receiver outlives allocation
-// runtime: invisible: Debug does not reliably diagnose a stale pointer read
+// runtime: Segmentation fault at address
 const std = @import("std");
 fn consume(p: *u8) void { std.debug.print("value={d}\n", .{p.*}); }
 const Map = struct {

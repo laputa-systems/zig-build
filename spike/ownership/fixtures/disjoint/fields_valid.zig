@@ -1,5 +1,5 @@
 // expect: accepted
-// pair: fields_invalid
+// pair: dynamic_index_unproven
 // property: none
 // runtime: clean
 const std = @import("std");

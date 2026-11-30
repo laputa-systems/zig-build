@@ -60,8 +60,8 @@ def run_one(item: tuple[Path, dict[str, str]], zig: Path, run_dir: Path) -> tupl
         matched = result.returncode == 0 and not safety
         observed = "clean" if matched else f"exit {result.returncode} / report"
     elif runtime.startswith("invisible: "):
-        matched = True
-        observed = "exit 0" if result.returncode == 0 else f"exit {result.returncode}"
+        matched = result.returncode == 0 and not safety
+        observed = "invisible" if matched else f"exit {result.returncode} / detected"
     else:
         matched = runtime in output
         observed = "diagnostic" if matched else f"exit {result.returncode}"

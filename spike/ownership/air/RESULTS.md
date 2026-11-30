@@ -1,0 +1,222 @@
+# AIR ownership prototype results
+
+The corpus is `big-pile-of-zig` at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. The dumps were made at `05c8ef933a0bce9150c8f4fd87ea54b5c0ffad47`; `libs/stdx/src` has the same Git tree ID, `21cdd73d6ed0dd112e29678ae9cccf6b9da2c1b7`, at both revisions. All runs use the qualified-callee patch and the debug-extensions Zig 0.17.1 compiler described in the [rebuild instructions](../README.md#run-the-air-prototype). They use Debug and the self-hosted backend. The fixture verdicts use trusted contracts; they are not compiler verdicts.
+
+The tables below use regular-expression contract identities from [contracts.py](contracts.py). The checker does not check contract bodies. `accepted` relies on those trusted boundaries and on inferred live or free-capable parameter requirements. An unknown instruction, missing effect, unresolved callee, recursive summary, or exhausted budget makes the affected function unproven. A known rule violation takes precedence over an unproven reason.
+
+The prototype interprets visible root callees in the caller's state and carries separate normal and error exits. It does not implement the design's SCC summary fixpoint, loop widening, or recency split. It marks recursive summaries and repeated allocations unproven. The corpus results therefore measure this bounded prototype, not the design's ultimate false-positive or contract requirements. The results do not justify writing the Sema patch without further work.
+
+## Commands
+
+From the worktree, set the scratch variables and run the fixture command twice:
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache"
+sh bootstrap/buildlib-run -- -B spike/ownership/run.py air > "$TMPDIR/airzig/final-proof-1.log" 2> "$TMPDIR/airzig/final-proof-1.err"
+sh bootstrap/buildlib-run -- -B spike/ownership/run.py air > "$TMPDIR/airzig/final-proof-2.log" 2> "$TMPDIR/airzig/final-proof-2.err"
+cmp "$TMPDIR/airzig/final-proof-1.log" "$TMPDIR/airzig/final-proof-2.log"
+```
+
+Compile and analyze the corpus test roots:
+
+```sh
+ZIG="$PWD/.work/tmp/airzig/out/bin/zig"
+CORPUS=/home/josh/repos/joshuarli/big-pile-of-zig
+SRC="$CORPUS/libs/stdx/src"
+git -C "$CORPUS" rev-parse HEAD
+git -C "$CORPUS" rev-parse 05c8ef933a0bce9150c8f4fd87ea54b5c0ffad47:libs/stdx/src HEAD:libs/stdx/src
+ZIG_GLOBAL_CACHE_DIR="$TMPDIR/airzig/bpoz-cache" "$ZIG" test -O Debug -fno-llvm \
+  --verbose-air -fno-emit-bin "$SRC/intern.zig" > "$TMPDIR/airzig/intern-patched.log" 2>&1
+ZIG_GLOBAL_CACHE_DIR="$TMPDIR/airzig/bpoz-cache-btree" "$ZIG" test -O Debug -fno-llvm \
+  --verbose-air -fno-emit-bin --test-filter 'pointer stability guard' \
+  "$SRC/btree.zig" > "$TMPDIR/airzig/btree-narrow.log" 2>&1
+AIR_PROGRESS=1 python3 -B spike/ownership/air/runner.py module "$TMPDIR/airzig/intern-patched.log" \
+  "$SRC/intern.zig" "$SRC" --visit-budget=20000 > "$TMPDIR/airzig/intern-v4-final.log" 2> "$TMPDIR/airzig/intern-v4-final.progress"
+AIR_PROGRESS=1 python3 -B spike/ownership/air/runner.py module "$TMPDIR/airzig/btree-narrow.log" \
+  "$SRC/btree.zig" "$SRC" --visit-budget=20000 > "$TMPDIR/airzig/btree-v4-final.log" 2> "$TMPDIR/airzig/btree-v4-final.progress"
+```
+
+The corpus budget is 20,000 instruction visits per checked root, including its callees. It is lower than the prototype's default 2,000,000. `budget:visits` is reported rather than accepted, so the cap contributes to the unproven count. Reasons can overlap within a function. The missing-effect count is distinct callee instances, not a count of contract declarations: a single contract pattern can cover several instances, and a body summary could replace a contract.
+
+## Fixture tables
+
+mode: strict
+fixture | expected | checker | agreement | reason | trusted contracts used
+--- | --- | --- | --- | --- | ---
+arena/copy_deinit_unproven | unproven | unproven | yes | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+arena/copy_deinit_valid | accepted | unproven | no | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+arena/deinit_invalid | rejected | rejected | yes | R1(borrow=13:43,invalidated=15:17,use=6:42), arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+arena/deinit_valid | accepted | unproven | no | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+arena/reset_invalid | rejected | rejected | yes | R1(borrow=13:43,invalidated=15:20,use=6:42), arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.ArenaAllocator\.reset, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+arena/reset_valid | accepted | unproven | no | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.ArenaAllocator\.reset, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+calls/indirect_invalid | rejected | rejected | yes | R1(borrow=13:27,invalidated=7:55,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+calls/indirect_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+calls/runtime_pointer_unproven | unproven | unproven | yes | unresolved-callee | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+calls/runtime_pointer_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/defer_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=15:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/defer_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/errdefer_invalid | rejected | rejected | yes | R1(borrow=9:27,invalidated=11:23,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/errdefer_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+constness/mutable_value_invalid | rejected | rejected | yes | R1(borrow=16:27,invalidated=19:14,use=6:42), unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+constness/mutable_value_valid | accepted | unproven | no | unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+container/element_invalid | rejected | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+container/element_valid | accepted | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+container/slice_invalid | rejected | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+container/slice_valid | accepted | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+control_flow/branch_join_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=14:30,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+control_flow/branch_join_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+control_flow/loop_join_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=14:31,use=6:42), R2(borrow=12:27,invalidated=14:31,use=14:31) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+control_flow/loop_join_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/field_invalid | rejected | rejected | yes | R1(borrow=14:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/field_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/local_invalid | rejected | rejected | yes | R1(borrow=14:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/local_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/return_invalid | rejected | rejected | yes | R1(borrow=14:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/return_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/slice_invalid | rejected | unproven | no | unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/slice_valid | accepted | unproven | no | unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/var_reload_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+copies/var_reload_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+disjoint/dynamic_index_unproven | unproven | unproven | yes | possible-overlap | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.alloc(?:__func_\d+)?, mem\.Allocator\.free(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+disjoint/fields_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit
+disjoint/overlap_invalid | rejected | rejected | yes | R4(borrow=11:21,invalidated=14:9,use=15:5), R4(borrow=11:21,invalidated=14:9,use=15:9), R4(borrow=11:21,invalidated=14:9,use=6:42), R4(borrow=12:21,invalidated=13:9,use=14:5), R4(borrow=12:21,invalidated=13:9,use=14:9) | debug\.print(?:__func_\d+)?
+disjoint/overlap_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?
+escape/callback_context_invalid | rejected | rejected | yes | R3(borrow=8:39,invalidated=8:61,use=8:61), unresolved-callee | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit
+escape/callback_context_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+escape/stack_free_invalid | rejected | rejected | yes | R2(borrow=12:5,invalidated=14:14,use=14:14) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, mem\.Allocator\.destroy(?:__func_\d+)?
+escape/stack_free_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+escape/stack_invalid | rejected | rejected | yes | R3(borrow=8:27,invalidated=8:42,use=8:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit
+escape/stack_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/double_free_invalid | rejected | rejected | yes | R2(borrow=13:27,invalidated=7:55,use=16:14) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/double_free_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/read_invalid | rejected | rejected | yes | R1(borrow=13:27,invalidated=7:55,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/read_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+agreement: 38/48
+
+mode: default
+fixture | expected | checker | agreement | reason | trusted contracts used
+--- | --- | --- | --- | --- | ---
+arena/copy_deinit_unproven | unproven | unproven | yes | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+arena/copy_deinit_valid | accepted | unproven | no | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+arena/deinit_invalid | rejected | rejected | yes | R1(borrow=13:43,invalidated=15:17,use=6:42), arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+arena/deinit_valid | accepted | unproven | no | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+arena/reset_invalid | rejected | rejected | yes | R1(borrow=13:43,invalidated=15:20,use=6:42), arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.ArenaAllocator\.reset, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+arena/reset_valid | accepted | unproven | no | arena-origin | debug\.print(?:__func_\d+)?, heap\.ArenaAllocator\.allocator, heap\.ArenaAllocator\.deinit, heap\.ArenaAllocator\.init, heap\.ArenaAllocator\.reset, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?
+calls/indirect_invalid | rejected | rejected | yes | R1(borrow=13:27,invalidated=7:55,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+calls/indirect_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+calls/runtime_pointer_unproven | unproven | unproven | yes | unresolved-callee | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+calls/runtime_pointer_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/defer_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=15:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/defer_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/errdefer_invalid | rejected | rejected | yes | R1(borrow=9:27,invalidated=11:23,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+cleanup/errdefer_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+constness/mutable_value_invalid | rejected | rejected | yes | R1(borrow=16:27,invalidated=19:14,use=6:42), unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+constness/mutable_value_valid | accepted | unproven | no | unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+container/element_invalid | rejected | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+container/element_valid | accepted | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+container/slice_invalid | rejected | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+container/slice_valid | accepted | unproven | no | missing-effect, unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError
+control_flow/branch_join_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=14:30,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+control_flow/branch_join_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+control_flow/loop_join_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=14:31,use=6:42), R2(borrow=12:27,invalidated=14:31,use=14:31) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+control_flow/loop_join_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/field_invalid | rejected | rejected | yes | R1(borrow=14:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/field_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/local_invalid | rejected | rejected | yes | R1(borrow=14:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/local_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/return_invalid | rejected | rejected | yes | R1(borrow=14:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/return_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/slice_invalid | rejected | unproven | no | unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/slice_valid | accepted | unproven | no | unknown-provenance | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+copies/var_reload_invalid | rejected | rejected | yes | R1(borrow=12:27,invalidated=17:14,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+copies/var_reload_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+disjoint/dynamic_index_unproven | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.alloc(?:__func_\d+)?, mem\.Allocator\.free(?:__func_\d+)?, mem\.doNotOptimizeAway(?:__func_\d+)?
+disjoint/fields_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit
+disjoint/overlap_invalid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?
+disjoint/overlap_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?
+escape/callback_context_invalid | rejected | rejected | yes | R3(borrow=8:39,invalidated=8:61,use=8:61), unresolved-callee | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit
+escape/callback_context_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+escape/stack_free_invalid | rejected | rejected | yes | R2(borrow=12:5,invalidated=14:14,use=14:14) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, mem\.Allocator\.destroy(?:__func_\d+)?
+escape/stack_free_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+escape/stack_invalid | rejected | rejected | yes | R3(borrow=8:27,invalidated=8:42,use=8:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit
+escape/stack_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/double_free_invalid | rejected | rejected | yes | R2(borrow=13:27,invalidated=7:55,use=16:14) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/double_free_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/read_invalid | rejected | rejected | yes | R1(borrow=13:27,invalidated=7:55,use=6:42) | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+transfer/read_valid | accepted | accepted | yes | - | debug\.print(?:__func_\d+)?, heap\.debug_allocator\.DebugAllocator\(.*\)\.allocator, heap\.debug_allocator\.DebugAllocator\(.*\)\.deinit, lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+agreement: 38/48
+
+
+Both fixture commands exited 0. `cmp` exited 0. Both outputs have SHA-256 `ca17db0ca126d6ba606cf75178b89456f6185dfcc3ee0c8029298b7e83edef18`.
+
+The ten disagreements in each mode are prototype limitations:
+
+- `arena/copy_deinit_valid`, `arena/deinit_valid`, and `arena/reset_valid`: the prototype cannot establish the by-value arena origin and marks it unproven. The intended origin rule is in [design §4.1](../design.md#41-format).
+- `constness/mutable_value_valid`: the prototype loses the returned value pointer through an aggregate and marks it unproven. The intended pointer provenance is in [design §1.4](../design.md#14-constness-getptrself-const-self-v).
+- `container/element_invalid`, `container/element_valid`, `container/slice_invalid`, and `container/slice_valid`: the prototype lacks the ArrayList contracts and the full container-slot model. The intended contracts and call instantiation are in [design §4.1](../design.md#41-format) and [§5.3](../design.md#53-calls).
+- `copies/slice_invalid` and `copies/slice_valid`: the prototype loses slice provenance. The model requires memory round trips to retain tokens in [design §5.2](../design.md#52-per-function-state-and-transfer).
+
+None of these disagreements establishes a flaw in the model. They do establish that the prototype cannot answer those fixture cases.
+
+## Corpus measurements
+
+
+| Root | Instances | Accepted | Rejected | Unproven | Distinct trusted contracts | Distinct missing-effect callees | Unresolved call sites |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `intern.zig` and its relative imports | 230 | 33 | 2 | 195 | 3 | 41 | 0 |
+| `btree.zig` and its relative imports | 51 | 6 | 0 | 45 | 3 | 4 | 0 |
+
+Both compiler commands and both module checks exited 0. Both module checks used default mode, with R4 disabled. The counts are function instances, including relative imports in each root module. The unproven reason counts overlap. The following output includes every missing-effect callee and unresolved-call count:
+
+```text
+root: /home/josh/repos/joshuarli/big-pile-of-zig/libs/stdx/src/intern.zig
+instances: 230
+instruction visit budget per root including callees: 20000
+verdicts: accepted=33, rejected=2, unproven=195
+unproven reasons (overlapping): allocator-handle=1, budget:loop=16, budget:visits=45, error-refinement=21, inline-effects=24, loop-allocation-reuse=128, memory-copy=8, missing-effect=127, unknown-provenance=188, unsupported:add=126, unsupported:add_with_overflow=134, unsupported:array_elem_val=132, unsupported:bit_and=130, unsupported:bit_or=135, unsupported:cmp_eq=133, unsupported:cmp_gt=15, unsupported:cmp_gte=12, unsupported:cmp_lt=136, unsupported:cmp_lte=126, unsupported:ctz=128, unsupported:div_trunc=16, unsupported:errunion_payload_ptr_set=58, unsupported:int_cast=138, unsupported:is_non_err_ptr=58, unsupported:legalize_vec_elem_val=132, unsupported:legalize_vec_store_elem=132, unsupported:max=18, unsupported:mul_with_overflow=7, unsupported:mul_wrap=10, unsupported:optional_payload_ptr_set=4, unsupported:ptr_add=129, unsupported:ptr_slice_len_ptr=119, unsupported:shl=20, unsupported:shl_exact=132, unsupported:shr=117, unsupported:slice=9, unsupported:slice_elem_val=11, unsupported:splat=128, unsupported:sub_with_overflow=126, unsupported:xor=18
+distinct contracts: 3
+contracts: lang\.returnError, mem\.Allocator\.alloc(?:__func_\d+)?, mem\.Allocator\.free(?:__func_\d+)?
+distinct missing-effect callees: 41
+missing-effect callees: array_list.Aligned([]const u8,null).append, array_list.Aligned([]const u8,null).appendAssumeCapacity, array_list.Aligned([]const u8,null).deinit, array_list.Aligned([]const u8,null).ensureUnusedCapacity, array_list.Aligned(intern.Pool.Chunk,null).append, array_list.Aligned(intern.Pool.Chunk,null).deinit, debug.assert, hash_map.Custom(u16,u32,hash_map.AutoContext(u16),80).contains, hash_map.Custom(u16,u32,hash_map.AutoContext(u16),80).count, hash_map.Custom(u16,u32,hash_map.AutoContext(u16),80).deinit, hash_map.Custom(u16,u32,hash_map.AutoContext(u16),80).get, hash_map.Custom(u16,u32,hash_map.AutoContext(u16),80).put, hash_map.Custom(u16,u32,hash_map.AutoContext(u16),80).remove, hash_map.Custom(u16,u32,swiss.map.NarrowHashContext,80).contains, hash_map.Custom(u16,u32,swiss.map.NarrowHashContext,80).count, hash_map.Custom(u16,u32,swiss.map.NarrowHashContext,80).get, hash_map.Custom(u16,u32,swiss.map.NarrowHashContext,80).put, hash_map.StringContext.eql, hash_map.StringContext.hash, hash_map.getAutoEqlFn__struct_1032.eql, hash_map.getAutoEqlFn__struct_1074.eql, hash_map.getAutoHashFn__struct_1031.hash, hash_map.getAutoHashFn__struct_1073.hash, math.ceilPowerOfTwoAssert__func_1070, math.isPowerOfTwo__func_78, mem.Allocator.dupe__func_109, test_runner.fuzz__func_1018, testing.FailingAllocator.allocator, testing.FailingAllocator.init, testing.Smith.bytes, testing.checkAllAllocationFailures__func_962, testing.expect, testing.expectEqualInner__func_1019, testing.expectEqualInner__func_1022, testing.expectEqualInner__func_1024, testing.expectEqualInner__func_1085, testing.expectEqualInner__func_1098, testing.expectEqualInner__func_1100, testing.expectEqualInner__func_963, testing.expectError__func_1077, testing.refAllDecls__func_1097
+distinct unresolved call sites: 0
+rejected: swiss.map.test.custom context R2 borrow=137:13 invalidated=306:21 use=306:21
+rejected: swiss.map.test.custom context R2 borrow=137:13 invalidated=306:21 use=307:21
+rejected: swiss.map.test.custom context R2 borrow=137:13 invalidated=307:21 use=308:21
+rejected: swiss.map.test.custom context R2 borrow=137:13 invalidated=423:21 use=423:21
+rejected: swiss.map.test.custom context R2 borrow=137:13 invalidated=423:21 use=424:21
+rejected: swiss.map.test.custom context R2 borrow=137:13 invalidated=424:21 use=425:21
+rejected: swiss.map.test.ensureTotalCapacity R1 borrow=213:56 invalidated=307:21 use=213:56
+rejected: swiss.map.test.ensureTotalCapacity R1 borrow=299:29 invalidated=306:21 use=299:29
+rejected: swiss.map.test.ensureTotalCapacity R1 borrow=300:50 invalidated=307:21 use=300:50
+rejected: swiss.map.test.ensureTotalCapacity R1 borrow=301:70 invalidated=307:21 use=301:70
+rejected: swiss.map.test.ensureTotalCapacity R1 borrow=302:48 invalidated=308:21 use=302:48
+rejected: swiss.map.test.ensureTotalCapacity R2 borrow=280:43 invalidated=306:21 use=423:21
+rejected: swiss.map.test.ensureTotalCapacity R2 borrow=282:43 invalidated=307:21 use=424:21
+rejected: swiss.map.test.ensureTotalCapacity R2 borrow=284:45 invalidated=308:21 use=425:21
+root: /home/josh/repos/joshuarli/big-pile-of-zig/libs/stdx/src/btree.zig
+instances: 51
+instruction visit budget per root including callees: 20000
+verdicts: accepted=6, rejected=0, unproven=45
+unproven reasons (overlapping): budget:visits=3, inline-effects=2, loop-allocation-reuse=20, memory-copy=7, missing-effect=37, recursive-summary=2, unknown-provenance=38, unsupported:add_with_overflow=24, unsupported:array_elem_val=9, unsupported:bit_or=7, unsupported:byte_swap=2, unsupported:clz=14, unsupported:cmp_eq=10, unsupported:cmp_gt=15, unsupported:cmp_gte=7, unsupported:cmp_lt=24, unsupported:cmp_lte=12, unsupported:cmp_neq=15, unsupported:div_trunc=14, unsupported:errunion_payload_ptr_set=3, unsupported:field_parent_ptr=24, unsupported:int_cast=32, unsupported:is_named_enum_value=7, unsupported:is_non_err_ptr=3, unsupported:legalize_vec_elem_val=9, unsupported:legalize_vec_store_elem=9, unsupported:min=19, unsupported:ptr_add=20, unsupported:ptr_slice_len_ptr=2, unsupported:reduce=9, unsupported:shl=25, unsupported:shr=23, unsupported:slice=14, unsupported:splat=9, unsupported:sub=12, unsupported:sub_with_overflow=12, unsupported:sub_wrap=9, unsupported:xor=14
+distinct contracts: 3
+contracts: lang\.returnError, mem\.Allocator\.create(?:__func_\d+)?, mem\.Allocator\.destroy(?:__func_\d+)?
+distinct missing-effect callees: 4
+missing-effect callees: debug.assert, math.order__func_963, math.order__func_981, testing.refAllDecls__func_962
+distinct unresolved call sites: 0
+```
+
+The two rejected intern-root instances are both false positives of the prototype:
+
+| Rejected function | Source and diagnostics | Judgment |
+| --- | --- | --- |
+| `swiss.map.test.custom context` | `libs/stdx/src/swiss/map.zig:1046`; R2 sites are listed above at lines 306–308 and 423–425, with borrow at 137. | False positive: the checker conflates the by-value initializer and map fields, including the initial empty slices. `initContext` initializes those slices empty at lines 135–144; allocator `free` returns for a zero-length slice (`lib/std/mem/Allocator.zig:474`), which the prototype's free effect does not model. |
+| `swiss.map.test.ensureTotalCapacity` | `libs/stdx/src/swiss/map.zig:814`; R1 and R2 sites are listed above at lines 213, 280–284, 299–308, and 423–425. | False positive: `resize` allocates new arrays at lines 280–284, assigns them to the map at 291–293, copies from the old arrays at 298–303, and only then frees the old arrays at 306–308. The prototype merges these generations and loses the strong updates. |
+
+The checker does not model the `unless-empty` part of `Allocator.free`, despite the contract in [design §4.1](../design.md#41-format). It also lacks the recency split and precise stores specified in [design §5.2](../design.md#52-per-function-state-and-transfer). These are prototype faults, not demonstrated bugs in the corpus or model. The budget and missing effects mean the absence of other rejections does not establish correctness.
+
+The selected Python standard asks for pinned `ruff` and `ty` checks. This repository has no pins for either tool, and neither tool is available in the buildlib environment. Those checks were not run. The Python standard library regression suite passed; its command is:
+
+```sh
+BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B -m unittest discover -s spike/ownership/air -p 'test_*.py' -v
+```

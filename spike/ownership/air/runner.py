@@ -1,0 +1,192 @@
+import collections
+from collections.abc import Callable
+import concurrent.futures
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+if __package__:
+    from .checker import Checker, CheckResult
+    from .parser import Function, parse_dump
+else:
+    from checker import Checker, CheckResult
+    from parser import Function, parse_dump
+
+ROOT = Path(__file__).resolve().parents[3]
+SPIKE = ROOT / 'spike/ownership'
+SCRATCH = ROOT / '.work/tmp/airzig/fixture-run'
+ZIG = Path(os.environ.get('OWNERSHIP_ZIG', str(ROOT / '.work/tmp/airzig/out/bin/zig')))
+
+
+def header(path: Path) -> dict[str, str]:
+    return dict(line[3:].split(': ', 1) for line in path.read_text().splitlines()[:4])
+
+
+def fixture_dump(path: Path) -> tuple[Path, Path]:
+    name = path.parent.name + '-' + path.stem
+    scratch = SCRATCH / name
+    scratch.mkdir(parents=True, exist_ok=True)
+    output = scratch / 'dump.txt'
+    env = dict(os.environ, TMPDIR=str(ROOT / '.work/tmp'), BUILDLIB_CACHE=str(ROOT / '.work/tmp/buildlib-cache'), ZIG_GLOBAL_CACHE_DIR=str(SCRATCH / 'global'))
+    command = [str(ZIG), 'build-obj', '-O', 'Debug', '-fno-llvm', '--verbose-air', '-fno-emit-bin', '--cache-dir', str(scratch / 'cache'), str(path)]
+    with output.open('wb') as stream:
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, env=env, cwd=ROOT)
+    if result.returncode:
+        raise RuntimeError(f"AIR dump failed for {path.relative_to(ROOT)}: exit {result.returncode}; see {output}")
+    return path, output
+
+
+def verdict(results: list[CheckResult]) -> str:
+    if any(x['verdict'] == 'rejected' for x in results):
+        return 'rejected'
+    if any(x['verdict'] == 'unproven' for x in results) or not results:
+        return 'unproven'
+    return 'accepted'
+
+
+def describe(results: list[CheckResult]) -> tuple[str, str]:
+    reasons = sorted({f'{rule}(borrow={borrow[0]}:{borrow[1]},invalidated={invalidated[0]}:{invalidated[1]},use={use[0]}:{use[1]})'
+                      for result in results for rule, borrow, invalidated, use in result['violations']} |
+                     {reason for result in results for reason in result['unproven']})
+    contracts = sorted({name for result in results for name in result['contracts']})
+    return ', '.join(reasons) or '-', ', '.join(contracts) or '-'
+
+
+def analyze_fixture(item: tuple[Path, Path]) -> tuple[Path, list[list[CheckResult]]]:
+    path, dump = item
+    source = path.read_text()
+    functions = parse_dump(dump)
+    names = sorted(name for name in functions if name.startswith(path.stem + '.'))
+    outputs = []
+    for strict in (True, False):
+        checker = Checker(functions, [path.stem + '.'], lambda _name: source, strict)
+        results = [checker.check(name) for name in names if len(functions[name]) == 1]
+        if len(results) != len(names):
+            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': []})
+        outputs.append(results)
+    return path, outputs
+
+
+def fixture_tables(items: list[tuple[Path, Path]]) -> None:
+    analyzed = [analyze_fixture(item) for item in items]
+    for index, strict in enumerate((True, False)):
+        print('mode: ' + ('strict' if strict else 'default'))
+        print('fixture | expected | checker | agreement | reason | trusted contracts used')
+        print('--- | --- | --- | --- | --- | ---')
+        agreements = 0
+        for path, modes in analyzed:
+            expected = header(path)['expect']
+            if not strict and path.parent.name == 'disjoint' and path.stem in ('dynamic_index_unproven', 'overlap_invalid'):
+                expected = 'accepted'
+            results = modes[index]
+            observed = verdict(results)
+            agrees = observed == expected
+            agreements += agrees
+            reason, contracts = describe(results)
+            print(f'{path.parent.name}/{path.stem} | {expected} | {observed} | {"yes" if agrees else "no"} | {reason} | {contracts}')
+        print(f'agreement: {agreements}/{len(analyzed)}')
+        print()
+
+
+def fixtures() -> int:
+    paths = sorted((SPIKE / 'fixtures').glob('*/*.zig'))
+    if len(paths) != 48:
+        raise ValueError(f'expected 48 fixtures, found {len(paths)}')
+    if not ZIG.is_file():
+        raise ValueError(f'prototype compiler is missing: {ZIG}')
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        items = list(pool.map(fixture_dump, paths))
+    fixture_tables(items)
+    return 0
+
+
+def source_graph(root: Path, module_dir: Path) -> dict[Path, str]:
+    pending = [root]
+    known = {}
+    while pending:
+        path = pending.pop()
+        if path in known or not path.is_file():
+            continue
+        text = path.read_text()
+        known[path] = text
+        for relative in re.findall(r'@import\("([^"\n]+\.zig)"\)', text):
+            candidate = (path.parent / relative).resolve()
+            if candidate.is_relative_to(module_dir):
+                pending.append(candidate)
+    return known
+
+
+def module_functions(functions: dict[str, list[Function]], root: Path, module_dir: Path) -> tuple[list[str], Callable[[str], str], list[str]]:
+    sources = source_graph(root, module_dir)
+    prefixes = {}
+    for path, source in sources.items():
+        prefix = '.'.join(path.relative_to(module_dir).with_suffix('').parts)
+        if path == root:
+            prefix = path.stem
+        prefixes[prefix] = source
+    def source_for(name: str) -> str:
+        matches = [key for key in prefixes if name.startswith(key + '.')]
+        return prefixes[max(matches, key=len)] if matches else ''
+    names = [name for name in functions if source_for(name)]
+    return sorted(names), source_for, [p + '.' for p in prefixes]
+
+
+def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget: int) -> int:
+    functions = parse_dump(dump)
+    names, source_for, prefixes = module_functions(functions, root, module_dir)
+    results = []
+    for index, name in enumerate(names, 1):
+        if os.environ.get('AIR_PROGRESS'):
+            print(f'checking {index}/{len(names)} {name}', file=sys.stderr, flush=True)
+        if len(functions[name]) != 1:
+            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': []})
+            continue
+        checker = Checker(functions, prefixes, source_for, strict, visit_budget)
+        results.append(checker.check(name))
+    counts = collections.Counter(result['verdict'] for result in results)
+    reasons = collections.Counter(reason for result in results if result['verdict'] == 'unproven' for reason in result['unproven'])
+    contracts = sorted({name for result in results for name in result['contracts']})
+    missing = sorted({name for result in results for name in result.get('missing', [])})
+    unresolved = {site for result in results for site in result.get('unresolved', [])}
+    print(f'root: {root}')
+    print(f'instances: {len(results)}')
+    print(f'instruction visit budget per root including callees: {visit_budget}')
+    print('verdicts: ' + ', '.join(f'{kind}={counts[kind]}' for kind in ('accepted', 'rejected', 'unproven')))
+    print('unproven reasons (overlapping): ' + (', '.join(f'{key}={reasons[key]}' for key in sorted(reasons)) or '-'))
+    print(f'distinct contracts: {len(contracts)}')
+    print('contracts: ' + (', '.join(contracts) or '-'))
+    print(f'distinct missing-effect callees: {len(missing)}')
+    print('missing-effect callees: ' + (', '.join(missing) or '-'))
+    print(f'distinct unresolved call sites: {len(unresolved)}')
+    for result in results:
+        if result['verdict'] == 'rejected':
+            for rule, borrow, invalidated, use in result['violations']:
+                print(f"rejected: {result['function']} {rule} borrow={borrow[0]}:{borrow[1]} invalidated={invalidated[0]}:{invalidated[1]} use={use[0]}:{use[1]}")
+    return 0
+
+
+def main() -> int:
+    if sys.argv[1:] == ['fixtures']:
+        return fixtures()
+    if len(sys.argv) >= 5 and sys.argv[1] == 'module':
+        options = sys.argv[5:]
+        strict = '--strict' in options
+        budgets = [option for option in options if option.startswith('--visit-budget=')]
+        if len(budgets) > 1 or any(option != '--strict' and option not in budgets for option in options):
+            raise ValueError('invalid module options')
+        budget = int(budgets[0].split('=', 1)[1]) if budgets else 2000000
+        if budget < 1:
+            raise ValueError('visit budget must be positive')
+        return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget)
+    raise ValueError('usage: runner.py fixtures | module DUMP ROOT MODULE_DIR [--strict] [--visit-budget=N]')
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        print('air: ' + str(error), file=sys.stderr)
+        raise SystemExit(1)

@@ -30,6 +30,39 @@ The expected verdicts are the model's ground truth; the runtime result is suppor
 | `disjoint` | Alternating writes to disjoint fields (accepted); writes through two runtime-indexed elements, which are `unproven` without an index-disjointness contract; and two live pointers to one field, which strict mode rejects |
 | `constness` | Mutable value pointer from a const receiver |
 
+## Run the AIR prototype
+
+Build a prototype compiler from a clean copy of the pinned source archive described in [Zig source identity](../../docs/source-identity.md). Set `OFFICIAL_ZIG` to the absolute path of the official Zig 0.17.1 executable and `PINNED_SOURCE` to the unpacked, unpatched source directory. Run from the repository root:
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache"
+export ZIG_GLOBAL_CACHE_DIR="$PWD/.work/tmp/airzig/rebuild-cache"
+mkdir -p "$PWD/.work/tmp/airzig"
+AIR_SOURCE=$(mktemp -d "$TMPDIR/airzig/source.XXXXXXXX")
+cp -R "$PINNED_SOURCE/." "$AIR_SOURCE"
+for air_patch in "$PWD"/spike/ownership/patches/*.patch; do
+    patch -d "$AIR_SOURCE" -p1 < "$air_patch"
+done
+(cd "$AIR_SOURCE" && "$OFFICIAL_ZIG" build \
+    -Doptimize=ReleaseFast -Ddebug-extensions=true -Denable-llvm=false \
+    -Dversion-string=0.17.1 --prefix "$TMPDIR/airzig/out")
+```
+
+The build took about 22 minutes. These patches apply only to the AIR prototype compiler. They do not belong in the repository's `patches/` directory. The patch prints qualified callee names so calls can be matched to AIR function headers.
+
+Dump and check all 48 fixtures in strict and default modes:
+
+```sh
+BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B spike/ownership/run.py air
+```
+
+The command uses `.work/tmp/airzig/out/bin/zig` by default. Set `OWNERSHIP_ZIG` to select another prototype compiler. The tables list the expected and observed verdicts, rule or unproven reasons, source locations for violations, and trusted contracts. Default mode changes the two strict-only disjoint expectations according to the owner decisions. A call whose qualified name does not match exactly one header is `unproven(unresolved-callee)`.
+
+The [AIR results](air/RESULTS.md) record the fixture agreement, corpus commands, contract counts, limitations, and judgments. Contracts are listed as qualified-name patterns in [contracts.py](air/contracts.py). They are trusted prototype boundaries; the prototype does not perform the design's contract body refinement check.
+
+The interpreter evaluates visible root callees with the caller’s abstract state and keeps normal and error exits separately. It reports recursive calls as `unproven(recursive-summary)` and repeated allocation or strict-mode borrow sites as unproven. It does not implement the design’s SCC summary fixpoint or loop widening. The default instruction-visit limit is 2,000,000 per checked root including its callees; `module` accepts `--visit-budget=N` for bounded experiments.
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

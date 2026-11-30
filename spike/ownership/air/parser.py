@@ -1,0 +1,85 @@
+import collections
+import dataclasses
+import re
+from pathlib import Path
+
+
+@dataclasses.dataclass
+class Instruction:
+    number: str
+    tag: str
+    text: str
+    arms: list[list[Instruction]]
+
+
+@dataclasses.dataclass
+class Function:
+    name: str
+    lines: list[str]
+    _body: list[Instruction] | None = None
+
+    @property
+    def body(self) -> list[Instruction]:
+        if self._body is None:
+            self._body = parse_body(self.lines)
+        return self._body
+
+
+def parse_body(lines: list[str]) -> list[Instruction]:
+    def level(pos: int, indent: int) -> tuple[list[list[Instruction]], int]:
+        arms = [[]]
+        while pos < len(lines):
+            line = lines[pos]
+            width = len(line) - len(line.lstrip())
+            if width < indent:
+                break
+            text = line.strip()
+            if width == indent and not text.startswith('%'):
+                if '},' in text and '{' in text:
+                    arms.append([])
+                pos += 1
+                continue
+            match = re.match(r'%([0-9]+)!?\s*=\s*([\w]+)\((.*)', text)
+            if not match:
+                unsupported = re.match(r'%([0-9]+)!?\s*=', text)
+                if unsupported:
+                    arms[-1].append(Instruction(unsupported[1], 'unparsed', text, []))
+                pos += 1
+                continue
+            node = Instruction(match[1], match[2], match[3], [])
+            pos += 1
+            if pos < len(lines):
+                next_width = len(lines[pos]) - len(lines[pos].lstrip())
+                if next_width > width:
+                    node.arms, pos = level(pos, next_width)
+                    while pos < len(lines):
+                        marker = lines[pos]
+                        mark_width = len(marker) - len(marker.lstrip())
+                        if not width <= mark_width < next_width or not re.match(r'\s*},.*\{\s*$', marker):
+                            break
+                        pos += 1
+                        extra, pos = level(pos, next_width)
+                        node.arms.extend(extra)
+            arms[-1].append(node)
+        return arms, pos
+    return level(0, 2)[0][0]
+
+
+def parse_dump(path: str | Path) -> dict[str, list[Function]]:
+    functions = collections.defaultdict(list)
+    name = None
+    body = []
+    with open(path, encoding='utf-8', errors='replace') as stream:
+        for line in stream:
+            if line.startswith('# Begin Function AIR: '):
+                name = line[len('# Begin Function AIR: '):].rstrip('\n')[:-1]
+                body = []
+            elif line.startswith('# End Function AIR: '):
+                if name is not None:
+                    functions[name].append(Function(name, body))
+                name = None
+            elif name is not None and not line.startswith('#') and line.strip():
+                body.append(line.rstrip('\n'))
+    if name is not None:
+        raise ValueError('unterminated AIR function: ' + name)
+    return functions

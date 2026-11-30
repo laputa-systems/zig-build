@@ -556,11 +556,7 @@ The design reaches every expected verdict, but each conditional result below mus
 - **The allocator and container contracts cannot pass the body check** with a path-insensitive checker (§4.2). The `container/*` and `arena/*` pairs test the contract mechanism, not inference.
 - **`disjoint/dynamic_index_unproven` depends on R4**, which goes beyond Zig semantics. O4 should assert the reason code, not just the verdict.
 - **`cleanup/errdefer_valid` depends on exit-kind refinement.** It is the one place where the design is deliberately path-sensitive.
-- **Gaps the corpus does not exercise.** Recommended additions before O4 closes:
-  - a `var` alias with a reload;
-  - a function pointer that is truly runtime, for example stored in a `var` and laundered through `doNotOptimizeAway` (expected `unproven` without a contract);
-  - a definite-overlap R4 case (expected `rejected`);
-  - a by-value arena `deinit` through a copy (expected `unproven`).
+- **Gaps closed in the corpus.** Four pairs were added after this design: `copies/var_reload_*` (a `var` alias with a reload), `calls/runtime_pointer_*` (a truly runtime function pointer, `unproven` without a callback contract), `disjoint/overlap_*` (definite overlap, `rejected` under R4), and `arena/copy_deinit_*` (deinit through a by-value copy, `unproven`). O4 must reach these verdicts too.
 
 ## 7. Risks and open questions
 

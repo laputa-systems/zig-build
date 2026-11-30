@@ -19,15 +19,15 @@ The expected verdicts are the model's ground truth; the runtime result is suppor
 
 | Category | Cases |
 | --- | --- |
-| `copies` | Local, field, slice and function-return aliases |
+| `copies` | Local, field, slice and function-return aliases, and a pointer stored in a `var` and reloaded |
 | `transfer` | Callee frees; caller double frees or reads |
 | `control_flow` | Conditional free and loop free across a join |
 | `cleanup` | Deferred use and error-path cleanup with an escaped alias |
 | `escape` | Returned stack pointer, stack free and stored callback context |
-| `calls` | Indirect freeing call |
-| `arena` | Deinit and reset invalidation |
+| `calls` | Freeing call through a comptime-known function pointer, and a runtime function pointer that is `unproven` without a callback contract |
+| `arena` | Deinit and reset invalidation, and deinit through a by-value copy, which is `unproven` without a copy contract |
 | `container` | Element pointer and slice across a growing ArrayList |
-| `disjoint` | Alternating writes to disjoint fields (accepted), and writes through two runtime-indexed elements, which are `unproven` without an index-disjointness contract |
+| `disjoint` | Alternating writes to disjoint fields (accepted); writes through two runtime-indexed elements, which are `unproven` without an index-disjointness contract; and two live pointers to one field, which strict mode rejects |
 | `constness` | Mutable value pointer from a const receiver |
 
 ## BorrIR comparison
@@ -54,3 +54,4 @@ It parses none of the 40 Zig modules. With debug info it fails on `#dbg_declare`
 
 All 40 pre-pipeline dumps from the official 0.17.1 compiler fail LLVM's parser with `expected metadata after comma`, the textual-IR printer bug that `zig-build` patch `0022` fixes.
 
+The `disjoint` expectations assume the checker's strict mode (design rule R4). Zig itself permits aliasing writes, so `overlap_invalid` runs cleanly and is `rejected` only under that rule.

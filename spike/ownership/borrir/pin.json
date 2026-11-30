@@ -1,0 +1,8 @@
+{
+  "revision": "5ba6b2f5d7eecf728422c3034607c3aed72a2395",
+  "archive_url": "https://github.com/fzakaria/borrir/archive/5ba6b2f5d7eecf728422c3034607c3aed72a2395.tar.gz",
+  "archive_sha256": "86fd253a5e3b327066ec60db2dc966afc162b325d9a407da941c062cfb19a252",
+  "cargo_lock_sha256": "15154d47752173e6f2bbffe67e7bd4d1f7a980d87221d118f45f0f310748121b",
+  "rustc": "rustc 1.102.0-nightly (5b7b37aef 2026-11-08)",
+  "validator": "The owned SDK release archives omit llvm-as and opt; clang -x ir -c parses and verifies modules instead."
+}

@@ -29,3 +29,19 @@ The expected verdicts are the model's ground truth; the runtime result is suppor
 | `container` | Element pointer and slice across a growing ArrayList |
 | `disjoint` | Alternating writes to disjoint fields (accepted), and writes through two runtime-indexed elements, which are `unproven` without an index-disjointness contract |
 | `constness` | Mutable value pointer from a const receiver |
+
+## BorrIR comparison
+
+Run from this worktree on Linux x86-64:
+
+```sh
+BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B spike/ownership/run.py borrir
+```
+
+The lane fetches the pinned BorrIR archive and official Zig compiler, verifies their digests, builds the BorrIR core and CLI with the recorded Rust compiler and locked dependencies, and runs the 14 core tests. It verifies the locally available owned SDK archive against its release manifest. The SDK omits `llvm-as` and `opt`, so its `clang -x ir -c` validates each module; the lane also requires it to reject `llvm/invalid/undefined.ll`. SDK archives must be present in the sibling `llvm-prebuilt-musl/dist/release` directory. Scratch artifacts go under `.work/tmp`.
+
+Zig compiles each fixture in Debug, producing both `--verbose-llvm-ir` pre-pipeline text and `-femit-llvm-ir` post-pipeline text. The table reports whether the SDK's Clang accepts the pre-pipeline text, including its first path-free error, and sends only validated post-pipeline text to BorrIR as `zig-O0`. In Zig 0.17.1, `src/Compilation.zig:3242-3263` assigns the pre- and post-IR paths, `src/codegen/llvm.zig:524-535` writes the former before conversion to bitcode, and `src/zig_llvm.cpp:380-413` runs the O0 pipeline before writing the latter.
+
+The official compiler embeds LLVM 22.1.8. Its [O0 pipeline](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/llvm/lib/Passes/PassBuilderPipelines.cpp#L2314) schedules entry/exit instrumentation, always-inlining without lifetime intrinsics, the conditional coroutine wrapper (CoroEarly, CoroSplit, CoroCleanup, and GlobalDCE), allocation-token processing for non-LTO, and annotation remarks; profiling, matrix, merge-functions, extension callbacks, and LTO passes are conditional. Zig's `zig_llvm.cpp:284-290,322-367` disables merge-functions, unrolling, and vectorization in Debug; its callbacks conditionally add the verifier and, when enabled, sanitizer coverage or thread-sanitizer passes. Thus O0 output may differ materially from the pre-pipeline module.
+
+BorrIR sees the complete module, including library code; a parser error is reported as `parse-error`, not an ownership verdict. Notes show the first parse error without its path. `unproven` expectations have `n/a` agreement. Fixture expectations define the model; BorrIR is only a comparison implementation. Disagreements do not fail the lane.

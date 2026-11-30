@@ -1,0 +1,11 @@
+--- a/lib/std/zig/llvm/Builder.zig
++++ b/lib/std/zig/llvm/Builder.zig
+@@ -11305,7 +11305,7 @@
+                             .none => {},
+                             .unpredictable => try w.writeAll(", !unpredictable !{}"),
+                             _ => try w.print("{f}", .{
+-                                try metadata_formatter.fmt(", !prof ", extra.weights.toMetadata(), null),
++                                try metadata_formatter.fmt("!prof ", extra.weights.toMetadata(), null),
+                             }),
+                         }
+                     },

@@ -127,10 +127,18 @@ def main():
         else:
             pre_status = "valid"
         check_ir(clang, ir, run_dir / "out.o")
-        observed, note = verdict(binary, ir, run_dir / "borrir-output")
+        stripped = run_dir / "stripped.ll"
+        stripped.unlink(missing_ok=True)
+        run([zig, "build-exe", "-O", "Debug", "-fllvm", "-fstrip", f"-femit-llvm-ir={stripped}", "-fno-emit-bin",
+             "--cache-dir", run_dir / "zig-cache", "--global-cache-dir", run_dir / "zig-global", path],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if not stripped.is_file():
+            raise ValueError(f"missing stripped LLVM IR: {path}")
+        check_ir(clang, stripped, run_dir / "out.o")
+        observed, note = verdict(binary, stripped, run_dir / "borrir-output")
         want = header(path)["expect"]
         agreement = "n/a" if want == "unproven" else ("yes" if want == observed else "no")
-        rows.append((f"{path.parent.name}/{path.stem}", "zig-O0", want, observed, agreement, pre_status, note))
+        rows.append((f"{path.parent.name}/{path.stem}", "zig-O0-strip", want, observed, agreement, pre_status, note))
     print(f"Zig pre-IR rejected: {invalid_count}/{len(zig_paths)}", flush=True)
     table = ["fixture | source | expected | borrir verdict | agreement | pre-ir | notes", "--- | --- | --- | --- | --- | --- | ---"]
     table.extend(" | ".join(row) for row in sorted(rows))

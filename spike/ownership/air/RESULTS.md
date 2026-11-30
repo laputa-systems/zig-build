@@ -258,12 +258,12 @@ Changes on the way:
 
 - Scalar operations produce integers whatever their operands' provenance. Pointer arithmetic, slice construction, slice field pointers, error-union and optional payload pointers, element loads and stores, atomics and `@memcpy` keep provenance. Every unsupported instruction in the two clients is gone.
 - Trusted contracts now cover `ArrayList` growth, append, `appendAssumeCapacity`, `addOne`, `pop`, `allocatedSlice` and `deinit`, plus `debug.assert`, `math.isPowerOfTwo` and `hash_map.StringContext` hashing and equality. No missing effect remains in the clients. Growth moves the elements to a fresh region from that call site and frees the old storage, because growing invalidates element pointers.
-- Three-level recency (current, previous, summary) replaces `allocation-generation`. A buffer replaced in a loop is now accepted, and a read of the just-freed buffer is rejected.
+- Per-site generation counters, normalised only at loop heads (current, previous, summary), replace `allocation-generation`. A buffer replaced in a loop is now accepted, and a read of the just-freed buffer is rejected.
 - Branch and loop joins use the reachability rule from function exits. A free whose pointer may name several valid regions is not a violation.
 
 What still blocks the pair:
 
-- `maybe-dead` in `swiss` `probe` and `matchH2`. The pool's `ids` table can come from two `grow` call sites in the first `intern` call, so the table's region is a disjunction of two sites, and a recency rename made on one path is not seen by sibling and loop-head states. Naming callee frames by callee instead of call site merged the two sites, but produced false rejections, so it was reverted. This needs region identity that survives joins (design §5.2).
+- `maybe-dead` in `swiss` `probe` and `matchH2`. The pool's `ids` table can come from either of two `grow` call sites in the first `intern` call, so the merged table field names two regions, and the free of the old table leaves both possibly dead. Giving each logical object one name, by naming callee frames by callee or by renaming same-role regions at joins, removed this case but produced definite false rejections at later joins, so both were reverted. The cause is correlation lost at joins (design §5.2), and the next step is bounded path sensitivity.
 - `unknown-provenance` from reading `keys[slot]` cells of a freshly allocated table that were never written on that path. The control bytes guard those reads, and the checker does not correlate them.
 - The two `container` valid fixtures are `unproven` for the same loop-head reason: `items` is either the pre-loop buffer or the loop's buffer.
 

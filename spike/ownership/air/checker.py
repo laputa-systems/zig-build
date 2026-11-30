@@ -71,6 +71,7 @@ class State:
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
+    generation: dict[str, int] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, tuple[int, int]]] = dataclasses.field(default_factory=dict)
     errors: dict[str, State] = dataclasses.field(default_factory=dict)
     checks: dict[str, tuple[str, bool]] = dataclasses.field(default_factory=dict)
@@ -81,7 +82,7 @@ class State:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), generation=dict(state.generation), suspended=dict(state.suspended),
                  errors=dict(state.errors), checks=dict(state.checks), loc=state.loc,
                  flow=state.flow, result=state.result)
 
@@ -230,9 +231,7 @@ class Checker:
         items_pointer = Value(frozenset(Token(t.region, t.path + (('field', 0),), t.borrow, t.identity) for t in args[0].tokens), poison=args[0].poison)
         if effect in ('list-grow', 'list-append', 'list-add'):
             handle = args[1] if len(args) > 1 else Value(poison=True)
-            region = 'heap:' + frame + ':' + node.number
-            if region in state.kind:
-                self.retire(state, region)
+            region = fresh(state, 'heap:' + frame + ':' + node.number)
             old = self.memory_load(state, items_pointer)
             content = union(load_cell(state.memory, t.region, t.path + (('elem', '?'),)) for t in old.tokens)
             state.kind[region] = 'heap'
@@ -242,11 +241,11 @@ class Checker:
             state.extent[region] = 'many'
             state.status.pop(region, None)
             state.uncertain.discard(region)
-            fresh = Token(region, (), state.loc)
+            storage = Token(region, (), state.loc)
             if content.tokens or content.poison or content.fields:
                 write_cell(state.memory, region, (('elem', '?'),), content)
             self.free(state, old, handle, 'many', state.loc)
-            self.memory_store(state, items_pointer, Value(frozenset([fresh])))
+            self.memory_store(state, items_pointer, Value(frozenset([storage])))
         items = self.memory_load(state, items_pointer)
         slot = Value(frozenset(element(t) for t in items.tokens), poison=items.poison or not items.tokens)
         if effect in ('list-append', 'list-push'):
@@ -260,11 +259,23 @@ class Checker:
             self.free(state, items, args[1] if len(args) > 1 else Value(poison=True), 'many', state.loc)
         return Value()
 
-    def retire(self, state: State, region: str):
-        previous = region + PREVIOUS
-        if previous in state.kind:
-            self.rename(state, previous, region + SUMMARY)
-        self.rename(state, region, previous)
+    def normalize(self, head: State, other: State, shared: bool = True):
+        sites = {site for site in set(head.generation) | set(other.generation) if head.generation.get(site, 0) != other.generation.get(site, 0)}
+        for site in sorted(sites):
+            for target, share in ((head, False), (other, shared)):
+                count = target.generation.get(site, 0)
+                if count == CURRENT:
+                    continue
+                ordered = generations(target, site)
+                for generation in (ordered if count > CURRENT else reversed(ordered)):
+                    renamed = max(generation - count + CURRENT, 0)
+                    if renamed != generation:
+                        old, new = f'{site}#{generation}', f'{site}#{renamed}'
+                        if share:
+                            self.rename(target, old, new)
+                        else:
+                            rename_state(target, old, new)
+                target.generation[site] = CURRENT
 
     def rename(self, state: State, old: str, new: str):
         rename_state(state, old, new)
@@ -358,9 +369,7 @@ class Checker:
             identity, effect, _reason = contract
             self.contracts.add(identity)
             if effect in ('allocate-one', 'allocate-many'):
-                region = 'heap:' + frame + ':' + node.number
-                if region in state.kind:
-                    self.retire(state, region)
+                region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
                 state.owner[region] = handle_regions(args[0]) if args else frozenset()
                 if not state.owner[region]:
@@ -505,11 +514,7 @@ class Checker:
             state.kind['internal:trace'] = 'internal'
             out = Value(frozenset([Token('internal:trace', (), state.loc)]))
         elif tag in ('alloc', 'ret_ptr'):
-            region = 'stack:' + frame + ':' + node.number
-            if region in state.kind:
-                self.retire(state, region)
-                state.status.pop(region, None)
-                state.uncertain.discard(region)
+            region = fresh(state, 'stack:' + frame + ':' + node.number)
             state.kind[region] = 'stack'
             out = Value(frozenset([Token(region, (), state.loc)]))
         elif tag in ('store', 'store_safe'):
@@ -640,6 +645,7 @@ class Checker:
                     body_state = clone_state(state)
                     body_state.flow = ''
                     self.walk(body_state, node.arms[0], frame, baseline)
+                    self.normalize(state, body_state)
                     join_paths(state, [state, body_state], self.caller_envs)
                     signature = state_signature(state)
                     if signature == previous:
@@ -647,6 +653,7 @@ class Checker:
                     previous = signature
                 else:
                     self.unknown('budget:loop')
+                self.normalize(state, entry, shared=False)
                 join_paths(state, [state, entry], self.caller_envs)
                 state.flow = ''
         elif tag == 'br':
@@ -775,8 +782,19 @@ type Path = tuple[tuple[str, int | str], ...]
 type Memory = dict[tuple[str, Path], Value]
 
 
-PREVIOUS = '^'
-SUMMARY = '~'
+SUMMARY = '#0'
+CURRENT = 2
+
+
+def fresh(state: State, site: str) -> str:
+    count = state.generation.get(site, 0) + 1
+    state.generation[site] = count
+    return f'{site}#{count}'
+
+
+def generations(state: State, site: str) -> list[int]:
+    prefix = site + '#'
+    return sorted({int(region[len(prefix):]) for region in state.kind if region.startswith(prefix) and region[len(prefix):].isdecimal()})
 
 
 def rename_value(value: Value, old: str, new: str) -> Value:
@@ -811,11 +829,12 @@ def rename_state(state: State, old: str, new: str):
     state.status.pop(old, None)
     state.uncertain.discard(old)
     if old in state.kind:
-        state.kind[new] = state.kind[old]
+        state.kind[new] = state.kind.pop(old)
     if old in state.owner:
-        state.owner[new] = state.owner.get(new, frozenset()) | state.owner[old]
+        state.owner[new] = state.owner.get(new, frozenset()) | state.owner.pop(old)
     if old in state.extent:
-        state.extent[new] = state.extent[old] if state.extent.get(new, state.extent[old]) == state.extent[old] else 'mixed'
+        extent = state.extent.pop(old)
+        state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
 
 
@@ -949,6 +968,8 @@ def merge_into(target: State, other: State):
     target.kind.update(other.kind)
     target.owner.update(other.owner)
     target.extent.update(other.extent)
+    for site, count in other.generation.items():
+        target.generation[site] = max(target.generation.get(site, 0), count)
     target.status.update(other.status)
     target.uncertain |= other.uncertain
     for token, suspension in other.suspended.items():

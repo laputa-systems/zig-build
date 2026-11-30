@@ -15,6 +15,17 @@ CONTRACTS = (
     (r'heap\.ArenaAllocator\.reset', 'arena-reset', 'arena suballocation'),
     (r'heap\.ArenaAllocator\.deinit', 'arena-deinit', 'arena suballocation'),
     (r'mem\.doNotOptimizeAway(?:__func_\d+)?', 'observe', 'assembly implementation'),
+    (r'array_list\.Aligned\(.*\)\.(?:ensureUnusedCapacity|ensureTotalCapacity|ensureTotalCapacityPrecise)', 'list-grow', 'storage moves through allocator remap and vtable calls'),
+    (r'array_list\.Aligned\(.*\)\.append', 'list-append', 'storage moves through allocator remap and vtable calls'),
+    (r'array_list\.Aligned\(.*\)\.addOne', 'list-add', 'storage moves through allocator remap and vtable calls'),
+    (r'array_list\.Aligned\(.*\)\.appendAssumeCapacity', 'list-push', 'capacity precondition is asserted, not modelled'),
+    (r'array_list\.Aligned\(.*\)\.addOneAssumeCapacity', 'list-slot', 'capacity precondition is asserted, not modelled'),
+    (r'array_list\.Aligned\(.*\)\.pop', 'list-pop', 'length bookkeeping'),
+    (r'array_list\.Aligned\(.*\)\.allocatedSlice', 'list-storage', 'capacity bookkeeping'),
+    (r'array_list\.Aligned\(.*\)\.deinit', 'list-deinit', 'frees allocatedSlice through the allocator vtable'),
+    (r'debug\.assert', 'observe', 'traps when false; no memory effect'),
+    (r'math\.isPowerOfTwo(?:__func_\d+)?', 'observe', 'integer arithmetic only'),
+    (r'hash_map\.StringContext\.(?:hash|eql)', 'reads', 'reads the bytes of its string arguments'),
 )
 
 

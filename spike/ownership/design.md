@@ -295,7 +295,14 @@ contract std.ArrayList.append
   trust trusted "capacity guard and zero-length free not path-modeled"
   writes (*arg0).items opaque
   on normal invalidates slot(*arg0, items); (*arg0).items := fresh child-of slot(*arg0, items) by handle(arg1)
+  on normal (*(*arg0).items).elem := old (*(*arg0).items).elem; (*(*arg0).items).elem := arg2   # elements move to the new storage
   on error  invalidates-none
+end
+
+contract std.ArrayList.appendAssumeCapacity
+  match std:array_list.zig::Aligned.appendAssumeCapacity
+  trust trusted "capacity precondition is asserted, not modelled"
+  on normal (*(*arg0).items).elem := arg1                                                        # no invalidation
 end
 
 contract std.debug.print
@@ -417,7 +424,13 @@ The checker is out of process for the spike. Python under buildlib is the defaul
 
 **Function exits.** Normal exits join memory by union, but region status is joined by reachability, because a path-insensitive join would otherwise pair one exit's pointer with another exit's free. A region dead on every exit stays dead. A region dead on only some exits stays dead when one of those exits can still reach it through a concrete token: in memory outside the returning frame's stack, in the returned value, or in a live SSA value of any active caller frame. If those exits can reach it only through a value of unknown provenance, the region is `MaybeDead` and an access is `unproven(maybe-dead)`. If no dead exit can reach it, it is live: it can be accessed only through an exit on which it is live. SSA values leave the environment at their last use, which AIR marks with `!`, and a returning frame's stack cells, including those of its callees, are discarded.
 
-**Allocation generations.** Until the recency split exists, a region whose allocation site runs again in the same frame names more than one generation. A dead-region access or free of such a region is `unproven(allocation-generation)`, never a rejection.
+**Branch and loop joins** use the same reachability rule as function exits, with the current frame's live SSA values as an extra route.
+
+**Allocation generations.** The prototype uses a three-level recency split. When an allocation site runs again in the same frame, its previous object is renamed to `R^`, which stays a single precise object, and anything older is folded into the summary `R~`. A free of `R~` makes it possibly dead, and a summary is definitely dead only when every member is. A free whose pointer may name more than one region marks each candidate possibly dead. It is `unproven(ambiguous-free)` only if some candidate would be an invalid free.
+
+The rename reaches the current state, the active callers' SSA values, and pending function exits. It does not reach sibling branch states or loop-head states that are held locally while a join is computed. After such a join one name can stand for different generations on different paths. Naming callee frames by call site, rather than by callee, keeps this from producing false rejections in the corpus, but it leaves the BPOZ intern-pool client `unproven(maybe-dead)`. Region identity that survives joins is the open design problem for `O3c`.
+
+**Scalars and derived pointers.** Arithmetic, comparison and bit operations produce integers whatever their operands' provenance: an integer becomes a pointer again only through `@ptrFromInt`, which stays unsupported. `ptr_add`, `ptr_sub`, element pointers and element loads keep the base's regions with an unknown element path. A store through an unknown element path is a weak update, and a load unions every element cell. `@memcpy` copies the source's element contents into the destination's elements.
 
 **Loads.** A load returns the tokens stored in the cell. **Provenance survives memory round trips.** This is BorrIR's first failure, avoided.
 

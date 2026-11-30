@@ -250,6 +250,32 @@ The re-run used macOS arm64, this commit, and BPOZ `391776fbe460fc7d252ddd8ed22f
 
 The fixture comparison re-checks the lane's dumps with each checker's `runner.analyze_fixture`. The corpus comparison checks each function instance with both checkers and diffs the verdicts. Corpus dump commands are those in **Commands**, with `-target x86_64-linux` added.
 
+## BPOZ client pairs (O3c, in progress)
+
+`bpoz/intern_growth_valid.zig` keeps an interned name across 600 further interns, which force new chunks, `names` growth and `ids` table growth, and reads it before `pool.deinit`. `bpoz/intern_destroy_invalid.zig` reads it after `pool.deinit`. `runner.py clients` reports both as `unproven`. Neither is rejected, so the valid client has no false positive, and the invalid client is not yet rejected for the right reason. The 0/2 agreement does not meet `O3c`.
+
+Changes on the way:
+
+- Scalar operations produce integers whatever their operands' provenance. Pointer arithmetic, slice construction, slice field pointers, error-union and optional payload pointers, element loads and stores, atomics and `@memcpy` keep provenance. Every unsupported instruction in the two clients is gone.
+- Trusted contracts now cover `ArrayList` growth, append, `appendAssumeCapacity`, `addOne`, `pop`, `allocatedSlice` and `deinit`, plus `debug.assert`, `math.isPowerOfTwo` and `hash_map.StringContext` hashing and equality. No missing effect remains in the clients. Growth moves the elements to a fresh region from that call site and frees the old storage, because growing invalidates element pointers.
+- Three-level recency (current, previous, summary) replaces `allocation-generation`. A buffer replaced in a loop is now accepted, and a read of the just-freed buffer is rejected.
+- Branch and loop joins use the reachability rule from function exits. A free whose pointer may name several valid regions is not a violation.
+
+What still blocks the pair:
+
+- `maybe-dead` in `swiss` `probe` and `matchH2`. The pool's `ids` table can come from two `grow` call sites in the first `intern` call, so the table's region is a disjunction of two sites, and a recency rename made on one path is not seen by sibling and loop-head states. Naming callee frames by callee instead of call site merged the two sites, but produced false rejections, so it was reverted. This needs region identity that survives joins (design §5.2).
+- `unknown-provenance` from reading `keys[slot]` cells of a freshly allocated table that were never written on that path. The control bytes guard those reads, and the checker does not correlate them.
+- The two `container` valid fixtures are `unproven` for the same loop-head reason: `items` is either the pre-loop buffer or the loop's buffer.
+
+| Run | Previous commit (`aa6f217`) | This commit |
+| --- | --- | --- |
+| Fixtures, strict and default | 38/48 agreement | 40/48: both `container` invalid fixtures are rejected (R1, invalidated at `append`) |
+| `intern.zig` with relative imports | 33 accepted, 0 rejected, 197 unproven | 44 accepted, 0 rejected, 186 unproven |
+| `btree.zig` with relative imports | 6 accepted, 0 rejected, 45 unproven | 17 accepted, 0 rejected, 34 unproven |
+| BPOZ clients | none | 0/2 agreement, both `unproven` |
+
+Every corpus change is from `unproven` to accepted, identical under two hash seeds. The `clients` lane took 2 minutes 8 seconds, most of it dumping.
+
 The selected Python standard asks for pinned `ruff` and `ty` checks. This repository has no pins for either tool, and neither tool is available in the buildlib environment. Those checks were not run. The Python standard library regression suite passed; its command is:
 
 ```sh

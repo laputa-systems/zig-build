@@ -4,6 +4,8 @@ from checker import Checker, CheckResult
 from parser import Function, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
+LIST = 'array_list.Aligned(*u8,null)'
+LIST_FUNCTIONS = dict(ALLOCATOR, **{LIST + '.' + name: [Function(LIST + '.' + name, [])] for name in ('append', 'pop', 'deinit')})
 
 class CheckerTests(unittest.TestCase):
     def check(self, lines: str, strict: bool = False, functions: dict[str, list[Function]] | None = None) -> CheckResult:
@@ -221,24 +223,30 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'rejected')
         self.assertEqual([v[0] for v in result['violations']], ['R1'])
 
-    def test_replacing_a_buffer_in_a_loop_is_not_a_double_free(self):
-        result = self.check("""
+    def test_replacing_a_buffer_in_a_loop_tracks_each_generation(self):
+        cases = {'': 'accepted', '    %20 = slice_ptr([*]u8, %5)\n    %21 = load(u8, %20)\n': 'rejected'}
+        for stale, verdict in cases.items():
+            with self.subTest(stale=bool(stale)):
+                result = self.check(f"""
   %0 = alloc(*mem.Allocator)
   %1 = alloc(*[]u8)
-  %2!= store(%1, <[]u8, &.{}[0..0]>)
-  %3!= loop(void, {
+  %2!= store(%1, <[]u8, &.{{}}[0..0]>)
+  %3!= loop(void, {{
     %4 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
     %5 = load([]u8, %1)
     %6!= store(%1, %4)
     %7!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %5])
-    %8!= repeat(%3)
-  })
+{stale}    %8!= repeat(%3)
+  }})
   %9 = load([]u8, %1)
   %10!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %9])
   %11!= ret_safe(@.void_value)
 """, functions=ALLOCATOR)
-        self.assertEqual(result['verdict'], 'unproven')
-        self.assertIn('allocation-generation', result['unproven'])
+                self.assertEqual(result['verdict'], verdict)
+                if verdict == 'accepted':
+                    self.assertEqual(result['unproven'], [])
+                else:
+                    self.assertEqual({v[0] for v in result['violations']}, {'R1'})
 
     def test_exit_merge_keeps_a_buffer_freed_only_after_replacement_live(self):
         grow = """
@@ -405,6 +413,101 @@ class CheckerTests(unittest.TestCase):
                 self.assertEqual(result['verdict'], verdict)
                 if verdict == 'unproven':
                     self.assertEqual(result['unproven'], ['contract-scope'])
+
+    def test_scalar_results_of_unknown_operands_are_integers(self):
+        result = self.check("""
+  %0 = load(*u8, <**u8, @ptrFromInt(64)>)
+  %4 = int_from_ptr(%0)
+  %1 = add(%0, @.one_usize)
+  %2 = cmp_lt(%1, @.one_usize)
+  %3!= ret_safe(@.void_value)
+""")
+        self.assertEqual(result['unproven'], ['unknown-provenance'])
+
+    def test_pointer_arithmetic_keeps_the_region(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+  %2 = slice_ptr([*]u8, %1)
+  %3 = ptr_add([*]u8, %2, @.one_usize)
+  %4!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %5 = load(u8, %3)
+  %6!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual([v[0] for v in result['violations']], ['R1'])
+
+    def test_memcpy_carries_pointer_provenance(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = alloc(*[1]*u8)
+  %3 = alloc(*[1]*u8)
+  %4 = ptr_elem_ptr(**u8, %2, @.zero_usize)
+  %5!= store(%4, %1)
+  %6!= memcpy(%3, %2)
+  %7!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %8 = ptr_elem_ptr(**u8, %3, @.zero_usize)
+  %9 = load(*u8, %8)
+  %10 = load(u8, %9)
+  %11!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual([v[0] for v in result['violations']], ['R1'])
+
+    def test_list_growth_invalidates_element_pointers(self):
+        for stale, verdict in ((False, 'accepted'), (True, 'rejected')):
+            with self.subTest(stale=stale):
+                read = '%7' if stale else '%10'
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*{LIST})
+  %2!= store(%1, <{LIST}, .{{ .items = &.{{}}[0..0], .capacity = 0 }}>)
+  %3 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %4!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %3])
+  %5 = struct_field_ptr_index_0(*[]*u8, %1)
+  %6 = load([]*u8, %5)
+  %7 = slice_elem_ptr(**u8, %6, @.zero_usize)
+  %8!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %3])
+  %9 = load([]*u8, %5)
+  %10 = slice_elem_ptr(**u8, %9, @.zero_usize)
+  %11 = load(*u8, {read})
+  %12 = call(<fn (*{LIST}) ?*u8, (function '{LIST}.pop')>, [%1])
+  %13!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %12])
+  %14!= call(<fn (*{LIST}, *mem.Allocator) void, (function '{LIST}.deinit')>, [%1, %0])
+  %15!= ret_safe(@.void_value)
+""", functions=LIST_FUNCTIONS)
+                self.assertEqual(result['verdict'], verdict)
+                if verdict == 'accepted':
+                    self.assertEqual(result['unproven'], [])
+                else:
+                    self.assertEqual({v[0] for v in result['violations']}, {'R1'})
+
+    def test_ambiguous_free_of_valid_candidates_is_not_a_violation(self):
+        cases = {'': 'accepted', '  %20!= call(<fn (*mem.Allocator, *u8) void, (function \'mem.Allocator.destroy__func_2\')>, [%0, %2])\n': 'unproven'}
+        for prefree, verdict in cases.items():
+            with self.subTest(prefree=bool(prefree)):
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = alloc(**u8)
+  %4!= store(%3, %1)
+{prefree}  %5!= block(void, {{
+    %6!= cond_br(@.bool_true, {{
+      %7!= store(%3, %2)
+      %8!= br(%5, @.void_value)
+    }}, {{
+      %9!= br(%5, @.void_value)
+    }})
+  }})
+  %10 = load(*u8, %3)
+  %11!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %10])
+  %12!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+                self.assertEqual(result['verdict'], verdict)
+                if verdict == 'unproven':
+                    self.assertIn('ambiguous-free', result['unproven'])
 
     def test_switch_arms_stay_inside_switch(self):
         body = parse_body('''

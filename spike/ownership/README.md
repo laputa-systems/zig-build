@@ -59,6 +59,14 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootst
 
 Every dump targets `x86_64-linux`, so a run on another host analyses the same AIR. The command uses `.work/tmp/airzig/out/bin/zig` by default. Add `--check` (`run.py air --check`) to exit 1 on any disagreement; without it the lane only measures. For a module, `runner.py module DUMP ROOT MODULE_DIR --records=PATH` writes one JSON record per function instance, and `--check` fails unless every selected function is accepted. Set `OWNERSHIP_ZIG` to select another prototype compiler. The tables list the expected and observed verdicts, rule or unproven reasons, source locations for violations, and trusted contracts. Default mode changes the two strict-only disjoint expectations according to the owner decisions. A call whose qualified name does not match exactly one header is `unproven(unresolved-callee)`.
 
+Check the BPOZ client pairs in `bpoz/` against a `big-pile-of-zig` checkout at the pinned revision:
+
+```sh
+python3 -B spike/ownership/air/runner.py clients /path/to/big-pile-of-zig [--check]
+```
+
+Each client is compiled for `x86_64-linux` with `stdx` as a module. Its `main`, the client's own functions and every `stdx` function are analysed as visible bodies, and `std` code enters only through [contracts](air/contracts.py).
+
 The [AIR results](air/RESULTS.md) record the fixture agreement, corpus commands, contract counts, limitations, and judgments. Contracts are listed as qualified-name patterns in [contracts.py](air/contracts.py). They are trusted prototype boundaries; the prototype does not perform the design's contract body refinement check.
 
 The interpreter evaluates visible root callees with the caller’s abstract state and keeps normal and error exits separately. It reports recursive calls as `unproven(recursive-summary)` and repeated allocation or strict-mode borrow sites as unproven. It does not implement the design’s SCC summary fixpoint or loop widening. The default instruction-visit limit is 2,000,000 per checked root including its callees; `module` accepts `--visit-budget=N` for bounded experiments.

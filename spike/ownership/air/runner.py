@@ -126,6 +126,56 @@ def fixtures(check: bool) -> int:
     return report_gate(rows) if check else 0
 
 
+BPOZ_REVISION = '391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa'
+
+
+def client_dump(client: Path, bpoz: Path) -> Path:
+    scratch = ROOT / '.work/tmp/airzig/bpoz-run' / client.stem
+    scratch.mkdir(parents=True, exist_ok=True)
+    output = scratch / 'dump.txt'
+    env = dict(os.environ, TMPDIR=str(ROOT / '.work/tmp'), ZIG_GLOBAL_CACHE_DIR=str(scratch.parent / 'global'))
+    command = [str(ZIG), 'build-exe', '-target', 'x86_64-linux', '-O', 'Debug', '-fno-llvm', '--verbose-air', '-fno-emit-bin',
+               '--cache-dir', str(scratch / 'cache'), '--dep', 'stdx', '-Mroot=' + str(client), '-Mstdx=' + str(bpoz / 'libs/stdx/src/root.zig')]
+    with output.open('wb') as stream:
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, env=env, cwd=ROOT)
+    if result.returncode:
+        raise RuntimeError(f'AIR dump failed for {client.relative_to(ROOT)}: exit {result.returncode}; see {output}')
+    return output
+
+
+def analyze_client(client: Path, dump: Path, stdx: Path) -> CheckResult:
+    sources = {client.stem: client.read_text()}
+    for path in stdx.rglob('*.zig'):
+        sources['.'.join(path.relative_to(stdx).with_suffix('').parts)] = path.read_text()
+
+    def source_for(name: str) -> str:
+        matches = [key for key in sources if name.startswith(key + '.')]
+        return sources[max(matches, key=len)] if matches else ''
+
+    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False)
+    return checker.check(client.stem + '.main')
+
+
+def clients(bpoz: Path, check: bool) -> int:
+    revision = subprocess.run(['git', '-C', str(bpoz), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+    if revision != BPOZ_REVISION:
+        raise ValueError(f'big-pile-of-zig is at {revision}, expected {BPOZ_REVISION}')
+    paths = sorted((SPIKE / 'bpoz').glob('*.zig'))
+    if not ZIG.is_file():
+        raise ValueError(f'prototype compiler is missing: {ZIG}')
+    rows = []
+    print('client | expected | checker | agreement | reason | trusted contracts used')
+    print('--- | --- | --- | --- | --- | ---')
+    for path in paths:
+        result = analyze_client(path, client_dump(path, bpoz), bpoz / 'libs/stdx/src')
+        expected = header(path)['expect']
+        reason, contracts = describe([result])
+        print(f"{path.stem} | {expected} | {result['verdict']} | {'yes' if result['verdict'] == expected else 'no'} | {reason} | {contracts}")
+        rows.append((path.stem, expected, result['verdict']))
+    print(f'agreement: {sum(observed == expected for _, expected, observed in rows)}/{len(rows)}')
+    return report_gate(rows) if check else 0
+
+
 def source_graph(root: Path, module_dir: Path) -> dict[Path, str]:
     pending = [root]
     known = {}
@@ -200,6 +250,8 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
 def main() -> int:
     if sys.argv[1:] in (['fixtures'], ['fixtures', '--check']):
         return fixtures('--check' in sys.argv[2:])
+    if len(sys.argv) in (3, 4) and sys.argv[1] == 'clients' and sys.argv[3:] in ([], ['--check']):
+        return clients(Path(sys.argv[2]).resolve(), '--check' in sys.argv[3:])
     if len(sys.argv) >= 5 and sys.argv[1] == 'module':
         options = sys.argv[5:]
         strict = '--strict' in options
@@ -213,7 +265,7 @@ def main() -> int:
             raise ValueError('visit budget must be positive')
         records = Path(outputs[0].split('=', 1)[1]) if outputs else None
         return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget, check, records)
-    raise ValueError('usage: runner.py fixtures [--check] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--records=PATH]')
+    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--records=PATH]')
 
 if __name__ == '__main__':
     try:

@@ -21,8 +21,59 @@ defaults:
   run:
     shell: bash -euo pipefail {0}
 jobs:
+  check:
+    name: Lint and test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Install the musl loader and jaq
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JAQ_INSTALLER_REVISION: 1a1d72d1a595f9db3c9e74edb8fec3b5010e28e9
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/producer-tools"
+          for file in install-jaq.sh sha256.sh; do
+            gh api -H 'Accept: application/vnd.github.raw+json' \
+              "repos/laputa-systems/llvm-prebuilt-musl/contents/scripts/$file?ref=$JAQ_INSTALLER_REVISION" > "$RUNNER_TEMP/producer-tools/$file"
+          done
+          sh "$RUNNER_TEMP/producer-tools/install-jaq.sh" "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: make lint
+      - run: make test
+  pin:
+    name: Read LLVM producer pin
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      producer: ${{ steps.pin.outputs.producer }}
+    steps:
+      - name: Read LLVM producer revision
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          producer=$(gh api "repos/$GITHUB_REPOSITORY/contents/qualified.lock.json?ref=$GITHUB_SHA" --jq '.content | @base64d | fromjson | .producer_revision // ""')
+          if [[ -z "$producer" ]]; then
+            echo '::notice::qualified.lock.json pins no LLVM producer release yet; native builds are skipped'
+          elif [[ ! "$producer" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "qualified.lock.json producer_revision is not a full commit ID: $producer" >&2
+            exit 1
+          fi
+          echo "producer=$producer" >> "$GITHUB_OUTPUT"
   build:
     name: Build (${{ matrix.target }})
+    needs: pin
+    if: needs.pin.outputs.producer != ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     permissions:
@@ -47,21 +98,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
           path: source
-      - name: Read LLVM producer revision
-        id: pin
-        run: |
-          producer=$(gh api "repos/$GITHUB_REPOSITORY/contents/qualified.lock.json?ref=$GITHUB_SHA" --jq '.content | @base64d | fromjson | .producer_revision // ""')
-          if [[ ! "$producer" =~ ^[0-9a-f]{40}$ ]]; then
-            echo 'qualified.lock.json has no producer_revision; set it to a published llvm-prebuilt-musl release revision' >&2
-            exit 1
-          fi
-          echo "producer=$producer" >> "$GITHUB_OUTPUT"
-        env:
-          GH_TOKEN: ${{ github.token }}
       - uses: ./.github/actions/build
         with:
           target: ${{ matrix.target }}
-          producer_revision: ${{ steps.pin.outputs.producer }}
-      - name: Test and lint
-        if: runner.os == 'Linux' && matrix.target == 'x86_64-unknown-linux-musl'
-        run: cd source && make lint && make test
+          producer_revision: ${{ needs.pin.outputs.producer }}

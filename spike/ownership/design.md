@@ -61,7 +61,7 @@ The source disagrees with the current plan in six places. The rest of this desig
 | Rule | Check | Violation |
 | --- | --- | --- |
 | R1 live access | A load, store, `memset`/`memcpy`, or a callee `requires live` through token `t` needs `region(t)` to be `Live` | `rejected` if `Dead` or `MaybeDead`; `unproven` if the status is unknown |
-| R2 valid free | `frees r by h` needs `r` to be `Live`, of kind heap, and a child of `slot(h)` | dead: double free; stack, global, or const: free of a non-heap region |
+| R2 valid free | `frees r by h` needs `r` to be `Live`, of kind heap, and a child of `slot(h)`. The freed token must address the allocation base (an empty path) with the extent of the allocating operation: `destroy` frees a `create` allocation, and `free` an `alloc` allocation | dead: double free; stack, global, or const: free of a non-heap region; a field path: free of an interior pointer. An element or unknown path, or a mismatched extent, is `unproven` |
 | R3 no stack escape | At `ret`, no token of a `stack` region of this frame may be reachable from the return value, from a parameter's pointee, or from a global | `rejected` in the escaping function; the stored tokens become `Dead` in its summary |
 | R4 exclusive use (strict) | A write through `t` to place `P` suspends every token `u` whose place may overlap `P`, unless `u` is `t` or an ancestor of `t`. A later access through a suspended `u` is a conflict | `rejected` if the overlap is definite; `unproven` if it is only possible |
 
@@ -391,7 +391,7 @@ The checker is out of process for the spike. Python under buildlib is the defaul
 - region status: `Live | Dead{sites} | MaybeDead{sites} | Unknown{reason}`;
 - abstract memory: cell to token set;
 - token table, including R4 suspensions;
-- SSA environment: AIR ref to abstract value. Values are trees: struct and array fields hold token sets, and slices are `(token set, len=⊤)`.
+- SSA environment: AIR ref to abstract value. Values are trees: struct and array fields hold token sets, and slices are `(token set, len)` with `len` either `0` or `⊤`. A comptime-known empty slice has `len=0` and no token, and freeing it has no effect (`Allocator.free` returns for a zero-length slice).
 
 **Structured CFG walk.**
 - `block`: the result state is the join over all `br` states targeting it.
@@ -404,7 +404,7 @@ The checker is out of process for the spike. Python under buildlib is the defaul
 
 **Exit-kind refinement.** A call returning `E!T` yields a pair of states `(S_ok, S_err)` from the callee's per-exit summary, tagged to the result ref. `try`, `is_non_err`/`is_err`, and `unwrap_errunion_*` on that ref select the matching state. Without this, `cleanup/errdefer_valid` would see `make`'s error-path `destroy` on its success branch and be falsely rejected.
 
-**Updates.** A store whose destination resolves to exactly one cell in a non-summary region does a strong update. Otherwise it does a weak update (union). Allocations in loops use recency: the most recent region stays strongly updatable, and older ones are summarized.
+**Updates.** A store whose destination resolves to exactly one cell in a non-summary region does a strong update. Otherwise it does a weak update (union). Aggregate and field cells stay coherent: a store to a place replaces every cell below it, and rebuilds every enclosing aggregate cell from its fields, so a whole-object load and a field load see the same value. An enclosing cell that has no field breakdown at that step takes the union of its old value and the stored tokens. Allocations in loops use recency: the most recent region stays strongly updatable, and older ones are summarized.
 
 **Loads.** A load returns the tokens stored in the cell. **Provenance survives memory round trips.** This is BorrIR's first failure, avoided.
 
@@ -415,7 +415,7 @@ For each `call`:
 2. Take the summary or contract. A checked or trusted contract overrides the body summary.
 3. Instantiate it: map `argN` paths to caller values, create fresh regions as `heap(callsite·site)`, resolve `handle` and `origin`, apply requirements (R1/R2), invalidations, stores, and suspensions from callee writes (R4 with the argument's token as writer), and bind the result per exit kind.
 
-A missing summary and contract, an unknown callee, or an unknown effect makes the caller `unproven(missing-effect, call site)`. `noreturn` callees end the path with no effect, which covers safety-panic handlers. Error-return-trace instructions (`save_err_return_trace_index`, `set_err_return_trace`, `err_return_trace`) are modeled as no-ops on user regions.
+A missing summary and contract, an unknown callee, or an unknown effect makes the caller `unproven(missing-effect, call site)`. A `noreturn` callee is instantiated like any other call: its summary or contract applies, including reads, writes, frees and callbacks before it exits, and only then is the caller's continuation dropped. The return type alone never justifies skipping the callee. Only individually modelled panic operations have a narrower rule: a trusted `panic` contract reads its arguments and ends the path. Error-return-trace instructions (`save_err_return_trace_index`, `set_err_return_trace`, `err_return_trace`) are modeled as no-ops on user regions.
 
 **Summaries for visible helpers** come from bodies. This is BorrIR's third failure, avoided: `take`'s `destroy` becomes `on normal frees region(arg1)` and reaches every caller.
 

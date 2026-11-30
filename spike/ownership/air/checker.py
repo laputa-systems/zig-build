@@ -1,7 +1,7 @@
 import dataclasses
 import re
 from collections.abc import Callable, Iterable
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
@@ -30,6 +30,9 @@ class Token:
     identity: str = ''
 
 
+type SliceLength = Literal['zero', 'unknown']
+
+
 @dataclasses.dataclass
 class Value:
     tokens: frozenset[Token] = frozenset()
@@ -37,6 +40,7 @@ class Value:
     origin: tuple[str, tuple[tuple[str, int | str], ...]] | None = None
     poison: bool = False
     exit_kind: str = 'normal'
+    length: SliceLength = 'unknown'
 
 
 def union(values: Iterable[Value]) -> Value:
@@ -50,7 +54,8 @@ def union(values: Iterable[Value]) -> Value:
         fields = tuple(union(v.fields[i] for v in values) for i in range(length))
     origins = {v.origin for v in values}
     kinds = {v.exit_kind for v in values}
-    return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None, any(v.poison for v in values) or len(lengths) > 1, kinds.pop() if len(kinds) == 1 else 'normal')
+    slice_lengths = {v.length for v in values}
+    return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None, any(v.poison for v in values) or len(lengths) > 1, kinds.pop() if len(kinds) == 1 else 'normal', slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown')
 
 
 @dataclasses.dataclass
@@ -60,6 +65,7 @@ class State:
     status: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
+    extent: dict[str, str] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, tuple[int, int]]] = dataclasses.field(default_factory=dict)
     errors: dict[str, State] = dataclasses.field(default_factory=dict)
     checks: dict[str, tuple[str, bool]] = dataclasses.field(default_factory=dict)
@@ -70,7 +76,7 @@ class State:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status),
-                 kind=dict(state.kind), owner=dict(state.owner), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), suspended=dict(state.suspended),
                  errors=dict(state.errors), checks=dict(state.checks), loc=state.loc,
                  flow=state.flow, result=state.result)
 
@@ -171,6 +177,9 @@ class Checker:
         found = re.fullmatch(r'%([0-9]+)', operand)
         if found:
             return state.env.get(found[1], Value(poison=True))
+        constant_slice = re.fullmatch(r'<[^,]+, .*\[(\d+)\.\.(\d+)\]>', operand)
+        if constant_slice and constant_slice[1] == constant_slice[2]:
+            return Value(length='zero')
         glob = re.search(r'&([\w.]+)', operand)
         if glob:
             region = 'global:' + glob[1]
@@ -188,24 +197,7 @@ class Checker:
         if not pointer.tokens:
             self.unknown('unknown-provenance')
         self.use(state, pointer)
-        values = []
-        for token in pointer.tokens:
-            cell = (token.region, token.path)
-            value = state.memory.get(cell)
-            if value is None:
-                children = [(path[-1][1], item) for (region, path), item in state.memory.items()
-                            if region == token.region and len(path) == len(token.path) + 1
-                            and path[:-1] == token.path and path[-1][0] == 'field'
-                            and isinstance(path[-1][1], int)]
-                if children:
-                    by_index = dict(children)
-                    fields = tuple(by_index.get(i, Value(poison=True)) for i in range(max(by_index) + 1))
-                    value = union(fields)
-                    value.fields = fields
-                else:
-                    value = Value()
-            values.append(value)
-        value = union(values)
+        value = union(read_cell(state.memory, token.region, token.path) for token in pointer.tokens)
         if len(pointer.tokens) == 1:
             t = next(iter(pointer.tokens))
             value.origin = (t.region, t.path)
@@ -214,21 +206,26 @@ class Checker:
     def memory_store(self, state: State, pointer: Value, value: Value):
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
-            cell = (token.region, token.path)
             if len(pointer.tokens) == 1:
-                state.memory[cell] = value
-                for index, field_value in enumerate(value.fields):
-                    state.memory[(token.region, token.path + (('field', index),))] = field_value
+                write_cell(state.memory, token.region, token.path, value)
             else:
-                state.memory[cell] = union([state.memory.get(cell, Value()), value])
+                write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), value]))
         if pointer.poison or not pointer.tokens:
             self.unknown('unknown-provenance')
 
-    def free(self, state: State, value: Value, handle: Value, loc: tuple[int, int]):
+    def free(self, state: State, value: Value, handle: Value, extent: str, loc: tuple[int, int]):
+        if value.length == 'zero':
+            return
         if value.poison or not value.tokens:
             self.unknown('unknown-provenance')
         for token in value.tokens:
             kind = state.kind.get(token.region, 'unknown')
+            if any(step[0] == 'field' for step in token.path):
+                self.violations.add(('R2', token.borrow, loc, loc))
+                continue
+            if token.path:
+                self.unknown('free-base')
+                continue
             if token.region in state.status:
                 self.violations.add(('R2', token.borrow, state.status[token.region], loc))
             elif kind in ('stack', 'global', 'const'):
@@ -243,6 +240,8 @@ class Checker:
                 self.violations.add(('R2', token.borrow, loc, loc))
             elif len(state.owner[token.region]) != 1 or len({t.region for t in handle.tokens}) != 1:
                 self.unknown('possible-allocator-mismatch')
+            elif state.extent.get(token.region) != extent:
+                self.unknown('free-extent')
             state.status[token.region] = loc
 
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> Value:
@@ -254,7 +253,7 @@ class Checker:
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
-            if effect == 'allocate':
+            if effect in ('allocate-one', 'allocate-many'):
                 region = 'heap:' + frame + ':' + node.number
                 if region in state.kind:
                     self.unknown('loop-allocation-reuse')
@@ -262,11 +261,12 @@ class Checker:
                 state.owner[region] = frozenset(t.region for t in args[0].tokens) if args else frozenset()
                 if not state.owner[region]:
                     self.unknown('allocator-handle')
+                state.extent[region] = effect.removeprefix('allocate-')
                 state.status.pop(region, None)
                 return Value(frozenset([Token(region, (), state.loc)]))
-            if effect == 'free':
+            if effect in ('free-one', 'free-many'):
                 if len(args) > 1:
-                    self.free(state, args[1], args[0], state.loc)
+                    self.free(state, args[1], args[0], effect.removeprefix('free-'), state.loc)
                 else:
                     self.unknown('missing-effect')
                 return Value()
@@ -290,7 +290,7 @@ class Checker:
                     if owner & handles:
                         state.status[region] = state.loc
                 return Value()
-            if effect == 'print':
+            if effect in ('print', 'panic'):
                 for arg in args:
                     self.use(state, arg)
                 return Value()
@@ -340,6 +340,7 @@ class Checker:
             state.memory = merged.memory
             state.kind = merged.kind
             state.owner = merged.owner
+            state.extent = merged.extent
             state.status = merged.status
             state.suspended = merged.suspended
         result = union(v for _, v in normal) if normal else Value(poison=True)
@@ -450,9 +451,6 @@ class Checker:
             if name is None and re.search(r'<\*const fn ', text):
                 match = re.search(r'&([\w.]+)>', text)
                 name = match[1] if match else None
-            if ' noreturn,' in text:
-                state.flow = 'noreturn'
-                return
             if len(operands) != 2 or not operands[1].startswith('[') or not operands[1].endswith(']'):
                 self.unknown('call-operands')
                 args = [Value(poison=True)]
@@ -465,6 +463,8 @@ class Checker:
             state.errors = dict(errors, **{node.number: snapshot})
             out = self.call(state, node, args, name, frame)
             state.errors[node.number].env[node.number] = Value(exit_kind='error')
+            if ' noreturn,' in text:
+                state.flow = 'noreturn'
         elif tag in ('try', 'try_cold', 'try_ptr'):
             ref = re.search(r'%([0-9]+)', text)
             if ref:
@@ -608,6 +608,51 @@ class Checker:
         return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr)}
 
 
+type Path = tuple[tuple[str, int | str], ...]
+type Memory = dict[tuple[str, Path], Value]
+
+
+def read_cell(memory: Memory, region: str, path: Path) -> Value:
+    value = memory.get((region, path))
+    if value is not None:
+        return value
+    indices = {key[1][len(path)][1] for key in memory
+               if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path
+               and key[1][len(path)][0] == 'field' and isinstance(key[1][len(path)][1], int)}
+    if not indices:
+        return Value()
+    fields = tuple(read_cell(memory, region, path + (('field', i),)) if i in indices else Value(poison=True)
+                   for i in range(max(indices) + 1))
+    value = union(fields)
+    value.fields = fields
+    return value
+
+
+def write_cell(memory: Memory, region: str, path: Path, value: Value):
+    for key in [key for key in memory if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path]:
+        del memory[key]
+    store_tree(memory, region, path, value)
+    for depth in range(len(path) - 1, -1, -1):
+        ancestor = path[:depth]
+        old = memory.get((region, ancestor))
+        if old is None:
+            continue
+        step = path[depth]
+        if step[0] == 'field' and isinstance(step[1], int) and step[1] < len(old.fields):
+            fields = tuple(read_cell(memory, region, ancestor + (('field', i),)) for i in range(len(old.fields)))
+            rebuilt = union(fields)
+            rebuilt.fields = fields
+            memory[(region, ancestor)] = rebuilt
+        else:
+            memory[(region, ancestor)] = union([old, Value(value.tokens, poison=value.poison)])
+
+
+def store_tree(memory: Memory, region: str, path: Path, value: Value):
+    memory[(region, path)] = value
+    for index, field_value in enumerate(value.fields):
+        store_tree(memory, region, path + (('field', index),), field_value)
+
+
 def overlap(a: tuple[tuple[str, int | str], ...], b: tuple[tuple[str, int | str], ...]) -> str:
     for x, y in zip(a, b):
         if x[0] == y[0] and x[1] != '?' and y[1] != '?' and x[1] != y[1]:
@@ -622,6 +667,7 @@ def merge_into(target: State, other: State):
         target.memory[key] = union([target.memory[key], value]) if key in target.memory else value
     target.kind.update(other.kind)
     target.owner.update(other.owner)
+    target.extent.update(other.extent)
     target.status.update(other.status)
     for token, suspension in other.suspended.items():
         if token in target.suspended and target.suspended[token][0] != suspension[0]:

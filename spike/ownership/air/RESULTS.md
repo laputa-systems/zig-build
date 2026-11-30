@@ -213,7 +213,30 @@ The two rejected intern-root instances are both false positives of the prototype
 | `swiss.map.test.custom context` | `libs/stdx/src/swiss/map.zig:1046`; R2 sites are listed above at lines 306–308 and 423–425, with borrow at 137. | False positive: the checker conflates the by-value initializer and map fields, including the initial empty slices. `initContext` initializes those slices empty at lines 135–144; allocator `free` returns for a zero-length slice (`lib/std/mem/Allocator.zig:474`), which the prototype's free effect does not model. |
 | `swiss.map.test.ensureTotalCapacity` | `libs/stdx/src/swiss/map.zig:814`; R1 and R2 sites are listed above at lines 213, 280–284, 299–308, and 423–425. | False positive: `resize` allocates new arrays at lines 280–284, assigns them to the map at 291–293, copies from the old arrays at 298–303, and only then frees the old arrays at 306–308. The prototype merges these generations and loses the strong updates. |
 
-The checker does not model the `unless-empty` part of `Allocator.free`, despite the contract in [design §4.1](../design.md#41-format). It also lacks the recency split and precise stores specified in [design §5.2](../design.md#52-per-function-state-and-transfer). These are prototype faults, not demonstrated bugs in the corpus or model. The budget and missing effects mean the absence of other rejections does not establish correctness.
+The tables above were recorded at `52643ae`. The section below supersedes their judgment of these two rejections.
+
+## Coherent model for the supported subset
+
+An external review at `52643ae` found three unsafe programs that the checker accepted in default mode, and each is now a regression in [test_checker.py](test_checker.py):
+
+- A helper returning `noreturn` that reads freed memory was accepted, because the call handler ended the path before applying the callee. A call now applies its callee's body or contract and only then drops the caller continuation. Only the trusted `panic` contract for `debug.FullPanic(debug.defaultPanic)` handlers, which reads its arguments, avoids analysing the body.
+- Destroying a pointer to an interior field of a heap allocation was accepted, because `free` ignored the pointer's path. A freed token now needs the allocation base: a field path is rejected (R2), and an element or unknown path is `unproven(free-base)`. A free must also match the allocating operation (`create` with `destroy`, `alloc` with `free`), or it is `unproven(free-extent)`.
+- Replacing a struct's pointer field, freeing the replacement, and dereferencing that field of a whole-struct reload was accepted, because the parent cell kept the stale aggregate. A store now replaces every cell below its place and rebuilds every enclosing aggregate from its fields. The valid counterpart, which frees the original instead, was falsely rejected before; it is now accepted.
+
+Both recorded BPOZ rejections had the same cause. The checker read the empty-slice constant `<[]u8, &.{}[0..0]>` (from `initContext`, `libs/stdx/src/swiss/map.zig:137`) as the address of a global region named `.`. Freeing the old arrays in `resize` and `deinit` then looked like a free of a global region, and every later empty-slice read in `probe` (line 213) and in the copy loop (lines 299–302) looked like a use after free. The checker now separates a zero-length slice from one of unknown length. A constant `X[a..a]` is a zero-length value with no region, and `free` of a zero-length value has no effect, matching `lib/std/mem/Allocator.zig:474`. Both functions are now `unproven`, with named causes that include `loop-allocation-reuse`, `missing-effect` and unsupported scalar operations. The recency split from design §5.2 is still missing, so repeated `resize` allocations stay `unproven(loop-allocation-reuse)` and are never accepted.
+
+### Re-run
+
+The re-run used macOS arm64, this commit, and BPOZ `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. The prototype compiler was built from the same pinned source and patch with the official `zig-aarch64-macos-0.17.1` (7 minutes). Every dump targets `x86_64-linux`, and the fixture lane now passes `-target x86_64-linux` itself, so dumps no longer depend on the host. With the same dumps, the `52643ae` checker reproduces the recorded results: 38/48 fixture agreement in both modes, `intern.zig` with 33 accepted, 2 rejected and 195 unproven, and `btree.zig` with 6, 0 and 45.
+
+| Run | `52643ae` checker | This checker |
+| --- | --- | --- |
+| Fixtures, strict and default mode | 38/48 agreement | 38/48 agreement; every fixture's verdict and reasons unchanged |
+| `intern.zig` with relative imports | 33 accepted, 2 rejected, 195 unproven | 33 accepted, 0 rejected, 197 unproven; only the two swiss-map tests changed |
+| `btree.zig` with relative imports | 6 accepted, 0 rejected, 45 unproven | unchanged, per function |
+| `intern.zig` wall time, one run | 85.2 s | 93.7 s |
+
+The fixture comparison re-checks the lane's dumps with each checker's `runner.analyze_fixture`. The corpus comparison checks each function instance with both checkers and diffs the verdicts. Corpus dump commands are those in **Commands**, with `-target x86_64-linux` added.
 
 The selected Python standard asks for pinned `ruff` and `ty` checks. This repository has no pins for either tool, and neither tool is available in the buildlib environment. Those checks were not run. The Python standard library regression suite passed; its command is:
 

@@ -30,7 +30,7 @@ def fixture_dump(path: Path) -> tuple[Path, Path]:
     scratch.mkdir(parents=True, exist_ok=True)
     output = scratch / 'dump.txt'
     env = dict(os.environ, TMPDIR=str(ROOT / '.work/tmp'), BUILDLIB_CACHE=str(ROOT / '.work/tmp/buildlib-cache'), ZIG_GLOBAL_CACHE_DIR=str(SCRATCH / 'global'))
-    command = [str(ZIG), 'build-obj', '-O', 'Debug', '-fno-llvm', '--verbose-air', '-fno-emit-bin', '--cache-dir', str(scratch / 'cache'), str(path)]
+    command = [str(ZIG), 'build-obj', '-target', 'x86_64-linux', '-O', 'Debug', '-fno-llvm', '--verbose-air', '-fno-emit-bin', '--cache-dir', str(scratch / 'cache'), str(path)]
     with output.open('wb') as stream:
         result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, env=env, cwd=ROOT)
     if result.returncode:

@@ -3,6 +3,7 @@ import unittest
 from checker import Checker, CheckResult
 from parser import Function, parse_body
 
+ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
 
 class CheckerTests(unittest.TestCase):
     def check(self, lines: str, strict: bool = False, functions: dict[str, list[Function]] | None = None) -> CheckResult:
@@ -121,6 +122,145 @@ class CheckerTests(unittest.TestCase):
   %1!= ret_safe(@.void_value)
 """, functions=functions)
         self.assertEqual(result['verdict'], 'accepted')
+
+    def test_noreturn_callee_effects_are_checked(self):
+        helper = """
+  %0 = arg(*u8, "p")
+  %1 = load(u8, %0)
+  %2!= trap()
+"""
+        for ret in ('noreturn', 'void'):
+            with self.subTest(ret=ret):
+                functions = dict(ALLOCATOR, **{'example.fail': [Function('example.fail', helper.strip('\n').splitlines())]})
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %3!= call(<fn (*u8) {ret}, (function 'example.fail')>, [%1])
+  %4!= ret_safe(@.void_value)
+""", functions=functions)
+                self.assertEqual(result['verdict'], 'rejected')
+                self.assertEqual([v[0] for v in result['violations']], ['R1'])
+
+    def test_noreturn_callee_ends_the_caller_path(self):
+        functions = dict(ALLOCATOR, **{'example.fail': [Function('example.fail', ['  %0!= trap()'])]})
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %3!= call(<fn () noreturn, (function 'example.fail')>, [])
+  %4 = load(u8, %1)
+  %5!= ret_safe(@.void_value)
+""", functions=functions)
+        self.assertEqual(result['verdict'], 'accepted')
+
+    def test_destroying_an_interior_field_pointer_is_rejected(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *example.Pair, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = struct_field_ptr_index_1(*u8, %1)
+  %3!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %2])
+  %4!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual([v[0] for v in result['violations']], ['R2'])
+
+    def test_destroying_the_allocation_base_is_accepted(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *example.Pair, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = struct_field_ptr_index_1(*u8, %1)
+  %3!= store(%2, @.zero_u8)
+  %4!= call(<fn (*mem.Allocator, *example.Pair) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %5!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+
+    def test_free_with_the_wrong_extent_is_unproven(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %3!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertEqual(result['unproven'], ['free-extent'])
+
+    def test_freeing_an_empty_slice_constant_has_no_effect(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*[]u8)
+  %2!= store(%1, <[]u8, &.{}[0..0]>)
+  %3 = load([]u8, %1)
+  %4!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %3])
+  %5!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %3])
+  %6!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+
+    def test_maybe_empty_slice_still_frees_its_allocation(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+  %2 = alloc(*[]u8)
+  %3!= store(%2, <[]u8, &.{}[0..0]>)
+  %4!= block(void, {
+    %5!= cond_br(@.bool_true, {
+      %6!= store(%2, %1)
+      %7!= br(%4, @.void_value)
+    }, {
+      %8!= br(%4, @.void_value)
+    })
+  })
+  %9 = load([]u8, %2)
+  %10!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %9])
+  %11 = slice_ptr([*]u8, %1)
+  %12 = load(u8, %11)
+  %13!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual([v[0] for v in result['violations']], ['R1'])
+
+    def test_whole_reload_sees_a_replaced_field(self):
+        cases = {'second': 'rejected', 'first': 'accepted'}
+        for freed, verdict in cases.items():
+            with self.subTest(freed=freed):
+                pointer = '%1' if freed == 'first' else '%2'
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = alloc(*example.Holder)
+  %4 = aggregate_init(example.Holder, [%1])
+  %5!= store(%3, %4)
+  %6 = struct_field_ptr_index_0(**u8, %3)
+  %7!= store(%6, %2)
+  %8!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, {pointer}])
+  %9 = load(example.Holder, %3)
+  %10 = struct_field_val(%9, 0)
+  %11 = load(u8, %10)
+  %12!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+                self.assertEqual(result['verdict'], verdict)
+                if verdict == 'rejected':
+                    self.assertEqual([v[0] for v in result['violations']], ['R1'])
+
+    def test_direct_field_reload_after_replacement_is_rejected(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = alloc(*example.Holder)
+  %4 = aggregate_init(example.Holder, [%1])
+  %5!= store(%3, %4)
+  %6 = struct_field_ptr_index_0(**u8, %3)
+  %7!= store(%6, %2)
+  %8!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %2])
+  %9 = load(*u8, %6)
+  %10 = load(u8, %9)
+  %11!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
 
     def test_switch_arms_stay_inside_switch(self):
         body = parse_body('''

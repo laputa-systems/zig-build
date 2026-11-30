@@ -10,6 +10,11 @@ unset ZIG_LIB_DIR ZIG_LOCAL_CACHE_DIR
 export ZIG_GLOBAL_CACHE_DIR="$work/global"
 
 printf '%s\n' "$version" >"$work/expected-version"
+# Zig 0.17.1's own backend exhausts memory compiling an empty program on aarch64 macOS.
+case $(uname -m) in
+    x86_64) backend=-fno-llvm ;;
+    *) backend=-fllvm ;;
+esac
 cat >"$work/expected-footer" <<'EOF'
 Maintained by Joshua Li: https://github.com/laputa-systems/zig-build
 Bugs and features: TODO.md in that repository (follow its AGENTS.md), or its issue tracker.
@@ -81,10 +86,10 @@ check_stage() {
     (cd "$work" && "$zig" build --cache-dir "$work/local")
     test -d "$work/local/$id/h"
     test -d "$work/global/$id/o"
-    "$zig" build-exe "$work/main.zig" -fno-llvm --cache-dir "$work/explicit" \
+    "$zig" build-exe "$work/main.zig" "$backend" --cache-dir "$work/explicit" \
         "-femit-bin=$work/explicit-program"
     "$work/explicit-program"
-    "$zig" test "$work/math-f32.zig" -fno-llvm --cache-dir "$work/math"
+    "$zig" test "$work/math-f32.zig" "$backend" --cache-dir "$work/math"
 }
 
 check_stage "$stage1" stage1

@@ -66,7 +66,7 @@ def analyze_fixture(item: tuple[Path, Path]) -> tuple[Path, list[list[CheckResul
         checker = Checker(functions, [path.stem + '.'], lambda _name: source, strict, alternatives=ALTERNATIVES)
         results = [checker.check(name) for name in names if len(functions[name]) == 1]
         if len(results) != len(names):
-            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': []})
+            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': [], 'visits': 0, 'iterations': 0})
         outputs.append(results)
     return path, outputs
 
@@ -216,7 +216,7 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
         if os.environ.get('AIR_PROGRESS'):
             print(f'checking {index}/{len(names)} {name}', file=sys.stderr, flush=True)
         if len(functions[name]) != 1:
-            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': []})
+            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': [], 'visits': 0, 'iterations': 0})
             continue
         checker = Checker(functions, prefixes, source_for, strict, visit_budget, alternatives)
         results.append(checker.check(name))

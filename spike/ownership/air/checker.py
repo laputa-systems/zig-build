@@ -23,6 +23,8 @@ class CheckResult(TypedDict):
     discharged: list[str]
     alternatives: int
     merges: list[str]
+    visits: int
+    iterations: int
 
 
 type Requirement = tuple[str, str, tuple[tuple[str, int | str], ...], tuple[str, ...]]
@@ -175,6 +177,7 @@ class Checker:
         self.exit_stack: list[list[tuple[State, Value]]] = []
         self.peak_alternatives = 0
         self.merges: set[str] = set()
+        self.iterations = 0
         self.teardown_depth = 0
 
     def unknown(self, reason: str):
@@ -852,6 +855,7 @@ class Checker:
             if self.element_free(node.arms[0]):
                 head = [clone_state(state)]
                 produced = []
+                self.iterations += 1
                 for head_state in head:
                     body_state = clone_state(head_state)
                     body_state.flow = ''
@@ -874,6 +878,7 @@ class Checker:
             exits = []
             for _ in range(32):
                 produced = []
+                self.iterations += 1
                 for head_state in head:
                     body_state = clone_state(head_state)
                     body_state.flow = ''
@@ -1043,6 +1048,7 @@ class Checker:
         self.visits = 0
         self.peak_alternatives = 0
         self.merges = set()
+        self.iterations = 0
         self.active = [name]
         state = State()
         fn = self.functions[name][0]
@@ -1054,7 +1060,7 @@ class Checker:
                 args.append(Value(frozenset([Token(region, (), (source_line(self.source_for(name), name), 1))])) if pointer_type(node.text) or 'mem.Allocator' in node.text else Value())
         self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
-        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges)}
+        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
 
 
 PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')

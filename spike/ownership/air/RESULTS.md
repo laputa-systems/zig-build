@@ -342,6 +342,43 @@ Measured on the pinned BPOZ clients with `k = 4`:
 | `intern_destroy_invalid` | rejected | rejected | `R1` borrow at `intern.zig:115:38`, invalidated by the pool `deinit` free at `101:49`, use at `7:49` |
 | `intern_growth_valid` | accepted | unproven | `unknown-provenance` in `appendTo`/`copy` (`slice_elem_val` fields of moved chunk descriptors) and `maybe-dead` in `deinit` from merged list generations |
 
-The destroy client now has the required rule, locations and trusted dependency list. The growth client still fails step C's acceptance: the pool's chunk descriptor array is a list of aggregates, and the textual model loses the aggregate's `bytes` field when the list grows past the alternative bound, so `appendTo` gets an unmodelled destination and `deinit` frees an element union that includes a dead descriptor generation. No false rejection occurs; the pair is 1/2 agreement.
+The destroy client now has the required rule, locations and trusted dependency list. The growth client still fails step C's acceptance: the pool's chunk descriptor array is a list of aggregates, and the textual model loses the aggregate's `bytes` field when the list grows past the alternative bound, so `appendTo` gets an unmodelled destination and `deinit` frees an element union that includes a dead descriptor generation. No false rejection occurs; the pair is 1/2 agreement at the default bound. The clients result lists 15 trusted contract patterns, including the three Swiss map operations.
+
+## Step D: alternative-bound measurements (O3c)
+
+All runs reuse the checked-in AIR dumps at a 20,000-instruction budget per root, so AIR generation is outside the timing. Wall time and peak resident memory are from `/usr/bin/time -l` around the whole process, including dump parsing; each cell is one run. Fixtures use the cached dumps and both modes.
+
+| k | Fixtures | `intern.zig` accepted/rejected/unproven | `btree.zig` accepted/rejected/unproven |
+| --- | --- | --- | --- |
+| 1 | 36/48 | 45/0/185 | 20/0/31 |
+| 2 | 38/48 | 45/0/185 | 18/0/33 |
+| 4 | 38/48 | 45/0/185 | 17/0/34 |
+| 8 | 38/48 | 45/0/185 | 17/0/34 |
+
+| k | intern peak alternatives | forced merges | visits | loop iterations | wall s | peak MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 15 | 168 | 924,621 | 19,052 | 74.9 | 83.7 |
+| 2 | 15 | 145 | 1,965,199 | 65,840 | 169.1 | 82.7 |
+| 4 | 46 | 140 | 2,379,764 | 72,998 | 164.6 | 83.3 |
+| 8 | 54 | 134 | 2,495,248 | 50,617 | 147.0 | 84.4 |
+
+| k | btree peak alternatives | forced merges | visits | loop iterations | wall s | peak MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 4 | 39 | 162,862 | 1,539 | 8.7 | 64.0 |
+| 2 | 6 | 29 | 300,110 | 2,129 | 17.3 | 65.3 |
+| 4 | 10 | 26 | 334,125 | 1,687 | 17.4 | 66.1 |
+| 8 | 18 | 23 | 355,279 | 1,931 | 18.9 | 68.4 |
+
+| k | growth | destroy | client peak alternatives | client visits | client wall s | client peak MiB |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | unproven | unproven | 5 / 5 | 2,526 / 2,212 | 0.9 | 63.2 |
+| 2 | unproven | unproven | 11 / 11 | 4,383 / 3,250 | 1.2 | 63.7 |
+| 4 | unproven | rejected | 92 / 54 | 28,908 / 15,180 | 5.4 | 68.7 |
+| 8 | unproven | rejected | 172 / 94 | 86,738 / 43,010 | 15.4 | 78.3 |
+
+The intern verdicts are constant across the bound: 45 accepted, no rejection, and the same reasons, with 19 accepted functions still carrying parameter requirements. The btree acceptance drop from 20 to 17 is budget exhaustion, not precision: `budget:visits` rises from 3 to 15 functions as alternatives multiply (k=8 has the same 17/34 verdicts as k=4). No run rejects anything.
+
+The destroy client's rejection needs k ≥ 4: at k = 1 and 2 the deinit teardown runs on merged chunk configurations, the freed payload becomes `maybe-dead`, and the use is unproven. At k = 4 and 8 the payload is definitely dead and R1 fires. The growth client is unproven at every bound, so raising k does not buy its acceptance; the cost is paid for the destroy rejection and for btree's k=1 precision. Intern's peak alternatives exceed k because the peak is counted before a forced merge. The wall-time non-monotonicity (k=2 slower than k=4/8) is a single-run measurement of different loop iteration counts, not a stable trend.
+
 
 

@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **State:** `active`. Milestone reached: **first release published and installed**. `release-9572e4f3f4438a9abb2a97fb33c78e8488ad1e25` (`R2`) carries the three qualified archives; the downloaded release passes `make release-check` against `qualified.lock.json` and its `SHA256SUMS` matches. Producer `release-79a87118ebaa6b68726504cd2e65522c18da149d` (`L5`).
+- **State:** `winding down`. Milestone reached: **first release published and installed**. `release-9572e4f3f4438a9abb2a97fb33c78e8488ad1e25` (`R2`) carries the three qualified archives; the downloaded release passes `make release-check` against `qualified.lock.json` and its `SHA256SUMS` matches. Producer `release-79a87118ebaa6b68726504cd2e65522c18da149d` (`L5`).
 - **Campaign:** `zig` — owned Zig 0.17.1 toolchain with the pinned `laputa-systems/llvm-prebuilt-musl` LLVM/Clang/LLD implementation.
 - **Candidate proof:** CI and independent local builds of `9572e4f` are byte-identical on every target (E-044). The native matrices match the oracle with no candidate-only failures on x86-64 (E-045), arm64 Linux under `ctrs` (E-046), and macOS (E-047); extracted smoke passes on all three. `big-pile-of-zig` `test-unit` fails the same 36 lines as the bundled official compiler (E-048). The macOS provenance check uses LLVM since `5ca66f3` because the official compiler's self-hosted aarch64 macOS backend exhausts memory (ZIG-3).
 - **CI:** hosted macOS runners report 7 GB, below Zig's 8 GB bound for compiling itself; the action passes `ZIG_MAXRSS=8000000000` there (`9572e4f`). CI runs on pull requests and `workflow_dispatch`, not on pushes to `master`.

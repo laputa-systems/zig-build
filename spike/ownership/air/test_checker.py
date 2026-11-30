@@ -6,6 +6,8 @@ from parser import Function, parse_body
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
 LIST = 'array_list.Aligned(*u8,null)'
 LIST_FUNCTIONS = dict(ALLOCATOR, **{LIST + '.' + name: [Function(LIST + '.' + name, [])] for name in ('append', 'pop', 'deinit')})
+SWISS = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
+SWISS_FUNCTIONS = dict(ALLOCATOR, **{SWISS + '.' + name: [Function(SWISS + '.' + name, [])] for name in ('get', 'put', 'deinit')})
 
 class CheckerTests(unittest.TestCase):
     def check(self, lines: str, strict: bool = False, functions: dict[str, list[Function]] | None = None) -> CheckResult:
@@ -762,6 +764,131 @@ class CheckerTests(unittest.TestCase):
 '''.strip('\n').splitlines())
         self.assertEqual([node.number for node in body], ['0', '3'])
         self.assertEqual([[node.number for node in arm] for arm in body[0].arms], [['1'], ['2']])
+
+    def test_element_teardown_runs_once_and_frees_every_element(self):
+        def body(stale: str) -> str:
+            return f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*{LIST})
+  %2!= store(%1, <{LIST}, .{{ .items = &.{{}}[0..0], .capacity = 0 }}>)
+  %3 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %4 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %5!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %3])
+  %6!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %4])
+  %7!= loop(void, {{
+    %8 = struct_field_ptr_index_0(*[]*u8, %1)
+    %9 = load([]*u8, %8)
+    %10 = alloc(*usize)
+    %11!= store(%10, @.zero_usize)
+    %12 = load(usize, %10)
+    %13 = slice_elem_val(%9, %12)
+    %14!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %13])
+    %15 = add(%12, @.one_usize)
+    %16!= store(%10, %15)
+    %17!= repeat(%7)
+  }})
+{stale}  %18!= ret_safe(@.void_value)
+"""
+        clean = self.check(body(''), functions=LIST_FUNCTIONS)
+        self.assertEqual(clean['verdict'], 'accepted')
+        self.assertEqual(clean['unproven'], [])
+        stale = self.check(body('  %19 = load(u8, %3)\n'), functions=LIST_FUNCTIONS)
+        self.assertEqual(stale['verdict'], 'rejected')
+        self.assertEqual({v[0] for v in stale['violations']}, {'R1'})
+
+    def test_first_weak_store_does_not_poison_the_cell(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        state.kind['heap:l#1'] = 'heap'
+        slot = Value(frozenset([Token('heap:l#1', (('elem', '?'),), (1, 1))]))
+        field = Value(frozenset([Token('heap:p#1', (), (1, 1))]))
+        element = Value(field.tokens, fields=(field,))
+        checker.memory_store(state, slot, element)
+        cell = state.memory[('heap:l#1', (('elem', '?'),))]
+        self.assertFalse(cell.poison)
+        self.assertEqual(len(cell.fields), 1)
+        other = Value(frozenset([Token('heap:p#2', (), (2, 1))]), fields=(field,))
+        checker.memory_store(state, slot, other)
+        cell = state.memory[('heap:l#1', (('elem', '?'),))]
+        self.assertFalse(cell.poison)
+        self.assertEqual(len(cell.fields), 1)
+        self.assertEqual({token.region for token in cell.tokens}, {'heap:p#1', 'heap:p#2'})
+
+    def test_loading_an_empty_slice_is_not_an_unknown(self):
+        result = self.check("""
+  %0 = alloc(*[]u8)
+  %1!= store(%0, <[]u8, &.{}[0..0]>)
+  %2 = load([]u8, %0)
+  %3 = slice_elem_val(%2, @.zero_usize)
+  %4!= ret_safe(@.void_value)
+""")
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['unproven'], [])
+
+    def test_merged_alternatives_report_deadness_as_maybe_dead(self):
+        checker = Checker({}, [], lambda _: '')
+        checker.alternatives = 1
+        token = Token('heap:x#1', (), (1, 1))
+        first, second = State(env={'0': Value(frozenset([token]))}), State(env={'0': Value(frozenset([token]))})
+        for state in (first, second):
+            state.kind['heap:x#1'] = 'heap'
+            state.extent['heap:x#1'] = 'one'
+            state.owner['heap:x#1'] = frozenset(['stack:h#1'])
+        first.status['heap:x#1'] = (2, 2)
+        merged = checker.select([first, second], 'test:merge')
+        self.assertEqual(len(merged), 1)
+        checker.free(merged[0], Value(frozenset([token])),
+                     Value(frozenset([Token('stack:h#1', (), (2, 2))])), 'one', (3, 3))
+        self.assertEqual(checker.violations, set())
+        self.assertEqual(checker.unproven, {'maybe-dead'})
+
+    def test_swiss_map_put_and_deinit_keep_key_bytes_usable(self):
+        result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %2 = alloc(*{SWISS})
+  %3!= call(<fn (*{SWISS}, mem.Allocator, []const u8, u32) void, (function '{SWISS}.put')>, [%2, %0, %1, @.zero_u32])
+  %4!= call(<fn (*{SWISS}, mem.Allocator) void, (function '{SWISS}.deinit')>, [%2, %0])
+  %5 = slice_ptr([*]u8, %1)
+  %6 = load(u8, %5)
+  %7!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %8!= ret_safe(@.void_value)
+""", functions=SWISS_FUNCTIONS)
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['unproven'], [])
+        self.assertTrue(any('swiss' in name and 'put' in name for name in result['contracts']))
+        self.assertTrue(any('swiss' in name and 'deinit' in name for name in result['contracts']))
+
+    def test_swiss_map_get_reads_the_key_and_catches_dead_bytes(self):
+        result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %2 = alloc(*{SWISS})
+  %3!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %4 = call(<fn (*const {SWISS}, []const u8) ?u32, (function '{SWISS}.get')>, [%2, %1])
+  %5!= ret_safe(@.void_value)
+""", functions=SWISS_FUNCTIONS)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual({v[0] for v in result['violations']}, {'R1'})
+
+    def test_free_before_publishing_a_copied_payload_is_rejected(self):
+        result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %2!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %3 = alloc(*{LIST})
+  %4!= store(%3, <{LIST}, .{{ .items = &.{{}}[0..0], .capacity = 0 }}>)
+  %5!= call(<fn (*{LIST}, *mem.Allocator, []u8) void, (function '{LIST}.append')>, [%3, %0, %1])
+  %6 = struct_field_ptr_index_0(*[]u8, %3)
+  %7 = load([]u8, %6)
+  %8 = slice_elem_ptr(*u8, %7, @.zero_usize)
+  %9 = load([]u8, %8)
+  %10 = slice_ptr([*]u8, %9)
+  %11 = load(u8, %10)
+  %12!= ret_safe(@.void_value)
+""", functions=LIST_FUNCTIONS)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual({v[0] for v in result['violations']}, {'R1'})
 
 
 if __name__ == '__main__':

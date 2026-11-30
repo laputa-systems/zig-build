@@ -375,7 +375,19 @@ Expected spike outcome: the allocator, arena, container, and print contracts are
 
 `ArenaAllocator.allocator` and `DebugAllocator.allocator` need no contract: their bodies return `{ptr = arg0, vtable = const}` (`ArenaAllocator.zig:34-44`), and the `impl` entry interprets that value.
 
-### 4.3 Contract identity and cache keys
+### 4.3 Container contracts and teardown (O3c)
+
+The textual checker matches container operations by mangled name. Each contract states whether it models implementation lifetime effects or a declared API restriction:
+
+- `array_list.Aligned(T).{ensureUnusedCapacity,ensureTotalCapacity,ensureTotalCapacityPrecise,append,addOne}` model growth: the old `items` storage is freed through the allocator (and therefore dies, with its element tokens), a fresh storage region takes its place, existing element cells move to it, and the appended element is written to the unknown-element cell. The allocator handle is required; a missing handle is `unproven(allocator-handle)`. `on error` leaves the list unchanged.
+- `array_list.Aligned(T).{appendAssumeCapacity,addOneAssumeCapacity}` are a declared API restriction: capacity is asserted, not grown, so no storage moves.
+- `array_list.Aligned(T).pop` reads the last element cell; `allocatedSlice` reads the storage; `deinit` frees the storage through the allocator once.
+- `swiss.map.Custom(hash_map.StringContext,[]const u8,V).put` is a declared borrowing restriction: it retains a borrowed key descriptor, and table growth frees only table storage, never key payloads. `get` reads the key bytes and stored keys, with no lifetime effect. `deinit` frees table storage without reading or freeing key bytes. A failed `put` leaves the map's contents unchanged. `hash_map.StringContext.{hash,eql}` read their byte arguments.
+- A loop that traverses an indexed sequence and frees each element's payload is recognized statically and checked as **collection teardown**: one pass over the union of element cells, so every distinct element is freed once and the induction variable does not cause a second free. Other loops keep the ordinary fixpoint.
+
+These contracts are trusted boundaries for the same reason as the allocator and print contracts: their bodies contain remap, vtable, or runtime-zero-size branches the textual model does not follow. A client that stores an owned token into a container and then drops the container must rely on the container's contract, and every accepted result lists it.
+
+### 4.4 Contract identity and cache keys
 
 Contract identity is `decl` plus the SHA-256 of the contract's canonical text (directives normalized, comments stripped). The set digest is the SHA-256 of the identities sorted by `decl`.
 

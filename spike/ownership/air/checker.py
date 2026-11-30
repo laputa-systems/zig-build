@@ -175,6 +175,7 @@ class Checker:
         self.exit_stack: list[list[tuple[State, Value]]] = []
         self.peak_alternatives = 0
         self.merges: set[str] = set()
+        self.teardown_depth = 0
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
@@ -195,7 +196,7 @@ class Checker:
             if dead and token.region in state.uncertain:
                 self.unknown('maybe-dead')
             elif dead:
-                self.violation(state, 'R1', token.borrow, dead, state.loc)
+                self.violations.add(('R1', token.borrow, dead, state.loc))
             if self.strict and token in state.suspended:
                 certainty, at = state.suspended[token]
                 if certainty == 'definite':
@@ -375,10 +376,14 @@ class Checker:
     def memory_store(self, state: State, pointer: Value, value: Value):
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
-            if len(pointer.tokens) == 1 and not token.region.endswith(SUMMARY) and not any(step[1] == '?' for step in token.path):
-                write_cell(state.memory, token.region, token.path, value)
-            else:
-                write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), value]))
+            strong = len(pointer.tokens) == 1 and not token.region.endswith(SUMMARY) and not any(step[1] == '?' for step in token.path)
+            if not strong:
+                cell = (token.region, token.path)
+                occupied = cell in state.memory or any(region == token.region and len(path) > len(token.path) and path[:len(token.path)] == token.path
+                                                      for region, path in state.memory)
+                if not occupied:
+                    strong = True
+            write_cell(state.memory, token.region, token.path, value if strong else union([read_cell(state.memory, token.region, token.path), value]))
             state.initialized.add((token.region, token.path))
         if pointer.poison or not pointer.tokens:
             self.unknown('unknown-provenance')
@@ -388,7 +393,8 @@ class Checker:
             return
         if value.poison or not value.tokens:
             self.unknown('unknown-provenance')
-        ambiguous = len({token.region for token in value.tokens}) > 1
+        elementwise = value.origin is not None and any(step[0] == 'elem' for step in value.origin[1])
+        ambiguous = len({token.region for token in value.tokens}) > 1 and not elementwise and not self.teardown_depth
 
         def invalid(borrow: tuple[int, int], invalidated: tuple[int, int]):
             if ambiguous:
@@ -630,6 +636,44 @@ class Checker:
             joined.extend(self.select(groups[flow], site + ('' if not flow else ':' + flow)))
         return joined
 
+    def element_free(self, body: list[Instruction]) -> bool:
+        tainted: set[str] = set()
+        found = False
+        propagation = {'ptr_cast', 'bit_cast', 'addrspace_cast', 'optional_payload', 'unwrap_errunion_payload',
+                       'wrap_errunion_payload', 'intcast', 'trunc', 'optional_payload_ptr', 'unwrap_errunion_payload_ptr',
+                       'struct_field_ptr', 'slice_elem_ptr', 'ptr_elem_ptr', 'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr',
+                       'aggregate_init', 'union_init', 'splat'}
+
+        def visit(instructions: list[Instruction]):
+            nonlocal found
+            for node in instructions:
+                if found:
+                    return
+                refs = re.findall(r'%([0-9]+)', node.text)
+                tag = node.tag
+                if tag in ('slice_elem_val', 'ptr_elem_val', 'array_elem_val'):
+                    tainted.add(node.number)
+                elif tag == 'load':
+                    if refs and refs[-1] in tainted:
+                        tainted.add(node.number)
+                elif tag.startswith('struct_field_ptr_index_') or tag in propagation:
+                    if refs and refs[-1] in tainted:
+                        tainted.add(node.number)
+                elif tag in ('store', 'store_safe', 'memcpy', 'memmove', 'memset', 'memset_safe'):
+                    if len(refs) >= 2 and refs[1] in tainted:
+                        tainted.add(refs[0])
+                elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
+                    functions = re.findall(r"\(function '([^']+)'\)", node.text)
+                    contract = contract_match(functions[-1]) if functions else None
+                    if contract and contract[1] in ('free-one', 'free-many') and any(ref in tainted for ref in refs):
+                        found = True
+                        return
+                for arm in node.arms:
+                    visit(arm)
+
+        visit(body)
+        return found
+
     def instruction(self, state: State, node: Instruction, frame: str, baseline: int) -> list[State]:
         tag, text = node.tag, node.text
         if tag == 'arg':
@@ -654,7 +698,7 @@ class Checker:
             self.memory_store(state, get(0), get(1))
         elif tag == 'load':
             out = self.memory_load(state, get(1))
-            if pointer_type(operands[0]) and not out.tokens:
+            if pointer_type(operands[0]) and not out.tokens and out.length != 'zero':
                 out.poison = True
         elif tag == 'wrap_errunion_err':
             out = Value(exit_kind='error')
@@ -805,6 +849,26 @@ class Checker:
         elif tag in ('loop', 'loop_switch_br'):
             if not node.arms:
                 return [state]
+            if self.element_free(node.arms[0]):
+                head = [clone_state(state)]
+                produced = []
+                for head_state in head:
+                    body_state = clone_state(head_state)
+                    body_state.flow = ''
+                    self.teardown_depth += 1
+                    try:
+                        produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+                    finally:
+                        self.teardown_depth -= 1
+                backedges = []
+                exits = []
+                for output in produced:
+                    if output.flow == 'repeat':
+                        output.flow = ''
+                        backedges.append(output)
+                    else:
+                        exits.append(output)
+                return self.join(head + exits + backedges, 'loop:' + frame + ':' + node.number)
             head = [clone_state(state)]
             previous = None
             exits = []
@@ -892,8 +956,11 @@ class Checker:
             out = Value(frozenset(Token(t.region, t.path + (step,), t.borrow, t.identity) for t in base.tokens), poison=base.poison)
         elif tag in ('ptr_elem_val', 'slice_elem_val', 'atomic_load'):
             base = get(0)
-            pointer = base if tag == 'atomic_load' else Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
-            out = self.memory_load(state, pointer)
+            if tag != 'atomic_load' and base.length == 'zero':
+                out = Value()
+            else:
+                pointer = base if tag == 'atomic_load' else Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+                out = self.memory_load(state, pointer)
         elif tag in ('array_elem_val', 'legalize_vec_elem_val'):
             base = get(0)
             out = union(base.fields) if base.fields else Value(base.tokens, poison=base.poison)
@@ -1207,7 +1274,7 @@ def join_status(paths: list[tuple[State, Value]], frame: str | None) -> tuple[di
         if not reach:
             continue
         status[region] = dead[0][0].status[region]
-        if reach == 'poison' or any(region in path_state.uncertain for path_state, _ in dead):
+        if len(dead) != len(paths) or reach == 'poison' or any(region in path_state.uncertain for path_state, _ in dead):
             uncertain.add(region)
     return status, uncertain
 

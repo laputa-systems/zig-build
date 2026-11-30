@@ -316,4 +316,32 @@ The fixture change is a precision loss, not a new acceptance: the container loop
 
 The two client functions now reach the Swiss-map boundary rather than the allocation-name blocker: the pool's `get`/`put`/`deinit` calls are modelled by trusted contracts, and the remaining reasons are `maybe-dead` and `unknown-provenance` inside the pool's own copying and chunk bookkeeping. Step C owns those.
 
+## Step C: intern clients, Swiss contracts, and teardown (O3c)
+
+The intern pair now exercises the `swiss.String(u32)` boundary and the pool's own bodies. Contracts cover exactly the operations the pool calls:
+
+- `get` reads the key and stored key bytes and has no lifetime effect;
+- `put` retains a borrowed key descriptor, and table growth frees table storage but never key payloads; a failed `put` leaves the map's contents unchanged;
+- `deinit` frees table storage without reading or freeing key bytes;
+- `StringContext.hash`/`eql` read their byte arguments.
+
+Regression tests pin the boundary: after `put` and map `deinit` the key bytes stay usable; `get` with freed key bytes is rejected by R1; a corrupted body that frees a copied payload before publishing it into a list is rejected by R1 when the list is read.
+
+The pool bodies are analyzed, not trusted. That exposed three model defects, all fixed:
+
+- A join that sees a region dead in only some merged configurations used to record it as definitely dead. It now records `maybe-dead`, so a partial merge cannot produce a false rejection. This removed the unsound rejections that had briefly raised fixture agreement to 40/48; the sound figure is 38/48.
+- A weak update into an element cell that did not exist yet unioned an empty value with the stored aggregate, which marked the cell poisoned. The first write is now strong; subsequent writes union.
+- A load of a known-empty slice was treated as unknown provenance. A zero-length value stays empty and its element access is not explored.
+
+Container loops that free each element (pool `deinit` over chunks) are recognized as a collection teardown and checked once over the union of element cells, so the abstract induction variable cannot free the same element in two iterations. The check is a static taint from `slice_elem_val` through stores, field pointers and loads to a free contract; a teardown free is element-wise and therefore definite rather than ambiguous.
+
+Measured on the pinned BPOZ clients with `k = 4`:
+
+| Client | Expected | Step C | Reason |
+| --- | --- | --- | --- |
+| `intern_destroy_invalid` | rejected | rejected | `R1` borrow at `intern.zig:115:38`, invalidated by the pool `deinit` free at `101:49`, use at `7:49` |
+| `intern_growth_valid` | accepted | unproven | `unknown-provenance` in `appendTo`/`copy` (`slice_elem_val` fields of moved chunk descriptors) and `maybe-dead` in `deinit` from merged list generations |
+
+The destroy client now has the required rule, locations and trusted dependency list. The growth client still fails step C's acceptance: the pool's chunk descriptor array is a list of aggregates, and the textual model loses the aggregate's `bytes` field when the list grows past the alternative bound, so `appendTo` gets an unmodelled destination and `deinit` frees an element union that includes a dead descriptor generation. No false rejection occurs; the pair is 1/2 agreement.
+
 

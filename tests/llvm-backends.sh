@@ -76,6 +76,29 @@ for model in x86_64-linux-musl:x86_64_v3 x86_64-linux-musl:diamondrapids aarch64
     check_feature_diagnostics "$work/$cpu-c.log"
 done
 
+cat >"$work/branch.zig" <<'ZIG'
+fn half(x: u8) !u8 {
+    if (x == 0) return error.Zero;
+    return x / 2;
+}
+export fn answer(x: u8) u8 {
+    return half(x) catch 1;
+}
+ZIG
+if ! "$zig" build-obj "$work/branch.zig" -target x86_64-linux-musl -O Debug -fllvm -flibllvm \
+    --cache-dir "$work/cache" --global-cache-dir "$work/global-cache" \
+    "-femit-bin=$work/branch.o" "--verbose-llvm-ir=$work/branch.ll" >"$work/branch.log" 2>&1; then
+    cat "$work/branch.log" >&2
+    exit 1
+fi
+grep -q 'br i1 .*!prof' "$work/branch.ll" || { printf '%s\n' 'the textual IR fixture lost its weighted branch' >&2; exit 1; }
+if ! "$zig" cc -target x86_64-linux-musl -Wno-override-module -c "$work/branch.ll" -o "$work/branch-ir.o" \
+    >"$work/branch-ir.log" 2>&1; then
+    printf '%s\n' 'the textual IR dump does not parse' >&2
+    cat "$work/branch-ir.log" >&2
+    exit 1
+fi
+
 target=riscv64-linux-musl
 if compile "$target" >"$work/rejected.log" 2>&1 || [ -e "$work/$target.o" ]; then
     printf 'excluded LLVM target produced an object or reported success: %s\n' "$target" >&2

@@ -281,3 +281,15 @@ The selected Python standard asks for pinned `ruff` and `ty` checks. This reposi
 ```sh
 BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B -m unittest discover -s spike/ownership/air -p 'test_*.py' -v
 ```
+
+## Step A: domain invariants (O3c)
+
+Step A fixes the three state-model defects an external review found at `02061ec`, and it changes no other verdict except the copy case below.
+
+- **Semantic equality covers every transfer-relevant fact.** `state_signature` now includes region kind, allocator owner, extent, generation counters, check bindings, the error-exit alternatives, the control destination and pending result, in addition to status, lifetime certainty, memory, environment and suspensions. Regressions compare states that differ only in lifetime certainty, owner, kind, extent, generation or a check binding.
+- **Summaries take only weak updates.** `memory_store` performs a strong update only when the place is one token in a non-summary region. A store through a `#0` region unions the old and new values, so one summary object can no longer erase its siblings; `test_summary_region_takes_only_weak_updates` pins that law.
+- **Copies replace destination provenance or poison it.** A copy reads the cell at each source token, including an aggregate's fields or its descendant element cells. It then replaces the pointer contents of every destination cell under the copied place, and of the wildcard element cell, so the destination's old pointers do not survive. When the source's contents are not modelled, the destination is poisoned and the function is `unproven(memory-copy)`. Regressions cover a pointer carried by a copy (`rejected` after its free), a destination whose dead old pointer must not survive the copy (`accepted`), and an unmodelled source (`unproven`).
+- **Scalar, pointer, uninitialised and unknown stay distinct.** A pointer load from a cell with no stored tokens is poisoned; a scalar load of the same kind of cell returns an integer. `test_uninitialised_cell_is_unknown_for_pointers_but_scalar_for_bytes` pins both.
+
+The suite has 44 tests and passes. Fixtures remain 40/48 in both modes. `intern.zig` remains 44 accepted, 0 rejected and 186 unproven per function. `btree.zig` moves from 17 accepted and 34 unproven to 16 and 35: `btree.map.bytesWindow` reads a key window with a byte copy from a slice whose contents the checker does not model, so it is now `unproven(memory-copy)` instead of an unjustified acceptance. Both corpus verdict files are identical under `PYTHONHASHSEED=0` and `1`.
+

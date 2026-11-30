@@ -300,7 +300,7 @@ class Checker:
     def memory_store(self, state: State, pointer: Value, value: Value):
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
-            if len(pointer.tokens) == 1 and not any(step[1] == '?' for step in token.path):
+            if len(pointer.tokens) == 1 and not token.region.endswith(SUMMARY) and not any(step[1] == '?' for step in token.path):
                 write_cell(state.memory, token.region, token.path, value)
             else:
                 write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), value]))
@@ -691,9 +691,11 @@ class Checker:
                 if not source.tokens:
                     self.unknown('unknown-provenance')
                 self.use(state, source)
-                content = union(load_cell(state.memory, t.region, t.path + (('elem', '?'),)) for t in source.tokens)
-                if content.tokens or content.poison:
-                    self.memory_store(state, Value(frozenset(element(t) for t in destination.tokens), poison=destination.poison), content)
+                content = copied_content(state, source)
+                if content.poison:
+                    self.unknown('memory-copy')
+                for token in destination.tokens:
+                    copy_into(state.memory, token, content)
         elif tag == 'slice':
             out = get(1)
             out = Value(out.tokens, poison=out.poison)
@@ -836,6 +838,48 @@ def rename_state(state: State, old: str, new: str):
         extent = state.extent.pop(old)
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
+
+
+def copied_content(state: State, source: Value) -> Value:
+    if source.poison or not source.tokens:
+        return Value(poison=True)
+    values = []
+    for token in source.tokens:
+        content = content_at(state.memory, token.region, token.path)
+        if content is not None:
+            values.append(content)
+        elif state.kind.get(token.region) in ('global', 'const'):
+            values.append(Value())
+        else:
+            return Value(poison=True)
+    content = union(values)
+    return Value(content.tokens, poison=content.poison)
+
+
+def content_at(memory: Memory, region: str, path: Path) -> Value | None:
+    direct = memory.get((region, path))
+    if direct is not None:
+        return direct
+    if path and path[-1][0] == 'elem':
+        found = load_cell(memory, region, path)
+        if found != Value():
+            return found
+    cells = [value for (cell_region, cell_path), value in memory.items()
+             if cell_region == region and len(cell_path) > len(path) and cell_path[:len(path)] == path]
+    return union(cells) if cells else None
+
+
+def with_content(value: Value, content: Value) -> Value:
+    return Value(content.tokens, tuple(with_content(field, content) for field in value.fields),
+                 value.origin, value.poison or content.poison, value.exit_kind)
+
+
+def copy_into(memory: Memory, token: Token, content: Value):
+    for key in [key for key in memory if key[0] == token.region and key[1][:len(token.path)] == token.path]:
+        memory[key] = with_content(memory[key], content)
+    target = token.path[:-1] if token.path and token.path[-1][0] == 'elem' else token.path
+    key = (token.region, target + (('elem', '?'),))
+    memory[key] = with_content(memory.get(key, Value()), content)
 
 
 def element(token: Token) -> Token:
@@ -1009,7 +1053,12 @@ def canonical(value: Value) -> str:
 
 
 def state_signature(state: State) -> str:
-    return repr((sorted(state.status.items()), sorted((repr(k), canonical(v)) for k, v in state.memory.items()), sorted((k, canonical(v)) for k, v in state.env.items()), sorted((repr(k), v) for k, v in state.suspended.items())))
+    return repr((sorted(state.status.items()), sorted(state.uncertain), sorted(state.kind.items()),
+                 sorted((region, sorted(owner)) for region, owner in state.owner.items()), sorted(state.extent.items()),
+                 sorted(state.generation.items()), sorted(state.checks.items()), state.flow, canonical(state.result),
+                 sorted((key, state_signature(error_state)) for key, error_state in state.errors.items()),
+                 sorted((repr(k), canonical(v)) for k, v in state.memory.items()), sorted((k, canonical(v)) for k, v in state.env.items()),
+                 sorted((repr(k), v) for k, v in state.suspended.items())))
 
 
 SCALAR_TAGS = frozenset('add add_safe sub sub_safe mul mul_safe div div_floor div_trunc div_exact rem mod cmp_eq cmp_neq cmp_lt cmp_lte cmp_gt cmp_gte cmp_lte_errors_len bool_not not and or xor bit_and bit_or shl shl_exact shr min max add_wrap sub_wrap mul_wrap add_sat sub_sat shl_sat abs clz ctz popcount byte_swap bit_reverse int_cast fpext reduce get_union_tag is_named_enum_value tag_name error_name int_from_error error_from_int error_set_has_value ret_addr is_null is_non_null is_err is_non_err unwrap_errunion_err wrap_errunion_err err_name int_from_bool slice_len breakpoint fence'.split())

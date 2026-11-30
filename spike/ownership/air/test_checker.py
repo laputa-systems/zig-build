@@ -1,6 +1,6 @@
 import unittest
 
-from checker import Checker, CheckResult
+from checker import Checker, CheckResult, State, Token, Value, state_signature
 from parser import Function, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
@@ -508,6 +508,114 @@ class CheckerTests(unittest.TestCase):
                 self.assertEqual(result['verdict'], verdict)
                 if verdict == 'unproven':
                     self.assertIn('ambiguous-free', result['unproven'])
+
+    def test_state_equality_distinguishes_lifetime_certainty(self):
+        definite, possible = State(), State()
+        for state in (definite, possible):
+            state.kind['heap:a#1'] = 'heap'
+            state.status['heap:a#1'] = (3, 1)
+        possible.uncertain.add('heap:a#1')
+        self.assertNotEqual(state_signature(definite), state_signature(possible))
+        other_owner = State(kind=dict(definite.kind), status=dict(definite.status), owner={'heap:a#1': frozenset(['stack:b#1'])})
+        self.assertNotEqual(state_signature(definite), state_signature(other_owner))
+
+    def test_state_equality_distinguishes_transfer_relevant_facts(self):
+        base = State(kind={'heap:a#1': 'heap'}, status={'heap:a#1': (3, 1)}, extent={'heap:a#1': 'one'}, generation={'site': 2})
+        variants = [State(kind={'heap:a#1': 'stack'}, status=dict(base.status), extent=dict(base.extent), generation=dict(base.generation)),
+                    State(kind=dict(base.kind), status=dict(base.status), extent={'heap:a#1': 'many'}, generation=dict(base.generation)),
+                    State(kind=dict(base.kind), status=dict(base.status), extent=dict(base.extent), generation={'site': 3}),
+                    State(kind=dict(base.kind), status=dict(base.status), extent=dict(base.extent), generation=dict(base.generation), checks={'4': ('7', True)})]
+        self.assertEqual(len({state_signature(base)} | {state_signature(state) for state in variants}), 5)
+
+    def test_summary_region_takes_only_weak_updates(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        state.kind['heap:s#0'] = 'heap'
+        old, new = Token('heap:old#1', (), (1, 1)), Token('heap:new#1', (), (2, 1))
+        state.memory[('heap:s#0', (('field', 0),))] = Value(frozenset([old]))
+        checker.memory_store(state, Value(frozenset([Token('heap:s#0', (('field', 0),), (3, 1))])), Value(frozenset([new])))
+        self.assertEqual({t.region for t in state.memory[('heap:s#0', (('field', 0),))].tokens}, {'heap:old#1', 'heap:new#1'})
+
+    def test_byte_copy_over_an_aggregate_replaces_its_pointer(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = alloc(*example.Holder)
+  %4 = alloc(*example.Holder)
+  %5 = aggregate_init(example.Holder, [%1])
+  %6!= store(%3, %5)
+  %7 = aggregate_init(example.Holder, [%2])
+  %8!= store(%4, %7)
+  %9 = ptr_cast([*]u8, %3)
+  %10 = ptr_cast([*]const u8, %4)
+  %11!= memcpy(%9, %10)
+  %12!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %2])
+  %13 = struct_field_ptr_index_0(**u8, %3)
+  %14 = load(*u8, %13)
+  %15 = load(u8, %14)
+  %16!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual({v[0] for v in result['violations']}, {'R1'})
+
+    def test_byte_copy_drops_the_destination_pointer(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = alloc(*example.Holder)
+  %4 = alloc(*example.Holder)
+  %5 = aggregate_init(example.Holder, [%1])
+  %6!= store(%3, %5)
+  %7 = aggregate_init(example.Holder, [%2])
+  %8!= store(%4, %7)
+  %9 = ptr_cast([*]u8, %3)
+  %10 = ptr_cast([*]const u8, %4)
+  %11!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %12!= memcpy(%9, %10)
+  %13 = struct_field_ptr_index_0(**u8, %3)
+  %14 = load(*u8, %13)
+  %15 = load(u8, %14)
+  %16!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['unproven'], [])
+
+    def test_copy_from_unknown_contents_poisons_the_destination(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+  %3 = alloc(*example.Holder)
+  %4 = aggregate_init(example.Holder, [%1])
+  %5!= store(%3, %4)
+  %6 = ptr_cast([*]u8, %3)
+  %7 = slice_ptr([*]u8, %2)
+  %8!= memcpy(%6, %7)
+  %9 = struct_field_ptr_index_0(**u8, %3)
+  %10 = load(*u8, %9)
+  %11 = load(u8, %10)
+  %12!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertIn('memory-copy', result['unproven'])
+
+    def test_uninitialised_cell_is_unknown_for_pointers_but_scalar_for_bytes(self):
+        pointer = self.check("""
+  %0 = alloc(**u8)
+  %1 = load(*u8, %0)
+  %2 = load(u8, %1)
+  %3!= ret_safe(@.void_value)
+""")
+        self.assertEqual(pointer['verdict'], 'unproven')
+        self.assertEqual(pointer['unproven'], ['unknown-provenance'])
+        scalar = self.check("""
+  %0 = alloc(*u8)
+  %1 = load(u8, %0)
+  %2!= ret_safe(@.void_value)
+""")
+        self.assertEqual(scalar['verdict'], 'accepted')
 
     def test_switch_arms_stay_inside_switch(self):
         body = parse_body('''

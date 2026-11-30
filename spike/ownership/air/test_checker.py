@@ -221,6 +221,110 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'rejected')
         self.assertEqual([v[0] for v in result['violations']], ['R1'])
 
+    def test_replacing_a_buffer_in_a_loop_is_not_a_double_free(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*[]u8)
+  %2!= store(%1, <[]u8, &.{}[0..0]>)
+  %3!= loop(void, {
+    %4 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+    %5 = load([]u8, %1)
+    %6!= store(%1, %4)
+    %7!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %5])
+    %8!= repeat(%3)
+  })
+  %9 = load([]u8, %1)
+  %10!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %9])
+  %11!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertIn('allocation-generation', result['unproven'])
+
+    def test_exit_merge_keeps_a_buffer_freed_only_after_replacement_live(self):
+        grow = """
+  %0 = arg(*mem.Allocator, "gpa")
+  %1 = arg(*[]u8, "slot")
+  %2!= cond_br(@.bool_true, {
+    %3!= ret_safe(@.void_value)
+  }, {
+    %4 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+    %5 = load([]u8, %1)
+    %6!= store(%1, %4)
+    %7!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %5])
+    %8!= ret_safe(@.void_value)
+  })
+"""
+        replace = """
+  %0 = arg(*mem.Allocator, "gpa")
+  %1 = arg(*[]u8, "slot")
+  %2 = alloc(*[]u8)
+  %3 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+  %4 = load([]u8, %1)
+  %5!= store(%2, %4)
+  %6!= store(%1, %3)
+  %7 = load([]u8, %2)
+  %8!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %7])
+  %9 = alloc(*[]u8)
+  %10!= store(%9, %3)
+  %11!= ret_safe(@.void_value)
+"""
+        nested = """
+  %0 = arg(*mem.Allocator, "gpa")
+  %1 = arg(*[]u8, "slot")
+  %2!= cond_br(@.bool_true, {
+    %3!= ret_safe(@.void_value)
+  }, {
+    %4!= call(<fn (*mem.Allocator, *[]u8) void, (function 'example.replace')>, [%0, %1])
+    %5!= ret_safe(@.void_value)
+  })
+"""
+        functions = dict(ALLOCATOR, **{'example.grow': [Function('example.grow', grow.strip('\n').splitlines())],
+                                        'example.nested': [Function('example.nested', nested.strip('\n').splitlines())],
+                                        'example.replace': [Function('example.replace', replace.strip('\n').splitlines())]})
+        cases = (('replace', '%10', '', 'accepted'), ('grow', '%10', '', 'accepted'), ('grow', '%2', '', 'rejected'), ('nested', '%10', '', 'accepted'), ('nested', '%2', '', 'rejected'),
+                 ('grow', '%10', '  %20 = alloc(**u8)\n  %21!= store(%20, <*u8, @ptrFromInt(42)>)\n', 'unproven'))
+        for callee, leak, unknown, verdict in cases:
+            with self.subTest(callee=callee, freed=leak, unknown=bool(unknown)):
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*[]u8)
+  %2 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+  %3!= store(%1, {'%2!' if leak == '%10' else '%2'})
+{unknown}  %4!= call(<fn (*mem.Allocator, *[]u8) void, (function 'example.{callee}')>, [%0, %1])
+  %5!= call(<fn (*mem.Allocator, *[]u8) void, (function 'example.nested')>, [%0, %1])
+  %10 = load([]u8, %1)
+  %11!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, {leak}])
+  %12!= ret_safe(@.void_value)
+""", functions=functions)
+                self.assertEqual(result['verdict'], verdict)
+                if verdict == 'unproven':
+                    self.assertEqual(result['unproven'], ['maybe-dead'])
+
+    def test_constant_aggregate_fields_keep_empty_slices_empty(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*example.Map)
+  %2!= store(%1, <example.Map, .{ .buf = &.{}[0..0], .len = 0 }>)
+  %3 = load(example.Map, %1)
+  %4 = struct_field_val(%3, 0)
+  %5!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %4])
+  %6!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %4])
+  %7!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+
+    def test_constant_allocator_handle_is_identified_by_its_pointer(self):
+        handle = '<mem.Allocator, .{ .ptr = @as(*anyopaque, @ptrCast(&example.instance)), .vtable = &example.vtable }>'
+        result = self.check(f"""
+  %0 = call(<fn (mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [{handle}])
+  %1!= call(<fn (mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [{handle}, %0])
+  %2 = load(u8, %0)
+  %3!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual([v[0] for v in result['violations']], ['R1'])
+        self.assertEqual(result['unproven'], [])
+
     def test_whole_reload_sees_a_replaced_field(self):
         cases = {'second': 'rejected', 'first': 'accepted'}
         for freed, verdict in cases.items():
@@ -261,6 +365,46 @@ class CheckerTests(unittest.TestCase):
   %11!= ret_safe(@.void_value)
 """, functions=ALLOCATOR)
         self.assertEqual(result['verdict'], 'rejected')
+
+    def test_parameter_requirements_name_the_allocator(self):
+        result = self.check("""
+  %0 = arg(*mem.Allocator, "gpa")
+  %1 = arg(*u8, "p")
+  %2 = load(u8, %1)
+  %3!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %4!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['requirements'], [
+            ('free-capable', 'param:example.main:1', (), ('param:example.main:0',)),
+            ('live', 'param:example.main:1', (), ()),
+        ])
+
+    def test_visible_callees_are_listed_as_discharged(self):
+        functions = dict(ALLOCATOR, **{'example.read': [Function('example.read', ['  %0 = arg(*u8, "p")', '  %1 = load(u8, %0)', '  %2!= ret_safe(@.void_value)'])]})
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*u8) void, (function 'example.read')>, [%1])
+  %3!= ret_safe(@.void_value)
+""", functions=functions)
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['discharged'], ['example.read'])
+        self.assertEqual(result['requirements'], [])
+
+    def test_print_contract_covers_only_scalar_and_string_arguments(self):
+        functions = {'debug.print__func_9': [Function('debug.print__func_9', [])]}
+        cases = {'': 'accepted', 'u16': 'accepted', '[]const u8': 'accepted', 'example.Point': 'unproven', '*u16': 'unproven'}
+        for argument, verdict in cases.items():
+            with self.subTest(argument=argument):
+                result = self.check(f"""
+  %0 = aggregate_init(struct {{ {argument} }}, [@.zero_u16])
+  %1!= call(<fn (struct {{ {argument} }}) void, (function 'debug.print__func_9')>, [%0])
+  %2!= ret_safe(@.void_value)
+""", functions=functions)
+                self.assertEqual(result['verdict'], verdict)
+                if verdict == 'unproven':
+                    self.assertEqual(result['unproven'], ['contract-scope'])
 
     def test_switch_arms_stay_inside_switch(self):
         body = parse_body('''

@@ -1,6 +1,7 @@
 import collections
 from collections.abc import Callable
 import concurrent.futures
+import json
 import os
 from pathlib import Path
 import re
@@ -64,13 +65,14 @@ def analyze_fixture(item: tuple[Path, Path]) -> tuple[Path, list[list[CheckResul
         checker = Checker(functions, [path.stem + '.'], lambda _name: source, strict)
         results = [checker.check(name) for name in names if len(functions[name]) == 1]
         if len(results) != len(names):
-            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': []})
+            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': []})
         outputs.append(results)
     return path, outputs
 
 
-def fixture_tables(items: list[tuple[Path, Path]]) -> None:
+def fixture_tables(items: list[tuple[Path, Path]]) -> list[tuple[str, str | None, str]]:
     analyzed = [analyze_fixture(item) for item in items]
+    rows = []
     for index, strict in enumerate((True, False)):
         print('mode: ' + ('strict' if strict else 'default'))
         print('fixture | expected | checker | agreement | reason | trusted contracts used')
@@ -86,11 +88,32 @@ def fixture_tables(items: list[tuple[Path, Path]]) -> None:
             agreements += agrees
             reason, contracts = describe(results)
             print(f'{path.parent.name}/{path.stem} | {expected} | {observed} | {"yes" if agrees else "no"} | {reason} | {contracts}')
+            rows.append((('strict ' if strict else 'default ') + f'{path.parent.name}/{path.stem}', expected, observed))
         print(f'agreement: {agreements}/{len(analyzed)}')
         print()
+    return rows
 
 
-def fixtures() -> int:
+def gate_failures(rows: list[tuple[str, str | None, str]]) -> list[str]:
+    if not rows:
+        return ['empty selection']
+    failures = []
+    for name, expected, observed in rows:
+        if expected is None and observed != 'accepted':
+            failures.append(f'{name}: {observed}')
+        elif expected is not None and observed != expected:
+            failures.append(f'{name}: expected {expected}, observed {observed}')
+    return failures
+
+
+def report_gate(rows: list[tuple[str, str | None, str]]) -> int:
+    failures = gate_failures(rows)
+    for failure in failures:
+        print('check failed: ' + failure, file=sys.stderr)
+    return 1 if failures else 0
+
+
+def fixtures(check: bool) -> int:
     paths = sorted((SPIKE / 'fixtures').glob('*/*.zig'))
     if len(paths) != 48:
         raise ValueError(f'expected 48 fixtures, found {len(paths)}')
@@ -99,8 +122,8 @@ def fixtures() -> int:
     SCRATCH.mkdir(parents=True, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         items = list(pool.map(fixture_dump, paths))
-    fixture_tables(items)
-    return 0
+    rows = fixture_tables(items)
+    return report_gate(rows) if check else 0
 
 
 def source_graph(root: Path, module_dir: Path) -> dict[Path, str]:
@@ -134,7 +157,7 @@ def module_functions(functions: dict[str, list[Function]], root: Path, module_di
     return sorted(names), source_for, [p + '.' for p in prefixes]
 
 
-def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget: int) -> int:
+def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget: int, check: bool, records: Path | None) -> int:
     functions = parse_dump(dump)
     names, source_for, prefixes = module_functions(functions, root, module_dir)
     results = []
@@ -142,11 +165,16 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
         if os.environ.get('AIR_PROGRESS'):
             print(f'checking {index}/{len(names)} {name}', file=sys.stderr, flush=True)
         if len(functions[name]) != 1:
-            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': []})
+            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': []})
             continue
         checker = Checker(functions, prefixes, source_for, strict, visit_budget)
         results.append(checker.check(name))
+    if records is not None:
+        with records.open('w', encoding='utf-8') as stream:
+            for result in results:
+                stream.write(json.dumps(result, sort_keys=True) + '\n')
     counts = collections.Counter(result['verdict'] for result in results)
+    conditional = sum(1 for result in results if result['verdict'] == 'accepted' and result['requirements'])
     reasons = collections.Counter(reason for result in results if result['verdict'] == 'unproven' for reason in result['unproven'])
     contracts = sorted({name for result in results for name in result['contracts']})
     missing = sorted({name for result in results for name in result.get('missing', [])})
@@ -155,6 +183,7 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
     print(f'instances: {len(results)}')
     print(f'instruction visit budget per root including callees: {visit_budget}')
     print('verdicts: ' + ', '.join(f'{kind}={counts[kind]}' for kind in ('accepted', 'rejected', 'unproven')))
+    print(f'accepted under parameter requirements: {conditional}')
     print('unproven reasons (overlapping): ' + (', '.join(f'{key}={reasons[key]}' for key in sorted(reasons)) or '-'))
     print(f'distinct contracts: {len(contracts)}')
     print('contracts: ' + (', '.join(contracts) or '-'))
@@ -165,24 +194,26 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
         if result['verdict'] == 'rejected':
             for rule, borrow, invalidated, use in result['violations']:
                 print(f"rejected: {result['function']} {rule} borrow={borrow[0]}:{borrow[1]} invalidated={invalidated[0]}:{invalidated[1]} use={use[0]}:{use[1]}")
-    return 0
+    return report_gate([(result['function'], None, result['verdict']) for result in results]) if check else 0
 
 
 def main() -> int:
-    if sys.argv[1:] == ['fixtures']:
-        return fixtures()
+    if sys.argv[1:] in (['fixtures'], ['fixtures', '--check']):
+        return fixtures('--check' in sys.argv[2:])
     if len(sys.argv) >= 5 and sys.argv[1] == 'module':
         options = sys.argv[5:]
         strict = '--strict' in options
+        check = '--check' in options
         budgets = [option for option in options if option.startswith('--visit-budget=')]
-        if len(budgets) > 1 or any(option != '--strict' and option not in budgets for option in options):
+        outputs = [option for option in options if option.startswith('--records=')]
+        if len(budgets) > 1 or len(outputs) > 1 or any(option not in ('--strict', '--check') and option not in budgets + outputs for option in options):
             raise ValueError('invalid module options')
         budget = int(budgets[0].split('=', 1)[1]) if budgets else 2000000
         if budget < 1:
             raise ValueError('visit budget must be positive')
-        return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget)
-    raise ValueError('usage: runner.py fixtures | module DUMP ROOT MODULE_DIR [--strict] [--visit-budget=N]')
-
+        records = Path(outputs[0].split('=', 1)[1]) if outputs else None
+        return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget, check, records)
+    raise ValueError('usage: runner.py fixtures [--check] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--records=PATH]')
 
 if __name__ == '__main__':
     try:

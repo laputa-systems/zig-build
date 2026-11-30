@@ -301,7 +301,15 @@ end
 contract std.debug.print
   match std:debug.zig::print
   trust trusted "stderr lock and writer internals (globals, atomics)"
-  effects none                                          # reads args by value; no caller-visible region effects
+  scope arg0 fields are integers, floats, bools, or byte strings   # other types may run format callbacks or follow pointers
+  requires live region(arg0)                                       # a byte string's bytes are read
+end
+
+contract std.debug.FullPanic(std.debug.defaultPanic)
+  match std:debug.zig::FullPanic.*
+  trust trusted "formats its arguments to stderr and aborts"
+  requires live region(argN)
+  noreturn
 end
 ```
 
@@ -313,7 +321,8 @@ end
 - `returns none | alias(E) | borrow(P) | fresh child-of slot(…)`;
 - `P := E` (store);
 - `noreturn`;
-- `effects none`.
+- `effects none`;
+- `scope …`: the argument types an instance must have for the contract to apply. An instance outside its scope is `unproven(contract-scope)`.
 
 **Expressions:** `argN`, `*argN`, `(*argN).field`, `global(decl)`, `origin(argN)`, and `handle(argN)`. `handle(argN)` is the pair `(provenance of argN.ptr, vtable constant)`, matched to an `impl` by the vtable's function decls.
 
@@ -406,6 +415,10 @@ The checker is out of process for the spike. Python under buildlib is the defaul
 
 **Updates.** A store whose destination resolves to exactly one cell in a non-summary region does a strong update. Otherwise it does a weak update (union). Aggregate and field cells stay coherent: a store to a place replaces every cell below it, and rebuilds every enclosing aggregate cell from its fields, so a whole-object load and a field load see the same value. An enclosing cell that has no field breakdown at that step takes the union of its old value and the stored tokens. Allocations in loops use recency: the most recent region stays strongly updatable, and older ones are summarized.
 
+**Function exits.** Normal exits join memory by union, but region status is joined by reachability, because a path-insensitive join would otherwise pair one exit's pointer with another exit's free. A region dead on every exit stays dead. A region dead on only some exits stays dead when one of those exits can still reach it through a concrete token: in memory outside the returning frame's stack, in the returned value, or in a live SSA value of any active caller frame. If those exits can reach it only through a value of unknown provenance, the region is `MaybeDead` and an access is `unproven(maybe-dead)`. If no dead exit can reach it, it is live: it can be accessed only through an exit on which it is live. SSA values leave the environment at their last use, which AIR marks with `!`, and a returning frame's stack cells, including those of its callees, are discarded.
+
+**Allocation generations.** Until the recency split exists, a region whose allocation site runs again in the same frame names more than one generation. A dead-region access or free of such a region is `unproven(allocation-generation)`, never a rejection.
+
 **Loads.** A load returns the tokens stored in the cell. **Provenance survives memory round trips.** This is BorrIR's first failure, avoided.
 
 ### 5.3 Calls
@@ -478,6 +491,8 @@ Poison is per value, so an unknown that never reaches a check still marks the fu
  "trusted":[{"contract":"std.mem.Allocator.destroy","id":"<sha256>","body_check":"failed: vtable call"}],
  "measures":{"instances":312,"checked":3,"visits":48210}}
 ```
+
+The AIR prototype writes one JSON record per checked function with `runner.py module … --records=PATH`. A record carries `verdict`, `violations` and `unproven` reasons, and the trusted `contracts` it used. It also carries `requirements`: the preconditions inferred on the function's own parameters, which every caller must discharge. A `free-capable` requirement names the allocator regions the free used, and requires the allocation base. `discharged` lists the visible callees whose bodies were checked against this function's concrete arguments, so their requirements were discharged at these call sites. `missing` and `unresolved` name callees without a body or contract. A `budget:` reason names an exhausted budget.
 
 ## 6. Fixture mapping
 

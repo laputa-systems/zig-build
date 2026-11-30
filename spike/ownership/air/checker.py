@@ -19,7 +19,11 @@ class CheckResult(TypedDict):
     contracts: list[str]
     missing: list[str]
     unresolved: list[tuple[str, tuple[int, int], str]]
-    requirements: list[tuple[str, str, tuple[tuple[str, int | str], ...]]]
+    requirements: list[Requirement]
+    discharged: list[str]
+
+
+type Requirement = tuple[str, str, tuple[tuple[str, int | str], ...], tuple[str, ...]]
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -63,6 +67,7 @@ class State:
     env: dict[str, Value] = dataclasses.field(default_factory=dict)
     memory: dict[tuple[str, tuple[tuple[str, int | str], ...]], Value] = dataclasses.field(default_factory=dict)
     status: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    uncertain: set[str] = dataclasses.field(default_factory=set)
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -75,7 +80,7 @@ class State:
 
 
 def clone_state(state: State) -> State:
-    return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status),
+    return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
                  kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), suspended=dict(state.suspended),
                  errors=dict(state.errors), checks=dict(state.checks), loc=state.loc,
                  flow=state.flow, result=state.result)
@@ -139,7 +144,10 @@ class Checker:
         self.contracts: set[str] = set()
         self.missing: set[str] = set()
         self.unresolved: set[tuple[str, tuple[int, int], str]] = set()
-        self.requirements: set[tuple[str, str, tuple[tuple[str, int | str], ...]]] = set()
+        self.requirements: set[Requirement] = set()
+        self.discharged: set[str] = set()
+        self.reused: set[str] = set()
+        self.caller_envs: list[dict[str, Value]] = []
         self.visits = 0
         self.active: list[str] = []
         self.exit_stack: list[list[tuple[State, Value]]] = []
@@ -152,9 +160,13 @@ class Checker:
             self.unknown('unknown-provenance')
         for token in value.tokens:
             if state.kind.get(token.region) == 'param':
-                self.requirements.add(('live', token.region, token.path))
+                self.requirements.add(('live', token.region, token.path, ()))
             dead = state.status.get(token.region)
-            if dead:
+            if dead and token.region in self.reused:
+                self.unknown('allocation-generation')
+            elif dead and token.region in state.uncertain:
+                self.unknown('maybe-dead')
+            elif dead:
                 self.violations.add(('R1', token.borrow, dead, state.loc))
             if self.strict and token in state.suspended:
                 certainty, at = state.suspended[token]
@@ -180,6 +192,10 @@ class Checker:
         constant_slice = re.fullmatch(r'<[^,]+, .*\[(\d+)\.\.(\d+)\]>', operand)
         if constant_slice and constant_slice[1] == constant_slice[2]:
             return Value(length='zero')
+        typed = re.fullmatch(r'<(.*)>', operand)
+        pieces = parts(typed[1]) if typed else []
+        if len(pieces) == 2 and pieces[1].startswith('.{') and pieces[1].endswith('}'):
+            return self.constant_aggregate(state, pieces[1])
         glob = re.search(r'&([\w.]+)', operand)
         if glob:
             region = 'global:' + glob[1]
@@ -192,6 +208,20 @@ class Checker:
         if re.search(r'\berror\.[A-Za-z_]\w*', operand):
             return Value(exit_kind='error')
         return Value()
+
+    def constant_aggregate(self, state: State, text: str) -> Value:
+        inner = text[2:-1].strip()
+        fields = []
+        for item in parts(inner) if inner else []:
+            named = re.fullmatch(r'\.(?:[A-Za-z_]\w*|@"[^"]*")\s*=\s*(.*)', item, re.S)
+            field = named[1] if named else item
+            if field.startswith('.{') and field.endswith('}'):
+                fields.append(self.constant_aggregate(state, field))
+            elif field == 'undefined' or '@ptrFromInt' in field:
+                fields.append(Value(poison=True))
+            else:
+                fields.append(self.value(state, '<_, ' + field + '>'))
+        return Value(frozenset(t for f in fields for t in f.tokens), tuple(fields), poison=any(f.poison for f in fields))
 
     def memory_load(self, state: State, pointer: Value) -> Value:
         if not pointer.tokens:
@@ -226,23 +256,31 @@ class Checker:
             if token.path:
                 self.unknown('free-base')
                 continue
-            if token.region in state.status:
+            if token.region in state.status and token.region in self.reused:
+                self.unknown('allocation-generation')
+            elif token.region in state.status and token.region in state.uncertain:
+                self.unknown('maybe-dead')
+            elif token.region in state.status:
                 self.violations.add(('R2', token.borrow, state.status[token.region], loc))
             elif kind in ('stack', 'global', 'const'):
                 self.violations.add(('R2', token.borrow, loc, loc))
             elif kind == 'param':
-                self.requirements.add(('free-capable', token.region, token.path))
+                handles = tuple(sorted(handle_regions(handle)))
+                if not handles:
+                    self.unknown('allocator-handle')
+                self.requirements.add(('free-capable', token.region, token.path, handles))
             elif kind != 'heap':
                 self.unknown('unknown-provenance')
-            elif not handle.tokens or token.region not in state.owner:
+            elif not handle_regions(handle) or token.region not in state.owner:
                 self.unknown('allocator-handle')
-            elif not (state.owner[token.region] & frozenset(t.region for t in handle.tokens)):
+            elif not (state.owner[token.region] & handle_regions(handle)):
                 self.violations.add(('R2', token.borrow, loc, loc))
-            elif len(state.owner[token.region]) != 1 or len({t.region for t in handle.tokens}) != 1:
+            elif len(state.owner[token.region]) != 1 or len(handle_regions(handle)) != 1:
                 self.unknown('possible-allocator-mismatch')
             elif state.extent.get(token.region) != extent:
                 self.unknown('free-extent')
             state.status[token.region] = loc
+            state.uncertain.discard(token.region)
 
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> Value:
         if not name or len(self.functions.get(name, [])) != 1:
@@ -257,12 +295,14 @@ class Checker:
                 region = 'heap:' + frame + ':' + node.number
                 if region in state.kind:
                     self.unknown('loop-allocation-reuse')
+                    self.reused.add(region)
                 state.kind[region] = 'heap'
-                state.owner[region] = frozenset(t.region for t in args[0].tokens) if args else frozenset()
+                state.owner[region] = handle_regions(args[0]) if args else frozenset()
                 if not state.owner[region]:
                     self.unknown('allocator-handle')
                 state.extent[region] = effect.removeprefix('allocate-')
                 state.status.pop(region, None)
+                state.uncertain.discard(region)
                 return Value(frozenset([Token(region, (), state.loc)]))
             if effect in ('free-one', 'free-many'):
                 if len(args) > 1:
@@ -275,21 +315,25 @@ class Checker:
             if effect == 'arena-init':
                 return Value()
             if effect == 'allocator-deinit':
-                handles = frozenset(t.region for t in args[0].tokens) if args else frozenset()
+                handles = handle_regions(args[0]) if args else frozenset()
                 if not handles:
                     self.unknown('allocator-handle')
                 for region, owner in state.owner.items():
                     if owner & handles:
                         state.status[region] = state.loc
+                        state.uncertain.discard(region)
                 return Value()
             if effect in ('arena-reset', 'arena-deinit'):
-                handles = frozenset(t.region for t in args[0].tokens) if args and effect == 'arena-reset' else frozenset([args[0].origin[0]]) if args and args[0].origin else frozenset()
+                handles = handle_regions(args[0]) if args and effect == 'arena-reset' else frozenset([args[0].origin[0]]) if args and args[0].origin else frozenset()
                 if not handles or effect == 'arena-deinit':
                     self.unknown('arena-origin')
                 for region, owner in state.owner.items():
                     if owner & handles:
                         state.status[region] = state.loc
+                        state.uncertain.discard(region)
                 return Value()
+            if effect == 'print' and not print_scope(node.text):
+                self.unknown('contract-scope')
             if effect in ('print', 'panic'):
                 for arg in args:
                     self.use(state, arg)
@@ -304,11 +348,17 @@ class Checker:
             self.unknown('recursive-summary')
             return Value(poison=True)
         self.active.append(name)
+        self.discharged.add(name)
         before_env, before_loc = state.env, state.loc
         state.env = {}
         frame_id = frame + '/' + node.number
+        self.caller_envs.append(before_env)
         results, error_exit = self.function(self.functions[name][0], state, args, frame_id)
+        self.caller_envs.pop()
         self.active.pop()
+        discard_frame(state.memory, frame_id)
+        if error_exit is not None:
+            discard_frame(error_exit.memory, frame_id)
         state.env = before_env
         state.loc = before_loc
         if error_exit is not None:
@@ -334,14 +384,18 @@ class Checker:
         normal = [(s, v) for s, v in exits if v.exit_kind != 'error']
         errors = [(s, v) for s, v in exits if v.exit_kind == 'error']
         if normal:
+            status, uncertain = exit_status(normal, frame, self.caller_envs)
             merged = normal[0][0]
             for other, _ in normal[1:]:
                 merge_into(merged, other)
+            merged.status = status
+            merged.uncertain = uncertain
             state.memory = merged.memory
             state.kind = merged.kind
             state.owner = merged.owner
             state.extent = merged.extent
             state.status = merged.status
+            state.uncertain = merged.uncertain
             state.suspended = merged.suspended
         result = union(v for _, v in normal) if normal else Value(poison=True)
         error_exit = errors[0][0] if errors else None
@@ -360,6 +414,8 @@ class Checker:
                 self.unknown('budget:visits')
                 return
             self.instruction(state, node, frame, baseline)
+            for ref in re.findall(r'%([0-9]+)!', node.text):
+                state.env.pop(ref, None)
 
     def instruction(self, state: State, node: Instruction, frame: str, baseline: int):
         tag, text = node.tag, node.text
@@ -381,6 +437,7 @@ class Checker:
             region = 'stack:' + frame + ':' + node.number
             if region in state.kind:
                 self.unknown('loop-allocation-reuse')
+                self.reused.add(region)
             state.kind[region] = 'stack'
             out = Value(frozenset([Token(region, (), state.loc)]))
         elif tag in ('store', 'store_safe'):
@@ -593,6 +650,8 @@ class Checker:
         self.missing.clear()
         self.unresolved.clear()
         self.requirements.clear()
+        self.discharged.clear()
+        self.reused.clear()
         self.visits = 0
         self.active = [name]
         state = State()
@@ -605,7 +664,20 @@ class Checker:
                 args.append(Value(frozenset([Token(region, (), (source_line(self.source_for(name), name), 1))])) if pointer_type(node.text) or 'mem.Allocator' in node.text else Value())
         self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
-        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr)}
+        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged)}
+
+
+PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')
+
+
+def print_scope(text: str) -> bool:
+    if text.startswith('<fn (@TypeOf(.{})) void, '):
+        return True
+    signature = re.match(r'<fn \(struct \{(.*)\}\) void, ', text)
+    if not signature:
+        return False
+    fields = parts(signature[1]) if signature[1].strip() else []
+    return all(PRINT_ARGUMENT.fullmatch(field) for field in fields)
 
 
 type Path = tuple[tuple[str, int | str], ...]
@@ -662,6 +734,49 @@ def overlap(a: tuple[tuple[str, int | str], ...], b: tuple[tuple[str, int | str]
     return 'definite'
 
 
+def exit_status(exits: list[tuple[State, Value]], frame: str, caller_envs: list[dict[str, Value]]) -> tuple[dict[str, tuple[int, int]], set[str]]:
+    status = {}
+    uncertain = set()
+    for region in sorted({region for exit_state, _ in exits for region in exit_state.status}):
+        dead = [(exit_state, result) for exit_state, result in exits if region in exit_state.status]
+        if len(dead) == len(exits):
+            reach = 'token'
+        else:
+            routes = {reaches(exit_state, result, region, frame, caller_envs) for exit_state, result in dead}
+            reach = 'token' if 'token' in routes else 'poison' if 'poison' in routes else ''
+        if not reach:
+            continue
+        status[region] = dead[0][0].status[region]
+        if reach == 'poison' or any(region in exit_state.uncertain for exit_state, _ in dead):
+            uncertain.add(region)
+    return status, uncertain
+
+
+def handle_regions(handle: Value) -> frozenset[str]:
+    identity = handle.fields[0] if handle.fields else handle
+    return frozenset(t.region for t in identity.tokens)
+
+
+def frame_stack(frame: str) -> tuple[str, str]:
+    return ('stack:' + frame + ':', 'stack:' + frame + '/')
+
+
+def discard_frame(memory: Memory, frame: str):
+    exited = frame_stack(frame)
+    for key in [key for key in memory if key[0].startswith(exited)]:
+        del memory[key]
+
+
+def reaches(state: State, result: Value, region: str, frame: str, caller_envs: list[dict[str, Value]]) -> str:
+    exited = frame_stack(frame)
+    values = [value for (cell_region, _), value in state.memory.items() if not cell_region.startswith(exited)]
+    values += [value for env in caller_envs for value in env.values()]
+    values.append(result)
+    if any(token.region == region for value in values for token in value.tokens):
+        return 'token'
+    return 'poison' if any(value.poison for value in values) else ''
+
+
 def merge_into(target: State, other: State):
     for key, value in other.memory.items():
         target.memory[key] = union([target.memory[key], value]) if key in target.memory else value
@@ -669,6 +784,7 @@ def merge_into(target: State, other: State):
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     target.status.update(other.status)
+    target.uncertain |= other.uncertain
     for token, suspension in other.suspended.items():
         if token in target.suspended and target.suspended[token][0] != suspension[0]:
             target.suspended[token] = ('possible', suspension[1])
@@ -696,8 +812,14 @@ def merge_branches(target: State, branches: list[State]):
     target.result = union(branch.result for branch in selected)
 
 
+def canonical(value: Value) -> str:
+    tokens = sorted(repr(token) for token in value.tokens)
+    fields = [canonical(field) for field in value.fields]
+    return repr((tokens, fields, value.origin, value.poison, value.exit_kind, value.length))
+
+
 def state_signature(state: State) -> str:
-    return repr((sorted(state.status.items()), sorted((str(k), repr(v)) for k, v in state.memory.items()), sorted((str(k), repr(v)) for k, v in state.env.items()), sorted((str(k), repr(v)) for k, v in state.suspended.items())))
+    return repr((sorted(state.status.items()), sorted((repr(k), canonical(v)) for k, v in state.memory.items()), sorted((k, canonical(v)) for k, v in state.env.items()), sorted((repr(k), v) for k, v in state.suspended.items())))
 
 
 SCALAR_TAGS = frozenset('add add_safe sub sub_safe mul mul_safe div div_floor div_trunc rem mod cmp_eq cmp_neq cmp_lt cmp_lte cmp_gt cmp_gte bool_not not and or xor shl shr min max is_null is_non_null is_err is_non_err unwrap_errunion_err wrap_errunion_err err_name int_from_bool slice_len breakpoint fence'.split())

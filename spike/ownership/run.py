@@ -69,14 +69,14 @@ def run_one(item: tuple[Path, dict[str, str]], zig: Path, run_dir: Path) -> tupl
 
 
 def main() -> int:
-    if sys.argv[1:] == ["air"]:
+    if sys.argv[1:] in (["air"], ["air", "--check"]):
         from air.runner import fixtures as air_fixtures
-        return air_fixtures()
+        return air_fixtures("--check" in sys.argv[2:])
     if sys.argv[1:] == ["borrir"]:
         from borrir.runner import main as borrir_main
         return borrir_main()
     if sys.argv[1:] != ["fixtures"]:
-        raise ValueError("usage: run.py fixtures|borrir|air")
+        raise ValueError("usage: run.py fixtures|borrir|air [--check]")
     paths = sorted(FIXTURES.glob("*/*.zig"))
     if not paths:
         raise ValueError("no fixtures")

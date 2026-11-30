@@ -21,6 +21,8 @@ class CheckResult(TypedDict):
     unresolved: list[tuple[str, tuple[int, int], str]]
     requirements: list[Requirement]
     discharged: list[str]
+    alternatives: int
+    merges: list[str]
 
 
 type Requirement = tuple[str, str, tuple[tuple[str, int | str], ...], tuple[str, ...]]
@@ -45,6 +47,7 @@ class Value:
     poison: bool = False
     exit_kind: str = 'normal'
     length: SliceLength = 'unknown'
+    constant: bool | int | None = None
 
 
 def union(values: Iterable[Value]) -> Value:
@@ -59,7 +62,10 @@ def union(values: Iterable[Value]) -> Value:
     origins = {v.origin for v in values}
     kinds = {v.exit_kind for v in values}
     slice_lengths = {v.length for v in values}
-    return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None, any(v.poison for v in values) or len(lengths) > 1, kinds.pop() if len(kinds) == 1 else 'normal', slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown')
+    constants = {v.constant for v in values}
+    return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None,
+                 any(v.poison for v in values) or len(lengths) > 1, kinds.pop() if len(kinds) == 1 else 'normal',
+                 slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop() if len(constants) == 1 else None)
 
 
 @dataclasses.dataclass
@@ -73,18 +79,30 @@ class State:
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, tuple[int, int]]] = dataclasses.field(default_factory=dict)
-    errors: dict[str, State] = dataclasses.field(default_factory=dict)
+    errors: dict[str, list[State]] = dataclasses.field(default_factory=dict)
     checks: dict[str, tuple[str, bool]] = dataclasses.field(default_factory=dict)
+    success: dict[str, bool] = dataclasses.field(default_factory=dict)
+    assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
+    initialized: set[tuple[str, tuple[tuple[str, int | str], ...]]] = dataclasses.field(default_factory=set)
+    byte_regions: set[str] = dataclasses.field(default_factory=set)
+    callers: list[dict[str, Value]] = dataclasses.field(default_factory=list)
+    merges: frozenset[str] = frozenset()
     loc: tuple[int, int] = (0, 0)
     flow: str = ''
     result: Value = dataclasses.field(default_factory=Value)
 
 
+def clone_errors(errors: dict[str, list[State]]) -> dict[str, list[State]]:
+    return {key: [clone_state(state) for state in states] for key, states in errors.items()}
+
+
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
                  kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), generation=dict(state.generation), suspended=dict(state.suspended),
-                 errors=dict(state.errors), checks=dict(state.checks), loc=state.loc,
-                 flow=state.flow, result=state.result)
+                 errors=clone_errors(state.errors), checks=dict(state.checks), success=dict(state.success), assumptions=dict(state.assumptions), initialized=set(state.initialized),
+                 byte_regions=set(state.byte_regions),
+                 callers=[dict(env) for env in state.callers], merges=state.merges,
+                 loc=state.loc, flow=state.flow, result=state.result)
 
 
 def parts(text: str) -> list[str]:
@@ -119,6 +137,10 @@ def pointer_type(text: str) -> bool:
     return bool(re.search(r'(^|[,( <])(?:\*|\[\*|\[\]|\?\*|\?\[)', text))
 
 
+def byte_type(text: str) -> bool:
+    return bool(re.search(r'\[\]\s*(?:const\s+)?u8|\[\*\]\s*(?:const\s+)?u8|\[\d+\]\s*(?:const\s+)?u8', text))
+
+
 def source_line(source: str, function: str) -> int:
     tail = function.rsplit('.', 1)[-1]
     tail = re.sub(r'__func_\d+$', '', tail)
@@ -134,12 +156,13 @@ def source_line(source: str, function: str) -> int:
 
 
 class Checker:
-    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000):
+    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4):
         self.functions = functions
         self.root_prefixes = tuple(root_prefixes)
         self.source_for = source_for
         self.strict = strict
         self.visit_budget = visit_budget
+        self.alternatives = alternatives
         self.unproven: set[str] = set()
         self.violations: set[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]] = set()
         self.contracts: set[str] = set()
@@ -147,13 +170,20 @@ class Checker:
         self.unresolved: set[tuple[str, tuple[int, int], str]] = set()
         self.requirements: set[Requirement] = set()
         self.discharged: set[str] = set()
-        self.caller_envs: list[dict[str, Value]] = []
         self.visits = 0
         self.active: list[str] = []
         self.exit_stack: list[list[tuple[State, Value]]] = []
+        self.peak_alternatives = 0
+        self.merges: set[str] = set()
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
+
+    def violation(self, state: State, rule: str, borrow: tuple[int, int], invalidated: tuple[int, int], use: tuple[int, int]):
+        if state.merges:
+            self.unknown('merged-alternatives:' + ','.join(sorted(state.merges)))
+        else:
+            self.violations.add((rule, borrow, invalidated, use))
 
     def use(self, state: State, value: Value, write: bool = False):
         if value.poison:
@@ -165,11 +195,11 @@ class Checker:
             if dead and token.region in state.uncertain:
                 self.unknown('maybe-dead')
             elif dead:
-                self.violations.add(('R1', token.borrow, dead, state.loc))
+                self.violation(state, 'R1', token.borrow, dead, state.loc)
             if self.strict and token in state.suspended:
                 certainty, at = state.suspended[token]
                 if certainty == 'definite':
-                    self.violations.add(('R4', token.borrow, at, state.loc))
+                    self.violation(state, 'R4', token.borrow, at, state.loc)
                 else:
                     self.unknown('possible-overlap')
             if write and self.strict:
@@ -182,15 +212,68 @@ class Checker:
                     if certainty:
                         state.suspended[candidate] = (certainty, state.loc)
 
+    def scalar(self, state: State, tag: str, operands: list[str]) -> Value:
+        values = [self.value(state, operand) for operand in operands]
+        constants = [value.constant for value in values]
+        if tag in ('bool_not', 'not') and len(constants) == 1 and isinstance(constants[0], bool):
+            return Value(constant=not constants[0])
+        if tag in ('is_non_null', 'is_null') and values:
+            value = values[-1]
+            if value.constant is False:
+                known = False
+            elif value.tokens or value.constant is True:
+                known = True
+            else:
+                return Value()
+            return Value(constant=known if tag == 'is_non_null' else not known)
+        if tag == 'int_from_bool' and constants and isinstance(constants[0], bool):
+            return Value(constant=int(constants[0]))
+        binary = {
+            'add': lambda a, b: a + b, 'sub': lambda a, b: a - b, 'mul': lambda a, b: a * b,
+            'div_trunc': lambda a, b: a // b if b else None, 'rem': lambda a, b: a % b if b else None,
+            'bit_and': lambda a, b: a & b, 'bit_or': lambda a, b: a | b, 'xor': lambda a, b: a ^ b,
+            'shl': lambda a, b: a << b, 'shr': lambda a, b: a >> b, 'min': min, 'max': max,
+        }
+        if tag in binary and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+            result = binary[tag](constants[0], constants[1])
+            return Value() if result is None else Value(constant=result)
+        comparisons = {
+            'cmp_eq': lambda a, b: a == b, 'cmp_neq': lambda a, b: a != b,
+            'cmp_lt': lambda a, b: a < b, 'cmp_lte': lambda a, b: a <= b,
+            'cmp_gt': lambda a, b: a > b, 'cmp_gte': lambda a, b: a >= b,
+        }
+        if tag in comparisons and len(constants) >= 2 and all(constant is not None for constant in constants[:2]):
+            return Value(constant=comparisons[tag](constants[0], constants[1]))
+        return Value()
+
+    def assume(self, state: State, ref: str, value: bool) -> bool:
+        current = state.assumptions.get(ref)
+        if current is not None and current != value:
+            return False
+        state.assumptions[ref] = value
+        return True
+
     def value(self, state: State, operand: str) -> Value:
         operand = operand.strip().rstrip('!)')
         found = re.fullmatch(r'%([0-9]+)', operand)
         if found:
             return state.env.get(found[1], Value(poison=True))
+        if operand in ('@.bool_true', '@.true'):
+            return Value(constant=True)
+        if operand in ('@.bool_false', '@.false'):
+            return Value(constant=False)
+        if re.fullmatch(r'@\.(?:zero|one)_[ui]\w*', operand):
+            return Value(constant=0 if 'zero' in operand else 1)
+        if re.fullmatch(r'-?\d+', operand):
+            return Value(constant=int(operand))
         constant_slice = re.fullmatch(r'<[^,]+, .*\[(\d+)\.\.(\d+)\]>', operand)
         if constant_slice and constant_slice[1] == constant_slice[2]:
             return Value(length='zero')
         typed = re.fullmatch(r'<(.*)>', operand)
+        if typed:
+            numeric = re.fullmatch(r'[\w.\[\]()*? ]+,\s*(-?\d+)', typed[1])
+            if numeric:
+                return Value(constant=int(numeric[1]))
         pieces = parts(typed[1]) if typed else []
         if len(pieces) == 2 and pieces[1].startswith('.{') and pieces[1].endswith('}'):
             return self.constant_aggregate(state, pieces[1])
@@ -199,6 +282,8 @@ class Checker:
             region = 'global:' + glob[1]
             state.kind[region] = 'global'
             return Value(frozenset([Token(region, (), state.loc)]))
+        if re.search(r'(?:\bnull\b|@\.null)', operand):
+            return Value(constant=False)
         if pointer_type(operand) and 'undefined' in operand:
             return Value(poison=True)
         if pointer_type(operand) and operand.startswith('<') and not re.search(r'\bnull\b', operand):
@@ -259,33 +344,23 @@ class Checker:
             self.free(state, items, args[1] if len(args) > 1 else Value(poison=True), 'many', state.loc)
         return Value()
 
-    def normalize(self, head: State, other: State, shared: bool = True):
-        sites = {site for site in set(head.generation) | set(other.generation) if head.generation.get(site, 0) != other.generation.get(site, 0)}
-        for site in sorted(sites):
-            for target, share in ((head, False), (other, shared)):
-                count = target.generation.get(site, 0)
-                if count == CURRENT:
-                    continue
-                ordered = generations(target, site)
-                for generation in (ordered if count > CURRENT else reversed(ordered)):
-                    renamed = max(generation - count + CURRENT, 0)
-                    if renamed != generation:
-                        old, new = f'{site}#{generation}', f'{site}#{renamed}'
-                        if share:
-                            self.rename(target, old, new)
-                        else:
-                            rename_state(target, old, new)
-                target.generation[site] = CURRENT
+    def normalize(self, state: State):
+        for site, count in sorted(state.generation.items()):
+            if count == CURRENT:
+                continue
+            ordered = generations(state, site)
+            for generation in (ordered if count > CURRENT else reversed(ordered)):
+                renamed = max(generation - count + CURRENT, 0)
+                if renamed != generation:
+                    rename_state(state, f'{site}#{generation}', f'{site}#{renamed}')
+            state.generation[site] = CURRENT
+
+    def normalize_alternatives(self, states: list[State]):
+        for state in states:
+            self.normalize(state)
 
     def rename(self, state: State, old: str, new: str):
         rename_state(state, old, new)
-        for env in self.caller_envs:
-            for key, value in env.items():
-                env[key] = rename_value(value, old, new)
-        for exits in self.exit_stack:
-            for index, (exit_state, result) in enumerate(exits):
-                rename_state(exit_state, old, new)
-                exits[index] = (exit_state, rename_value(result, old, new))
 
     def memory_load(self, state: State, pointer: Value) -> Value:
         if not pointer.tokens:
@@ -304,6 +379,7 @@ class Checker:
                 write_cell(state.memory, token.region, token.path, value)
             else:
                 write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), value]))
+            state.initialized.add((token.region, token.path))
         if pointer.poison or not pointer.tokens:
             self.unknown('unknown-provenance')
 
@@ -359,35 +435,40 @@ class Checker:
                 else:
                     state.uncertain.discard(token.region)
 
-    def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> Value:
+    def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[tuple[State, Value]]:
+        def done(value: Value) -> list[tuple[State, Value]]:
+            return [(state, value)]
         if not name or len(self.functions.get(name, [])) != 1:
             self.unresolved.add((self.active[-1], state.loc, name or '<indirect>'))
             self.unknown('unresolved-callee')
-            return Value(poison=True)
+            return done(Value(poison=True))
         contract = contract_match(name)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
+            state.success[node.number] = True
             if effect in ('allocate-one', 'allocate-many'):
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
+                if byte_type(node.text):
+                    state.byte_regions.add(region)
                 state.owner[region] = handle_regions(args[0]) if args else frozenset()
                 if not state.owner[region]:
                     self.unknown('allocator-handle')
                 state.extent[region] = effect.removeprefix('allocate-')
                 state.status.pop(region, None)
                 state.uncertain.discard(region)
-                return Value(frozenset([Token(region, (), state.loc)]))
+                return done(Value(frozenset([Token(region, (), state.loc)])))
             if effect in ('free-one', 'free-many'):
                 if len(args) > 1:
                     self.free(state, args[1], args[0], effect.removeprefix('free-'), state.loc)
                 else:
                     self.unknown('missing-effect')
-                return Value()
+                return done(Value())
             if effect == 'allocator-handle':
-                return args[0] if args else Value(poison=True)
+                return done(args[0] if args else Value(poison=True))
             if effect == 'arena-init':
-                return Value()
+                return done(Value())
             if effect == 'allocator-deinit':
                 handles = handle_regions(args[0]) if args else frozenset()
                 if not handles:
@@ -396,7 +477,7 @@ class Checker:
                     if owner & handles:
                         state.status[region] = state.loc
                         state.uncertain.discard(region)
-                return Value()
+                return done(Value())
             if effect in ('arena-reset', 'arena-deinit'):
                 handles = handle_regions(args[0]) if args and effect == 'arena-reset' else frozenset([args[0].origin[0]]) if args and args[0].origin else frozenset()
                 if not handles or effect == 'arena-deinit':
@@ -405,102 +486,154 @@ class Checker:
                     if owner & handles:
                         state.status[region] = state.loc
                         state.uncertain.discard(region)
-                return Value()
+                return done(Value())
             if effect == 'print' and not print_scope(node.text):
                 self.unknown('contract-scope')
             if effect in ('print', 'panic'):
                 for arg in args:
                     self.use(state, arg)
-                return Value()
+                return done(Value())
             if effect == 'observe':
-                return Value()
+                return done(Value())
             if effect == 'reads':
                 for arg in args:
                     self.use(state, arg)
-                return Value()
+                return done(Value())
+            if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
+                for index, arg in enumerate(args):
+                    self.use(state, arg, write=effect != 'swiss-get' and index == 0)
+                return done(Value())
             if effect.startswith('list-'):
-                return self.list_effect(state, node, frame, effect, args)
+                return done(self.list_effect(state, node, frame, effect, args))
         if not name.startswith(self.root_prefixes):
             self.missing.add(name)
             self.unknown('missing-effect')
-            return Value(poison=True)
+            return done(Value(poison=True))
         if name in self.active:
             self.unknown('recursive-summary')
-            return Value(poison=True)
+            return done(Value(poison=True))
+        fallback = clone_state(state)
+        fallback.errors = {}
+        before_env = state.env
+        before_loc = state.loc
+        frame_id = frame + '/' + node.number
+        state.env = {}
+        state.callers.append(before_env)
         self.active.append(name)
         self.discharged.add(name)
-        before_env, before_loc = state.env, state.loc
-        state.env = {}
-        frame_id = frame + '/' + node.number
-        self.caller_envs.append(before_env)
-        results, error_exit = self.function(self.functions[name][0], state, args, frame_id)
-        self.caller_envs.pop()
+        normal, errors = self.function(self.functions[name][0], state, args, frame_id)
         self.active.pop()
-        discard_frame(state.memory, frame_id)
-        if error_exit is not None:
-            discard_frame(error_exit.memory, frame_id)
-        state.env = before_env
-        state.loc = before_loc
-        if error_exit is not None:
-            error_exit.env = dict(before_env)
-            error_exit.loc = before_loc
-            error_exit.flow = ''
-            error_exit.result = Value()
-            state.errors[node.number] = error_exit
-        return results
+        resumed_errors = [self.resume(error, frame_id, before_loc) for error in errors]
+        if not resumed_errors:
+            resumed_errors = [fallback]
+        outcomes = []
+        for exit_state, result in normal:
+            outcome = self.resume(exit_state, frame_id, before_loc)
+            outcome.env[node.number] = result
+            outcome.errors[node.number] = [clone_state(error) for error in resumed_errors]
+            outcome.success[node.number] = True
+            outcomes.append((outcome, result))
+        if not outcomes:
+            fallback.env[node.number] = Value(poison=True)
+            fallback.errors[node.number] = [clone_state(error) for error in resumed_errors]
+            fallback.success[node.number] = False
+            outcomes.append((fallback, Value(poison=True)))
+        return outcomes
 
-    def function(self, fn: Function, state: State, args: list[Value], frame: str) -> tuple[Value, State | None]:
+    def resume(self, state: State, frame_id: str, loc: tuple[int, int]) -> State:
+        discard_frame(state.memory, frame_id)
+        state.env = state.callers.pop() if state.callers else {}
+        state.loc = loc
+        state.flow = ''
+        state.result = Value()
+        state.errors = {}
+        return state
+
+    def function(self, fn: Function, state: State, args: list[Value], frame: str) -> tuple[list[tuple[State, Value]], list[State]]:
         source = self.source_for(fn.name)
         baseline = source_line(source, fn.name)
         arg_index = 0
         for node in fn.body:
             if node.tag != 'arg':
                 continue
-            state.env[node.number] = args[arg_index] if arg_index < len(args) else Value(poison=pointer_type(node.text))
+            bound = args[arg_index] if arg_index < len(args) else Value(poison=pointer_type(node.text))
+            state.env[node.number] = bound
+            if byte_type(node.text):
+                for token in bound.tokens:
+                    state.byte_regions.add(token.region)
             arg_index += 1
         self.exit_stack.append([])
-        self.walk(state, fn.body, frame, baseline)
+        leftover = self.walk([state], fn.body, frame, baseline)
         exits = self.exit_stack.pop()
-        normal = [(s, v) for s, v in exits if v.exit_kind != 'error']
-        errors = [(s, v) for s, v in exits if v.exit_kind == 'error']
-        if normal:
-            status, uncertain = join_status(normal, frame, self.caller_envs)
-            merged = normal[0][0]
-            for other, _ in normal[1:]:
-                merge_into(merged, other)
-            merged.status = status
-            merged.uncertain = uncertain
-            state.memory = merged.memory
-            state.kind = merged.kind
-            state.owner = merged.owner
-            state.extent = merged.extent
-            state.status = merged.status
-            state.uncertain = merged.uncertain
-            state.suspended = merged.suspended
-        result = union(v for _, v in normal) if normal else Value(poison=True)
-        error_exit = errors[0][0] if errors else None
-        for other, _ in errors[1:]:
-            merge_into(error_exit, other)
-        state.flow = ''
-        state.result = Value()
-        return result, error_exit
+        for remaining in leftover:
+            self.unknown('unresolved-branch' if remaining.flow.startswith('br:') else 'missing-return')
+        normal = self.select([exit_state for exit_state, value in exits if value.exit_kind != 'error'], 'return:' + fn.name)
+        errors = self.select([exit_state for exit_state, value in exits if value.exit_kind == 'error'], 'error-return:' + fn.name)
+        return [(exit_state, exit_state.result) for exit_state in normal], errors
 
-    def walk(self, state: State, body: list[Instruction], frame: str, baseline: int):
+    def walk(self, states: list[State], body: list[Instruction], frame: str, baseline: int) -> list[State]:
+        current = states
         for node in body:
-            if state.flow:
+            if node.tag in ('block', 'dbg_inline_block'):
+                current = self.enter_block(current, node, frame, baseline)
+            else:
+                produced = []
+                for state in current:
+                    if state.flow:
+                        produced.append(state)
+                        continue
+                    self.visits += 1
+                    if self.visits > self.visit_budget:
+                        self.unknown('budget:visits')
+                        return []
+                    outputs = self.instruction(state, node, frame, baseline)
+                    for output in outputs:
+                        for ref in re.findall(r'%([0-9]+)!', node.text):
+                            output.env.pop(ref, None)
+                        if node.last_use:
+                            output.env.pop(node.number, None)
+                            output.errors.pop(node.number, None)
+                    produced.extend(outputs)
+                current = produced
+            if not current:
                 break
-            self.visits += 1
-            if self.visits > self.visit_budget:
-                self.unknown('budget:visits')
-                return
-            self.instruction(state, node, frame, baseline)
-            for ref in re.findall(r'%([0-9]+)!', node.text):
-                state.env.pop(ref, None)
+        return current
 
-    def instruction(self, state: State, node: Instruction, frame: str, baseline: int):
+    def enter_block(self, states: list[State], node: Instruction, frame: str, baseline: int) -> list[State]:
+        outputs = []
+        entering = []
+        for state in states:
+            if not state.flow or state.flow == 'br:' + node.number:
+                state.flow = ''
+                entering.append(state)
+            else:
+                outputs.append(state)
+        for state in entering:
+            if not node.arms:
+                state.env[node.number] = Value()
+                outputs.append(state)
+                continue
+            for output in self.walk([state], node.arms[0], frame, baseline):
+                if output.flow == 'br:' + node.number:
+                    output.flow = ''
+                output.env[node.number] = output.result
+                output.result = Value()
+                outputs.append(output)
+        return self.join(outputs, 'block:' + frame + ':' + node.number)
+
+    def join(self, states: list[State], site: str) -> list[State]:
+        groups: dict[str, list[State]] = {}
+        for state in states:
+            groups.setdefault(state.flow, []).append(state)
+        joined = []
+        for flow in sorted(groups):
+            joined.extend(self.select(groups[flow], site + ('' if not flow else ':' + flow)))
+        return joined
+
+    def instruction(self, state: State, node: Instruction, frame: str, baseline: int) -> list[State]:
         tag, text = node.tag, node.text
         if tag == 'arg':
-            return
+            return [state]
         operands = parts(text)
         get = lambda i: self.value(state, operands[i]) if i < len(operands) else Value(poison=True)
         out = Value()
@@ -531,7 +664,10 @@ class Checker:
             match = re.search(r'%([0-9]+)', text)
             if match:
                 state.checks[node.number] = (match[1], tag == 'is_non_err')
-            out = Value()
+                if match[1] in state.success:
+                    out = Value(constant=tag == 'is_non_err' if state.success[match[1]] else tag == 'is_err')
+            else:
+                out = Value()
         elif tag in ('ptr_cast', 'bit_cast', 'addrspace_cast', 'wrap_optional', 'optional_payload', 'optional_payload_ptr', 'unwrap_errunion_payload', 'unwrap_errunion_payload_ptr', 'wrap_errunion_payload', 'error_cast', 'intcast', 'trunc', 'array_to_slice', 'slice_ptr', 'errunion_payload_ptr_set', 'optional_payload_ptr_set', 'union_init', 'splat'):
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
@@ -591,96 +727,140 @@ class Checker:
             else:
                 raw = operands[1][1:-1]
                 args = [self.value(state, part) for part in parts(raw)] if raw else []
-            errors = state.errors
-            state.errors = {}
-            snapshot = clone_state(state)
-            state.errors = dict(errors, **{node.number: snapshot})
-            out = self.call(state, node, args, name, frame)
-            state.errors[node.number].env[node.number] = Value(exit_kind='error')
+            fallback = clone_state(state)
+            fallback.errors = {}
+            outcomes = self.call(state, node, args, name, frame)
             if ' noreturn,' in text:
-                state.flow = 'noreturn'
+                return []
+            for outcome, result in outcomes:
+                outcome.env[node.number] = result
+                outcome.errors.setdefault(node.number, [clone_state(fallback)])
+            return [outcome for outcome, result in outcomes]
         elif tag in ('try', 'try_cold', 'try_ptr'):
             ref = re.search(r'%([0-9]+)', text)
-            if ref:
-                out = state.env.get(ref[1], Value(poison=True))
-                error_state = state.errors.get(ref[1])
-                if error_state is not None and node.arms:
-                    error_state = clone_state(error_state)
-                    self.walk(error_state, node.arms[0], frame, baseline)
-                    if not error_state.flow:
-                        self.unknown('error-refinement')
-                elif node.arms:
-                    self.unknown('error-refinement')
-        elif tag in ('block', 'dbg_inline_block'):
+            if not ref:
+                return [state]
+            out = state.env.get(ref[1], Value(poison=True))
+            produced = []
             if node.arms:
-                self.walk(state, node.arms[0], frame, baseline)
-                if state.flow.startswith('br:') and state.flow == 'br:' + node.number:
-                    out = state.result
-                    state.result, state.flow = Value(), ''
+                alternatives = state.errors.pop(ref[1], [])
+                if not alternatives:
+                    self.unknown('error-refinement')
+                for error_state in alternatives:
+                    branch = clone_state(error_state)
+                    branch.env.update(state.env)
+                    branch.checks.update(state.checks)
+                    branch.loc = state.loc
+                    for output in self.walk([branch], node.arms[0], frame, baseline):
+                        if not output.flow:
+                            self.unknown('error-refinement')
+                        produced.append(output)
+            state.env[node.number] = out
+            return self.join([state] + produced, 'try:' + frame + ':' + node.number)
+        elif tag in ('block', 'dbg_inline_block'):
+            return [state]
         elif tag in ('cond_br', 'switch_br', 'switch_dispatch'):
             if not node.arms:
                 self.unknown('unsupported:' + tag)
-            branches = []
+                return [state]
             condition = re.search(r'%([0-9]+)', text)
-            refinement = state.checks.get(condition[1]) if condition else None
+            ref = condition[1] if condition else None
+            refinement = state.checks.get(ref) if ref else None
+            if ref:
+                state.checks.pop(ref, None)
+            known = self.value(state, parts(text)[0]) if text else Value()
+            if isinstance(known.constant, bool):
+                truth = known.constant
+            elif ref:
+                truth = state.assumptions.get(ref)
+            else:
+                truth = None
+            branches = []
             for index, arm in enumerate(node.arms):
-                branch = clone_state(state)
+                if tag == 'cond_br' and len(node.arms) == 2 and truth is not None and (index == 0) != truth:
+                    continue
+                seeds = []
                 if refinement and len(node.arms) == 2:
-                    ref, first_normal = refinement
-                    if (index == 0) != first_normal and ref in state.errors:
-                        branch = clone_state(state.errors[ref])
-                        branch.env.update(state.env)
-                        branch.env[ref] = Value(exit_kind='error')
-                        branch.checks.update(state.checks)
-                        branch.loc = state.loc
-                self.walk(branch, arm, frame, baseline)
-                branches.append(branch)
-            if branches:
-                merge_branches(state, branches, self.caller_envs)
+                    check_ref, first_normal = refinement
+                    if (index == 0) != first_normal:
+                        for error_state in state.errors.get(check_ref, []):
+                            seed = clone_state(error_state)
+                            seed.env.update(state.env)
+                            seed.checks.update(state.checks)
+                            seed.loc = state.loc
+                            seeds.append(seed)
+                if not seeds:
+                    seed = clone_state(state)
+                    seed.flow = ''
+                    seed.result = Value()
+                    seeds.append(seed)
+                for seed in seeds:
+                    if tag == 'cond_br' and len(node.arms) == 2 and ref and truth is None:
+                        self.assume(seed, ref, index == 0)
+                    for output in self.walk([seed], arm, frame, baseline):
+                        if not output.flow:
+                            output.env[node.number] = Value()
+                        branches.append(output)
+            return self.join(branches, 'branch:' + frame + ':' + node.number)
         elif tag in ('loop', 'loop_switch_br'):
-            if node.arms:
-                entry = clone_state(state)
-                previous = None
-                for _ in range(32):
-                    body_state = clone_state(state)
+            if not node.arms:
+                return [state]
+            head = [clone_state(state)]
+            previous = None
+            exits = []
+            for _ in range(32):
+                produced = []
+                for head_state in head:
+                    body_state = clone_state(head_state)
                     body_state.flow = ''
-                    self.walk(body_state, node.arms[0], frame, baseline)
-                    self.normalize(state, body_state)
-                    join_paths(state, [state, body_state], self.caller_envs)
-                    signature = state_signature(state)
-                    if signature == previous:
-                        break
-                    previous = signature
-                else:
-                    self.unknown('budget:loop')
-                self.normalize(state, entry, shared=False)
-                join_paths(state, [state, entry], self.caller_envs)
-                state.flow = ''
+                    produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+                backedges = []
+                exits = []
+                for output in produced:
+                    if output.flow == 'repeat':
+                        output.flow = ''
+                        backedges.append(output)
+                    else:
+                        exits.append(output)
+                candidates = head + backedges
+                self.normalize_alternatives(candidates)
+                head = self.select(candidates, 'loop:' + frame + ':' + node.number)
+                signature = (tuple(sorted(state_signature(candidate) for candidate in head)),
+                             tuple(sorted(state_signature(candidate) for candidate in exits)))
+                if signature == previous:
+                    break
+                previous = signature
+            else:
+                self.unknown('budget:loop')
+            return exits
         elif tag == 'br':
             m = re.search(r'%([0-9]+)', text)
             state.flow = 'br:' + m[1] if m else 'br:?'
             state.result = get(1)
+            return [state]
         elif tag == 'repeat':
             state.flow = 'repeat'
+            return [state]
         elif tag in ('ret', 'ret_safe', 'ret_load'):
             state.result = self.memory_load(state, get(0)) if tag == 'ret_load' else get(0)
             if state.result.poison:
                 self.unknown('unknown-provenance')
             for token in state.result.tokens:
                 if token.region.startswith('stack:' + frame + ':'):
-                    self.violations.add(('R3', token.borrow, state.loc, state.loc))
+                    self.violation(state, 'R3', token.borrow, state.loc, state.loc)
             for (region, _), value in state.memory.items():
                 if region.startswith(('global:', 'param:')):
                     for token in value.tokens:
                         if token.region.startswith('stack:' + frame + ':'):
-                            self.violations.add(('R3', token.borrow, state.loc, state.loc))
+                            self.violation(state, 'R3', token.borrow, state.loc, state.loc)
             state.flow = 'return'
             snapshot_errors = state.errors
             state.errors = {}
             self.exit_stack[-1].append((clone_state(state), state.result))
             state.errors = snapshot_errors
+            return []
         elif tag in ('unreach', 'trap'):
-            state.flow = 'noreturn'
+            return []
         elif tag in ('memset', 'memset_safe', 'memcpy', 'memmove'):
             destination = get(0)
             if not destination.tokens:
@@ -692,13 +872,17 @@ class Checker:
                     self.unknown('unknown-provenance')
                 self.use(state, source)
                 content = copied_content(state, source)
-                if content.poison:
+                if content.poison and not all(token.region in state.byte_regions for token in destination.tokens):
                     self.unknown('memory-copy')
                 for token in destination.tokens:
                     copy_into(state.memory, token, content)
+                    state.initialized.add((token.region, token.path))
         elif tag == 'slice':
             out = get(1)
             out = Value(out.tokens, poison=out.poison)
+            if byte_type(operands[0]):
+                for token in out.tokens:
+                    state.byte_regions.add(token.region)
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
@@ -733,7 +917,7 @@ class Checker:
                 self.unknown('unknown-provenance')
             out = Value()
         elif tag in SCALAR_TAGS:
-            out = Value()
+            out = self.scalar(state, tag, operands)
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
@@ -743,6 +927,43 @@ class Checker:
             self.unknown('budget:tokens')
             out = Value(poison=True)
         state.env[node.number] = out
+        return [state]
+
+    def select(self, states: list[State], site: str) -> list[State]:
+        for state in states:
+            self.cap_errors(state)
+        unique = {}
+        for state in states:
+            key = state_signature(state, soft=False)
+            if key in unique:
+                kept = unique[key]
+                for ref, value in list(kept.assumptions.items()):
+                    if state.assumptions.get(ref) != value:
+                        del kept.assumptions[ref]
+                kept.initialized &= state.initialized
+            else:
+                unique[key] = state
+        ordered = [unique[key] for key in sorted(unique)]
+        self.peak_alternatives = max(self.peak_alternatives, len(ordered))
+        if len(ordered) <= self.alternatives:
+            return ordered
+        self.merges.add(site)
+        return [merge_states(ordered, site)]
+
+    def cap_errors(self, state: State):
+        live = set(state.env) | {ref for ref, first_normal in state.checks.values()}
+        state.errors = {key: alternatives for key, alternatives in state.errors.items() if key in live}
+        state.success = {key: value for key, value in state.success.items() if key in live}
+        for key, alternatives in list(state.errors.items()):
+            unique = {}
+            for alternative in alternatives:
+                unique.setdefault(state_signature(alternative), alternative)
+            ordered = [unique[signature] for signature in sorted(unique)]
+            if len(ordered) > self.alternatives:
+                site = 'errors:' + key
+                self.merges.add(site)
+                ordered = [merge_states(ordered, site)]
+            state.errors[key] = ordered
 
     def check(self, name: str) -> CheckResult:
         self.unproven.clear()
@@ -753,6 +974,8 @@ class Checker:
         self.requirements.clear()
         self.discharged.clear()
         self.visits = 0
+        self.peak_alternatives = 0
+        self.merges = set()
         self.active = [name]
         state = State()
         fn = self.functions[name][0]
@@ -764,7 +987,7 @@ class Checker:
                 args.append(Value(frozenset([Token(region, (), (source_line(self.source_for(name), name), 1))])) if pointer_type(node.text) or 'mem.Allocator' in node.text else Value())
         self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
-        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged)}
+        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges)}
 
 
 PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')
@@ -805,7 +1028,7 @@ def rename_value(value: Value, old: str, new: str) -> Value:
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)
     origin = (new, value.origin[1]) if value.origin and value.origin[0] == old else value.origin
-    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length)
+    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant)
 
 
 def rename_state(state: State, old: str, new: str):
@@ -816,9 +1039,11 @@ def rename_state(state: State, old: str, new: str):
         memory[key] = union([memory[key], renamed]) if key in memory else renamed
     state.memory = memory
     state.env = {key: rename_value(value, old, new) for key, value in state.env.items()}
+    state.callers = [{key: rename_value(value, old, new) for key, value in env.items()} for env in state.callers]
     state.result = rename_value(state.result, old, new)
-    for error_state in state.errors.values():
-        rename_state(error_state, old, new)
+    for error_states in state.errors.values():
+        for error_state in error_states:
+            rename_state(error_state, old, new)
     existed = new in state.kind
     if old in state.status:
         if existed and new not in state.status:
@@ -832,12 +1057,14 @@ def rename_state(state: State, old: str, new: str):
     state.uncertain.discard(old)
     if old in state.kind:
         state.kind[new] = state.kind.pop(old)
-    if old in state.owner:
-        state.owner[new] = state.owner.get(new, frozenset()) | state.owner.pop(old)
+    state.owner = {(new if region == old else region): frozenset(new if handle == old else handle for handle in handles)
+                   for region, handles in state.owner.items()}
     if old in state.extent:
         extent = state.extent.pop(old)
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
+    state.initialized = {(new if region == old else region, path) for region, path in state.initialized}
+    state.byte_regions = {new if region == old else region for region in state.byte_regions}
 
 
 def copied_content(state: State, source: Value) -> Value:
@@ -845,11 +1072,12 @@ def copied_content(state: State, source: Value) -> Value:
         return Value(poison=True)
     values = []
     for token in source.tokens:
+        if token.region in state.byte_regions:
+            values.append(Value())
+            continue
         content = content_at(state.memory, token.region, token.path)
         if content is not None:
             values.append(content)
-        elif state.kind.get(token.region) in ('global', 'const'):
-            values.append(Value())
         else:
             return Value(poison=True)
     content = union(values)
@@ -871,7 +1099,7 @@ def content_at(memory: Memory, region: str, path: Path) -> Value | None:
 
 def with_content(value: Value, content: Value) -> Value:
     return Value(content.tokens, tuple(with_content(field, content) for field in value.fields),
-                 value.origin, value.poison or content.poison, value.exit_kind)
+                 value.origin, value.poison or content.poison, value.exit_kind, content.length)
 
 
 def copy_into(memory: Memory, token: Token, content: Value):
@@ -966,7 +1194,7 @@ def discard_frame(memory: Memory, frame: str):
         del memory[key]
 
 
-def join_status(paths: list[tuple[State, Value]], frame: str | None, caller_envs: list[dict[str, Value]]) -> tuple[dict[str, tuple[int, int]], set[str]]:
+def join_status(paths: list[tuple[State, Value]], frame: str | None) -> tuple[dict[str, tuple[int, int]], set[str]]:
     status = {}
     uncertain = set()
     for region in sorted({region for path_state, _ in paths for region in path_state.status}):
@@ -974,7 +1202,7 @@ def join_status(paths: list[tuple[State, Value]], frame: str | None, caller_envs
         if len(dead) == len(paths):
             reach = 'token'
         else:
-            routes = {reaches(path_state, result, region, frame, caller_envs) for path_state, result in dead}
+            routes = {reaches(path_state, result, region, frame) for path_state, result in dead}
             reach = 'token' if 'token' in routes else 'poison' if 'poison' in routes else ''
         if not reach:
             continue
@@ -984,26 +1212,17 @@ def join_status(paths: list[tuple[State, Value]], frame: str | None, caller_envs
     return status, uncertain
 
 
-def reaches(state: State, result: Value, region: str, frame: str | None, caller_envs: list[dict[str, Value]]) -> str:
+def reaches(state: State, result: Value, region: str, frame: str | None) -> str:
     if frame is None:
         values = list(state.memory.values()) + list(state.env.values())
     else:
         exited = frame_stack(frame)
         values = [value for (cell_region, _), value in state.memory.items() if not cell_region.startswith(exited)]
-    values += [value for env in caller_envs for value in env.values()]
+    values += [value for env in state.callers for value in env.values()]
     values.append(result)
     if any(token.region == region for value in values for token in value.tokens):
         return 'token'
     return 'poison' if any(value.poison for value in values) else ''
-
-
-def join_paths(target: State, paths: list[State], caller_envs: list[dict[str, Value]]):
-    status, uncertain = join_status([(path, Value()) for path in paths], None, caller_envs)
-    for path in paths:
-        if path is not target:
-            merge_into(target, path)
-    target.status = status
-    target.uncertain = uncertain
 
 
 def merge_into(target: State, other: State):
@@ -1023,40 +1242,52 @@ def merge_into(target: State, other: State):
             target.suspended[token] = suspension
     for key, value in other.env.items():
         target.env[key] = union([target.env[key], value]) if key in target.env else value
+    target.initialized &= other.initialized
+    target.byte_regions |= other.byte_regions
+    for key, value in other.success.items():
+        if key in target.success and target.success[key] != value:
+            del target.success[key]
+        else:
+            target.success[key] = value
+    for key, value in other.assumptions.items():
+        if key in target.assumptions and target.assumptions[key] != value:
+            del target.assumptions[key]
+        else:
+            target.assumptions[key] = value
 
 
-def merge_branches(target: State, branches: list[State], caller_envs: list[dict[str, Value]]):
-    continuing = [branch for branch in branches if branch.flow not in ('return', 'noreturn')]
-    if not continuing:
-        target.flow = 'noreturn'
-        return
-    selected = continuing
-    existing_regions = set(target.kind)
-    cells = {cell for branch in selected for cell in branch.memory if cell[0] in existing_regions}
-    uncertain = {cell for cell in cells if any(cell not in branch.memory for branch in selected)}
-    status, maybe = join_status([(branch, Value()) for branch in selected], None, caller_envs)
-    for branch in selected:
-        merge_into(target, branch)
-    target.status = status
-    target.uncertain = maybe
-    for cell in uncertain:
-        target.memory[cell] = union([target.memory.get(cell, Value()), Value(poison=True)])
-    flows = {branch.flow for branch in selected}
-    target.flow = flows.pop() if len(flows) == 1 else ''
-    target.result = union(branch.result for branch in selected)
+def merge_states(states: list[State], site: str) -> State:
+    status, uncertain = join_status([(state, state.result) for state in states], None)
+    merged = clone_state(states[0])
+    for other in states[1:]:
+        merge_into(merged, other)
+    merged.status = status
+    merged.uncertain = uncertain
+    merged.flow = ''
+    merged.result = union(state.result for state in states)
+    merged.merges = frozenset(set().union(*(state.merges for state in states)) | {site})
+    errors: dict[str, list[State]] = {}
+    for state in states:
+        for key, alternatives in state.errors.items():
+            errors.setdefault(key, []).extend(alternatives)
+    merged.errors = {key: alternatives for key, alternatives in errors.items() if key in merged.env}
+    return merged
+
 
 
 def canonical(value: Value) -> str:
     tokens = sorted(repr(token) for token in value.tokens)
     fields = [canonical(field) for field in value.fields]
-    return repr((tokens, fields, value.origin, value.poison, value.exit_kind, value.length))
+    return repr((tokens, fields, value.origin, value.poison, value.exit_kind, value.length, value.constant))
 
 
-def state_signature(state: State) -> str:
+def state_signature(state: State, soft: bool = True) -> str:
     return repr((sorted(state.status.items()), sorted(state.uncertain), sorted(state.kind.items()),
                  sorted((region, sorted(owner)) for region, owner in state.owner.items()), sorted(state.extent.items()),
-                 sorted(state.generation.items()), sorted(state.checks.items()), state.flow, canonical(state.result),
-                 sorted((key, state_signature(error_state)) for key, error_state in state.errors.items()),
+                 sorted(state.generation.items()), sorted(state.checks.items()), sorted(state.success.items()),
+                 sorted(state.assumptions.items()) if soft else (),
+                 sorted((region, path) for region, path in state.initialized) if soft else (), sorted(state.byte_regions), state.flow, canonical(state.result),
+                 sorted((key, tuple(state_signature(alternative) for alternative in alternatives)) for key, alternatives in state.errors.items()),
                  sorted((repr(k), canonical(v)) for k, v in state.memory.items()), sorted((k, canonical(v)) for k, v in state.env.items()),
                  sorted((repr(k), v) for k, v in state.suspended.items())))
 

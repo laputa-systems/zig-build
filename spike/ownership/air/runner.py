@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SPIKE = ROOT / 'spike/ownership'
 SCRATCH = ROOT / '.work/tmp/airzig/fixture-run'
 ZIG = Path(os.environ.get('OWNERSHIP_ZIG', str(ROOT / '.work/tmp/airzig/out/bin/zig')))
+ALTERNATIVES = int(os.environ.get('OWNERSHIP_ALTERNATIVES', '4'))
 
 
 def header(path: Path) -> dict[str, str]:
@@ -62,10 +63,10 @@ def analyze_fixture(item: tuple[Path, Path]) -> tuple[Path, list[list[CheckResul
     names = sorted(name for name in functions if name.startswith(path.stem + '.'))
     outputs = []
     for strict in (True, False):
-        checker = Checker(functions, [path.stem + '.'], lambda _name: source, strict)
+        checker = Checker(functions, [path.stem + '.'], lambda _name: source, strict, alternatives=ALTERNATIVES)
         results = [checker.check(name) for name in names if len(functions[name]) == 1]
         if len(results) != len(names):
-            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': []})
+            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': []})
         outputs.append(results)
     return path, outputs
 
@@ -152,7 +153,7 @@ def analyze_client(client: Path, dump: Path, stdx: Path) -> CheckResult:
         matches = [key for key in sources if name.startswith(key + '.')]
         return sources[max(matches, key=len)] if matches else ''
 
-    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False)
+    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, alternatives=ALTERNATIVES)
     return checker.check(client.stem + '.main')
 
 
@@ -207,7 +208,7 @@ def module_functions(functions: dict[str, list[Function]], root: Path, module_di
     return sorted(names), source_for, [p + '.' for p in prefixes]
 
 
-def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget: int, check: bool, records: Path | None) -> int:
+def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget: int, check: bool, records: Path | None, alternatives: int) -> int:
     functions = parse_dump(dump)
     names, source_for, prefixes = module_functions(functions, root, module_dir)
     results = []
@@ -215,9 +216,9 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
         if os.environ.get('AIR_PROGRESS'):
             print(f'checking {index}/{len(names)} {name}', file=sys.stderr, flush=True)
         if len(functions[name]) != 1:
-            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': []})
+            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': []})
             continue
-        checker = Checker(functions, prefixes, source_for, strict, visit_budget)
+        checker = Checker(functions, prefixes, source_for, strict, visit_budget, alternatives)
         results.append(checker.check(name))
     if records is not None:
         with records.open('w', encoding='utf-8') as stream:
@@ -232,7 +233,10 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
     print(f'root: {root}')
     print(f'instances: {len(results)}')
     print(f'instruction visit budget per root including callees: {visit_budget}')
+    print(f'alternative bound per join: {alternatives}')
     print('verdicts: ' + ', '.join(f'{kind}={counts[kind]}' for kind in ('accepted', 'rejected', 'unproven')))
+    print(f'maximum alternatives: {max(result["alternatives"] for result in results)}')
+    print(f'forced merges: {sum(bool(result["merges"]) for result in results)}')
     print(f'accepted under parameter requirements: {conditional}')
     print('unproven reasons (overlapping): ' + (', '.join(f'{key}={reasons[key]}' for key in sorted(reasons)) or '-'))
     print(f'distinct contracts: {len(contracts)}')
@@ -258,14 +262,18 @@ def main() -> int:
         check = '--check' in options
         budgets = [option for option in options if option.startswith('--visit-budget=')]
         outputs = [option for option in options if option.startswith('--records=')]
-        if len(budgets) > 1 or len(outputs) > 1 or any(option not in ('--strict', '--check') and option not in budgets + outputs for option in options):
+        bounds = [option for option in options if option.startswith('--alternatives=')]
+        if len(budgets) > 1 or len(outputs) > 1 or len(bounds) > 1 or any(option not in ('--strict', '--check') and option not in budgets + outputs + bounds for option in options):
             raise ValueError('invalid module options')
         budget = int(budgets[0].split('=', 1)[1]) if budgets else 2000000
         if budget < 1:
             raise ValueError('visit budget must be positive')
+        alternatives = int(bounds[0].split('=', 1)[1]) if bounds else ALTERNATIVES
+        if alternatives < 1:
+            raise ValueError('alternative bound must be positive')
         records = Path(outputs[0].split('=', 1)[1]) if outputs else None
-        return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget, check, records)
-    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--records=PATH]')
+        return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget, check, records, alternatives)
+    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--alternatives=N] [--records=PATH]')
 
 if __name__ == '__main__':
     try:

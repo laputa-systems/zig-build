@@ -293,3 +293,27 @@ Step A fixes the three state-model defects an external review found at `02061ec`
 
 The suite has 44 tests and passes. Fixtures remain 40/48 in both modes. `intern.zig` remains 44 accepted, 0 rejected and 186 unproven per function. `btree.zig` moves from 17 accepted and 34 unproven to 16 and 35: `btree.map.bytesWindow` reads a key window with a byte copy from a slice whose contents the checker does not model, so it is now `unproven(memory-copy)` instead of an unjustified acceptance. Both corpus verdict files are identical under `PYTHONHASHSEED=0` and `1`.
 
+## Step B: bounded disjunction and predicates (O3c)
+
+The interpreter now carries a bounded set of complete configurations instead of one merged state. A configuration is the SSA environment, memory, region kind/status/owner/extent/generation, suspensions, saved caller environments, error alternatives, constraints and diagnostics. Branch arms, helper returns, loop heads and error exits all keep alternatives; a join normalizes generations, orders by semantic signature, and retains up to *k* = 4 configurations per control destination. Facts that only refine feasibility (assumptions) and the initialised-cell set are joined inside an otherwise identical group.
+
+When more than *k* configurations reach one destination they are merged, the site is recorded in `merges`, and a violation witnessed only by the merged configuration is reported as `unproven(merged-alternatives:…)`; a merged configuration never produces a definite rejection. Loop heads run the body to a fixpoint over the retained set, normalising the per-site generation counters at each head. Error exits and the call's success fact are kept with the configuration, so a dead normal or error arm is pruned by `is_non_err` and by a `try`.
+
+The predicate model tracks integer and boolean constants, folds `cmp_*`, arithmetic, `is_non_null`/`is_null` and `int_from_bool`, records assumptions for repeated branch conditions, and tracks initialised cells separately from unknown provenance. `assume` rejects a configuration that contradicts an assumption. Byte slices and byte allocations are typed as bytes, so a byte-to-byte copy transfers no pointer provenance; a copy from an unmodelled non-byte source still poisons the destination and reports `memory-copy`.
+
+Regressions: a conditional replacement from two allocation sites is accepted and its stale alias rejected in both arm orders; the same holds through helper returns and the error path (`cleanup/errdefer_*`); a known-false arm is pruned; a repeated condition excludes the incompatible path; five alternatives at one join merge and report the merge site instead of dropping one; a byte-to-byte copy is accepted without `memory-copy`. The suite has 50 tests and passes.
+
+Measured with the same dumps and a 20,000-visit budget:
+
+| Run | Step A | Step B |
+| --- | --- | --- |
+| Fixtures, strict and default | 40/48 | 38/48 |
+| `intern.zig` | 44 accepted, 0 rejected, 186 unproven | unchanged per function; 161.6 s |
+| `btree.zig` | 16 accepted, 0 rejected, 35 unproven | unchanged per function; 17.5 s |
+| BPOZ clients | 0/2, both unproven | 0/2, both `unproven(maybe-dead, unknown-provenance)` |
+
+The fixture change is a precision loss, not a new acceptance: the container loops now create more than four configurations once assumptions and initialisation enter the configuration, so their valid fixtures are `unproven` instead of accepted, and `container/element_invalid` in default mode is `unproven` rather than rejected. The `merged-alternatives` reason names the merge. No fixture or corpus function changed from rejected to accepted, and no corpus function changed verdict at all.
+
+The two client functions now reach the Swiss-map boundary rather than the allocation-name blocker: the pool's `get`/`put`/`deinit` calls are modelled by trusted contracts, and the remaining reasons are `maybe-dead` and `unknown-provenance` inside the pool's own copying and chunk bookkeeping. Step C owns those.
+
+

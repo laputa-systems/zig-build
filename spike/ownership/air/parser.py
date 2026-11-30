@@ -10,6 +10,7 @@ class Instruction:
     tag: str
     text: str
     arms: list[list[Instruction]]
+    last_use: bool = False
 
 
 @dataclasses.dataclass
@@ -39,14 +40,14 @@ def parse_body(lines: list[str]) -> list[Instruction]:
                     arms.append([])
                 pos += 1
                 continue
-            match = re.match(r'%([0-9]+)!?\s*=\s*([\w]+)\((.*)', text)
+            match = re.match(r'%([0-9]+)(!)?\s*=\s*([\w]+)\((.*)', text)
             if not match:
                 unsupported = re.match(r'%([0-9]+)!?\s*=', text)
                 if unsupported:
                     arms[-1].append(Instruction(unsupported[1], 'unparsed', text, []))
                 pos += 1
                 continue
-            node = Instruction(match[1], match[2], match[3], [])
+            node = Instruction(match[1], match[3], match[4], [], bool(match[2]))
             pos += 1
             if pos < len(lines):
                 next_width = len(lines[pos]) - len(lines[pos].lstrip())

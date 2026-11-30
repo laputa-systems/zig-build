@@ -26,6 +26,9 @@ CONTRACTS = (
     (r'debug\.assert', 'observe', 'traps when false; no memory effect'),
     (r'math\.isPowerOfTwo(?:__func_\d+)?', 'observe', 'integer arithmetic only'),
     (r'hash_map\.StringContext\.(?:hash|eql)', 'reads', 'reads the bytes of its string arguments'),
+    (r'swiss\.map\.Custom\(.*StringContext.*\)\.get', 'swiss-get', 'reads the key and stored key bytes; no ownership effect'),
+    (r'swiss\.map\.Custom\(.*StringContext.*\)\.put', 'swiss-put', 'retains a borrowed key descriptor; table growth does not free key payloads'),
+    (r'swiss\.map\.Custom\(.*StringContext.*\)\.deinit', 'swiss-deinit', 'frees table storage without reading or freeing key payloads'),
 )
 
 

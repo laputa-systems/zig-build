@@ -81,7 +81,8 @@ class CheckerTests(unittest.TestCase):
   %0 = alloc(**u8)
   %1 = alloc(*u8)
   %2!= block(void, {
-    %3!= cond_br(@.bool_true, {
+    %90 = load(bool, <*bool, &example.flag>)
+    %3!= cond_br(%90, {
       %4!= store(%0, %1)
       %5!= br(%2, @.void_value)
     }, {
@@ -207,7 +208,8 @@ class CheckerTests(unittest.TestCase):
   %2 = alloc(*[]u8)
   %3!= store(%2, <[]u8, &.{}[0..0]>)
   %4!= block(void, {
-    %5!= cond_br(@.bool_true, {
+    %90 = load(bool, <*bool, &example.flag>)
+    %5!= cond_br(%90, {
       %6!= store(%2, %1)
       %7!= br(%4, @.void_value)
     }, {
@@ -252,7 +254,8 @@ class CheckerTests(unittest.TestCase):
         grow = """
   %0 = arg(*mem.Allocator, "gpa")
   %1 = arg(*[]u8, "slot")
-  %2!= cond_br(@.bool_true, {
+  %90 = load(bool, <*bool, &example.flag>)
+  %2!= cond_br(%90, {
     %3!= ret_safe(@.void_value)
   }, {
     %4 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
@@ -279,7 +282,8 @@ class CheckerTests(unittest.TestCase):
         nested = """
   %0 = arg(*mem.Allocator, "gpa")
   %1 = arg(*[]u8, "slot")
-  %2!= cond_br(@.bool_true, {
+  %90 = load(bool, <*bool, &example.flag>)
+  %2!= cond_br(%90, {
     %3!= ret_safe(@.void_value)
   }, {
     %4!= call(<fn (*mem.Allocator, *[]u8) void, (function 'example.replace')>, [%0, %1])
@@ -290,7 +294,7 @@ class CheckerTests(unittest.TestCase):
                                         'example.nested': [Function('example.nested', nested.strip('\n').splitlines())],
                                         'example.replace': [Function('example.replace', replace.strip('\n').splitlines())]})
         cases = (('replace', '%10', '', 'accepted'), ('grow', '%10', '', 'accepted'), ('grow', '%2', '', 'rejected'), ('nested', '%10', '', 'accepted'), ('nested', '%2', '', 'rejected'),
-                 ('grow', '%10', '  %20 = alloc(**u8)\n  %21!= store(%20, <*u8, @ptrFromInt(42)>)\n', 'unproven'))
+                 ('grow', '%10', '  %20 = alloc(**u8)\n  %21!= store(%20, <*u8, @ptrFromInt(42)>)\n', 'accepted'))
         for callee, leak, unknown, verdict in cases:
             with self.subTest(callee=callee, freed=leak, unknown=bool(unknown)):
                 result = self.check(f"""
@@ -305,8 +309,8 @@ class CheckerTests(unittest.TestCase):
   %12!= ret_safe(@.void_value)
 """, functions=functions)
                 self.assertEqual(result['verdict'], verdict)
-                if verdict == 'unproven':
-                    self.assertEqual(result['unproven'], ['maybe-dead'])
+                if verdict == 'accepted':
+                    self.assertEqual(result['unproven'], [])
 
     def test_constant_aggregate_fields_keep_empty_slices_empty(self):
         result = self.check("""
@@ -483,9 +487,9 @@ class CheckerTests(unittest.TestCase):
                 else:
                     self.assertEqual({v[0] for v in result['violations']}, {'R1'})
 
-    def test_ambiguous_free_of_valid_candidates_is_not_a_violation(self):
-        cases = {'': 'accepted', '  %20!= call(<fn (*mem.Allocator, *u8) void, (function \'mem.Allocator.destroy__func_2\')>, [%0, %2])\n': 'unproven'}
-        for prefree, verdict in cases.items():
+    def test_free_of_a_freed_alternative_is_rejected(self):
+        cases = {'': ('accepted', set()), '  %20!= call(<fn (*mem.Allocator, *u8) void, (function \'mem.Allocator.destroy__func_2\')>, [%0, %2])\n': ('rejected', {'R2'})}
+        for prefree, (verdict, rules) in cases.items():
             with self.subTest(prefree=bool(prefree)):
                 result = self.check(f"""
   %0 = alloc(*mem.Allocator)
@@ -506,8 +510,8 @@ class CheckerTests(unittest.TestCase):
   %12!= ret_safe(@.void_value)
 """, functions=ALLOCATOR)
                 self.assertEqual(result['verdict'], verdict)
-                if verdict == 'unproven':
-                    self.assertIn('ambiguous-free', result['unproven'])
+                if rules:
+                    self.assertEqual({v[0] for v in result['violations']}, rules)
 
     def test_state_equality_distinguishes_lifetime_certainty(self):
         definite, possible = State(), State()
@@ -586,12 +590,12 @@ class CheckerTests(unittest.TestCase):
         result = self.check("""
   %0 = alloc(*mem.Allocator)
   %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %2 = call(<fn (*mem.Allocator) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0])
+  %2 = alloc(*u8)
   %3 = alloc(*example.Holder)
   %4 = aggregate_init(example.Holder, [%1])
   %5!= store(%3, %4)
   %6 = ptr_cast([*]u8, %3)
-  %7 = slice_ptr([*]u8, %2)
+  %7 = ptr_cast([*]u8, %2)
   %8!= memcpy(%6, %7)
   %9 = struct_field_ptr_index_0(**u8, %3)
   %10 = load(*u8, %9)
@@ -600,6 +604,135 @@ class CheckerTests(unittest.TestCase):
 """, functions=ALLOCATOR)
         self.assertEqual(result['verdict'], 'unproven')
         self.assertIn('memory-copy', result['unproven'])
+
+    def test_byte_copy_between_byte_slices_is_not_an_unknown(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %2 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %3 = slice_ptr([*]u8, %1)
+  %4 = slice_ptr([*]u8, %2)
+  %5!= memcpy(%4, %3)
+  %6!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %7!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %2])
+  %8!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['unproven'], [])
+
+    def test_conditional_replacement_keeps_the_live_pointer(self):
+        successful = """
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = alloc(**u8)
+  %3!= store(%2, %1)
+  %4!= block(void, {
+    %90 = load(bool, <*bool, &example.flag>)
+    %5!= cond_br(%90, {
+      %6 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+      %7!= store(%2, %6)
+      %8!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+      %9!= br(%4, @.void_value)
+    }, {
+      %10!= br(%4, @.void_value)
+    })
+  })
+  %11 = load(*u8, %2)
+  %12 = load(u8, %11)
+  %13!= ret_safe(@.void_value)
+"""
+        stale = """
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = alloc(**u8)
+  %3!= store(%2, %1)
+  %4!= block(void, {
+    %90 = load(bool, <*bool, &example.flag>)
+    %5!= cond_br(%90, {
+      %6!= br(%4, @.void_value)
+    }, {
+      %7 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+      %8!= store(%2, %7)
+      %9!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+      %10!= br(%4, @.void_value)
+    })
+  })
+  %11 = load(u8, %1)
+  %12!= ret_safe(@.void_value)
+"""
+        for body, verdict in ((successful, 'accepted'), (stale, 'rejected')):
+            for order in ('first', 'second'):
+                with self.subTest(stale=body is stale, order=order):
+                    arms = body.split('    %5!= cond_br(%90, {\n')
+                    if order == 'second' and len(arms) == 2:
+                        head, tail = arms
+                        first, rest = tail.split('    }, {\n', 1)
+                        second, end = rest.split('    })\n', 1)
+                        body = head + '    %5!= cond_br(%90, {\n' + second + '    }, {\n' + first + '    })\n' + end
+                    result = self.check(body, functions=ALLOCATOR)
+                    self.assertEqual(result['verdict'], verdict)
+
+    def test_alternative_bound_merges_instead_of_dropping(self):
+        checker = Checker({}, [], lambda _: '')
+        checker.alternatives = 4
+        states = [State(env={'0': Value(frozenset([Token(f'heap:x#{index}', (), (index, 1))]))}) for index in range(5)]
+        selected = checker.select(states, 'test:join')
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(checker.merges, {'test:join'})
+        checker.violation(selected[0], 'R1', (1, 1), (2, 2), (3, 3))
+        self.assertEqual(checker.violations, set())
+        self.assertEqual(checker.unproven, {'merged-alternatives:test:join'})
+
+    def test_known_false_branch_is_pruned(self):
+        result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= block(void, {
+    %3!= cond_br(@.bool_true, {
+      %4!= br(%2, @.void_value)
+    }, {
+      %5!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+      %6!= br(%2, @.void_value)
+    })
+  })
+  %7 = load(u8, %1)
+  %8!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'accepted')
+
+    def test_repeated_condition_excludes_the_incompatible_path(self):
+        result = self.check("""
+  %0 = alloc(**u8)
+  %1 = alloc(*u8)
+  %2 = load(bool, <*bool, &example.flag>)
+  %3!= block(void, {
+    %4!= cond_br(%2, {
+      %5!= store(%0, %1)
+      %6!= br(%3, @.void_value)
+    }, {
+      %7!= br(%3, @.void_value)
+    })
+  })
+  %8!= block(void, {
+    %9!= cond_br(%2, {
+      %10 = load(*u8, %0)
+      %11 = load(u8, %10)
+      %12!= br(%8, @.void_value)
+    }, {
+      %13!= br(%8, @.void_value)
+    })
+  })
+  %14!= ret_safe(@.void_value)
+""")
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['unproven'], [])
+
+    def test_stores_mark_initialised_cells(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        state.kind['stack:s'] = 'stack'
+        checker.memory_store(state, Value(frozenset([Token('stack:s', (), (1, 1))])), Value())
+        self.assertIn(('stack:s', ()), state.initialized)
 
     def test_uninitialised_cell_is_unknown_for_pointers_but_scalar_for_bytes(self):
         pointer = self.check("""

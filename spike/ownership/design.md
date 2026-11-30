@@ -2,6 +2,12 @@
 
 Status: draft for owner review before `O4`. Nothing here is implemented. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
 
+## Owner decisions (2026-11-30)
+
+1. **Byte identity.** The qualified compiler is the spike build entry point with no spike patch applied. A spike-patched compiler always has its own build ID, and with it its own caches and `identity.json`, even with export disabled. O4's "byte-identical" acceptance means exactly this.
+2. **R4 is an opt-in strict mode.** The checker runs without R4 by default. The fixture expectations assume strict mode. Without it, `disjoint/dynamic_index_unproven` and `disjoint/overlap_invalid` are accepted. O5 measures R4's rejection rate on `big-pile-of-zig` before any change to the default.
+3. **Trusted contracts are accepted for the spike.** Every result lists the trusted contracts it relied on, and an `accepted` verdict means accepted under them. O4 must not report `accepted` without that list.
+
 ## 0. Corrections to the roadmap and the brief
 
 The source disagrees with the current plan in six places. The rest of this design assumes these corrections.

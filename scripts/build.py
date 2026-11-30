@@ -49,6 +49,7 @@ ZIG_BUILD_FLAGS = (
     "-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true",
     "-Dno-langref=true",
 )
+LOG_TAIL_LINES = 40
 
 
 def open_sdk(
@@ -259,6 +260,7 @@ def compile_stage(
     ninja: Path,
     work: Path,
     env: dict[str, str],
+    maxrss: int | None,
 ) -> tuple[Path, list[str]]:
     work.mkdir()
     source = prepare_source(source_archive, work / "source")
@@ -278,6 +280,7 @@ def compile_stage(
             [
                 builder, "build", f"--zig-lib={source / 'lib'}", "install", "--prefix", stage,
                 "--cache-dir", work / "zig-cache",
+                *(["--maxrss", str(maxrss)] if maxrss is not None else []),
                 *(["--sysroot", sysroot, "-Downed-framework-path=/System/Library/Frameworks",
                    f"-Downed-libcxx={sysroot}/usr/lib/libc++.tbd", "-Downed-macos-deployment-target=true"]
                   if darwin else []),
@@ -325,12 +328,12 @@ def require_no_build_paths(prefix: Path, root: Path) -> None:
             raise ValueError(f"{path} records the build checkout path {root}")
 
 
-def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> None:
+def build_native(directory: Path, revision: str, stages: tuple[str, ...], maxrss: int | None) -> None:
     native = native_build_target()
     work = Path(mkdtemp(prefix="zig-build-", dir=WORK))
     print(f"build directory: {work}", flush=True)
     try:
-        build_into(directory, revision, native, work, stages)
+        build_into(directory, revision, native, work, stages, maxrss)
     except BaseException:
         try:
             try:
@@ -338,6 +341,8 @@ def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> Non
                     preserved = WORK / f"{work.name}-{log.parent.name}.log"
                     shutil.copyfile(log, preserved)
                     print(f"preserved compiler log: {preserved}", file=sys.stderr)
+                    tail = log.read_text(errors="replace").splitlines()[-LOG_TAIL_LINES:]
+                    print("\n".join(tail), file=sys.stderr)
             finally:
                 shutil.rmtree(work)
         except OSError as error:
@@ -346,7 +351,8 @@ def build_native(directory: Path, revision: str, stages: tuple[str, ...]) -> Non
 
 
 def build_into(
-    directory: Path, revision: str, native: NativeTarget, work: Path, stages: tuple[str, ...]
+    directory: Path, revision: str, native: NativeTarget, work: Path, stages: tuple[str, ...],
+    maxrss: int | None,
 ) -> None:
     target = targets.target_for_triple(native.triple)
     sources = locks.load_sources(ROOT / "sources.lock.json")
@@ -436,6 +442,7 @@ def build_into(
             ninja=ninja,
             work=work / name,
             env=env,
+            maxrss=maxrss,
         )
         compiler_sha256 = hashing.sha256_file(compiler)
         provenance_path = compiler.parent.parent / "share" / "zig-build" / "identity.json"
@@ -473,13 +480,15 @@ def build_into(
 
 def main() -> int:
     try:
-        directory, revision, *mode = sys.argv[1:]
+        directory, revision, maxrss_text, *mode = sys.argv[1:]
         if not directory:
             raise ValueError("set LLVM_RELEASE_DIR to the verified local producer artifact directory")
         if mode not in ([], ["--stage1-only"]):
             raise ValueError(f"unknown build mode {' '.join(mode)}")
+        if maxrss_text and not maxrss_text.isdigit():
+            raise ValueError(f"ZIG_MAXRSS must be a byte count, not {maxrss_text!r}")
         stages = ("stage1",) if mode else ("stage1", "stage2")
-        build_native(Path(directory).resolve(strict=True), revision, stages)
+        build_native(Path(directory).resolve(strict=True), revision, stages, int(maxrss_text) if maxrss_text else None)
     except (
         locks.LockError, locks.FetchError, tools.ToolError, targets.UnsupportedTargetError, elf.ELFError,
         OSError, ValueError, tarfile.TarError, subprocess.SubprocessError,

@@ -25,6 +25,8 @@ The build checks that both producer manifests name the same clean revision, targ
 | Link into the Zig executable | Static LLVM, Clang, LLD, libc++, libunwind, compiler-rt, zlib, and musl from the LLVM producer |
 | Compile programs with the Zig executable | Target headers, libc, compiler-rt, and libc++ sources in the Zig release's resource tree |
 
+Zig declares an 8 GB memory bound for compiling itself and refuses to start on a host that reports less. Set `ZIG_MAXRSS` to a byte count to pass Zig's `--maxrss` and override the reported memory; the CI action sets `ZIG_MAXRSS=8000000000` on hosted macOS runners, which report 7 GB. The value schedules build steps only and does not enter the build identity. A failed build preserves each stage log under `.work/tmp` and prints its last 40 lines.
+
 For diagnosis, `make build-stage1` with the same arguments builds only stage 1. Packaging rejects that build because it has no stage 2. Run the full build once a candidate is selected.
 
 Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts with freshly extracted and patched source, a fresh CMake build, and independent local and global Zig caches. Both stages use the same SDK and build flags. Stage 2 is the packaging input.

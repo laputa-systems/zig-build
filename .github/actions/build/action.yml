@@ -93,7 +93,8 @@ runs:
             -e HOME="$TMPDIR" -e TMPDIR -e LLVM_RELEASE_DIR="$TMPDIR/llvm" -e LLVM_PRODUCER_REVISION="$PRODUCER" \
             zig-build-linux bash -euo pipefail -c 'make build | tee "$TMPDIR/build.log"; build=$(awk "/^build directory: / {print \$3}" "$TMPDIR/build.log"); test -n "$build"; make package BUILD_DIR="$build"'
         else
-          make build LLVM_RELEASE_DIR="$TMPDIR/llvm" LLVM_PRODUCER_REVISION="$PRODUCER" | tee "$TMPDIR/build.log"
+          # Hosted macOS arm64 runners report 7 GB; Zig declares an 8 GB bound for compiling itself.
+          make build LLVM_RELEASE_DIR="$TMPDIR/llvm" LLVM_PRODUCER_REVISION="$PRODUCER" ZIG_MAXRSS=8000000000 | tee "$TMPDIR/build.log"
           build=$(awk '/^build directory: / {print $3}' "$TMPDIR/build.log")
           test -n "$build"
           make package BUILD_DIR="$build"

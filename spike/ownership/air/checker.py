@@ -42,6 +42,7 @@ class Token:
 
 
 type SliceLength = int | Literal['zero', 'unknown']
+type Initialization = Literal['definite', 'partial']
 
 
 @dataclasses.dataclass
@@ -53,7 +54,7 @@ class Value:
     exit_kind: str = 'normal'
     length: SliceLength = 'unknown'
     constant: bool | int | None = None
-    initialization: str = 'definite'
+    initialization: Initialization = 'definite'
 
 
 def empty(value: Value) -> bool:
@@ -65,7 +66,7 @@ def empty(value: Value) -> bool:
 type Path = tuple[tuple[str, int | str], ...]
 type TokenKey = tuple[str, tuple[tuple[str, str], ...], tuple[int, int], str]
 type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
-type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, bool | int | None, str]
+type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, bool | int | None, Initialization]
 type CanonicalCache = dict[int, tuple[Value, Canonical]]
 
 

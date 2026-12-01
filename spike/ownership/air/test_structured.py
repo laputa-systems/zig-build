@@ -1,0 +1,73 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from structured import parse_export
+
+
+HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1}
+FOOTER = {'kind': 'complete', 'functions': 1}
+NODE = {'index': 0, 'tag': 'ret', 'operands': [], 'arms': [], 'source': None, 'result_type': None}
+FUNC = {'kind': 'func', 'id': 'pkg.main', 'decl': 'main', 'file': 'main.zig', 'body': [NODE]}
+
+
+class StructuredTests(unittest.TestCase):
+    def parse(self, records):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'export.jsonl'
+            path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+            return parse_export(path)
+
+    def test_typed_nodes_and_nested_references(self):
+        node = {'index': 3, 'tag': 'call', 'operands': [
+            {'function': 'pkg.main'}, {'ref': 0}, {'type': '*u8'},
+            {'constant': 42, 'type': 'usize'}, {'constant': None},
+            {'unsupported': 'not implemented'}], 'arms': [[NODE]],
+            'source': {'file': 'main.zig', 'line': 2, 'column': 7, 'context': 'call'},
+            'result_type': 'error{Fail}!void'}
+        fn = dict(FUNC, body=[node], source_digest='abc')
+        result = self.parse([HEADER, fn, FOOTER])['pkg.main'][0]
+        self.assertEqual((result.name, result.declaration, result.source_file, result.source_digest),
+                         ('pkg.main', 'main', 'main.zig', 'abc'))
+        call = result.body[0]
+        self.assertEqual([(op.kind, op.value, op.type_name) for op in call.operands], [
+            ('function', 'pkg.main', None), ('ref', '0', None), ('type', '*u8', None),
+            ('constant', 42, 'usize'), ('constant', None, None), ('unsupported', 'not implemented', None)])
+        self.assertEqual((call.source.file, call.source.line, call.source.column, call.source.context),
+                         ('main.zig', 2, 7, 'call'))
+        self.assertEqual(call.result_type, 'error{Fail}!void')
+        self.assertEqual(call.arms[0][0].number, '0')
+        self.assertEqual(result.lines, [])
+
+    def test_invalid_streams(self):
+        invalid = [
+            [], [HEADER], [HEADER, FOOTER],
+            [dict(HEADER, version=2), FUNC, FOOTER],
+            [HEADER, FUNC, dict(FOOTER, functions=2)],
+            [HEADER, FUNC, FUNC, dict(FOOTER, functions=2)],
+            [HEADER, FUNC, FOOTER, FUNC],
+            [HEADER, dict(FUNC, body=[NODE, NODE]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 99}])]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'function': 'missing'}])]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, index=True)]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, tag='br')]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, tag='try', operands=[{'constant': 0}])]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, tag='call')]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 0, 'function': 'pkg.main'}])]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, source={'file': 'x', 'line': 0, 'column': 1})]), FOOTER],
+        ]
+        for records in invalid:
+            with self.subTest(records=records), self.assertRaises(ValueError):
+                self.parse(records)
+
+    def test_invalid_json_and_truncated_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'export.jsonl'
+            path.write_text(json.dumps(HEADER) + '\n{"kind":')
+            with self.assertRaises(ValueError):
+                parse_export(path)
+
+
+if __name__ == '__main__':
+    unittest.main()

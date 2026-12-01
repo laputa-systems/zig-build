@@ -17,6 +17,62 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_pointer_field_getter_requires_contents_and_checks_callers(self):
+        source = SourceLocation('getter.zig', 1, 1)
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+        getter = Function('getter', [], [
+            node(0, 'arg', result_type='*const Map'),
+            node(1, 'struct_field_ptr_index_0', (ref(0),), '**u8'),
+            node(2, 'load', (ref(1),), '*u8'),
+            node(3, 'ret_safe', (ref(2),)),
+        ], 'root:getter.zig::Map.getPtr', 'getter.zig')
+        checker = Checker({'getter': [getter]}, [], lambda _: '')
+        result = checker.check('getter')
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertIn(('pointer-content', 'param:getter:0', (('field', 0),), ()), result['requirements'])
+
+        for content, dead, expected in (('live', False, 'accepted'), ('live', True, 'rejected'),
+                                         ('undefined', False, 'unproven'), ('missing', False, 'unproven')):
+            with self.subTest(content=content, dead=dead):
+                caller = State(kind={'map': 'stack', 'payload': 'heap'})
+                map_pointer = Value(frozenset({Token('map', (), (1, 1))}))
+                payload = Value(frozenset({Token('payload', (), (2, 1))}))
+                if content != 'missing':
+                    value = payload if content == 'live' else Value(poison=True, initialization='partial')
+                    checker.memory_store(caller, map_pointer, aggregate((value,)))
+                if dead:
+                    caller.status['payload'] = (3, 1)
+                checker.unproven.clear()
+                checker.violations.clear()
+                checker.active = ['caller']
+                call = node(4, 'call', (Operand('function', 'getter'),), '*u8')
+                outcomes = checker.call(caller, call, [map_pointer], 'getter', 'caller')
+                for exit_state, returned in outcomes:
+                    checker.use(exit_state, returned)
+                verdict = 'rejected' if checker.violations else 'unproven' if checker.unproven else 'accepted'
+                self.assertEqual(verdict, expected)
+
+    def test_conditional_pointer_return_rejects_unknown_mutation_and_derived_returns(self):
+        source = SourceLocation('getter.zig', 1, 1)
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+        prefix = [node(0, 'arg', result_type='*const Map'),
+                  node(1, 'struct_field_ptr_index_0', (ref(0),), '**u8'),
+                  node(2, 'load', (ref(1),), '*u8')]
+        for middle, returned in (([node(4, 'assembly')], ref(2)),
+                                  ([node(4, 'ptr_cast', (ref(2),), '*u16')], ref(4))):
+            fn = Function('getter', [], prefix + middle + [node(3, 'ret_safe', (returned,))],
+                          'root:getter.zig::Map.getPtr', 'getter.zig')
+            self.assertEqual(Checker({'getter': [fn]}, [], lambda _: '').check('getter')['verdict'], 'unproven')
+        undefined = Operand('undefined', None, '*u8')
+        overwrite = node(4, 'store', (ref(1), undefined))
+        fn = Function('getter', [], prefix[:2] + [overwrite] + prefix[2:] + [node(3, 'ret_safe', (ref(2),))],
+                      'root:getter.zig::Map.getPtr', 'getter.zig')
+        self.assertEqual(Checker({'getter': [fn]}, [], lambda _: '').check('getter')['verdict'], 'unproven')
+
     def test_fixed_array_slice_tracks_live_backing_and_bounds(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'old': 'heap', 'new': 'heap'})

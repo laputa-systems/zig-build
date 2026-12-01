@@ -1,0 +1,145 @@
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+new file mode 100644
+--- /dev/null
++++ b/src/OwnershipInstance.zig
+@@ -0,0 +1,140 @@
++const std = @import("std");
++const Zcu = @import("Zcu.zig");
++const InternPool = @import("InternPool.zig");
++const Declaration = @import("OwnershipDeclaration.zig");
++const Identity = @import("OwnershipIdentity.zig");
++
++pub fn encode(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.Index, snapshot: [32]u8) ![]u8 {
++    const ip = &zcu.intern_pool;
++    if (func_index == .none) return error.Unsupported;
++    const func = switch (ip.indexToKey(func_index)) {
++        .func => |function| function,
++        else => return error.Unsupported,
++    };
++    var arena = std.heap.ArenaAllocator.init(allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const source = try Declaration.resolve(a, zcu, func_index);
++    const module = try moduleIdentity(a, source.module);
++    const offset = try std.fmt.allocPrint(a, "byte:{d}", .{source.byte_offset});
++    const path = try a.alloc([]const u8, 1);
++    path[0] = offset;
++    const decl: Identity.Declaration = .{ .snapshot = snapshot, .module = module, .file = source.file, .path = path };
++    const arguments = try a.alloc(Identity.Value, func.comptime_args.get(ip).len);
++    for (func.comptime_args.get(ip), arguments) |argument, *result| {
++        result.* = try value(a, ip, argument);
++    }
++    return Identity.encode(allocator, .{
++        .declaration = decl,
++        .function_type = try functionType(a, ip, func.ty),
++        .uncoerced_type = try functionType(a, ip, func.uncoerced_ty),
++        .coerced = func.ty != func.uncoerced_ty,
++        .generic_owner = if (func.generic_owner == .none) null else decl,
++        .arguments = arguments,
++    });
++}
++
++fn moduleIdentity(a: std.mem.Allocator, module: Declaration.Declaration.Module) ![]const u8 {
++    var bytes: std.ArrayList(u8) = .empty;
++    switch (module) {
++        .root => try bytes.appendSlice(a, "root"),
++        .std => try bytes.appendSlice(a, "std"),
++        .dependency => |segments| {
++            try bytes.appendSlice(a, "dependency:");
++            for (segments) |segment| {
++                const length = try std.fmt.allocPrint(a, "{d}:", .{segment.len});
++                try bytes.appendSlice(a, length);
++                try bytes.appendSlice(a, segment);
++            }
++        },
++    }
++    return bytes.toOwnedSlice(a);
++}
++
++fn functionType(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) !Identity.FunctionType {
++    const f = ip.indexToFuncType(index) orelse return error.Unsupported;
++    if (f.cc != .auto) return error.Unsupported;
++    const parameters = f.param_types.get(ip);
++    const params = try a.alloc(Identity.Type, parameters.len);
++    for (parameters, params) |parameter, *result| result.* = try ty(a, ip, parameter, 0);
++    return .{
++        .params = params,
++        .result = try ty(a, ip, f.return_type, 0),
++        .comptime_bits = f.comptime_bits,
++        .noalias_bits = f.noalias_bits,
++        .varargs = f.is_var_args,
++        .is_noinline = f.is_noinline,
++        .calling_convention = .auto,
++    };
++}
++
++fn ty(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index, depth: u8) anyerror!Identity.Type {
++    if (index == .none or depth == 64) return error.Unsupported;
++    return switch (ip.indexToKey(index)) {
++        .simple_type => |simple| switch (simple) {
++            .void => .void,
++            .bool => .bool,
++            .anyerror => .anyerror,
++            else => error.Unsupported,
++        },
++        .int_type => |integer| .{ .int = .{ .signed = integer.signedness == .signed, .bits = integer.bits } },
++        .ptr_type => |pointer| pointer_type: {
++            if (pointer.sentinel != .none or pointer.flags.address_space != .generic) return error.Unsupported;
++            const child = try a.create(Identity.Type);
++            child.* = try ty(a, ip, pointer.child, depth + 1);
++            break :pointer_type .{ .pointer = .{
++                .child = child,
++                .size = switch (pointer.flags.size) { .one => .one, .many => .many, .slice => .slice, .c => .c },
++                .alignment = @backingInt(pointer.flags.alignment),
++                .is_const = pointer.flags.is_const,
++                .is_volatile = pointer.flags.is_volatile,
++                .is_allowzero = pointer.flags.is_allowzero,
++                .address_space = .generic,
++                .vector_index = if (pointer.flags.vector_index == .none) null else @backingInt(pointer.flags.vector_index),
++                .host_size = pointer.packed_offset.host_size,
++                .bit_offset = pointer.packed_offset.bit_offset,
++                .sentinel = .none,
++            } };
++        },
++        .error_set_type => |error_set| fixed_set: {
++            const names = error_set.names.get(ip);
++            const sorted = try a.alloc([]const u8, names.len);
++            for (names, sorted) |name, *result| result.* = name.toSlice(ip);
++            std.mem.sort([]const u8, sorted, {}, struct {
++                fn less(_: void, left: []const u8, right: []const u8) bool {
++                    return std.mem.order(u8, left, right) == .lt;
++                }
++            }.less);
++            break :fixed_set .{ .error_set = sorted };
++        },
++        .error_union_type => |error_union| union_type: {
++            const errors = try a.create(Identity.Type);
++            const payload = try a.create(Identity.Type);
++            errors.* = try ty(a, ip, error_union.error_set_type, depth + 1);
++            payload.* = try ty(a, ip, error_union.payload_type, depth + 1);
++            break :union_type .{ .error_union = .{ .error_set = errors, .payload = payload } };
++        },
++        else => error.Unsupported,
++    };
++}
++
++fn value(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) !Identity.Value {
++    if (index == .none) return .runtime;
++    if (ip.typeOf(index) == .type_type) return .{ .type_value = try ty(a, ip, index, 0) };
++    return switch (ip.indexToKey(index)) {
++        .simple_value => |simple| switch (simple) {
++            .true => .{ .boolean = true },
++            .false => .{ .boolean = false },
++            else => error.Unsupported,
++        },
++        .int => |integer| .{ .integer = .{
++            .ty = try ty(a, ip, integer.ty, 0),
++            .value = switch (integer.storage) {
++                .i64 => |n| n,
++                .u64 => |n| std.math.cast(i64, n) orelse return error.Unsupported,
++                .big_int => return error.Unsupported,
++            },
++        } },
++        else => error.Unsupported,
++    };
++}

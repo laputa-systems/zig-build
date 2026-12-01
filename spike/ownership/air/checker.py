@@ -226,6 +226,11 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
+def structured_contract(function: Function, result_type: str | None) -> tuple[str, str, str] | None:
+    parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
+    return match_declaration(function.declaration, function.source_digest, result_type, parameters)
+
+
 def instruction_location(node: Instruction) -> Location:
     source = node.source
     if source is None:
@@ -884,7 +889,7 @@ class Checker:
         else:
             if node.result_type is None:
                 self.unknown('missing-call-type')
-            contract = match_declaration(callee.declaration, callee.source_digest, node.result_type)
+            contract = structured_contract(callee, node.result_type)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
@@ -1159,7 +1164,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = match_declaration(entries[0].declaration, entries[0].source_digest, node.result_type) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:

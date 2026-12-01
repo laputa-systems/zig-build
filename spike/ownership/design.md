@@ -175,6 +175,8 @@ These contracts are trusted boundaries for the same reason as the allocator and 
 
 ### 4.4 Fact and verdict identity
 
+The first structured allocator bindings use the recorded declaration byte offset, the exact source digest, and the runtime parameter and result types. Each result reports the matched instance independently of the declaration key.
+
 Compiler fact identity depends on the compiler, source and export inputs, never the contract set. Contracts neither alter the exported bodies nor prune compiler facts. A verdict identity hashes the complete export, checker implementation, contract implementation and applicable scope, mode, budgets and roots. Any change to these inputs invalidates a reused verdict. Export and verdict identities are separate.
 
 ## 5. Checker architecture

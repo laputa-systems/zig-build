@@ -18,7 +18,7 @@ DESTROY_ID = 'e' * 64
 
 class StructuredCheckerTests(unittest.TestCase):
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
-                         inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE):
+                         inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE, destroy_type: str = '*u8'):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -73,16 +73,20 @@ class StructuredCheckerTests(unittest.TestCase):
                     'arms': [[encode(child) for child in arm] for arm in node.arms],
                     'result_type': node.result_type, 'source': source}
 
+        allocator_arg = encode(instruction(0, 'arg', result_type='mem.Allocator'))
+        unsupported = encode(instruction(2, 'unparsed', (Operand('unsupported', 'callee body'),)))
         records = [
             {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 2,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
-            {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::create',
-             'file': 'mem/Allocator.zig', 'body': [], 'source_digest': source_digest},
-            {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::destroy',
-             'file': 'mem/Allocator.zig', 'body': [], 'source_digest': source_digest},
+            {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::@6009',
+             'file': 'mem/Allocator.zig', 'body': [allocator_arg, unsupported], 'source_digest': source_digest},
+            {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::@7141',
+             'file': 'mem/Allocator.zig', 'body': [
+                 allocator_arg, encode(instruction(1, 'arg', result_type=destroy_type)), unsupported,
+             ], 'source_digest': source_digest},
         ]
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
         footer = {'kind': 'complete', 'functions': 3, 'sha256': hashlib.sha256(data).hexdigest()}
@@ -133,6 +137,11 @@ class StructuredCheckerTests(unittest.TestCase):
         result = Checker({fn.name: [fn]}, [], lambda _: '').check(fn.name)
         self.assertEqual(result['verdict'], 'accepted')
         self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
+
+    def test_unreviewed_destroy_specialization_does_not_get_a_contract(self):
+        result = self.check_allocation(stale=True, destroy_type='*u16')
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertEqual(result['contract_instances'], [CREATE_ID])
 
     def test_unreviewed_declaration_does_not_get_a_contract(self):
         result = self.check_allocation(stale=False, source_digest='f' * 64)

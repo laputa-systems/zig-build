@@ -64,18 +64,28 @@ ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b
 DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
 
 
+DEBUG_ALLOCATOR_RECEIVER = (
+    '*heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, '
+    '.safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, '
+    '.verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, '
+    '.canary = 10534666094765928719, .page_size = 131072 })'
+)
+
+
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...]) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
     if source_digest == ALLOCATOR_SOURCE:
-        if declaration == 'std:mem/Allocator.zig::create' and result_type == 'error{OutOfMemory}!*u8':
+        if (declaration == 'std:mem/Allocator.zig::@6009' and parameters == ('mem.Allocator',)
+                and result_type == 'error{OutOfMemory}!*u8'):
             return declaration, 'allocate-one', 'reviewed allocator vtable allocation for u8'
-        if declaration == 'std:mem/Allocator.zig::destroy' and result_type == 'void':
-            return declaration, 'free-one', 'reviewed allocator vtable destruction'
-    if source_digest == DEBUG_ALLOCATOR_SOURCE:
-        if declaration == 'std:heap/debug_allocator.zig::DebugAllocator.allocator' and result_type == 'mem.Allocator':
+        if (declaration == 'std:mem/Allocator.zig::@7141' and parameters == ('mem.Allocator', '*u8')
+                and result_type == 'void'):
+            return declaration, 'free-one', 'reviewed allocator vtable destruction for u8'
+    if source_digest == DEBUG_ALLOCATOR_SOURCE and parameters == (DEBUG_ALLOCATOR_RECEIVER,):
+        if declaration == 'std:heap/debug_allocator.zig::@14227' and result_type == 'mem.Allocator':
             return declaration, 'allocator-handle', 'reviewed allocator handle construction'
-        if declaration == 'std:heap/debug_allocator.zig::DebugAllocator.deinit' and result_type == 'heap.Check':
+        if declaration == 'std:heap/debug_allocator.zig::@22012' and result_type == 'heap.Check':
             return declaration, 'allocator-deinit', 'reviewed allocator backing teardown'
     return None

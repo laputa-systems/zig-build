@@ -230,11 +230,18 @@ def instruction_location(node: Instruction) -> Location:
     source = node.source
     if source is None:
         return (0, 0)
+    context = []
+    for site in source.inline_calls:
+        interval = f'-{site.end_line}:{site.end_column}' if site.end_line is not None else ''
+        context.append(f'inline at {site.file}:{site.line}:{site.column}{interval}')
+    if source.cleanup:
+        context.append('cleanup')
+    location_context = ', '.join(context)
     if source.end_line is not None and source.end_column is not None:
-        return source.line, source.column, source.file, source.context or '', source.end_line, source.end_column
-    if source.context is None:
-        return source.line, source.column, source.file
-    return source.line, source.column, source.file, source.context
+        return source.line, source.column, source.file, location_context, source.end_line, source.end_column
+    if context:
+        return source.line, source.column, source.file, location_context
+    return source.line, source.column, source.file
 
 
 def source_line(source: str, function: str) -> int:

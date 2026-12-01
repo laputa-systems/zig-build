@@ -133,6 +133,8 @@ The export traverses reachable bodies from the main block and excludes orphaned 
 
 The proposed format is versioned UTF-8 JSON Lines with a header, function records ordered by stable identity, and a completion footer. The version 1 reader requires `compiler_build_id` and `inputs_sha256` as lowercase SHA-256 hex digests, plus `target`, `optimize`, and a Boolean `strip`. The input digest covers the source snapshot, module configuration and other export-affecting inputs. Each function record contains its stable identity, declaration, types, structured operands, actual instruction indices, reachable nested bodies, and source, inline and cleanup facts. Missing facts are explicit. The footer contains the record count and a digest over the preceding canonical records. A missing or invalid footer, duplicate conflicting identity, malformed reference, unsupported schema, or incomplete export fails closed. Partial output never produces a verdict. Version 1 rejects unexpected fields, including diagnostic names and raw compiler indices.
 
+Source spans carry one-based file coordinates. The optional source context contains an `inline_calls` list of call-site spans ordered from innermost to outermost and a Boolean `cleanup` marker. The control-flow graph records which exits execute a cleanup.
+
 Each operand has a typed representation for an instruction reference, constant, type, function instance or nested body as applicable. The checker normalizes these structured operands directly into the existing Python interpreter's representation. Printable AIR is neither an intermediate format nor an interchange contract. All analyzed bodies are exported regardless of the contract set.
 
 ### 3.2 Stable identities

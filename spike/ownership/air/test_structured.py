@@ -33,7 +33,8 @@ class StructuredTests(unittest.TestCase):
             {'function': FUNCTION_ID}, {'ref': 0}, {'type': '*u8'},
             {'constant': 42, 'type': 'usize'}, {'constant': None},
             {'unsupported': 'not implemented'}], 'arms': [[NODE]],
-            'source': {'file': 'main.zig', 'line': 2, 'column': 7, 'context': 'call'},
+            'source': {'file': 'main.zig', 'line': 2, 'column': 7,
+                       'context': {'inline_calls': [{'file': 'other.zig', 'line': 1, 'column': 2}], 'cleanup': True}},
             'result_type': 'error{Fail}!void'}
         fn = dict(FUNC, body=[node], source_digest='a' * 64)
         result = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0]
@@ -43,8 +44,10 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual([(op.kind, op.value, op.type_name) for op in call.operands], [
             ('function', FUNCTION_ID, None), ('ref', '0', None), ('type', '*u8', None),
             ('constant', 42, 'usize'), ('constant', None, None), ('unsupported', 'not implemented', None)])
-        self.assertEqual((call.source.file, call.source.line, call.source.column, call.source.context),
-                         ('main.zig', 2, 7, 'call'))
+        self.assertEqual((call.source.file, call.source.line, call.source.column, call.source.cleanup),
+                         ('main.zig', 2, 7, True))
+        (site,) = call.source.inline_calls
+        self.assertEqual((site.file, site.line, site.column), ('other.zig', 1, 2))
         self.assertEqual(call.result_type, 'error{Fail}!void')
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
@@ -75,6 +78,10 @@ class StructuredTests(unittest.TestCase):
             [HEADER, FUNC, dict(FOOTER, fqn='unstable')],
             [HEADER, dict(FUNC, body=[dict(NODE, raw_intern_index=41)]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, source=dict(file='x', line=1, column=1, frame_index=12))]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, source=dict(file='x', line=1, column=1,
+                                                           context={'cleanup': 1}))]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, source=dict(file='x', line=1, column=1,
+                                                           context={'inline_calls': [None]}))]), FOOTER],
             [HEADER, FUNC, FOOTER, FUNC],
             [HEADER, dict(FUNC, body=[NODE, NODE]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 99}])]), FOOTER],

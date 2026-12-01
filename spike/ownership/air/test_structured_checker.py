@@ -7,7 +7,7 @@ from pathlib import Path
 
 from checker import Checker
 from contracts import ALLOCATOR_SOURCE
-from parser import Function, Instruction, Operand, SourceLocation
+from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
 
 
@@ -38,7 +38,8 @@ class StructuredCheckerTests(unittest.TestCase):
         loads = [instruction(10, 'load', (ref(8),), result_type='*u8')] if through_slot else []
         loads.append(instruction(6, 'load', (ref(10 if through_slot else 3),), result_type='u8'))
         release = instruction(5, 'call', (Operand('function', DESTROY_ID), ref(0), ref(3)),
-                              result_type='void', source=SourceLocation('release.zig', 9, 14, 'inline release'))
+                              result_type='void', source=SourceLocation('release.zig', 9, 14, 9, 22,
+                                  inline_calls=(SourceSpan('pair.zig', 10, 3, 10, 11),), cleanup=True))
         if inline_block:
             release = instruction(11, 'dbg_inline_block', arms=[[
                 release, instruction(12, 'br', (ref(11), void)),
@@ -62,7 +63,12 @@ class StructuredCheckerTests(unittest.TestCase):
                 if operand.type_name is not None:
                     record['type'] = operand.type_name
                 operands.append(record)
-            source = {key: value for key, value in dataclasses.asdict(node.source).items() if value is not None}
+            source = dataclasses.asdict(node.source)
+            inline_calls = source.pop('inline_calls')
+            cleanup = source.pop('cleanup')
+            source = {key: value for key, value in source.items() if value is not None}
+            if inline_calls or cleanup:
+                source['context'] = {'inline_calls': inline_calls, 'cleanup': cleanup}
             return {'index': int(node.number), 'tag': node.tag, 'operands': operands,
                     'arms': [[encode(child) for child in arm] for arm in node.arms],
                     'result_type': node.result_type, 'source': source}
@@ -94,7 +100,7 @@ class StructuredCheckerTests(unittest.TestCase):
         stale = self.check_allocation(stale=True)
         self.assertEqual(stale['verdict'], 'rejected')
         self.assertEqual(stale['violations'], [
-            ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
+            ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline at pair.zig:10:3-10:11, cleanup', 9, 22), (7, 5, 'pair.zig')),
         ])
         self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID])
 
@@ -111,7 +117,7 @@ class StructuredCheckerTests(unittest.TestCase):
         stale = self.check_allocation(stale=True, through_slot=True)
         self.assertEqual(stale['verdict'], 'rejected')
         self.assertEqual(stale['violations'], [
-            ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
+            ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline at pair.zig:10:3-10:11, cleanup', 9, 22), (7, 5, 'pair.zig')),
         ])
 
     def test_liveness_preserves_later_argument_binding(self):

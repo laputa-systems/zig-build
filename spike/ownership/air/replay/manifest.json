@@ -196,14 +196,14 @@
   "inputs": {
     "bootstrap/python.lock": "6cd240e467b68eacb875ff35f466f44a8cb9d68d1f2204a42039dea8f1fbced3",
     "sources.lock.json": "004cde316f4a56c6119e0bdba4b2450dbe44bd81f9f6bc5736d663dde397c8ba",
-    "spike/ownership/air/checker.py": "b48d1490bd8d449804e14973a525145fcb1fbe5bf92d211fbe4a3dadd10f6458",
+    "spike/ownership/air/checker.py": "5927a031a2d991d0fc466a5955b75a628313ca89be537d4e4021af7166be2e1a",
     "spike/ownership/air/contracts.py": "6d134d331155783dda89d56435228cac663fef0d6ce7a56df411041a934b6b16",
     "spike/ownership/air/liveness.py": "3563f01992968de1572b049991c682a7cc011829d905db9d705e95a193806f10",
-    "spike/ownership/air/parser.py": "449e78092c339f16900faa3f991a590f377352a8c5873551d97e6c874c846103",
+    "spike/ownership/air/parser.py": "f8e2862fcd8555b81fed4269906923cf25f9be8170bd08c031876621c34ff798",
     "spike/ownership/air/replay/intern_destroy_invalid.air.gz": "0975159e4e1b111c619bb7e4aa5ce4a5685d3f2d85f6df39e0c77c6292594031",
     "spike/ownership/air/replay/intern_growth_valid.air.gz": "a0ab54724a6e8172094de47adea7548b8ca5f0ea14c8f6b52e2bd84b0bc68b99",
     "spike/ownership/air/runner.py": "961173f4179cb832b804987b4d9f7357c2bfa4b622839a0c77f451bc8edc9411",
-    "spike/ownership/air/structured.py": "91f961a799b9ea9411fd98b400b6a30c69c4d8a18a2a79ec81329049bff2780c",
+    "spike/ownership/air/structured.py": "0c780bec13ee033222f2cc1639e4231a2089d662d8aac97b1a5e95e0beeabdf8",
     "spike/ownership/bpoz/intern_destroy_invalid.zig": "031bd588a4e33eecc29e033864dbfc675b1081002b8feeceb6347c0bbf537d3b",
     "spike/ownership/bpoz/intern_growth_valid.zig": "fa973d40a174a4bea20fe9825861f9182f340867889524945cf00f1192c0b74c",
     "spike/ownership/patches/0001-air-dump-qualified-callee-names.patch": "52c31acd1ddc5059c6345239a6eb4d21a8d6cdc3ec15a4f6f4203d0a6a285d99"

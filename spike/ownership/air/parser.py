@@ -13,13 +13,18 @@ class Operand:
 
 
 @dataclasses.dataclass(frozen=True)
-class SourceLocation:
+class SourceSpan:
     file: str
     line: int
     column: int
-    context: str | None = None
     end_line: int | None = None
     end_column: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceLocation(SourceSpan):
+    inline_calls: tuple[SourceSpan, ...] = ()
+    cleanup: bool = False
 
 
 @dataclasses.dataclass

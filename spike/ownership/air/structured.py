@@ -4,9 +4,9 @@ import re
 from pathlib import Path
 
 if __package__:
-    from .parser import Function, Instruction, Operand, SourceLocation
+    from .parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 else:
-    from parser import Function, Instruction, Operand, SourceLocation
+    from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 
 
 def _object(value: object, label: str) -> dict[str, object]:
@@ -91,23 +91,36 @@ def _operand(value: object) -> Operand:
     return Operand(kind, item, type_name)
 
 
+def _span(value: object) -> SourceSpan:
+    span = _object(value, 'source span')
+    if span.keys() - {'file', 'line', 'column', 'end_line', 'end_column'}:
+        raise ValueError('unexpected source span fields')
+    file = _string(span.get('file'), 'source file')
+    line = _index(span.get('line'), 'source line', 1)
+    column = _index(span.get('column'), 'source column', 1)
+    end_line = end_column = None
+    if 'end_line' in span or 'end_column' in span:
+        end_line = _index(span.get('end_line'), 'source end line', 1)
+        end_column = _index(span.get('end_column'), 'source end column', 1)
+        if (end_line, end_column) < (line, column):
+            raise ValueError('source span ends before it starts')
+    return SourceSpan(file, line, column, end_line, end_column)
+
+
 def _source(value: object) -> SourceLocation | None:
     if value is None:
         return None
     value = _object(value, 'source')
-    if value.keys() - {'file', 'line', 'column', 'end_line', 'end_column', 'context'}:
-        raise ValueError('unexpected source fields')
-    file = _string(value.get('file'), 'source file')
-    line = _index(value.get('line'), 'source line', 1)
-    column = _index(value.get('column'), 'source column', 1)
-    end_line = end_column = None
-    if 'end_line' in value or 'end_column' in value:
-        end_line = _index(value.get('end_line'), 'source end line', 1)
-        end_column = _index(value.get('end_column'), 'source end column', 1)
-        if (end_line, end_column) < (line, column):
-            raise ValueError('source span ends before it starts')
-    return SourceLocation(file, line, column, _optional_string(value.get('context'), 'source context'),
-                          end_line, end_column)
+    span = _span({key: item for key, item in value.items() if key != 'context'})
+    context = _object(value.get('context', {}), 'source context')
+    if context.keys() - {'inline_calls', 'cleanup'}:
+        raise ValueError('unexpected source context fields')
+    inline_calls = context.get('inline_calls', [])
+    cleanup = context.get('cleanup', False)
+    if not isinstance(inline_calls, list) or type(cleanup) is not bool:
+        raise ValueError('invalid inline call stack or cleanup marker')
+    return SourceLocation(span.file, span.line, span.column, span.end_line, span.end_column,
+                          tuple(_span(site) for site in inline_calls), cleanup)
 
 
 def _body(value: object, indices: set[str], references: set[str], functions: set[str]) -> list[Instruction]:

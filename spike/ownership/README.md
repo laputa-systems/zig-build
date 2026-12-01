@@ -121,7 +121,8 @@ export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
 (
     cd "$O4_DIR/source" || exit 1
     digest=$(cat src/main.zig src/Compilation.zig src/Zcu/PerThread.zig \
-        src/Ownership.zig src/Sema.zig src/OwnershipSource.zig | shasum -a 256)
+        src/Ownership.zig src/Sema.zig src/OwnershipSource.zig \
+        src/OwnershipDeclaration.zig | shasum -a 256)
     "$OFFICIAL_ZIG" build -Doptimize=ReleaseFast -Ddebug-extensions=true \
         -Denable-llvm=false -Duse-llvm=true -Dno-langref=true \
         "-Dversion-string=0.17.1+ownership.${digest%% *}" --prefix "$O4_DIR/out" -j2

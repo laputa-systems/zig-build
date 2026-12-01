@@ -569,7 +569,7 @@ The 42/48 textual reference has three causes across its six remaining disagreeme
 
 ### Compiled source probe
 
-The versioned experimental compiler built from the patch series through `0008` on macOS arm64. Its source recipe digest was `9c17854ab42eee268839aa56bd53bf1d7cce3af0aabaae224db7b4bea9506c98` and executable SHA-256 was `f8c1a70428242f440b2e9e595d344331c4323ed6197f6d661a5903f82e5a21ec`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
+The versioned experimental compiler built from the patch series through `0014` on macOS arm64. Its source recipe digest was `a8ee1cf211754a3004973ae7ddf0408b3b3edf753103b146b679ffe65039d544` and executable SHA-256 was `e30d9ee259b02c29b49765f3506dcd0e27038440e6c14848a149d11efa176844`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
 
 | Stale path operation | Source in both modes |
 | --- | --- |
@@ -577,4 +577,4 @@ The versioned experimental compiler built from the patch series through `0008` o
 | Void call inside the inline release | `inline_release.zig:4:22` |
 | Load through the stale pointer | `export_pair.zig:22:5` |
 
-A read-only stderr descriptor makes the probe exit with status 1. The typed probe remains incomplete. In particular, the void call's callee is an explicitly unsupported interned operand and the stream has no canonical header or completion. The structured checker rejected it. The standalone identity and stream modules passed three and two Zig tests respectively. A separate Zig driver produced bytes that the structured reader validated.
+Both modes identify the stale root as a declaration in `root/export_pair.zig` at byte 377, emit five source spans, and retain the inline release call site at `export_pair.zig:21`. The preceding `0008` build also exited with status 1 when stderr was opened read-only. The typed probe carries declaration provenance for some known callees and explicitly marks their instance identities unsupported. Every probe stream omits canonical completion, and the structured checker rejected it. The standalone identity and stream modules passed three and two Zig tests respectively. A separate Zig driver produced bytes that the structured reader validated.

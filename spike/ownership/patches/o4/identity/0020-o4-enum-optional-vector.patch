@@ -51,7 +51,7 @@ index 972fcc7a..0f0c51f7 100644
 +    var tag: Value = .{ .integer = .{ .ty = .{ .int = .{ .signed = false, .bits = 8 } }, .value = 1 } };
 +    var args = [_]Value{.{ .enum_tag = .{ .ty = e, .integer = &tag } }};
 +    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
-+    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .arguments = &args };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .enclosing_container = null, .arguments = &args };
 +    const first = try encode(a, instance);
 +    defer a.free(first);
 +    tag.integer.value = 2;

@@ -1,6 +1,6 @@
 import unittest
 
-from checker import Checker, CheckResult, Frame, State, Token, Value, aggregate, canonical, merge_states, state_signature, union
+from checker import Checker, CheckResult, Frame, MapSummary, State, Token, Value, aggregate, canonical, merge_states, state_signature, union
 from parser import Function, Instruction, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
@@ -1179,6 +1179,95 @@ class CheckerTests(unittest.TestCase):
                      Value(frozenset([Token('stack:h#1', (), (2, 2))])), 'one', (3, 3))
         self.assertEqual(checker.violations, set())
         self.assertEqual(checker.unproven, {'maybe-dead'})
+
+    def test_poison_only_affects_lifetime_at_the_matching_projection(self):
+        old = Value(frozenset({Token('heap:old#1', (), (1, 1))}))
+        replacement = Value(frozenset({Token('heap:new#1', (), (2, 1))}))
+        opaque = Value(poison=True)
+        for reverse in (False, True):
+            for opaque_alias in (False, True):
+                with self.subTest(reverse=reverse, opaque_alias=opaque_alias):
+                    live = State(env={'1': aggregate((old, opaque))})
+                    dead_fields = (opaque if opaque_alias else replacement, opaque)
+                    dead = State(env={'1': aggregate(dead_fields)}, status={'heap:old#1': (3, 1)})
+                    paths = [live, dead]
+                    if reverse:
+                        paths.reverse()
+                    checker = Checker({}, [], lambda _: '', alternatives=1)
+                    merged, = checker.select(paths, 'test:projection')
+                    checker.use(merged, merged.env['1'].fields[0])
+                    if opaque_alias:
+                        self.assertIn('heap:old#1', merged.uncertain)
+                        self.assertIn('unknown-provenance', checker.unproven)
+                    else:
+                        self.assertNotIn('heap:old#1', merged.status)
+                        self.assertFalse(checker.unproven)
+                    checker.use(merged, merged.env['1'].fields[1])
+                    self.assertIn('unknown-provenance', checker.unproven)
+
+    def test_whole_opaque_value_covers_named_field_at_join(self):
+        target = Value(frozenset({Token('heap:old#1', (), (1, 1))}))
+        known = State(env={'1': aggregate((target,))})
+        opaque = State(env={'1': Value(poison=True)}, status={'heap:old#1': (2, 1)})
+        merged = merge_states([known, opaque], 'test:opaque')
+        self.assertIn('heap:old#1', merged.uncertain)
+        checker = Checker({}, [], lambda _: '')
+        checker.use(merged, merged.env['1'])
+        self.assertIn('unknown-provenance', checker.unproven)
+
+    def test_partial_ssa_aggregate_keeps_lifetime_uncertainty(self):
+        region = 'heap:old#1'
+        old = Value(frozenset({Token(region, (), (1, 1))}))
+        replacement = Value(frozenset({Token('heap:new#1', (), (2, 1))}))
+        live = State(env={'1': aggregate((old,))})
+        partial = Value(fields=(replacement,), initialization='partial')
+        dead = State(env={'1': partial}, status={region: (3, 1)})
+        merged = merge_states([live, dead], 'test:partial')
+        self.assertIn(region, merged.uncertain)
+
+    def test_partial_memory_aggregate_survives_a_second_join(self):
+        region = 'heap:old#1'
+        old = Value(frozenset({Token(region, (), (1, 1))}))
+        replacement = Value(frozenset({Token('heap:new#1', (), (2, 1))}))
+        slot = ('stack:slot#1', ())
+        freed = {region: (3, 1)}
+        partial = merge_states([State(memory={slot: aggregate((replacement,))}, status=freed),
+                                State(status=freed)], 'test:missing-storage')
+        live = State(memory={slot: aggregate((old,))})
+        merged = merge_states([live, partial], 'test:partial-ancestor')
+        self.assertIn(region, merged.uncertain)
+        checker = Checker({}, [], lambda _: '')
+        checker.use(merged, merged.memory[slot])
+        self.assertIn('unknown-provenance', checker.unproven)
+        self.assertIn('maybe-dead', checker.unproven)
+
+    def test_opaque_wildcard_keeps_lifetime_uncertainty_for_a_concrete_cell(self):
+        region = 'heap:old#1'
+        old = Value(frozenset({Token(region, (), (1, 1))}))
+        array = 'stack:items#1'
+        live = State(memory={(array, (('elem', 1),)): old})
+        dead = State(memory={(array, (('elem', '?'),)): Value(poison=True)}, status={region: (3, 1)})
+        merged = merge_states([live, dead], 'test:opaque-index')
+        self.assertIn(region, merged.uncertain)
+
+    def test_known_aliases_keep_deadness_in_saved_values(self):
+        region = 'heap:old#1'
+        alias = Value(frozenset({Token(region, (), (1, 1))}))
+        slot = ('stack:slot#1', ())
+        for reference in (
+            State(memory={slot: alias}),
+            State(callers=[Frame({'7': alias})]),
+            State(result=alias),
+            State(maps={frozenset({slot}): MapSummary(keys=alias.tokens)}),
+            State(maps={frozenset({slot}): MapSummary(tables=frozenset({region}))}),
+        ):
+            with self.subTest(reference=reference):
+                reference.status[region] = (2, 1)
+                merged = merge_states([reference, State(env={'1': alias})], 'test:known-alias')
+                self.assertIn(region, merged.uncertain)
+                checker = Checker({}, [], lambda _: '')
+                checker.use(merged, alias)
+                self.assertEqual(checker.unproven, {'maybe-dead'})
 
     def test_swiss_map_put_and_deinit_keep_key_bytes_usable(self):
         result = self.check(f"""

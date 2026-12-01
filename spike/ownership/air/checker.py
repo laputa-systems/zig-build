@@ -1758,9 +1758,7 @@ def read_cell(memory: Memory, region: str, path: Path) -> Value:
         return Value()
     fields = tuple(read_cell(memory, region, path + (('field', i),)) if i in indices else Value(poison=True)
                    for i in range(max(indices) + 1))
-    value = union(fields)
-    value.fields = fields
-    return value
+    return aggregate(fields)
 
 
 def write_cell(memory: Memory, region: str, path: Path, value: Value):
@@ -1775,9 +1773,8 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value):
         step = path[depth]
         if step[0] == 'field' and isinstance(step[1], int) and step[1] < len(old.fields):
             fields = tuple(read_cell(memory, region, ancestor + (('field', i),)) for i in range(len(old.fields)))
-            rebuilt = union(fields)
-            rebuilt.fields = fields
-            memory[(region, ancestor)] = rebuilt
+            rebuilt = aggregate(fields)
+            memory[(region, ancestor)] = dataclasses.replace(rebuilt, initialization=old.initialization)
         else:
             memory[(region, ancestor)] = union([old, Value(value.tokens, poison=value.poison)])
 
@@ -1812,37 +1809,72 @@ def discard_frame(memory: Memory, frame: str):
         del memory[key]
 
 
-def join_status(paths: list[tuple[State, Value]], frame: str | None) -> tuple[dict[str, tuple[int, int]], set[str]]:
-    status = {}
-    uncertain = set()
-    for region in sorted({region for path_state, _ in paths for region in path_state.status}):
-        dead = [(path_state, result) for path_state, result in paths if region in path_state.status]
-        if len(dead) == len(paths):
-            reach = 'token'
-        else:
-            routes = {reaches(path_state, result, region, frame) for path_state, result in dead}
-            reach = 'token' if 'token' in routes else 'poison' if 'poison' in routes else ''
-        if not reach:
-            continue
-        status[region] = dead[0][0].status[region]
-        if len(dead) != len(paths) or reach == 'poison' or any(region in path_state.uncertain for path_state, _ in dead):
-            uncertain.add(region)
-    return status, uncertain
+type ReferenceSlot = tuple[str | int | tuple[str, int | str], ...]
 
 
-def reaches(state: State, result: Value, region: str, frame: str | None) -> str:
-    if frame is None:
-        values = list(state.memory.values()) + list(state.env.values())
-    else:
-        exited = frame_stack(frame)
-        values = [value for (cell_region, _), value in state.memory.items() if not cell_region.startswith(exited)]
-    values += [value for frame in state.callers for value in frame.env.values()]
+def reference_slots(state: State) -> tuple[dict[str, set[ReferenceSlot]], set[ReferenceSlot]]:
+    aliases: dict[str, set[ReferenceSlot]] = {}
+    opaque: set[ReferenceSlot] = set()
+
+    def visit(value: Value, slot: ReferenceSlot):
+        carried_by_fields = {token for field in value.fields for token in field.tokens}
+        for token in value.tokens - carried_by_fields:
+            aliases.setdefault(token.region, set()).add(slot)
+        if (not value.fields and value.poison) or value.initialization == 'partial':
+            opaque.add(slot)
+        for index, field in enumerate(value.fields):
+            visit(field, (*slot, ('field', index)))
+
+    for (region, path), value in state.memory.items():
+        visit(value, ('memory', region, *path))
+    for ref, value in state.env.items():
+        visit(value, ('ssa', ref))
+    for index, frame in enumerate(state.callers):
+        for ref, value in frame.env.items():
+            visit(value, ('caller', index, ref))
+    visit(state.result, ('result',))
     for summary in state.maps.values():
-        values.append(Value(frozenset(summary.keys) | frozenset(Token(table, (), (0, 0)) for table in summary.tables)))
-    values.append(result)
-    if any(token.region == region for value in values for token in value.tokens):
-        return 'token'
-    return 'poison' if any(value.poison for value in values) else ''
+        for region in summary.tables | {token.region for token in summary.keys}:
+            aliases.setdefault(region, set())
+    return aliases, opaque
+
+
+def opaque_covers(reference: ReferenceSlot, opaque: ReferenceSlot) -> bool:
+    if len(opaque) > len(reference):
+        return False
+    for known, unknown in zip(reference, opaque):
+        if known == unknown:
+            continue
+        if (isinstance(known, tuple) and isinstance(unknown, tuple)
+                and known[0] == unknown[0] == 'elem' and '?' in (known[1], unknown[1])):
+            continue
+        return False
+    return True
+
+
+def join_status(states: list[State]) -> tuple[dict[str, tuple[int, int]], set[str]]:
+    status: dict[str, tuple[int, int]] = {}
+    uncertain: set[str] = set()
+    dead_regions = {region for state in states for region in state.status}
+    if not dead_regions:
+        return status, uncertain
+    references_by_state = [reference_slots(state) for state in states]
+    for region in sorted(dead_regions):
+        dead = [index for index, state in enumerate(states) if region in state.status]
+        if len(dead) < len(states):
+            slots = {slot for aliases, _ in references_by_state for slot in aliases.get(region, ())}
+            reachable = any(
+                region in references_by_state[index][0]
+                or any(opaque_covers(slot, opaque) for slot in slots for opaque in references_by_state[index][1])
+                for index in dead
+            )
+            if not reachable:
+                continue
+            uncertain.add(region)
+        if any(region in states[index].uncertain for index in dead):
+            uncertain.add(region)
+        status[region] = min(states[index].status[region] for index in dead)
+    return status, uncertain
 
 
 def intersect_facts(target: dict, other: dict):
@@ -1904,7 +1936,7 @@ def merge_into(target: State, other: State):
 
 
 def merge_states(states: list[State], site: str) -> State:
-    status, uncertain = join_status([(state, state.result) for state in states], None)
+    status, uncertain = join_status(states)
     merged = clone_state(states[0])
     for other in states[1:]:
         merge_into(merged, other)

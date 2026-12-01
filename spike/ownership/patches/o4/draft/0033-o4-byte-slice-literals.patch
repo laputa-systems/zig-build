@@ -1,0 +1,86 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -97,6 +97,67 @@
+     try out.writeByte('}');
+ }
+ 
++fn writeByteSlice(out: *std.Io.Writer, zcu: *Zcu, slice: InternPool.Key.Slice) !void {
++    const ip = &zcu.intern_pool;
++    const slice_type = switch (ip.indexToKey(slice.ty)) {
++        .ptr_type => |ty| ty,
++        else => return out.writeAll("{\"unsupported\":\"byte slice type\"}"),
++    };
++    if (slice_type.flags.size != .slice or !slice_type.flags.is_const or
++        slice_type.flags.is_volatile or slice_type.flags.is_allowzero or
++        slice_type.flags.address_space != .generic or slice_type.flags.vector_index != .none or
++        slice_type.packed_offset.host_size != 0 or slice_type.packed_offset.bit_offset != 0 or
++        slice_type.child != .u8_type or slice_type.sentinel != .none)
++        return out.writeAll("{\"unsupported\":\"byte slice type\"}");
++    const pointer = switch (ip.indexToKey(slice.ptr)) {
++        .ptr => |ptr| ptr,
++        else => return out.writeAll("{\"unsupported\":\"byte slice pointer\"}"),
++    };
++    const pointer_type = switch (ip.indexToKey(pointer.ty)) {
++        .ptr_type => |ty| ty,
++        else => return out.writeAll("{\"unsupported\":\"byte slice pointer type\"}"),
++    };
++    if (pointer_type.flags.size != .many or !pointer_type.flags.is_const or
++        pointer_type.flags.is_volatile or pointer_type.flags.is_allowzero or
++        pointer_type.flags.address_space != .generic or pointer_type.flags.vector_index != .none or
++        pointer_type.packed_offset.host_size != 0 or pointer_type.packed_offset.bit_offset != 0 or
++        pointer_type.child != .u8_type or pointer.byte_offset != 0)
++        return out.writeAll("{\"unsupported\":\"byte slice pointer type\"}");
++    const base = switch (pointer.base_addr) {
++        .uav => |uav| uav,
++        else => return out.writeAll("{\"unsupported\":\"byte slice backing\"}"),
++    };
++    const base_type = switch (ip.indexToKey(base.orig_ty)) {
++        .ptr_type => |ty| ty,
++        else => return out.writeAll("{\"unsupported\":\"byte slice backing type\"}"),
++    };
++    const backing = switch (ip.indexToKey(base.val)) {
++        .aggregate => |value| value,
++        else => return out.writeAll("{\"unsupported\":\"byte slice backing\"}"),
++    };
++    const array = switch (ip.indexToKey(backing.ty)) {
++        .array_type => |ty| ty,
++        else => return out.writeAll("{\"unsupported\":\"byte slice backing type\"}"),
++    };
++    if (base_type.flags.size != .one or !base_type.flags.is_const or base_type.flags.is_volatile or
++        base_type.flags.is_allowzero or base_type.flags.address_space != .generic or
++        base_type.flags.vector_index != .none or base_type.packed_offset.host_size != 0 or
++        base_type.packed_offset.bit_offset != 0 or base_type.child != backing.ty or array.child != .u8_type or backing.storage != .bytes)
++        return out.writeAll("{\"unsupported\":\"byte slice backing type\"}");
++    const len = switch (ip.indexToKey(slice.len)) {
++        .int => |number| switch (number.storage) {
++            .u64 => |value| value,
++            .i64 => |value| std.math.cast(u64, value) orelse return out.writeAll("{\"unsupported\":\"byte slice length\"}"),
++            .big_int => return out.writeAll("{\"unsupported\":\"byte slice length\"}"),
++        },
++        else => return out.writeAll("{\"unsupported\":\"byte slice length\"}"),
++    };
++    if (len > array.len) return out.writeAll("{\"unsupported\":\"byte slice bounds\"}");
++    try out.print("{{\"byte_slice\":{d},\"type\":", .{len});
++    try writeType(out, zcu, .fromInterned(slice.ty));
++    try out.writeByte('}');
++}
++
+ fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index) !void {
+     var remaining: usize = 1024;
+     try writeAggregateElement(out, zcu, index, 0, &remaining);
+@@ -199,6 +260,7 @@
+                 .big_int => try out.writeAll("{\"unsupported\":\"large enum tag\"}"),
+             }
+         },
++        .slice => |slice| try writeByteSlice(out, zcu, slice),
+         .ptr => |pointer| try writeStaticAddress(out, zcu, pointer),
+         .simple_value => |simple| switch (simple) {
+             .true, .false => try out.print("{{\"constant\":{s},\"type\":\"bool\"}}", .{if (simple == .true) "true" else "false"}),
+@@ -231,6 +293,7 @@
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+             .aggregate, .undef, .err, .error_union => try writeAggregateValue(out, zcu, interned),
++            .slice => |slice| try writeByteSlice(out, zcu, slice),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {
+                     try out.print("{{\"constant\":{d},\"type\":", .{value});

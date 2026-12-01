@@ -39,6 +39,7 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
         ('narrow', 'int_cast_safe', ('u16',), 'u8'),
         ('maximum', 'max', ('usize', 'usize'), 'usize'),
         ('either', 'bit_or', ('u8', 'u8'), 'u8'),
+        ('invert', 'not', ('bool',), 'bool'),
     ):
         body = function(functions, source, name)
         args = [node for node in body.body if node.tag == 'arg']
@@ -46,6 +47,10 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
             raise ValueError(f'{name}: incorrect argument types')
         op = instruction(body, tag, result, tuple(Operand('ref', arg.number) for arg in args))
         check_return(body, op)
+        if tag == 'not':
+            line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if text.strip() == 'return !value;')
+            if op.source is None or op.source.file != f'root:{source.name}' or op.source.line != line:
+                raise ValueError(f'{name}: incorrect not source: {op.source}')
     body = function(functions, source, 'view')
     args = [node for node in body.body if node.tag == 'arg']
     if tuple(arg.result_type for arg in args) != ('[*]u8', 'usize', 'usize'):
@@ -71,7 +76,7 @@ def main() -> None:
             stream.write_bytes(result.stdout)
             functions, _ = read_export(stream)
             check_functions(functions, source)
-            print(f'strip={strip}: cast, max, bit-or, pointer and slice operands verified')
+            print(f'strip={strip}: cast, max, bit-or, not, pointer and slice operands verified')
 
 
 if __name__ == '__main__':

@@ -73,11 +73,17 @@ def _header(record: dict[str, object]) -> None:
         raise ValueError('strip must be a boolean')
 
 
+def _error_set_type(type_name: str) -> bool:
+    return (type_name == 'anyerror'
+            or (type_name.startswith('error{') and type_name.endswith('}'))
+            or (type_name.startswith('@typeInfo(') and type_name.endswith('.error_union.error_set')))
+
+
 def _operand(value: object, depth: int = 0) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
-    literal_kinds = {'aggregate', 'undefined', 'static_address'}
+    literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union'}
     kinds = set(value) & ({'ref', 'type', 'constant', 'function', 'unsupported'} | literal_kinds)
     if kinds & (literal_kinds | {'constant'}):
         kinds.discard('type')
@@ -90,6 +96,27 @@ def _operand(value: object, depth: int = 0) -> Operand:
         if set(value) != {kind, 'type'}:
             raise ValueError('structured literal requires a type')
         type_name = _string(value['type'], 'operand type')
+        if kind == 'error':
+            if not _error_set_type(type_name):
+                raise ValueError('error literal requires an error set type')
+            return Operand('error', _string(value[kind], 'error name'), type_name)
+        if kind == 'error_union':
+            if '!' not in type_name or type_name.startswith('!') or type_name.endswith('!'):
+                raise ValueError('error union requires an error union type')
+            variant = _object(value[kind], 'error union')
+            if set(variant) == {'error'}:
+                if not _error_set_type(type_name.rsplit('!', 1)[0]):
+                    raise ValueError('error union requires an error set type')
+                return Operand('error_union_error', _string(variant['error'], 'error name'), type_name)
+            if set(variant) != {'payload'}:
+                raise ValueError('error union requires one variant')
+            payload = _operand(variant['payload'], depth + 1)
+            if payload.kind != 'unsupported':
+                if payload.type_name is None or not type_name.endswith('!' + payload.type_name):
+                    raise ValueError('error union payload type mismatch')
+                if not _error_set_type(type_name[:-(len(payload.type_name) + 1)]):
+                    raise ValueError('error union requires an error set type')
+            return Operand('error_union_payload', (payload,), type_name)
         if kind == 'static_address':
             if not type_name.startswith(('*', '[*')):
                 raise ValueError('static address requires a pointer type')

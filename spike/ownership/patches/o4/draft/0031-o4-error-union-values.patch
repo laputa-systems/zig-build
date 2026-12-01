@@ -1,0 +1,82 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -114,6 +114,40 @@
+     remaining.* -= 1;
+     const ip = &zcu.intern_pool;
+     switch (ip.indexToKey(index)) {
++        .err => |item| {
++            try out.writeAll("{\"error\":");
++            try std.json.Stringify.value(item.name.toSlice(ip), .{}, out);
++            try out.writeAll(",\"type\":");
++            try writeType(out, zcu, .fromInterned(item.ty));
++            try out.writeByte('}');
++        },
++        .error_union => |item| {
++            const union_type = switch (ip.indexToKey(item.ty)) {
++                .error_union_type => |ty| ty,
++                else => {
++                    try out.writeAll("{\"unsupported\":\"invalid error union type\"}");
++                    return;
++                },
++            };
++            if (item.val == .payload and ip.typeOf(item.val.payload) != union_type.payload_type) {
++                try out.writeAll("{\"unsupported\":\"error union payload type mismatch\"}");
++                return;
++            }
++            try out.writeAll("{\"error_union\":{");
++            switch (item.val) {
++                .err_name => |name| {
++                    try out.writeAll("\"error\":");
++                    try std.json.Stringify.value(name.toSlice(ip), .{}, out);
++                },
++                .payload => |payload| {
++                    try out.writeAll("\"payload\":");
++                    try writeAggregateElement(out, zcu, payload, depth + 1, remaining);
++                },
++            }
++            try out.writeAll("},\"type\":");
++            try writeType(out, zcu, .fromInterned(item.ty));
++            try out.writeByte('}');
++        },
+         .aggregate => |value| {
+             const length = switch (value.storage) {
+                 .elems => |items| items.len,
+@@ -196,7 +230,7 @@
+     } else if (ref.toInterned()) |interned| {
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+-            .aggregate, .undef => try writeAggregateValue(out, zcu, interned),
++            .aggregate, .undef, .err, .error_union => try writeAggregateValue(out, zcu, interned),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {
+                     try out.print("{{\"constant\":{d},\"type\":", .{value});
+@@ -441,4 +475,29 @@
+         "{\"aggregate\":[{\"constant\":true,\"type\":\"bool\"},{\"constant\":false,\"type\":\"bool\"},{\"undefined\":true,\"type\":\"bool\"}],\"type\":\"[3]bool\"}",
+         out.written(),
+     );
++}
++
++test "error literals preserve union variants and payload" {
++    const allocator = std.testing.allocator;
++    const io = std.testing.io;
++    var zcu: Zcu = undefined;
++    zcu.gpa = allocator;
++    zcu.intern_pool = .empty;
++    const ip = &zcu.intern_pool;
++    try ip.init(allocator, io, 1);
++    defer ip.deinit(allocator, io);
++    const name = try ip.getOrPutString(allocator, io, .main, "Shared", .no_embedded_nulls);
++    const err = try ip.get(allocator, io, .main, .{ .err = .{ .ty = .anyerror_type, .name = name } });
++    const failed = try ip.get(allocator, io, .main, .{ .error_union = .{ .ty = .anyerror_void_error_union_type, .val = .{ .err_name = name } } });
++    const success = try ip.get(allocator, io, .main, .{ .error_union = .{ .ty = .anyerror_void_error_union_type, .val = .{ .payload = .void_value } } });
++    var out: std.Io.Writer.Allocating = .init(allocator);
++    defer out.deinit();
++    try writeAggregateValue(&out.writer, &zcu, err);
++    try std.testing.expectEqualStrings("{\"error\":\"Shared\",\"type\":\"anyerror\"}", out.written());
++    out.clearRetainingCapacity();
++    try writeAggregateValue(&out.writer, &zcu, failed);
++    try std.testing.expectEqualStrings("{\"error_union\":{\"error\":\"Shared\"},\"type\":\"anyerror!void\"}", out.written());
++    out.clearRetainingCapacity();
++    try writeAggregateValue(&out.writer, &zcu, success);
++    try std.testing.expectEqualStrings("{\"error_union\":{\"payload\":{\"constant\":null,\"type\":\"void\"}},\"type\":\"anyerror!void\"}", out.written());
+ }

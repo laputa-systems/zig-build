@@ -419,6 +419,12 @@ class Checker:
                 return state.env[operand.value]
             if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
+            if operand.kind == 'error' and isinstance(operand.value, str):
+                return Value(constant=operand.value)
+            if operand.kind == 'error_union_error' and isinstance(operand.value, str):
+                return Value(exit_kind='error', constant=operand.value)
+            if operand.kind == 'error_union_payload' and isinstance(operand.value, tuple) and len(operand.value) == 1:
+                return dataclasses.replace(self.value(state, operand.value[0]), exit_kind='success')
             if operand.kind == 'undefined':
                 return Value(poison=True, initialization='partial')
             if operand.kind == 'static_address' and isinstance(operand.value, str):

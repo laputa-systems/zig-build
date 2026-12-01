@@ -1,0 +1,50 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -82,6 +82,7 @@
+ 
+ pub const Value = union(enum) {
+     runtime,
++    void,
+     boolean: bool,
+     integer: struct { ty: Type, value: i128 },
+     type_value: Type,
+@@ -344,6 +345,7 @@
+         if (depth >= 64) return error.Unsupported;
+         switch (v) {
+             .runtime => try self.byte(0),
++            .void => try self.byte(13),
+             .boolean => |b| {
+                 try self.byte(1);
+                 try self.byte(@intFromBool(b));
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -34,6 +34,7 @@
+             return err;
+         };
+     const decl = try stableDeclaration(a, source, snapshot);
++    const body_owner = ip.unwrapCoercedFunc(func_index);
+     const arguments = try a.alloc(Identity.Value, func.comptime_args.get(ip).len);
+     for (func.comptime_args.get(ip), arguments) |argument, *result| {
+         result.* = value(a, zcu, argument, snapshot, depth) catch |err| {
+@@ -43,11 +44,11 @@
+     }
+     return .{
+         .declaration = decl,
+-        .function_type = functionType(a, zcu, func.ty, snapshot, func_index, depth) catch |err| {
++        .function_type = functionType(a, zcu, func.ty, snapshot, body_owner, depth) catch |err| {
+             log.debug("{s}:{d}: function signature: {t}", .{ source.file, source.byte_offset, err });
+             return err;
+         },
+-        .uncoerced_type = functionType(a, zcu, func.uncoerced_ty, snapshot, func_index, depth) catch |err| {
++        .uncoerced_type = functionType(a, zcu, func.uncoerced_ty, snapshot, body_owner, depth) catch |err| {
+             log.debug("{s}:{d}: uncoerced function signature: {t}", .{ source.file, source.byte_offset, err });
+             return err;
+         },
+@@ -442,6 +443,7 @@
+     if (ip.typeOf(index) == .type_type) return .{ .type_value = try ty(a, zcu, index, depth + 1, snapshot) };
+     return switch (ip.indexToKey(index)) {
+         .simple_value => |simple| switch (simple) {
++            .void => .void,
+             .true => .{ .boolean = true },
+             .false => .{ .boolean = false },
+             else => error.Unsupported,

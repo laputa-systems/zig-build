@@ -143,6 +143,8 @@ An instance ID is the lowercase SHA-256 digest of a versioned encoding of the mo
 
 Specialization values are encoded recursively with explicit type and variant tags, lengths and deterministic field ordering. Encode every semantically relevant value, including aggregate contents, named and anonymous types, generic arguments, pointer base and offset or projection path, pointer type, and slice bounds. Encode referenced declarations and instances using their stable identities. Recursive values use deterministic back-references rather than allocation order. If a value cannot be encoded without unstable state, fail the export explicitly. Diagnose identity collisions or distinct records with the same identity. Informational fully qualified names may appear in a separate diagnostic attachment.
 
+A direct call refers to the body Zig analyzed. Sema queues the original body when a call coerces a function to a compatible signature. A function passed as a comptime argument retains its coerced signature in the caller's specialization identity.
+
 ### 3.3 Source diagnostics
 
 A diagnostic identifies the original borrow, invalidating operation and use with source files and spans. It retains inline call and cleanup context, including when debug information is stripped. Source context is export data, not a dependency on `dbg_stmt` or `dbg_inline_block` surviving in AIR.

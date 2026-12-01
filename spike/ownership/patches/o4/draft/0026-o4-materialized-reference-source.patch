@@ -1,0 +1,34 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -31188,6 +31188,13 @@
+             .address_space = address_space,
+         },
+     });
++    const previous_ref = if (sema.ownership_source) |source| source.reference_location else null;
++    if (sema.ownership_source) |source| {
++        source.reference_location = if (src.offset == .unneeded) null else src;
++    }
++    defer if (sema.ownership_source) |source| {
++        source.reference_location = previous_ref;
++    };
+     const alloc = try block.addTy(.alloc, mut_ptr_type);
+ 
+     // In a comptime context, the store would fail, since the operand is runtime-known. But that's
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -31,6 +31,7 @@
+ error_trace: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+ inline_frames: std.ArrayList(InlineFrame) = .empty,
+ current_zir: ?Zir.Inst.Index = null,
++reference_location: ?Zcu.LazySrcLoc = null,
+ statement: ?Statement = null,
+ inline_frame: ?usize = null,
+ in_cleanup: bool = false,
+@@ -61,6 +62,7 @@
+         .zir_inst = source.current_zir,
+         .baseline = baseline,
+         .func = func,
++        .location = source.reference_location,
+         .statement = source.statement,
+         .inline_frame = source.inline_frame,
+         .cleanup = source.in_cleanup,

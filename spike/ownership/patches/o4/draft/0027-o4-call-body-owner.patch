@@ -1,0 +1,17 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -58,7 +58,13 @@
+ 
+ fn writeCallee(out: *std.Io.Writer, zcu: *Zcu, function: InternPool.Index, refs: ?*References) !void {
+     if (refs) |r| {
+-        const id = r.functions.get(function) orelse return error.MissingCalleeBody;
++        const body_owner = zcu.intern_pool.unwrapCoercedFunc(function);
++        const id = r.functions.get(body_owner) orelse {
++            const ip = &zcu.intern_pool;
++            const owner = ip.indexToKey(body_owner).func.owner_nav;
++            std.log.scoped(.ownership_identity).debug("missing analyzed body {s}", .{ip.getNav(owner).fqn.toSlice(ip)});
++            return error.MissingCalleeBody;
++        };
+         try out.print("{{\"function\":\"{s}\"}}", .{id});
+     } else {
+         try out.writeAll("{\"unsupported\":\"callee instance identity\",\"declaration\":");

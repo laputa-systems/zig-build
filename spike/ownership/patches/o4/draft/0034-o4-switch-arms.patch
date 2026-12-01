@@ -1,0 +1,30 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -314,6 +314,7 @@
+         },
+         .repeat => try writeIndex(out, data.repeat.loop_inst, refs),
+         .cond_br => try writeRef(out, air.unwrapCondBr(index).condition, zcu, false, refs),
++        .switch_br => try writeRef(out, air.unwrapSwitch(index).operand, zcu, false, refs),
+         .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union, zcu, false, refs),
+         .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr, zcu, false, refs),
+         .aggregate_init => {
+@@ -338,6 +339,19 @@
+     switch (tag) {
+         .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body, zcu, source, refs),
+         .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body, zcu, source, refs),
++        .switch_br => {
++            const branch = air.unwrapSwitch(index);
++            var cases = branch.iterateCases();
++            while (cases.next()) |case| {
++                if (case.idx != 0) try out.writeByte(',');
++                try writeBody(air, out, case.body, zcu, source, refs);
++            }
++            const otherwise = cases.elseBody();
++            if (otherwise.len != 0) {
++                if (branch.cases_len != 0) try out.writeByte(',');
++                try writeBody(air, out, otherwise, zcu, source, refs);
++            } else if (branch.cases_len == 0) return error.EmptySwitch;
++        },
+         .cond_br => {
+             const branch = air.unwrapCondBr(index);
+             try writeBody(air, out, branch.then_body, zcu, source, refs);

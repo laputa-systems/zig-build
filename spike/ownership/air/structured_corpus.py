@@ -19,6 +19,7 @@ ALTERNATIVES = 4
 TARGET = 'x86_64-linux.5.10...7.2-musl'
 TARGET_ARGUMENT = 'x86_64-linux'
 PRINT_FIXTURE_INVENTORY = '13d0b748a78b988f37fa7898062ea8a68f8fc8181254b136fe51e27249388d2c'
+PRINT_CLIENT_INVENTORY = '6977d3a5f584f5eb29c59cfdebf9bb8d33cd9c6f031d11983e55114765cc845d'
 
 
 def fixture_inventory(paths: list[Path], root: Path) -> str:
@@ -183,7 +184,9 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
         count = 48
     if len(paths) != count:
         raise ValueError(f'expected {count} {kind}, found {len(paths)}')
-    fixture_paths = paths if kind == 'fixtures' else []
+    inventory_paths = paths
+    inventory_root = SPIKE / ('fixtures' if kind == 'fixtures' else 'bpoz')
+    reviewed_inventory = PRINT_FIXTURE_INVENTORY if kind == 'fixtures' else PRINT_CLIENT_INVENTORY
     if case is not None:
         paths = [path for path in paths if str(path.relative_to(SPIKE / ('bpoz' if kind == 'clients' else 'fixtures')).with_suffix('')) == case]
         if len(paths) != 1:
@@ -203,7 +206,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
         label = str(path.relative_to(SPIKE / ('bpoz' if kind == 'clients' else 'fixtures')).with_suffix(''))
         modules = client_modules(path, bpoz) if bpoz is not None and kind == 'clients' else {}
         for strip in (False, True):
-            inventory = fixture_inventory(fixture_paths, SPIKE / 'fixtures') if fixture_paths and not modules else None
+            inventory = fixture_inventory(inventory_paths, inventory_root)
             with tempfile.TemporaryDirectory(prefix='structured-corpus-', dir=scratch) as directory:
                 export, export_seconds, export_rss = compile_export(compiler, path, modules, Path(directory), strip, client=kind == 'clients')
                 result_file = Path(directory) / 'checker.json'
@@ -212,12 +215,14 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                     assert bpoz is not None
                     if modules['sqlite'].resolve() != (bpoz / 'libs/sqlite/src/root.zig').resolve():
                         raise ValueError('SQLite module is outside the pinned checkout')
+                if bpoz is not None and kind == 'clients':
                     validate_bpoz_checkout(bpoz)
-                print_safe = (inventory == PRINT_FIXTURE_INVENTORY
-                              and fixture_inventory(fixture_paths, SPIKE / 'fixtures') == inventory)
+                print_safe = (inventory == reviewed_inventory
+                              and fixture_inventory(inventory_paths, inventory_root) == inventory)
                 if sqlite or print_safe:
                     with export.open('rb') as stream:
-                        capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite, print_safe)
+                        capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite,
+                                                      print_safe=print_safe, default_panic=print_safe)
                     checker_seconds, checker_rss = measured_corpus_check(
                         export, compiler_digest, path, kind == 'clients', strip, capability, result_file, Path(directory) / 'checker.stderr')
                 else:

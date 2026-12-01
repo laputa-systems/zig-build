@@ -52,6 +52,17 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
 
+    def test_void_union_variant_retains_its_typed_tag(self):
+        tag = {'constant': 0, 'type': 'Tag(ResetMode)'}
+        variant = {'void_variant': tag, 'type': 'ResetMode'}
+        node = dict(NODE, operands=[variant])
+        parsed = self.parse([HEADER, dict(FUNC, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
+        self.assertEqual(parsed.operands[0].value[0].type_name, tag['type'])
+        for invalid in ({'ref': 0}, {'constant': True, 'type': 'bool'}):
+            node = dict(NODE, operands=[dict(variant, void_variant=invalid)])
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.parse([HEADER, dict(FUNC, body=[node]), FOOTER])
+
     def test_byte_slice_requires_const_bytes_and_bounded_length(self):
         literals = [{'byte_slice': 8, 'type': '[]const u8'}, {'byte_slice': 0, 'type': '[]const u8'}]
         node = dict(NODE, operands=literals)

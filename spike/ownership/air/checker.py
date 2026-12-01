@@ -5,12 +5,12 @@ from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import match_declaration
+    from .contracts import DEBUG_SOURCE, match_declaration
     from .liveness import live_after
     from .parser import Function, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import match_declaration
+    from contracts import DEBUG_SOURCE, match_declaration
     from liveness import live_after
     from parser import Function, Instruction, Operand
 
@@ -28,6 +28,7 @@ class CorpusCapability:
     export_digest: str
     sqlite: bool = False
     print_safe: bool = False
+    default_panic: bool = False
 
 
 class CheckResult(TypedDict):
@@ -233,8 +234,28 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
+    if (default_panic and function.declaration == 'std:debug.zig::@8186'
+            and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
+        body = [node for node in function.body if node.tag != 'dbg_stmt']
+        if body and body[0].tag == 'save_err_return_trace_index' and body[0].operands == () and body[0].result_type == 'usize':
+            body = body[1:]
+        if [node.tag for node in body] != ['ret_addr', 'wrap_optional', 'call', 'unreach'] or any(node.arms for node in function.body):
+            return None
+        address, optional, call, _ = body
+        if (address.result_type != 'usize' or optional.result_type != '?usize'
+                or optional.operands != (Operand('ref', address.number),)
+                or call.result_type != 'noreturn' or not call.operands or len(call.operands) != 3):
+            return None
+        target, message, trace = call.operands
+        if (target.kind != 'function' or not isinstance(target.value, str)
+                or message != Operand('byte_slice', 23, '[]const u8') or trace != Operand('ref', optional.number)):
+            return None
+        entries = functions.get(target.value, [])
+        if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
+            return function.declaration, 'panic', 'corrupt switch calls the reviewed default panic handler'
+        return None
     contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, generated_error_return=generated_error_return)
     if contract and contract[1] == 'print' and not parameters:
         calls = []
@@ -429,6 +450,8 @@ class Checker:
                 return dataclasses.replace(self.value(state, operand.value[0]), exit_kind='success')
             if operand.kind == 'undefined':
                 return Value(poison=True, initialization='partial')
+            if operand.kind == 'void_variant':
+                return Value()
             if operand.kind == 'byte_slice' and type(operand.value) is int:
                 region = 'global:literal-bytes#0'
                 state.kind[region] = 'const'
@@ -947,6 +970,7 @@ class Checker:
             contract = structured_contract(
                 callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
                 print_safe=self.corpus is not None and self.corpus.print_safe,
+                default_panic=self.corpus is not None and self.corpus.default_panic,
                 generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
             )
         if contract:
@@ -997,6 +1021,16 @@ class Checker:
                 return done(Value())
             if effect == 'print' and node.operands is None and not print_scope(node.text):
                 self.unknown('contract-scope')
+            if effect == 'print-bytes':
+                if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
+                        or len(args[0].fields) != 1):
+                    self.unknown('print-bytes-provenance')
+                else:
+                    data = args[0].fields[0]
+                    self.use(state, data)
+                    if not data.tokens and data.length not in ('zero', 0):
+                        self.unknown('print-bytes-provenance')
+                return done(Value())
             if effect in ('print', 'panic'):
                 for arg in args:
                     self.use(state, arg)
@@ -1282,6 +1316,8 @@ class Checker:
         guard = None
         for node in nodes:
             if node.tag not in ('cond_br', 'switch_br') or len(node.arms) != 2:
+                continue
+            if node.tag == 'switch_br' and node.operands is not None:
                 continue
             condition = operands(node)
             condition_ref = operand_ref(condition[0]) if condition else None

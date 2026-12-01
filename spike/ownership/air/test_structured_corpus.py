@@ -136,12 +136,13 @@ class StructuredCorpusTests(unittest.TestCase):
                 output = work / 'facts.jsonl'
                 output.write_bytes(b'facts')
                 return output, 1.0, 42
-            def check_fake(_argv, output, _errors):
+            def check_fake(_export, _digest, _source, client, _strip, capability, output, _errors):
+                self.assertTrue(client and capability.print_safe)
                 def record(verdict):
                     return {'verdict': verdict, 'records': [{'verdict': verdict, 'violations': [], 'unproven': [], 'contracts': []}], 'check_seconds': 0.1}
                 output.write_text(json.dumps(['digest', ['identity'], {'strict': record('rejected'), 'default': record('accepted')}]))
                 return 0.2, 55
-            with patch('structured_corpus.validate_bpoz_checkout'), patch('structured_corpus.client_modules', return_value={}), patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_process', side_effect=check_fake), redirect_stdout(io.StringIO()) as output:
+            with patch('structured_corpus.validate_bpoz_checkout'), patch('structured_corpus.client_modules', return_value={}), patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_corpus_check', side_effect=check_fake), redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(run(compiler, 'clients', root, 'sqlite_dupe_valid', True), 0)
             for line in output.getvalue().splitlines():
                 modes = json.loads(line)['modes']

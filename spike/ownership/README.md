@@ -98,7 +98,9 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
     /path/to/ownership.jsonl 'root:export_specializations.zig::@77'
 ```
 
-Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. The structured contract registry has draft bindings for the allocation/free bring-up pair. The compiled canonical path currently covers the specialization and stack-escape smoke test below.
+Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records.
+
+The structured corpus runner checks the fixture or client sources before binding default debug output. Printing a byte slice reads the underlying storage. A nonempty slice needs live backing. The corrupt-switch panic contract requires a direct call to the pinned default handler. Structured switches export the selector and each prong body. The checker visits all prongs because the stream does not encode case labels.
 
 ### Compiler producer bring-up
 
@@ -167,7 +169,7 @@ export TMPDIR="$O4_DIR/tmp"
 export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
 (
     cd "$O4_DIR/source" || exit 1
-    digest=$(shasum -a 256 src/Ownership*.zig src/Sema.zig src/main.zig src/Zcu/PerThread.zig \
+    digest=$(shasum -a 256 src/Ownership*.zig src/InternPool.zig src/Sema.zig src/main.zig src/Zcu/PerThread.zig \
         src/Compilation.zig | shasum -a 256)
     "$OFFICIAL_ZIG" build -Doptimize=ReleaseFast -Ddebug-extensions=true \
         -Denable-llvm=false -Duse-llvm=true -Dno-langref=true \

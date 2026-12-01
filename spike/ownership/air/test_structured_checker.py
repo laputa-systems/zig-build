@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, State, Token, Value, aggregate, structured_contract
+from checker import Checker, CorpusCapability, State, Token, Value, aggregate, structured_contract
 from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
@@ -134,6 +134,38 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, 'u32', parameters))
                 self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, result, tuple(p.replace('u32', 'u64') for p in parameters)))
 
+    def test_reviewed_byte_output_checks_the_slice_lifetime(self):
+        parameter = Instruction('0', 'arg', '', [], operands=(), result_type='struct { []const u8 }')
+        writer = Function('print', [], [parameter], 'std:debug.zig::@13485', 'debug.zig', DEBUG_SOURCE)
+        checker = Checker({'print': [writer]}, [], lambda _: '', corpus=CorpusCapability('0' * 64, False, True))
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'print'),), result_type='void')
+        state = State()
+        checker.call(state, call, [aggregate((Value(length='zero'),))], 'print', 'caller')
+        self.assertFalse(checker.unproven)
+        checker.call(state, call, [aggregate((Value(length=8),))], 'print', 'caller')
+        self.assertIn('print-bytes-provenance', checker.unproven)
+        state.status['storage'] = (8, 1)
+        data = Value(frozenset({Token('storage', (), (5, 3))}), length=8)
+        checker.call(state, call, [aggregate((data,))], 'print', 'caller')
+        self.assertIn(('R1', (5, 3), (8, 1), state.loc), checker.violations)
+
+    def test_corrupt_switch_requires_the_reviewed_default_panic_target(self):
+        address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
+        optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
+        call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
+                           Operand('byte_slice', 23, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
+        end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
+        wrapper = Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig', DEBUG_SOURCE)
+        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', DEBUG_SOURCE)
+        functions = {'handler': [handler]}
+        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions))
+        self.assertEqual(structured_contract(wrapper, 'noreturn', functions, default_panic=True)[1], 'panic')
+        handler.declaration = 'root:main.zig::@20733'
+        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
+        handler.declaration = 'std:debug.zig::@20733'
+        wrapper.body.insert(2, call)
+        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
+
     def test_only_generated_calls_can_bind_the_error_trace_writer(self):
         declaration = 'std:lang.zig::@46745'
         digest = '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
@@ -146,12 +178,13 @@ class StructuredCheckerTests(unittest.TestCase):
         declaration = 'std:debug.zig::@13485'
         for parameters in ((), ('struct { u8 }',)):
             self.assertEqual(match_declaration(declaration, DEBUG_SOURCE, 'void', parameters, print_safe=True)[1], 'print')
+        self.assertIsNone(match_declaration(declaration, DEBUG_SOURCE, 'void', ('struct { []const u8 }',)))
         for decl, digest, result, parameters, enabled in (
             (declaration, DEBUG_SOURCE, 'void', (), False),
             ('dep/std:debug.zig::@13485', DEBUG_SOURCE, 'void', (), True),
             (declaration, 'f' * 64, 'void', (), True),
             (declaration, DEBUG_SOURCE, 'u8', (), True),
-            (declaration, DEBUG_SOURCE, 'void', ('struct { []const u8 }',), True),
+            (declaration, DEBUG_SOURCE, 'void', ('struct { []u8 }',), True),
             (declaration, DEBUG_SOURCE, 'void', ('root.Formatter',), True),
         ):
             self.assertIsNone(match_declaration(decl, digest, result, parameters, print_safe=enabled))

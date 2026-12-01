@@ -83,7 +83,7 @@ def _operand(value: object, depth: int = 0) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
-    literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union', 'byte_slice'}
+    literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union', 'byte_slice', 'void_variant'}
     kinds = set(value) & ({'ref', 'type', 'constant', 'function', 'unsupported'} | literal_kinds)
     if kinds & (literal_kinds | {'constant'}):
         kinds.discard('type')
@@ -96,6 +96,13 @@ def _operand(value: object, depth: int = 0) -> Operand:
         if set(value) != {kind, 'type'}:
             raise ValueError('structured literal requires a type')
         type_name = _string(value['type'], 'operand type')
+        if kind == 'void_variant':
+            tag = _operand(value[kind], depth + 1)
+            if tag.kind == 'unsupported':
+                return tag
+            if tag.kind != 'constant' or type(tag.value) is not int:
+                raise ValueError('void union variant requires a concrete enum tag')
+            return Operand(kind, (tag,), type_name)
         if kind == 'byte_slice':
             if type_name != '[]const u8':
                 raise ValueError('byte slice requires []const u8')

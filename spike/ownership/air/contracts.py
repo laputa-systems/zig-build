@@ -127,9 +127,11 @@ def match_declaration(declaration: str | None, source_digest: str | None,
             if (declaration == f'dep/sqlite:root.zig::@{offset}' and parameters == expected_parameters
                     and result_type == expected_result):
                 return declaration, effect, 'reviewed SQLite lifetime effect'
-    if (print_safe and source_digest == DEBUG_SOURCE and declaration == 'std:debug.zig::@13485'
-            and result_type == 'void' and parameters in ((), ('struct { u8 }',))):
-        return declaration, 'print', 'reviewed default debug output with scalar arguments'
+    if print_safe and source_digest == DEBUG_SOURCE and declaration == 'std:debug.zig::@13485' and result_type == 'void':
+        if parameters in ((), ('struct { u8 }',)):
+            return declaration, 'print', 'reviewed default debug output with scalar arguments'
+        if parameters == ('struct { []const u8 }',):
+            return declaration, 'print-bytes', 'reviewed default debug output reads its byte slice'
     if source_digest == ALLOCATOR_SOURCE:
         if (declaration == 'std:mem/Allocator.zig::@6009' and parameters == ('mem.Allocator',)
                 and result_type == 'error{OutOfMemory}!*u8'):

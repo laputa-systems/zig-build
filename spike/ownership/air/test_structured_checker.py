@@ -114,6 +114,19 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.use(state, loaded.fields[1].fields[0])
         self.assertIn('unknown-provenance', checker.unproven)
 
+    def test_error_union_literal_preserves_exit_and_payload_provenance(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        error = checker.value(state, Operand('error_union_error', 'Shared', 'error{Shared}!void'))
+        self.assertEqual(error.exit_kind, 'error')
+        payload = Operand('static_address', 'root:pair.zig::@42', '*u8')
+        success = checker.value(state, Operand('error_union_payload', (payload,), 'error{Shared}!*u8'))
+        self.assertEqual(success.exit_kind, 'success')
+        self.assertTrue(success.tokens)
+        unknown = checker.value(state, Operand('error_union_payload', (Operand('unsupported', 'payload'),), 'error{Shared}!*u8'))
+        self.assertTrue(unknown.poison)
+        self.assertIn('unsupported-structured-operand', checker.unproven)
+
     def test_unsupported_aggregate_leaf_is_unproven(self):
         source = SourceLocation('pair.zig', 1, 1)
         literal = Operand('aggregate', (Operand('unsupported', 'pointer'),), 'Outer')

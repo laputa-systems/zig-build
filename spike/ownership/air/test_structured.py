@@ -52,6 +52,30 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
 
+    def test_typed_error_and_error_union_literals(self):
+        literals = [
+            {'error': 'Shared', 'type': 'error{Shared}'},
+            {'error_union': {'error': 'Shared'}, 'type': 'error{Shared}!void'},
+            {'error_union': {'payload': {'constant': 7, 'type': 'u8'}}, 'type': 'error{Shared}!u8'},
+        ]
+        fn = dict(FUNC, body=[dict(NODE, operands=literals)])
+        operands = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].body[0].operands
+        self.assertEqual([item.kind for item in operands], ['error', 'error_union_error', 'error_union_payload'])
+        self.assertEqual(operands[2].value[0].value, 7)
+        for bad in (
+            {'error': '', 'type': 'error{Shared}'},
+            {'error': 'Shared', 'type': 'u8'},
+            {'error_union': {'error': ''}, 'type': 'error{Shared}!void'},
+            {'error_union': {'error': 'Shared', 'payload': {'constant': 7, 'type': 'u8'}}, 'type': 'error{Shared}!u8'},
+            {'error_union': {'payload': {'constant': 7, 'type': 'u16'}}, 'type': 'error{Shared}!u8'},
+            {'error_union': {'payload': {'ref': 0}}, 'type': 'error{Shared}!u8'},
+            {'error_union': {'error': 'Shared'}, 'type': 'u8'},
+            {'error_union': {'error': 'Shared'}, 'type': 'u8!void'},
+            {'error_union': {'payload': {'constant': 7, 'type': 'u8'}}, 'type': 'u8!u8'},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
+
     def test_typed_aggregate_and_undefined(self):
         operand = {'aggregate': [{'constant': 7, 'type': 'u8'},
                                  {'aggregate': [{'undefined': True, 'type': '*u8'},

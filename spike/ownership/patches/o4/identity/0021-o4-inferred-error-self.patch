@@ -1,0 +1,139 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -35,6 +35,7 @@
+         sentinel: enum { none, unsupported },
+     },
+     error_set: []const []const u8,
++    inferred_error_set_self,
+     anyerror,
+     error_union: struct { error_set: *const Type, payload: *const Type },
+     unsupported,
+@@ -211,10 +212,11 @@
+                     try self.string(name);
+                 }
+             },
++            .inferred_error_set_self => try self.byte(13),
+             .anyerror => try self.byte(6),
+             .error_union => |eu| {
+                 switch (eu.error_set.*) {
+-                    .error_set, .anyerror => {},
++                    .error_set, .inferred_error_set_self, .anyerror => {},
+                     else => return error.Unsupported,
+                 }
+                 try self.byte(7);
+@@ -658,3 +660,24 @@
+     args[0] = .{ .enum_tag = .{ .ty = e, .integer = &payload } };
+     try std.testing.expectError(error.Unsupported, encode(a, instance));
+ }
++
++test "inferred self error sets retain owner and do not merge with explicit sets" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "a.zig", .path = &.{"f"} };
++    const inferred: Type = .inferred_error_set_self;
++    const explicit: Type = .{ .error_set = &.{"OutOfMemory"} };
++    const payload: Type = .void;
++    const f: FunctionType = .{ .params = &.{}, .result = .{ .error_union = .{ .error_set = &inferred, .payload = &payload } }, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    instance.declaration.path = &.{"g"};
++    const other_owner = try encode(a, instance);
++    defer a.free(other_owner);
++    try std.testing.expect(!std.mem.eql(u8, first, other_owner));
++    instance.declaration = d;
++    instance.function_type.result.error_union.error_set = &explicit;
++    const explicit_set = try encode(a, instance);
++    defer a.free(explicit_set);
++    try std.testing.expect(!std.mem.eql(u8, first, explicit_set));
++}
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -30,8 +30,8 @@
+     }
+     return Identity.encode(allocator, .{
+         .declaration = decl,
+-        .function_type = try functionType(a, zcu, func.ty, snapshot),
+-        .uncoerced_type = try functionType(a, zcu, func.uncoerced_ty, snapshot),
++        .function_type = try functionType(a, zcu, func.ty, snapshot, func_index),
++        .uncoerced_type = try functionType(a, zcu, func.uncoerced_ty, snapshot, func_index),
+         .coerced = func.ty != func.uncoerced_ty,
+         .generic_owner = if (func.generic_owner == .none) null else decl,
+         .enclosing_container = enclosing,
+@@ -64,7 +64,7 @@
+     return bytes.toOwnedSlice(a);
+ }
+
+-fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8) !Identity.FunctionType {
++fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, owner: InternPool.Index) !Identity.FunctionType {
+     const ip = &zcu.intern_pool;
+     const f = ip.indexToFuncType(index) orelse return error.Unsupported;
+     const calling_convention: @FieldType(Identity.FunctionType, "calling_convention") = switch (f.cc) {
+@@ -77,13 +77,36 @@
+     for (parameters, params) |parameter, *result| result.* = try ty(a, zcu, parameter, 0, snapshot);
+     return .{
+         .params = params,
+-        .result = try ty(a, zcu, f.return_type, 0, snapshot),
++        .result = try functionResult(a, zcu, f.return_type, snapshot, owner),
+         .comptime_bits = f.comptime_bits,
+         .noalias_bits = f.noalias_bits,
+         .varargs = f.is_var_args,
+         .is_noinline = f.is_noinline,
+         .calling_convention = calling_convention,
+     };
++}
++
++fn expectInferredOwner(owner: InternPool.Index, inferred_owner: InternPool.Index) error{Unsupported}!void {
++    if (owner == .none or owner != inferred_owner) return error.Unsupported;
++}
++
++fn functionResult(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, owner: InternPool.Index) !Identity.Type {
++    const ip = &zcu.intern_pool;
++    if (index == .none) return error.Unsupported;
++    const error_union = switch (ip.indexToKey(index)) {
++        .error_union_type => |item| item,
++        else => return ty(a, zcu, index, 0, snapshot),
++    };
++    const inferred_owner = switch (ip.indexToKey(error_union.error_set_type)) {
++        .inferred_error_set_type => |item| item,
++        else => return ty(a, zcu, index, 0, snapshot),
++    };
++    try expectInferredOwner(owner, inferred_owner);
++    const errors = try a.create(Identity.Type);
++    const payload = try a.create(Identity.Type);
++    errors.* = .inferred_error_set_self;
++    payload.* = try ty(a, zcu, error_union.payload_type, 1, snapshot);
++    return .{ .error_union = .{ .error_set = errors, .payload = payload } };
+ }
+
+ fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snapshot: [32]u8) anyerror!Identity.Type {
+@@ -320,3 +343,30 @@
+         .byte_offset = pointer.byte_offset,
+     };
+ }
++
++test "inferred error set belongs to the current function only" {
++    try expectInferredOwner(.void_type, .void_type);
++    try std.testing.expectError(error.Unsupported, expectInferredOwner(.void_type, .bool_type));
++    try std.testing.expectError(error.Unsupported, expectInferredOwner(.none, .none));
++}
++
++test "function result encodes only its own inferred error set" {
++    const allocator = std.testing.allocator;
++    const io = std.testing.io;
++    var zcu: Zcu = undefined;
++    zcu.intern_pool = .empty;
++    try zcu.intern_pool.init(allocator, io, 1);
++    defer zcu.intern_pool.deinit(allocator, io);
++    const inferred = try zcu.intern_pool.get(allocator, io, .main, .{ .inferred_error_set_type = .void_type });
++    const result = try zcu.intern_pool.get(allocator, io, .main, .{ .error_union_type = .{ .error_set_type = inferred, .payload_type = .void_type } });
++    var arena: std.heap.ArenaAllocator = .init(allocator);
++    defer arena.deinit();
++    const encoded = try functionResult(arena.allocator(), &zcu, result, @splat(1), .void_type);
++    try std.testing.expect(encoded == .error_union);
++    try std.testing.expect(encoded.error_union.error_set.* == .inferred_error_set_self);
++    try std.testing.expect(encoded.error_union.payload.* == .void);
++    try std.testing.expectError(error.Unsupported, functionResult(arena.allocator(), &zcu, result, @splat(1), .bool_type));
++    const explicit = try zcu.intern_pool.get(allocator, io, .main, .{ .error_union_type = .{ .error_set_type = .anyerror_type, .payload_type = .void_type } });
++    const explicit_encoded = try functionResult(arena.allocator(), &zcu, explicit, @splat(1), .void_type);
++    try std.testing.expect(explicit_encoded.error_union.error_set.* == .anyerror);
++}

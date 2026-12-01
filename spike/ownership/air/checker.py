@@ -137,6 +137,7 @@ class MapSummary:
     tables: frozenset[str] = frozenset()
     empty: bool = True
     entries: tuple['InternEntry', ...] | None = None
+    table_shape: tuple[int, int] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -181,7 +182,8 @@ class Frame:
 
 
 def clone_map(map_key: frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], summary: MapSummary) -> tuple[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary]:
-    return map_key, MapSummary(frozenset(summary.keys), frozenset(summary.tables), summary.empty, summary.entries)
+    return map_key, MapSummary(frozenset(summary.keys), frozenset(summary.tables), summary.empty, summary.entries,
+                               summary.table_shape)
 
 
 def clone_frame(frame: Frame) -> Frame:
@@ -511,6 +513,13 @@ class Checker:
     def use(self, state: State, value: Value, write: bool = False):
         if value.poison or value.initialization == 'partial':
             self.unknown('unknown-provenance')
+        if write:
+            regions = {token.region for token in value.tokens}
+            for key, summary in state.maps.items():
+                receiver_write = any(token.region == region and overlap(token.path, path) for token in value.tokens for region, path in key)
+                if value.poison or value.initialization != 'definite' or not value.tokens or regions & summary.tables or receiver_write:
+                    summary.table_shape = None
+                    summary.entries = None
         for token in value.tokens:
             if write and state.kind.get(token.region) == 'const':
                 self.unknown('immutable-storage-write')
@@ -1230,6 +1239,47 @@ class Checker:
         index = matched[0]
         return 'hit', entries[index].value, index, query_bytes
 
+    def intern_put_no_allocation(self, state: State, args: list[Value]) -> bool:
+        if len(args) < 3 or state.merges or args[0].poison or args[0].initialization != 'definite' or len(args[0].tokens) != 1:
+            return False
+        receiver = next(iter(args[0].tokens))
+        if (not receiver.region.startswith('stack:') or receiver.region.endswith(SUMMARY)
+                or state.kind.get(receiver.region) != 'stack' or receiver.path != (('field', 3),)
+                or receiver.region in state.status or receiver.region in state.uncertain):
+            return False
+        key = frozenset({(receiver.region, receiver.path)})
+        summary = state.maps.get(key)
+        if summary is None or len(summary.tables) != 1:
+            return False
+        table = next(iter(summary.tables))
+        stored = load_cell(state.memory, receiver.region, receiver.path)
+        if (stored.constant != 'intern-table-storage' or stored.initialization != 'definite' or len(stored.tokens) != 1
+                or {t.region for t in stored.tokens} != summary.tables or next(iter(stored.tokens)).path
+                or state.kind.get(table) != 'heap' or state.extent.get(table) != 'many' or table.endswith(SUMMARY)
+                or table in state.status or table in state.uncertain):
+            return False
+        handle = args[1]
+        owners = handle_regions(handle)
+        if (handle.poison or handle.initialization != 'definite' or len(handle.tokens) != 1 or handle.fields
+                or next(iter(handle.tokens)).path or len(owners) != 1 or state.owner.get(table) != owners):
+            return False
+        owner = next(iter(owners))
+        if (state.kind.get(owner) not in ('stack', 'heap', 'global') or owner in state.status
+                or owner in state.uncertain or owner.endswith(SUMMARY)):
+            return False
+        if summary.table_shape is None:
+            return False
+        buckets, used = summary.table_shape
+        if (type(buckets) is not int or buckets < 8 or buckets >= 1 << 64 or buckets & (buckets - 1)
+                or type(used) is not int or not 0 <= used <= buckets // 8 * 7):
+            return False
+        if (live_byte_span(state, args[2]) is None or summary.entries is None or len(summary.entries) != used
+                or any(live_byte_span(state, Value(frozenset({entry.token}) if entry.token is not None else frozenset(),
+                                                  length=entry.length)) is None for entry in summary.entries)):
+            return False
+        match, _, _, _ = self.intern_key_comparison(state, args[2], summary.entries)
+        return match == 'hit' or used < buckets // 8 * 7
+
     def intern_table_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if (not args or len(args[0].tokens) != 1 or args[0].poison or
                 args[0].initialization != 'definite' or state.merges):
@@ -1280,6 +1330,8 @@ class Checker:
         if effect == 'swiss-put':
             current = state.maps[map_key]
             match, _, matched_index, query_bytes = comparison
+            buckets, used = ((0, 0) if summary is None else
+                             summary.table_shape if summary.table_shape is not None else (None, None))
             if summary is None:
                 match = 'miss'
             if match == 'unknown':
@@ -1298,9 +1350,27 @@ class Checker:
                 scalar = scalar if type(scalar) is int and 0 <= scalar < 1 << 32 else None
                 token = next(iter(key.tokens)) if key.tokens else None
                 current.entries = entries + (InternEntry(token, key.length, scalar, query_bytes),)
+            if (type(buckets) is not int or type(used) is not int or buckets < 0 or buckets >= 1 << 64
+                    or (buckets != 0 and (buckets < 8 or buckets & (buckets - 1)))
+                    or not 0 <= used <= buckets // 8 * 7):
+                buckets, used = None, None
+            elif match == 'miss':
+                if used == buckets // 8 * 7:
+                    buckets = 8 if buckets == 0 else buckets * 2
+                if buckets >= 1 << 64:
+                    buckets, used = None, None
+                else:
+                    used += 1
+            elif match == 'unknown':
+                if used == buckets // 8 * 7:
+                    buckets = None
+                used = None
             tables = current.tables
             stamp = Value(frozenset(Token(r, (), state.loc) for r in tables), constant='intern-table-storage', poison=True)
+            retained_entries = current.entries
             self.memory_store(state, args[0], stamp)
+            current.entries = retained_entries
+            current.table_shape = (buckets, used) if buckets is not None and used is not None else None
         elif effect == 'swiss-deinit':
             self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
         return value
@@ -1720,7 +1790,12 @@ class Checker:
                 return done(Value())
             if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
                 if node.operands is not None:
-                    return done(self.intern_table_effect(state, node, frame, effect, args))
+                    no_allocation = effect == 'swiss-put' and self.intern_put_no_allocation(state, args)
+                    value = self.intern_table_effect(state, node, frame, effect, args)
+                    if no_allocation and failure is not None and not value.poison:
+                        failure = None
+                        value = dataclasses.replace(value, exit_kind='success')
+                    return done(value)
                 return done(self.swiss_effect(state, node, frame, effect, args))
             if effect.startswith('btree-'):
                 return done(self.btree_effect(state, node, frame, effect, args))
@@ -2754,7 +2829,9 @@ def rename_region(state: State, old: str, new: str):
                                   (any(region in (old, new) for region, _ in key)
                                    or any(entry.token is not None and entry.token.region in (old, new) for entry in summary.entries)))
                              else tuple(dataclasses.replace(entry, token=rename_token(entry.token, old, new))
-                                        if entry.token is not None else entry for entry in summary.entries))
+                                        if entry.token is not None else entry for entry in summary.entries),
+                             None if existed and (old in summary.tables or new in summary.tables or
+                                                  any(region in (old, new) for region, _ in key)) else summary.table_shape)
                   for key, summary in state.maps.items()}
     state.lists = {(frozenset((new if region == old else region, path) for region, path in key)): value
                    for key, value in state.lists.items()}
@@ -3136,12 +3213,14 @@ def merge_into(target: State, other: State):
     intersect_facts(target.assumptions, other.assumptions)
     for key in target.maps.keys() - other.maps.keys():
         target.maps[key].entries = None
+        target.maps[key].table_shape = None
     for key, summary in other.maps.items():
         if key in target.maps:
             current = target.maps[key]
             target.maps[key] = MapSummary(current.keys | summary.keys, current.tables | summary.tables,
                                           current.empty and summary.empty,
-                                          current.entries if current.entries == summary.entries else None)
+                                          current.entries if current.entries == summary.entries else None,
+                                          current.table_shape if current.table_shape == summary.table_shape else None)
         else:
             target.maps[key] = MapSummary(summary.keys, summary.tables, summary.empty)
     for key, (count, capacity) in other.lists.items():
@@ -3198,7 +3277,8 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
     frames = tuple((tuple(sorted((key, canonical(value, cache)) for key, value in frame.env.items())),
                     tuple(sorted(frame.assumptions.items()))) for frame in state.callers)
     maps = tuple(sorted((tuple(sorted(place_key(item) for item in key)), tuple(sorted(token_key(token) for token in summary.keys)),
-                         tuple(sorted(summary.tables)), summary.empty, repr(summary.entries)) for key, summary in state.maps.items()))
+                         tuple(sorted(summary.tables)), summary.empty, repr(summary.entries),
+                         repr(summary.table_shape)) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_lengths.items())),
             tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),

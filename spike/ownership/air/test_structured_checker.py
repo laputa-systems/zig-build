@@ -7,7 +7,7 @@ from pathlib import Path
 
 from checker import Checker
 from contracts import ALLOCATOR_SOURCE
-from parser import Instruction, Operand, SourceLocation
+from parser import Function, Instruction, Operand, SourceLocation
 from structured import read_export
 
 
@@ -79,6 +79,20 @@ class StructuredCheckerTests(unittest.TestCase):
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
         ])
         self.assertEqual(stale['contract_instances'], ['create-id', 'destroy-id'])
+
+    def test_liveness_preserves_later_argument_binding(self):
+        source = SourceLocation('pair.zig', 2, 5)
+        body = [
+            Instruction('0', 'arg', '', [], operands=(), source=source, result_type='bool'),
+            Instruction('1', 'arg', '', [], operands=(), source=source, result_type='*u8'),
+            Instruction('2', 'load', '', [], operands=(Operand('ref', '1'),),
+                        source=source, result_type='u8'),
+            Instruction('3', 'ret', '', [], operands=(Operand('ref', '2'),), source=source),
+        ]
+        fn = Function('root-id', [], body, 'root:pair.zig::read', 'pair.zig')
+        result = Checker({fn.name: [fn]}, [], lambda _: '').check(fn.name)
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
 
     def test_unreviewed_declaration_does_not_get_a_contract(self):
         result = self.check_allocation(stale=False, source_digest='wrong')

@@ -67,6 +67,8 @@ def live_after(
                     destination = targets[target]
                 add(key, used, (node.number,), (destination,))
                 after[node.number] = destination
+            elif node.tag == 'arg':
+                add(key, used, successors=successors)
             elif node.tag in ('ret', 'ret_safe', 'ret_load', 'unreach', 'trap'):
                 if node.arms:
                     raise ValueError('unsupported control: ' + node.tag)

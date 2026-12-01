@@ -393,6 +393,10 @@ class Checker:
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
             if operand.kind == 'undefined':
                 return Value(poison=True, initialization='partial')
+            if operand.kind == 'static_address' and isinstance(operand.value, str):
+                region = 'global:decl:' + operand.value
+                state.kind[region] = 'global'
+                return Value(frozenset([Token(region, (), state.loc)]))
             if operand.kind == 'unsupported':
                 self.unknown('unsupported-structured-operand')
                 return Value(poison=True)
@@ -1895,6 +1899,8 @@ def element(token: Token) -> Token:
 
 
 def load_cell(memory: Memory, region: str, path: Path) -> Value:
+    if region.startswith('global:decl:') and (region, path) not in memory:
+        return Value(poison=True, initialization='partial')
     if path and path[-1] == ('slice', 'ptr'):
         parent = read_cell(memory, region, path[:-1])
         return Value(parent.tokens, poison=parent.poison, initialization=parent.initialization)

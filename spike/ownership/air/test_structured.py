@@ -7,7 +7,7 @@ from pathlib import Path
 from structured import parse_export
 
 
-HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 3,
+HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 4,
           'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
           'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False}
 FOOTER = {'kind': 'complete', 'functions': 1}
@@ -54,7 +54,9 @@ class StructuredTests(unittest.TestCase):
 
     def test_typed_aggregate_and_undefined(self):
         operand = {'aggregate': [{'constant': 7, 'type': 'u8'},
-                                 {'aggregate': [{'undefined': True, 'type': '*u8'}], 'type': 'Inner'}],
+                                 {'aggregate': [{'undefined': True, 'type': '*u8'},
+                                                {'static_address': 'std:heap/PageAllocator.zig::@15',
+                                                 'type': '*const VTable'}], 'type': 'Inner'}],
                    'type': 'Outer'}
         fn = dict(FUNC, body=[dict(NODE, operands=[operand])])
         parsed = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].body[0].operands[0]
@@ -63,12 +65,16 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(parsed.value[0].value, 7)
         self.assertEqual(parsed.value[1].value[0].kind, 'undefined')
         self.assertEqual(parsed.value[1].value[0].type_name, '*u8')
+        self.assertEqual(parsed.value[1].value[1].value, 'std:heap/PageAllocator.zig::@15')
         for bad in ({'aggregate': [{'ref': 99}], 'type': 'Outer'},
                     {'aggregate': [{'function': FUNCTION_ID}], 'type': 'Outer'},
                     {'aggregate': [{'constant': 1}], 'type': 'Outer'},
                     {'aggregate': [], 'type': ''},
                     {'aggregate': [], 'type': 'Outer', 'ref': 0},
-                    {'undefined': False, 'type': 'u8'}, {'undefined': True}):
+                    {'undefined': False, 'type': 'u8'}, {'undefined': True},
+                    {'static_address': 'std:heap/../main.zig::@15', 'type': '*const VTable'},
+                    {'static_address': 'std:heap/PageAllocator.zig::vtable', 'type': '*const VTable'},
+                    {'static_address': 'std:heap/PageAllocator.zig::@15'}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
 
@@ -81,6 +87,7 @@ class StructuredTests(unittest.TestCase):
             [], [HEADER], [HEADER, FOOTER],
             [dict(HEADER, version=1), FUNC, FOOTER],
             [dict(HEADER, version=2), FUNC, FOOTER],
+            [dict(HEADER, version=3), FUNC, FOOTER],
             [{k: v for k, v in HEADER.items() if k != 'compiler_build_id'}, FUNC, FOOTER],
             [dict(HEADER, inputs_sha256='not a hash'), FUNC, FOOTER],
             [dict(HEADER, strip=0), FUNC, FOOTER],

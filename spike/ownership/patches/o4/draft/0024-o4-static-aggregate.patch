@@ -1,0 +1,67 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -69,0 +70,24 @@
++fn writeStaticAddress(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Ptr) !void {
++    if (pointer.base_addr != .nav or pointer.byte_offset != 0) {
++        try out.writeAll("{\"unsupported\":\"non-declaration address\"}");
++        return;
++    }
++    const global = OwnershipDeclaration.resolveGlobal(zcu.gpa, zcu, pointer.base_addr.nav) catch |err| switch (err) {
++        error.Unsupported => {
++            try out.writeAll("{\"unsupported\":\"static address declaration\"}");
++            return;
++        },
++        else => |failure| return failure,
++    };
++    defer global.deinit(zcu.gpa);
++    var key: std.Io.Writer.Allocating = .init(zcu.gpa);
++    defer key.deinit();
++    try writeModuleKey(&key.writer, global.module);
++    try key.writer.print(":{s}::@{d}", .{ global.file, global.byte_offset });
++    try out.writeAll("{\"static_address\":");
++    try std.json.Stringify.value(key.written(), .{}, out);
++    try out.writeAll(",\"type\":");
++    try writeType(out, zcu, .fromInterned(pointer.ty));
++    try out.writeByte('}');
++}
++
+@@ -78,3 +102,4 @@
+-            const elements = switch (value.storage) {
+-                .elems => |items| items,
+-                else => {
++            const length = switch (value.storage) {
++                .elems => |items| items.len,
++                .repeated_elem => ip.aggregateTypeLenIncludingSentinel(value.ty),
++                .bytes => {
+@@ -84,0 +110,4 @@
++            if (value.storage == .repeated_elem and length > 1024) {
++                try out.writeAll("{\"unsupported\":\"repeated aggregate expansion limit\"}");
++                return;
++            }
+@@ -86 +115 @@
+-            for (elements, 0..) |element, i| {
++            for (0..@as(usize, @intCast(length))) |i| {
+@@ -87,0 +117,5 @@
++                const element = switch (value.storage) {
++                    .elems => |items| items[i],
++                    .repeated_elem => |item| item,
++                    .bytes => unreachable,
++                };
+@@ -106,0 +141,12 @@
++        .enum_tag => |tag| {
++            const number = ip.indexToKey(tag.int).int;
++            switch (number.storage) {
++                inline .u64, .i64 => |value| {
++                    try out.print("{{\"constant\":{d},\"type\":", .{value});
++                    try writeType(out, zcu, .fromInterned(tag.ty));
++                    try out.writeByte('}');
++                },
++                .big_int => try out.writeAll("{\"unsupported\":\"large enum tag\"}"),
++            }
++        },
++        .ptr => |pointer| try writeStaticAddress(out, zcu, pointer),
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -56 +56 @@
+-        .version = @as(u8, 3),
++        .version = @as(u8, 4),

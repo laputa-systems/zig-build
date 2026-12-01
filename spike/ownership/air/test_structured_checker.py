@@ -76,7 +76,7 @@ class StructuredCheckerTests(unittest.TestCase):
         allocator_arg = encode(instruction(0, 'arg', result_type='mem.Allocator'))
         unsupported = encode(instruction(2, 'unparsed', (Operand('unsupported', 'callee body'),)))
         records = [
-            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 3,
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 4,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
@@ -122,6 +122,18 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.instruction(state, Instruction('0', 'alloc', '', [], operands=(), source=source, result_type='*Outer'), 'main', 1)
         checker.instruction(state, Instruction('1', 'store_safe', '', [], operands=(Operand('ref', '0'), literal), source=source), 'main', 1)
         self.assertIn('unsupported-structured-operand', checker.unproven)
+
+    def test_static_address_has_lifetime_but_unknown_contents(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        pointer = checker.value(state, Operand('static_address', 'root:pair.zig::@42', '*u8'))
+        checker.use(state, pointer)
+        self.assertFalse(checker.unproven)
+        checker.use(state, checker.memory_load(state, pointer))
+        self.assertIn('unknown-provenance', checker.unproven)
+
+        checker.free(state, pointer, pointer, 'one', state.loc)
+        self.assertEqual({item[0] for item in checker.violations}, {'R2'})
 
     def test_generated_trace_bookkeeping_keeps_ordinary_memory_analysis(self):
         marker = 'error_trace_bookkeeping'

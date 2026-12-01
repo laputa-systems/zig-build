@@ -45,22 +45,22 @@ def _sha256(value: object, label: str) -> str:
     return digest
 
 
-def _declaration(value: object, file: str) -> str:
-    declaration = _string(value, 'function declaration')
+def _declaration(value: object, file: str | None = None) -> str:
+    declaration = _string(value, 'declaration')
     key = re.fullmatch(
         r'(?:root|std|dep(?:/[A-Za-z0-9_-]+)+):([^:]+)::(@(?:0|[1-9][0-9]*)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
         declaration,
     )
-    if (not key or key[1] != file or '\\' in file
-            or any(part in ('', '.', '..') for part in file.split('/'))
+    if (not key or (file is not None and key[1] != file) or '\\' in key[1]
+            or any(part in ('', '.', '..') for part in key[1].split('/'))
             or re.search(r'__func_[0-9]+(?:[.]|$)', key[2])):
-        raise ValueError('invalid stable function declaration')
+        raise ValueError('invalid stable declaration')
     return declaration
 
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] != 3):
+            or type(record.get('version')) is not int or record['version'] != 4):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -77,18 +77,24 @@ def _operand(value: object, depth: int = 0) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
-    kinds = set(value) & {'ref', 'type', 'constant', 'function', 'unsupported', 'aggregate', 'undefined'}
-    if kinds & {'constant', 'aggregate', 'undefined'}:
+    literal_kinds = {'aggregate', 'undefined', 'static_address'}
+    kinds = set(value) & ({'ref', 'type', 'constant', 'function', 'unsupported'} | literal_kinds)
+    if kinds & (literal_kinds | {'constant'}):
         kinds.discard('type')
     if len(kinds) != 1:
         raise ValueError('operand must have exactly one kind')
     kind = next(iter(kinds))
-    if depth and kind not in {'constant', 'aggregate', 'undefined', 'unsupported'}:
+    if depth and kind not in literal_kinds | {'constant', 'unsupported'}:
         raise ValueError('invalid aggregate element')
-    if kind in {'aggregate', 'undefined'}:
+    if kind in literal_kinds:
         if set(value) != {kind, 'type'}:
-            raise ValueError('aggregate and undefined operands require a type')
+            raise ValueError('structured literal requires a type')
         type_name = _string(value['type'], 'operand type')
+        if kind == 'static_address':
+            address = _declaration(value[kind])
+            if not address.rsplit('::', 1)[1].startswith('@'):
+                raise ValueError('static address requires a declaration offset')
+            return Operand(kind, address, type_name)
         if kind == 'undefined':
             if value[kind] is not True:
                 raise ValueError('undefined marker must be true')

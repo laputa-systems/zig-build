@@ -42,3 +42,19 @@ noinline fn fromSignature(comptime T: type, value: u8) u8 {
 export fn nested(value: u8) u8 {
     return fromSignature(fn () callconv(.naked) void, value) +% fromSignature(fn () void, value);
 }
+
+fn first(value: u8) u8 {
+    return value;
+}
+
+fn second(value: u8) u8 {
+    return value +% 1;
+}
+
+noinline fn fromCallback(comptime callback: fn (u8) u8, value: u8) u8 {
+    return callback(value);
+}
+
+export fn callbacks(value: u8) u8 {
+    return fromCallback(first, value) +% fromCallback(second, value);
+}

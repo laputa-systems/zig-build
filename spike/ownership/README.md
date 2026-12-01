@@ -160,9 +160,7 @@ To build the canonical draft, first apply the top-level and O4 patches as above.
 
 ```sh
 for patch_file in spike/ownership/patches/o4/identity/*.patch \
-    spike/ownership/patches/o4/draft/0020-o4-owned-capture.patch \
-    spike/ownership/patches/o4/draft/0021-o4-canonical-export.patch \
-    spike/ownership/patches/o4/draft/0022-o4-trace-origin.patch; do
+    spike/ownership/patches/o4/draft/*.patch; do
     patch --batch --forward --fuzz=0 -d "$O4_DIR/source" -p1 < "$patch_file" || exit 1
 done
 export TMPDIR="$O4_DIR/tmp"

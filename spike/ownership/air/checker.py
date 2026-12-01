@@ -257,13 +257,14 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
     if ([load.tag, block.tag, add.tag, repeat.tag] != ['load', 'block', 'add', 'repeat']
             or store.tag not in ('store', 'store_safe') or load.result_type != 'usize'
             or not load.operands or len(load.operands) != 1 or load.operands[0].kind != 'ref'
-            or block.operands != () or len(block.arms) != 1 or len(block.arms[0]) != 3
+            or block.operands != () or len(block.arms) != 1 or len(block.arms[0]) not in (3, 4)
             or add.result_type != 'usize'
             or add.operands != (Operand('ref', load.number), Operand('constant', 1, 'usize'))
             or store.operands != (load.operands[0], Operand('ref', add.number))
             or repeat.operands != (Operand('ref', node.number),)):
         return None
-    cast, compare, branch = block.arms[0]
+    guarded = block.arms[0]
+    cast, compare, branch = guarded[0], guarded[-2], guarded[-1]
     if (cast.tag != 'bit_cast' or cast.result_type != 'u64' or cast.operands != (Operand('ref', load.number),)
             or compare.tag != 'cmp_lt' or not compare.operands or len(compare.operands) != 2
             or compare.operands[0] != Operand('ref', cast.number) or branch.tag != 'cond_br'
@@ -272,6 +273,22 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
             or branch_target(branch.arms[1][0]) in (None, block.number, node.number)):
         return None
     bound = compare.operands[1]
+    if len(guarded) == 4:
+        bound_cast = guarded[1]
+        if (bound_cast.tag != 'bit_cast' or bound_cast.result_type != 'u64'
+                or not bound_cast.operands or len(bound_cast.operands) != 1
+                or bound != Operand('ref', bound_cast.number)):
+            return None
+        bound_ref = operand_ref(bound_cast.operands[0])
+        def defined_in(nodes: list[Instruction], ref: str) -> bool:
+            return any(item.number == ref or any(defined_in(arm, ref) for arm in item.arms) for item in nodes)
+        if bound_ref is None or defined_in(body, bound_ref):
+            return None
+        bound_value = state.env.get(bound_ref)
+        if (bound_value is None or bound_value.poison or bound_value.initialization != 'definite'
+                or bound_value.tokens or bound_value.fields):
+            return None
+        bound = Operand('constant', bound_value.constant, 'u64')
     slot_ref = operand_ref(load.operands[0])
     slot = state.env.get(slot_ref) if slot_ref is not None else None
     if (bound.kind != 'constant' or bound.type_name != 'u64' or type(bound.value) is not int
@@ -1770,6 +1787,8 @@ class Checker:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
                     contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
+                if contract and contract[1] == 'free-byte-slice':
+                    return None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:
@@ -2131,7 +2150,8 @@ class Checker:
         elif tag in ('loop', 'loop_switch_br'):
             if not node.arms:
                 return [state]
-            shape = self.teardown(state, node.arms[0])
+            limit = counted_iterations(node, state)
+            shape = self.teardown(state, node.arms[0]) if limit is None else None
             if shape:
                 sequence = state.env.get(shape[1], Value(poison=True))
                 if sequence.length == 'zero':
@@ -2163,7 +2183,6 @@ class Checker:
             previous = None
             exits = []
             site = 'loop:' + frame + ':' + node.number
-            limit = counted_iterations(node, state)
             returns_at_entry = len(self.exit_stack[-1]) if self.exit_stack else 0
             for _ in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
@@ -2280,7 +2299,29 @@ class Checker:
             out = Value(frozenset(Token(t.region, t.path + (step,), t.borrow, t.identity) for t in base.tokens), poison=base.poison)
         elif tag in ('ptr_elem_val', 'slice_elem_val', 'atomic_load'):
             base = get(0)
-            if tag == 'slice_elem_val' and node.operands is not None and base.length == 'zero' and not base.tokens:
+            if tag == 'slice_elem_val' and node.operands is not None and node.result_type == 'intern.Pool.Chunk':
+                index = get(1) if len(operands) > 1 else Value(poison=True)
+                token = next(iter(base.tokens)) if len(base.tokens) == 1 else None
+                valid = (self.corpus is not None and self.corpus.intern_pool
+                         and token is not None and not token.path and not token.region.endswith(SUMMARY)
+                         and state.kind.get(token.region) == 'heap' and state.extent.get(token.region) == 'many'
+                         and type(state.allocation_lengths.get(token.region)) is int
+                         and token.region not in state.status and token.region not in state.uncertain
+                         and not base.poison and base.initialization == 'definite'
+                         and type(base.length) is int and type(index.constant) is int
+                         and not index.poison and index.initialization == 'definite'
+                         and 0 <= index.constant < base.length
+                         and base.length * 24 <= state.allocation_lengths[token.region]
+                         and (token.region, (('elem', index.constant),)) in state.memory
+                         and not any(region == token.region and any(step == ('elem', '?') for step in path)
+                                     for region, path in state.memory))
+                if not valid:
+                    self.unknown('slice-element-bounds')
+                    out = Value(poison=True)
+                else:
+                    pointer = Value(frozenset({Token(token.region, (('elem', index.constant),), token.borrow, token.identity)}))
+                    out = self.memory_load(state, pointer)
+            elif tag == 'slice_elem_val' and node.operands is not None and base.length == 'zero' and not base.tokens:
                 self.unknown('unknown-provenance')
                 out = Value(poison=True)
             elif tag != 'atomic_load' and base.length == 'zero':

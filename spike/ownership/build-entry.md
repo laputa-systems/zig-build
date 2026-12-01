@@ -1,0 +1,7 @@
+# Ownership compiler build
+
+Run `python3.15 -B spike/ownership/build.py LLVM_RELEASE_DIR` for the qualified release recipe, or add `--patched` for the ownership exporter. Both use release revision `9572e4f3f4438a9abb2a97fb33c78e8488ad1e25` and LLVM producer `79a87118ebaa6b68726504cd2e65522c18da149d`. `--stage1-only` limits the bootstrap to its first stage; `--maxrss BYTES` forwards the build memory limit. The command prints the checkout and build directories under `.work/tmp`.
+
+The patched build composes the ordered ownership patch groups with the release series against the pinned source and verifies a generated release-first overlay against the composed tree. The ordinary release builder includes the overlay digest in the patched build ID and writes the installed identity. The unpatched checkout stays clean and uses the release patch series unchanged. Export requires `--ownership-export -fno-incremental -fno-emit-bin` and no compiler server or probe.
+
+For native acceptance, run two independent full unpatched builds, then run `make repro BUILD_DIR=<first-build> REPRO_BUILD_DIR=<second-build>` from either printed release checkout. Compare its packaged archive to the platform asset in `qualified.lock.json` and the published `release-9572e4f3f4438a9abb2a97fb33c78e8488ad1e25`. Run `tests/provenance.sh` against the unpatched and patched stage 2 prefixes, then exercise export-disabled and export-enabled behavior with the patched compiler. These gates require native builds and are not established by patch composition alone.

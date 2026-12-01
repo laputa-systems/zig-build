@@ -1,0 +1,11 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -398,7 +398,7 @@
+         .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr,
+         .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
+         .set_err_return_trace, .is_named_enum_value => try writeRef(out, data.un_op, zcu, false, refs),
+-        .int_cast, .int_cast_safe => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .int_cast, .int_cast_safe, .not => try writeRef(out, data.ty_op.operand, zcu, false, refs),
+         .max, .bit_or => {
+             try writeRef(out, data.bin_op.lhs, zcu, false, refs);
+             try out.writeByte(',');

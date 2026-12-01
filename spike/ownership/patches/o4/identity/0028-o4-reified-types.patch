@@ -1,29 +1,14 @@
 --- a/src/OwnershipIdentity.zig
 +++ b/src/OwnershipIdentity.zig
-@@ -19,6 +19,8 @@
-     optional: *const Type,
-     named_non_generic: Declaration,
-     generated_union_tag: *const Type,
+@@ -21,0 +22,2 @@
 +    reified_container: struct { declaration: Declaration, kind: enum { structure, union_type }, layout: enum { auto, @"extern", @"packed" }, argument: ?*const Type, tag_usage: enum { none, safety, tagged }, fields: []const ReifiedField },
 +    reified_enum: struct { declaration: Declaration, tag_type: *const Type, nonexhaustive: bool, fields: []const ReifiedEnumField },
-     declared_container: struct {
-         kind: enum { structure, enumeration, union_type, opaque_type },
-         declaration: Declaration,
-@@ -44,6 +46,10 @@
-     unsupported,
- };
- 
+@@ -46,0 +49,4 @@
 +pub const ReifiedField = struct { name: []const u8, ty: Type, alignment: u32, is_comptime: bool, default: ?*const Value };
 +
 +pub const ReifiedEnumField = struct { name: []const u8, value: Value };
 +
- pub const TupleField = struct { ty: Type, comptime_value: ?*const Value };
- 
- pub const FunctionType = struct {
-@@ -202,9 +208,46 @@
-             .optional => |child| {
-                 try self.byte(11);
-                 try self.ty(child.*, depth + 1);
+@@ -204,0 +211,22 @@
 +            },
 +            .reified_container => |item| {
 +                try self.byte(19);
@@ -46,7 +31,7 @@
 +                        try self.value(default.*, depth + 1);
 +                    } else try self.byte(0);
 +                }
-             },
+@@ -205,0 +234,11 @@
 +            .reified_enum => |item| {
 +                try self.byte(18);
 +                try self.declaration(item.declaration);
@@ -58,29 +43,17 @@
 +                    try self.value(field.value, depth + 1);
 +                }
 +            },
-             .generated_union_tag => |owner| {
+@@ -207 +246,5 @@
 -                if (owner.* != .declared_container or owner.declared_container.kind != .union_type) return error.Unsupported;
 +                if (owner.* == .declared_container) {
 +                    if (owner.declared_container.kind != .union_type) return error.Unsupported;
 +                } else if (owner.* == .reified_container) {
 +                    if (owner.reified_container.kind != .union_type) return error.Unsupported;
 +                } else return error.Unsupported;
-                 try self.byte(17);
-                 try self.ty(owner.*, depth + 1);
-             },
-@@ -346,7 +389,7 @@
-             .enum_tag => |tag| {
-                 switch (tag.ty) {
-                     .declared_container => |container| if (container.kind != .enumeration) return error.Unsupported,
+@@ -349 +392 @@
 -                    .generated_union_tag => {},
 +                    .generated_union_tag, .reified_enum => {},
-                     else => return error.Unsupported,
-                 }
-                 if (tag.integer.* != .integer) return error.Unsupported;
-@@ -856,5 +899,62 @@
-     try std.testing.expect(!std.mem.eql(u8, first, second));
-     callback.generic_owner = d;
-     callback.arguments = &arguments;
+@@ -858,0 +902,28 @@
 +    try std.testing.expectError(error.Unsupported, encode(a, instance));
 +}
 +
@@ -109,8 +82,7 @@
 +    defer a.free(open);
 +    try std.testing.expect(!std.mem.eql(u8, first, open));
 +    fields[0].value = .unsupported;
-     try std.testing.expectError(error.Unsupported, encode(a, instance));
- }
+@@ -860,0 +932,29 @@
 +
 +test "reified container keys preserve ordered field attributes" {
 +    const a = std.testing.allocator;
@@ -142,10 +114,7 @@
 +}
 --- a/src/OwnershipInstance.zig
 +++ b/src/OwnershipInstance.zig
-@@ -258,16 +258,19 @@
-     const ip = &zcu.intern_pool;
-     const declared = switch (container) {
-         .declared => |item| item,
+@@ -260,0 +261,7 @@
 +        .reified => |item| {
 +            return switch (kind) {
 +                .enumeration => reifiedEnum(a, zcu, index, item.zir_index, depth + 1, snapshot),
@@ -153,23 +122,12 @@
 +                .opaque_type => error.Unsupported,
 +            };
 +        },
-         .generated_union_tag => |union_index| {
-             if (kind != .enumeration) return error.Unsupported;
-             const owner = try a.create(Identity.Type);
-             owner.* = try ty(a, zcu, union_index, depth + 1, snapshot);
-             return .{ .generated_union_tag = owner };
-         },
+@@ -267,4 +273,0 @@
 -        else => |key| {
 -            log.debug("unsupported container source {t}", .{key});
 -            return error.Unsupported;
 -        },
-     };
-     const tracked = declared.zir_index.resolveFull(ip) orelse return error.Unsupported;
-     if (tracked.inst == .main_struct_inst) {
-@@ -320,6 +323,103 @@
-         };
-     }
-     return .{ .declared_container = .{ .kind = kind, .declaration = source, .captures = encoded } };
+@@ -322,0 +326,97 @@
 +}
 +
 +fn reifiedEnum(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, site: InternPool.TrackedInst.Index, depth: u8, snapshot: [32]u8) !Identity.Type {
@@ -267,6 +225,3 @@
 +        .tag_usage = if (union_type) |item| switch (item.tag_usage) { .none => .none, .safety => .safety, .tagged => .tagged } else .none,
 +        .fields = fields,
 +    } };
- }
- 
- fn scopedDeclaration(a: std.mem.Allocator, zcu: *Zcu, nav: InternPool.Nav.Index, snapshot: [32]u8, depth: u8) !Identity.ScopedDeclaration {

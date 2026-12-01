@@ -1,0 +1,92 @@
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -20 +20 @@
+-    inline_call: ?Zcu.LazySrcLoc,
++    inline_frame: ?usize,
+@@ -24,0 +25,5 @@
++pub const InlineFrame = struct {
++    call: Zcu.LazySrcLoc,
++    parent: ?usize,
++};
++
+@@ -25,0 +31 @@
++inline_frames: std.ArrayList(InlineFrame) = .empty,
+@@ -28 +34 @@
+-inline_call: ?Zcu.LazySrcLoc = null,
++inline_frame: ?usize = null,
+@@ -32,0 +39 @@
++    source.inline_frames.deinit(gpa);
+@@ -34,0 +42,6 @@
++pub fn pushInline(source: *OwnershipSource, gpa: std.mem.Allocator, call: Zcu.LazySrcLoc) !void {
++    const index = source.inline_frames.items.len;
++    try source.inline_frames.append(gpa, .{ .call = call, .parent = source.inline_frame });
++    source.inline_frame = index;
++}
++
+@@ -50 +63 @@
+-        .inline_call = source.inline_call,
++        .inline_frame = source.inline_frame,
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -7284 +7284 @@
+-    const old_inline_call = if (sema.ownership_source) |source| source.inline_call else null;
++    const old_inline_frame = if (sema.ownership_source) |source| source.inline_frame else null;
+@@ -7287 +7287 @@
+-        source.inline_call = call_src;
++        if (!block.isComptime()) try source.pushInline(gpa, call_src);
+@@ -7291 +7291 @@
+-        source.inline_call = old_inline_call;
++        source.inline_frame = old_inline_frame;
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -140 +140 @@
+-            try writeLocation(out, zcu, resolved, if (fact.inline_call) |call| try OwnershipSource.resolveLocation(zcu, call) else null, fact.cleanup);
++            try writeSource(out, zcu, source, fact, resolved);
+@@ -151 +151,32 @@
+-fn writeLocation(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved, inline_call: ?OwnershipSource.Resolved, cleanup: bool) anyerror!void {
++fn writeSource(out: *std.Io.Writer, zcu: *Zcu, source: *const OwnershipSource, fact: OwnershipSource.Fact, resolved: OwnershipSource.Resolved) !void {
++    var calls: std.ArrayList(OwnershipSource.Resolved) = .empty;
++    defer calls.deinit(zcu.gpa);
++    var frame_index = fact.inline_frame;
++    while (frame_index) |index| {
++        const frame = source.inline_frames.items[index];
++        const call = try OwnershipSource.resolveLocation(zcu, frame.call) orelse return out.writeAll("null");
++        try calls.append(zcu.gpa, call);
++        frame_index = frame.parent;
++    }
++    try writeSpanFields(out, zcu, resolved);
++    if (calls.items.len != 0 or fact.cleanup) {
++        try out.writeAll(",\"context\":{");
++        if (calls.items.len != 0) {
++            try out.writeAll("\"inline_calls\":[");
++            for (calls.items, 0..) |call, index| {
++                if (index != 0) try out.writeByte(',');
++                try writeSpanFields(out, zcu, call);
++                try out.writeByte('}');
++            }
++            try out.writeByte(']');
++        }
++        if (fact.cleanup) {
++            if (calls.items.len != 0) try out.writeByte(',');
++            try out.writeAll("\"cleanup\":true");
++        }
++        try out.writeByte('}');
++    }
++    try out.writeByte('}');
++}
++
++fn writeSpanFields(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved) !void {
+@@ -163,13 +193,0 @@
+-    if (inline_call != null or cleanup) {
+-        try out.writeAll(",\"context\":{");
+-        if (inline_call) |call| {
+-            try out.writeAll("\"inline_call\":");
+-            try writeLocation(out, zcu, call, null, false);
+-        }
+-        if (cleanup) {
+-            if (inline_call != null) try out.writeByte(',');
+-            try out.writeAll("\"cleanup\":true");
+-        }
+-        try out.writeByte('}');
+-    }
+-    try out.writeByte('}');

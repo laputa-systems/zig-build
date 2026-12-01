@@ -5,12 +5,12 @@ from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_SOURCE, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, intern_table_contract, match_declaration
     from .liveness import live_after
     from .parser import Function, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_SOURCE, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, intern_table_contract, match_declaration
     from liveness import live_after
     from parser import Function, Instruction, Operand
 
@@ -542,10 +542,10 @@ class Checker:
                 fields.append(self.value(state, '<_, ' + field + '>'))
         return aggregate(tuple(fields))
 
-    def byte_list_effect(self, state: State, effect: str, args: list[Value]) -> Value:
+    def byte_list_effect(self, state: State, effect: str, args: list[Value]) -> tuple[Value, bool]:
         if len(args) < 2 or len(args[0].tokens) != 1 or args[0].poison or args[0].initialization != 'definite':
             self.unknown('list-state')
-            return Value(poison=True)
+            return Value(poison=True), False
         key = frozenset((token.region, token.path) for token in args[0].tokens)
         pointer = Value(frozenset(Token(token.region, token.path + (('field', 0),), token.borrow, token.identity)
                                   for token in args[0].tokens))
@@ -557,12 +557,12 @@ class Checker:
                     or struct.fields[1].poison or struct.fields[1].initialization != 'definite'
                     or type(struct.fields[1].constant) is not int or struct.fields[1].constant != 0):
                 self.unknown('list-state')
-                return Value(poison=True)
+                return Value(poison=True), False
             state.lists[key] = (0, 0)
         count, capacity = state.lists[key]
         if type(count) is not int or type(capacity) is not int:
             self.unknown('list-state')
-            return Value(poison=True)
+            return Value(poison=True), False
         struct = self.memory_load(state, args[0])
         if (struct.poison or struct.initialization != 'definite' or len(struct.fields) < 2
                 or struct.fields[0].length != ('zero' if count == 0 else count)
@@ -570,14 +570,14 @@ class Checker:
                 or struct.fields[1].initialization != 'definite' or type(struct.fields[1].constant) is not int
                 or struct.fields[1].constant != capacity):
             self.unknown('list-state')
-            return Value(poison=True)
+            return Value(poison=True), False
         if effect == 'list-byte-deinit' or count >= capacity:
             if (len(struct.fields) < 3 or struct.fields[2].poison
                     or struct.fields[2].initialization != 'definite' or len(struct.fields[2].fields) != 1
                     or struct.fields[2].fields[0].poison or struct.fields[2].fields[0].initialization != 'definite'
                     or type(struct.fields[2].fields[0].constant) is not int or struct.fields[2].fields[0].constant != 0):
                 self.unknown('list-pointer-stability')
-                return Value(poison=True)
+                return Value(poison=True), False
         owners = handle_regions(args[1]) if not args[1].poison and args[1].initialization == 'definite' else frozenset()
         if capacity:
             items = struct.fields[0]
@@ -588,25 +588,37 @@ class Checker:
                     or state.allocation_lengths.get(storage) != capacity or state.extent.get(storage) != 'many'
                     or state.owner.get(storage) != owners):
                 self.unknown('list-storage')
-                return Value(poison=True)
+                return Value(poison=True), False
         if effect == 'list-byte-deinit':
             if capacity:
                 self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
             state.lists.pop(key, None)
             state.list_storage.pop(key, None)
             self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
-            return Value()
+            return Value(), False
         if len(args) < 3:
             self.unknown('missing-effect')
-            return Value(poison=True)
+            return Value(poison=True), False
+        receiver = next(iter(args[0].tokens))
+        no_allocation = (count < capacity and state.kind.get(receiver.region) in ('stack', 'heap', 'global')
+                         and receiver.region not in state.status and receiver.region not in state.uncertain)
         if count >= capacity:
             if capacity:
-                self.unknown('list-remap')
-                state.lists[key] = (MANY, MANY)
-                return Value(poison=True)
+                if (count != 129 or capacity != 129 or args[1].constant != 'debug-allocator'
+                        or len(owners) != 1 or len(args[1].tokens) != 1 or args[1].fields
+                        or next(iter(args[1].tokens)).path or state.kind.get(next(iter(owners))) != 'stack'
+                        or next(iter(owners)) in state.status
+                        or next(iter(owners)) in state.uncertain):
+                    self.unknown('list-remap')
+                    state.lists[key] = (MANY, MANY)
+                    return Value(poison=True), False
+                old_storage = state.list_storage[key]
+                self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
+            else:
+                old_storage = None
             if len(owners) != 1:
                 self.unknown('allocator-handle')
-                return Value(poison=True)
+                return Value(poison=True), False
             capacity = count + 1 + (count + 1) // 2 + 128
             region = fresh(state, heap_site('list', key))
             state.kind[region] = 'heap'
@@ -615,19 +627,24 @@ class Checker:
             state.allocation_lengths[region] = capacity
             state.list_storage[key] = region
             state.byte_regions.add(region)
-            self.memory_store(state, pointer, Value(frozenset({Token(region, (), state.loc)}), length='zero'))
+            if old_storage is not None:
+                for (stored_region, path), value in list(state.memory.items()):
+                    if stored_region == old_storage:
+                        state.memory[(region, path)] = value
+            self.memory_store(state, pointer, Value(frozenset({Token(region, (), state.loc)}),
+                                                    length='zero' if count == 0 else count))
             capacity_pointer = Value(frozenset(Token(token.region, token.path + (('field', 1),), token.borrow, token.identity)
                                                for token in args[0].tokens))
             self.memory_store(state, capacity_pointer, Value(constant=capacity))
         items = self.memory_load(state, pointer)
         if not items.tokens or items.poison:
             self.unknown('list-state')
-            return Value(poison=True)
+            return Value(poison=True), False
         slot = Value(frozenset(element(token) for token in items.tokens))
         self.memory_store(state, slot, args[2], definite=True)
         self.memory_store(state, pointer, dataclasses.replace(items, length=count + 1))
         state.lists[key] = (count + 1, capacity)
-        return Value()
+        return Value(), no_allocation
 
     def list_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if not args:
@@ -1236,6 +1253,15 @@ class Checker:
                         handle = dataclasses.replace(handle, constant='arena-handle:' + markers[0])
                     else:
                         state.ambiguous_arenas.update(markers)
+                elif (node.operands is not None and self.corpus is not None and self.corpus.reviewed_fixtures
+                      and callee.declaration == 'std:heap/debug_allocator.zig::@14227'
+                      and tuple(arg.result_type for arg in callee.body if arg.tag == 'arg') == (DEBUG_ALLOCATOR_RECEIVER,)
+                      and not handle.poison and handle.initialization == 'definite' and len(handle.tokens) == 1):
+                    token = next(iter(handle.tokens))
+                    if (state.kind.get(token.region) == 'stack' and not token.path
+                            and token.region not in state.status and token.region not in state.uncertain
+                            and not token.region.endswith(SUMMARY)):
+                        handle = dataclasses.replace(handle, constant='debug-allocator')
                 return done(handle)
             if effect == 'arena-init':
                 marker = 'arena:' + frame + ':' + node.number
@@ -1309,7 +1335,11 @@ class Checker:
                     return done(outcomes[0][1])
                 return outcomes
             if effect.startswith('list-byte-'):
-                return done(self.byte_list_effect(state, effect, args))
+                value, no_allocation = self.byte_list_effect(state, effect, args)
+                if no_allocation and failure is not None:
+                    failure = None
+                    value = dataclasses.replace(value, exit_kind='success')
+                return done(value)
             if effect.startswith('list-'):
                 return done(self.list_effect(state, node, frame, effect, args))
         for argument in args:

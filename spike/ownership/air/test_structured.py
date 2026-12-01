@@ -7,11 +7,11 @@ from pathlib import Path
 from structured import parse_export
 
 
-HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 2,
+HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 3,
           'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
           'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False}
 FOOTER = {'kind': 'complete', 'functions': 1}
-NODE = {'index': 0, 'tag': 'ret', 'operands': [], 'arms': [], 'source': None, 'result_type': None}
+NODE = {'index': 0, 'tag': 'ret', 'operands': [], 'arms': [], 'source': None, 'result_type': None, 'origin': None}
 FUNCTION_ID = 'c' * 64
 FUNC = {'kind': 'func', 'id': FUNCTION_ID, 'decl': 'root:main.zig::main', 'file': 'main.zig', 'body': [NODE]}
 
@@ -35,7 +35,7 @@ class StructuredTests(unittest.TestCase):
             {'unsupported': 'not implemented'}], 'arms': [[NODE]],
             'source': {'file': 'main.zig', 'line': 2, 'column': 7,
                        'context': {'inline_calls': [{'file': 'other.zig', 'line': 1, 'column': 2}], 'cleanup': True}},
-            'result_type': 'error{Fail}!void'}
+            'result_type': 'error{Fail}!void', 'origin': None}
         fn = dict(FUNC, body=[node], source_digest='a' * 64)
         result = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0]
         self.assertEqual((result.name, result.declaration, result.source_file, result.source_digest),
@@ -60,6 +60,7 @@ class StructuredTests(unittest.TestCase):
         invalid = [
             [], [HEADER], [HEADER, FOOTER],
             [dict(HEADER, version=1), FUNC, FOOTER],
+            [dict(HEADER, version=2), FUNC, FOOTER],
             [{k: v for k, v in HEADER.items() if k != 'compiler_build_id'}, FUNC, FOOTER],
             [dict(HEADER, inputs_sha256='not a hash'), FUNC, FOOTER],
             [dict(HEADER, strip=0), FUNC, FOOTER],
@@ -98,6 +99,15 @@ class StructuredTests(unittest.TestCase):
         for records in invalid:
             with self.subTest(records=records), self.assertRaises(ValueError):
                 self.parse(records)
+
+    def test_trace_origin_requires_known_bookkeeping_tag(self):
+        trace = dict(NODE, tag='alloc', origin='error_trace_bookkeeping')
+        function = dict(FUNC, body=[trace])
+        parsed = self.parse([HEADER, function, FOOTER])[FUNCTION_ID][0]
+        self.assertEqual(parsed.body[0].origin, 'error_trace_bookkeeping')
+        for origin, tag in (('invented', 'alloc'), ('error_trace_bookkeeping', 'call')):
+            with self.subTest(origin=origin, tag=tag), self.assertRaises(ValueError):
+                self.parse([HEADER, dict(FUNC, body=[dict(NODE, origin=origin, tag=tag)]), FOOTER])
 
     def test_completion_footer_requires_digest(self):
         with tempfile.TemporaryDirectory() as directory:

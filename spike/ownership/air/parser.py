@@ -37,6 +37,7 @@ class Instruction:
     operands: tuple[Operand, ...] | None = None
     source: SourceLocation | None = None
     result_type: str | None = None
+    origin: str | None = None
 
 
 @dataclasses.dataclass

@@ -373,6 +373,48 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIsNone(structured_contract(candidate(formatter), 'void', {'writer': [writer]}, print_safe=True))
         self.assertIsNone(structured_contract(candidate(empty), 'void', {}, print_safe=True))
 
+    def test_intern_table_contract_checks_both_ends_of_the_call(self):
+        from contracts import INTERN_SOURCE, SWISS_SOURCE, intern_table_contract
+        receiver = '*const swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
+        binding = ['dep/stdx:intern.zig::@2599', INTERN_SOURCE, 'dep/stdx:swiss/map.zig::@14353',
+                   SWISS_SOURCE, '?u32', (receiver, '[]const u8')]
+        self.assertEqual(intern_table_contract(*binding)[1], 'swiss-get')
+        for index, replacement in enumerate(('root:intern.zig::@2599', 'f' * 64, 'dep/other:swiss/map.zig::@14353',
+                                             'f' * 64, 'u32', (receiver, '[]u8'))):
+            different = binding.copy()
+            different[index] = replacement
+            self.assertIsNone(intern_table_contract(*different))
+
+    def test_intern_table_reads_retained_keys_and_invalidates_only_its_storage(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(loc=(1, 1))
+        table = Value(frozenset([Token('stack:pool', (('field', 3),), state.loc)]))
+        allocator = Value(frozenset([Token('stack:gpa', (), state.loc)]))
+        key = Value(frozenset([Token('heap:bytes', (), (2, 1))]), length=6)
+        state.kind['heap:bytes'] = 'heap'
+        node = Instruction('3', 'call', '', [], operands=())
+        def effect(kind, *args):
+            return checker.intern_table_effect(state, node, 'root', 'swiss-' + kind, [table, *args])
+        effect('get', key)
+        self.assertIn('intern-table-initialization', checker.unproven)
+        checker.unproven.clear()
+        empty_table = aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
+                                 Value(constant=0), Value(constant=0), aggregate(())))
+        checker.memory_store(state, table, empty_table)
+        self.assertIs(effect('get', key).constant, False)
+        effect('put', allocator, key, Value(constant=3))
+        self.assertFalse(checker.unproven)
+        state.status['heap:bytes'] = (4, 1)
+        state.loc = (5, 1)
+        effect('get', Value(frozenset([Token('global:query', (), state.loc)]), length=1))
+        self.assertIn(('R1', (2, 1), (4, 1), (5, 1)), checker.violations)
+        checker.violations.clear()
+        effect('deinit', allocator)
+        self.assertFalse(checker.violations)
+        self.assertFalse(checker.unproven)
+        effect('deinit', allocator)
+        self.assertIn('intern-table-initialization', checker.unproven)
+
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (
             (6554, ('root.OpenOptions',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection', 'sqlite-open'),

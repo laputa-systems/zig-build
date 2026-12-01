@@ -102,6 +102,8 @@ Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSO
 
 The structured corpus runner checks the fixture or client sources before binding default debug output. Printing a byte slice reads the underlying storage. A nonempty slice needs live backing. The corrupt-switch panic contract requires a direct call to the pinned default handler. Structured switches export the selector and each prong body. The checker visits all prongs because the stream does not encode case labels.
 
+For the two pinned intern clients, the Swiss table contracts check the calling pool method, the table specialization and the receiver's initialized state. Insertion retains borrowed string keys. Subsequent lookups check their lifetime. Teardown frees the table and invalidates its receiver.
+
 ### Compiler producer bring-up
 
 The experimental compiler patches live in [patches/o4](patches/o4). The textual AIR recipe above applies only the top-level patch. For a compiler producer build, start from the pinned Zig 0.17.1 source archive and apply both directories in numbered order. The traversal switch `--ownership-probe` writes explicitly incomplete diagnostic JSON to stderr. The structured reader rejects that stream. The probe and the canonical encoder have separate output paths.

@@ -81,6 +81,25 @@ MEM_SOURCE = 'db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e'
 ARENA_SOURCE = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
 DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 BTREE_SOURCE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
+INTERN_SOURCE = '2cd20fe3cd195aea3c9a34ee474a8f49112de9ab2118b6a50ff5ac5c2ff311eb'
+SWISS_SOURCE = '49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0'
+
+
+def intern_table_contract(caller: str | None, caller_digest: str | None, declaration: str | None,
+                         digest: str | None, result: str | None, parameters: tuple[str | None, ...]) -> tuple[str, str, str] | None:
+    if caller_digest != INTERN_SOURCE or digest != SWISS_SOURCE or declaration is None:
+        return None
+    table = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
+    if caller in ('dep/stdx:intern.zig::@2599', 'dep/stdx:intern.zig::@3346') and declaration == 'dep/stdx:swiss/map.zig::@14353':
+        if parameters == ('*const ' + table, '[]const u8') and result == '?u32':
+            return declaration, 'swiss-get', 'intern lookup reads the input and retained string keys'
+    if caller == 'dep/stdx:intern.zig::@2599' and declaration == 'dep/stdx:swiss/map.zig::@15024':
+        if parameters == ('*' + table, 'mem.Allocator', '[]const u8', 'u32') and result == 'error{OutOfMemory}!void':
+            return declaration, 'swiss-put', 'intern insertion retains the borrowed key descriptor'
+    if caller == 'dep/stdx:intern.zig::@3667' and declaration == 'dep/stdx:swiss/map.zig::@18688':
+        if parameters == ('*' + table, 'mem.Allocator') and result == 'void':
+            return declaration, 'swiss-deinit', 'intern teardown frees the table and invalidates the map'
+    return None
 BTREE_RECEIVER = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
 SQLITE_SOURCE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
 DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'

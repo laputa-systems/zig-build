@@ -5,12 +5,12 @@ from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_SOURCE, match_declaration
+    from .contracts import DEBUG_SOURCE, intern_table_contract, match_declaration
     from .liveness import live_after
     from .parser import Function, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_SOURCE, match_declaration
+    from contracts import DEBUG_SOURCE, intern_table_contract, match_declaration
     from liveness import live_after
     from parser import Function, Instruction, Operand
 
@@ -31,6 +31,7 @@ class CorpusCapability:
     default_panic: bool = False
     arena_observe: bool = False
     array_list_u8: bool = False
+    intern_pool: bool = False
 
 
 class CheckResult(TypedDict):
@@ -849,6 +850,53 @@ class Checker:
                 else:
                     state.uncertain.discard(token.region)
 
+    def intern_table_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
+        if (not args or len(args[0].tokens) != 1 or args[0].poison or
+                args[0].initialization != 'definite' or state.merges):
+            self.unknown('intern-table-receiver')
+            return Value(poison=True)
+        receiver = next(iter(args[0].tokens))
+        if not receiver.region.startswith('stack:') or receiver.region.endswith(SUMMARY) or receiver.path != (('field', 3),):
+            self.unknown('intern-table-receiver')
+            return Value(poison=True)
+        map_key = frozenset([(receiver.region, receiver.path)])
+        summary = state.maps.get(map_key)
+        stored = self.memory_load(state, args[0])
+        if summary is None:
+            fields = stored.fields
+            if (stored.poison or len(fields) != 6 or any(f.poison or f.initialization != 'definite' for f in fields)
+                    or any(f.length != 'zero' for f in fields[:3])
+                    or any(type(f.constant) is not int or f.constant != 0 for f in fields[3:5])):
+                self.unknown('intern-table-initialization')
+                return Value(poison=True)
+        elif (stored.constant != 'intern-table-storage' or len(summary.tables) != 1
+              or {t.region for t in stored.tokens} != summary.tables
+              or any(r in state.status or r in state.uncertain for r in summary.tables)):
+            self.unknown('intern-table-storage')
+            return Value(poison=True)
+        if effect != 'swiss-get':
+            owners = handle_regions(args[1])
+            if (args[1].poison or len(owners) != 1 or
+                    (summary and any(state.owner.get(r) != owners for r in summary.tables))):
+                self.unknown('intern-table-allocator')
+                return Value(poison=True)
+        if effect != 'swiss-deinit':
+            key = args[1 if effect == 'swiss-get' else 2]
+            if key.poison or key.initialization != 'definite' or (not key.tokens and key.length != 'zero'):
+                self.unknown('intern-key-provenance')
+                return Value(poison=True)
+            if effect == 'swiss-put' and summary:
+                for token in summary.keys:
+                    self.use(state, Value(frozenset([token])))
+        value = self.swiss_effect(state, node, frame, effect, args)
+        if effect == 'swiss-put':
+            tables = state.maps[map_key].tables
+            stamp = Value(frozenset(Token(r, (), state.loc) for r in tables), constant='intern-table-storage', poison=True)
+            self.memory_store(state, args[0], stamp)
+        elif effect == 'swiss-deinit':
+            self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
+        return value
+
     def swiss_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if not args or not args[0].tokens or args[0].poison:
             self.unknown('unknown-provenance')
@@ -1111,6 +1159,12 @@ class Checker:
                 array_list_u8=self.corpus is not None and self.corpus.array_list_u8,
                 generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
             )
+            if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
+                caller = self.functions[self.active[-1]][0]
+                parameters = tuple(arg.result_type for arg in callee.body if arg.tag == 'arg')
+                if len(parameters) == len(args):
+                    contract = intern_table_contract(caller.declaration, caller.source_digest, callee.declaration,
+                                                    callee.source_digest, node.result_type, parameters)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
@@ -1246,6 +1300,8 @@ class Checker:
                     self.use(state, arg)
                 return done(Value())
             if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
+                if node.operands is not None:
+                    return done(self.intern_table_effect(state, node, frame, effect, args))
                 return done(self.swiss_effect(state, node, frame, effect, args))
             if effect.startswith('btree-'):
                 return done(self.btree_effect(state, node, frame, effect, args))

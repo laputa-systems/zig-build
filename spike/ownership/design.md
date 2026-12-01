@@ -1,11 +1,11 @@
-# Ownership-checked Zig: fact export, contracts, and checker design (O3)
+# Ownership-checked Zig: O4 export and checker design
 
-Status: the Sema export design is a draft for owner review before `O4`. The textual AIR prototype implements the bounded ownership model described below. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
+Status: this is the approved O4 design, not a claim that the exporter is complete. The textual AIR prototype implements part of the bounded ownership model below; its current results are in `air/RESULTS.md`. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
 
 ## Owner decisions (2026-11-30)
 
 1. **Byte identity.** The qualified compiler is the spike build entry point with no spike patch applied. A spike-patched compiler always has its own build ID, and with it its own caches and `identity.json`, even with export disabled. O4's "byte-identical" acceptance means exactly this.
-2. **R4 is an opt-in strict mode.** The checker runs without R4 by default. The fixture expectations assume strict mode. Without it, `disjoint/dynamic_index_unproven` and `disjoint/overlap_invalid` are accepted. O5 measures R4's rejection rate on `big-pile-of-zig` before any change to the default.
+2. **R4 is an opt-in strict mode.** The checker runs without R4 by default. Strict-mode fixture expectations include R4; default-mode expectations exclude R4 effects. Without it, alias overlap alone does not reject or make a result unproven; independent uncertainty still applies. O5 measures R4's rejection rate on `big-pile-of-zig` before any change to the default.
 3. **Trusted contracts are accepted for the spike.** Every result lists the trusted contracts it relied on, and an `accepted` verdict means accepted under them. O4 must not report `accepted` without that list.
 
 ## 0. Corrections to the roadmap and the brief
@@ -13,9 +13,9 @@ Status: the Sema export design is a draft for owner review before `O4`. The text
 The source disagrees with the current plan in six places. The rest of this design assumes these corrections.
 
 1. **The export cannot happen purely "after `analyzeFuncBodyInner`".** That function owns the `Sema` and runs `defer sema.deinit()` (`src/Zcu/PerThread.zig:3335`). It moves only `air_instructions` and `air_extra` out (`:3544-3551`). Anything recorded on `Sema` has to be moved out in the same place, `:3542-3551`, and serialized in `analyzeFuncBody` after `:2301` and before the codegen task starts at `:2313-2326`.
-2. **`src/Air/Liveness.zig` output cannot be reused.** Liveness runs only inside the codegen job, after legalization (`PerThread.zig:4531-4541`), which is after the export point. It also tracks only SSA operand deaths (`Liveness.zig:24-45`), not values stored in memory. The checker needs its own reachability over abstract memory. At most it can reuse Liveness's code to prune dead SSA values.
+2. **`src/Air/Liveness.zig` output cannot be reused.** Liveness runs only inside the codegen job, after legalization (`PerThread.zig:4531-4541`), which is after the export point. It also tracks only SSA operand deaths (`Liveness.zig:24-45`), not values stored in memory. The checker needs its own reachability over abstract memory. The checker computes SSA liveness from exported control flow and uses. Memory reachability is independent of SSA liveness.
 3. **ZIR lives at `lib/std/zig/Zir.zig`.** There is no `src/Zir.zig`.
-4. **The "indirect call" fixtures do not make runtime-indirect calls in AIR.** `const f: *const fn ... = &take` is comptime-known. `analyzeCall` dereferences comptime-known function pointers (`Sema.zig:6687-6703`), and the AIR `call` operand is an interned pointer to `take`'s `Nav`. The callee is therefore known statically. The same holds for both `escape/callback_context_*` fixtures. Only the allocator vtable calls are truly runtime-indirect in this corpus.
+4. **The "indirect call" fixtures do not make runtime-indirect calls in AIR.** `const f: *const fn ... = &take` is comptime-known. `analyzeCall` dereferences comptime-known function pointers (`Sema.zig:6687-6703`), and the AIR `call` operand is an interned pointer to `take`'s `Nav`. The callee is therefore known statically. The same holds for both `escape/callback_context_*` fixtures. The later `calls/runtime_pointer_*` fixtures exercise truly runtime-indirect calls as well.
 5. **"Disabling the export leaves the compiler byte-identical" can only mean "spike patches not applied".** Patch 0008 embeds `build_id` in the binary (`src/owned.zig`, `owned.build_id`). `docs/provenance.md` defines that ID over the ordered patch digests, so any spike-patched build has a different ID and different bytes. The spike build entry point with export disabled must build the qualified compiler unchanged. A patched compiler must also carry a distinct build ID, so its caches and `identity.json` never claim to be the qualified compiler.
 6. **Some fixture categories are trivial at the AIR level.** `const alias = p` produces no AIR instruction: `p` and `alias` are the same SSA ref, with only a `dbg_var_val` when not stripped. BorrIR's reloaded-slot failure appears only in LLVM after Debug spills. Memory provenance is exercised by `copies/slice_*` (where `&items` creates an alloc through `analyzeRef`, `Sema.zig:31149-31160`), `constness/*`, `escape/callback_context_*`, `container/*`, and `arena/*`. §6 recommends adding fixtures for these gaps.
 
@@ -32,7 +32,7 @@ The source disagrees with the current plan in six places. The rest of this desig
   - `param(i, path)` and `entry(global)`: symbolic regions used inside summaries.
   - `unknown`.
 
-  A call context `ctx` is the call-site chain, depth-bounded (§5.6). It makes region names finite: a region allocated inside a loop is a summary region with a recency split (§5.3).
+  A call context `ctx` is the call-site chain, depth-bounded (§5.5). It makes region names finite: a region allocated inside a loop is a summary region with a recency split (§5.2).
 - **Place.** `Root · Step*`.
   - `Root` is one of: a local alloc, a parameter, a global nav, or a fresh region.
   - `Step` is one of: `.field(i)`, `.elem(c)` for a comptime-known index, `.elem(?)` for a runtime index, `.slice_ptr`, or `deref`.
@@ -69,13 +69,13 @@ R4 goes beyond today's Zig, which permits aliasing writes. It is the roadmap's "
 
 ### 1.3 Path model and verdicts
 
-All AIR CFG paths are treated as feasible, as in Rust's MIR borrow checker. Branch conditions are not tracked, with one exception: exit-kind refinement on error unions (§5.2). Index values are not tracked either.
+The checker explores every feasible AIR CFG path it can establish. It tracks supported constants, predicates and exit kinds as described in §5.2. Unknown conditions retain all possible arms.
 
-- **`accepted`**: every reachable instruction is supported, and every reachable call has a verified summary or a contract (checked or trusted). No budget was exhausted, and no rule fired on any path. This means "accepted under the stated model and the listed contracts". It is not a soundness proof.
+- **`accepted`**: every reachable instruction is supported, and every reachable call has an interpreted body or an applicable contract. No budget was exhausted, and no rule fired on any path. This means "accepted under the stated model and the listed contracts". It is not a soundness proof.
 - **`rejected`**: some rule fires on at least one CFG path, using only known facts. In the AIR checker, `MaybeDead` at a use remains unproven after a forced join because the alias and invalidation can come from different alternatives. The diagnostic gives the token's origin (borrow), the invalidating operation, and the use, each with a Zig source location.
 - **`unproven`**: some check depends on unknown provenance or a possible-only overlap; or some reachable call has a missing effect; or some instruction is unsupported; or a budget ran out. Each case carries a reason code and a location. **Unknown is never accepted.**
 
-The checked set is the root module's function instances (option: all). Library instances are consumed as summaries or contracts. A fixture's verdict is `rejected` if any checked function is rejected, otherwise `unproven` if any is unproven, otherwise `accepted`.
+The checked set is the root module's function instances (option: all). Library instances are interpreted in caller state or covered by applicable contracts. A fixture's verdict is `rejected` if any checked function is rejected, otherwise `unproven` if any is unproven, otherwise `accepted`.
 
 ### 1.4 Constness: `getPtr(self: *const Self) ?*V`
 
@@ -119,259 +119,45 @@ In `dynamic_index_unproven`, `&values[i]` and `&values[j]` have paths `[.elem(?)
 4. **Defer and errdefer identity.** AstGen keeps one copy of each deferred body in `extra` (`AstGen.zig:3071-3108`). `genDefers` emits a ZIR `defer {index, len}` at each exit (`AstGen.zig:2999-3027`, `addDefer` at `:12241-12247`). Errdefers are included only on error exits: `ret` at `:8019`, `:8049`, `:8087`; `tryExpr` at `:5860`. Normal scope ends use `.normal_only` (`:2649`). Sema analyzes the body afresh at each `defer` instruction (`Sema.zig:1936-1950`), so AIR holds duplicated code with no marker. The defer/errdefer kind is not in ZIR either: `addDefer` drops the `Scope.Defer` tag. For diagnostics such as "deferred at line X, ran at exit Y", Sema must record the run. The kind is recovered at export from the AST node that encloses the body's first instruction.
 5. **Call context.** For runtime calls, AIR keeps the callee and args but not `call_src` or per-argument source (`Sema.zig:7085-7095`). Diagnostics must name the invalidating call in Zig source.
 
-### 2.3 Hook points (spike patch, gated by `-femit-ownership`)
+### 2.3 Export boundary
 
-The side table is a `?*OwnFacts` on `Sema`, next to `air_instructions` (`Sema.zig:47-48`). It is `null` unless export is enabled, so the default path stays one null check per hook. It is a dense array parallel to `air_instructions`:
+O4 adds a small opt-in exporter at the Sema boundary before AIR legalization. Sema must move any collected facts out with AIR before `sema.deinit()`. The exporter serializes the analyzed function before code generation. The existing compiler paths cited above identify candidate hooks, not a claim that the patch is already implemented.
 
-```zig
-const InstFact = extern struct {   // 16 bytes
-    zir_inst: u32,   // ZIR instruction being analyzed when this AIR inst was created
-    stmt: u32,       // index into `stmts` (last ZIR dbg_stmt seen, recorded even under strip)
-    frame: u32,      // index into `frames` (0 = function body)
-    cleanup: u32,    // index into `cleanups` (0 = not inside a deferred body)
-};
-```
+Record facts against the actual AIR instruction index when each instruction is created, including direct appends and insertions. Represent an unavailable fact explicitly; do not infer an instruction's location or frame from a later instruction and do not fill missing entries with tail padding. Record source file and spans, call site, inline frame and cleanup context even under `-fstrip`. Preserve inline callee identity and argument mapping before Sema splices blocks. Validate stripped inline context before relying on it for diagnostics.
 
-Sparse maps hold `names` (alloc index to ZIR string), `calls` (call index to `{call_src, arg_srcs, resolved callee}`), `frames`, `cleanups`, and `stmts`.
-
-| Hook | Site | Records |
-| --- | --- | --- |
-| H1 instruction creation | `Block.addInstAsIndex` and `insertInstAsIndex` (`Sema.zig:804-830`) | `InstFact` for the new index |
-| H1b direct appends | `PerThread.zig:3455` (`arg`), `Sema.zig:7287` (inline block), `:6881` (generic dummy alloc), and any other `sema.air_instructions.append` | Pad to `air_instructions.len` at export; `arg` gets `frame=0`, `zir_inst=param` |
-| H2 ZIR cursor | `analyzeBodyInner` loop (`Sema.zig:1133-1135`) | `sema.own.cur_zir = inst` |
-| H3 statement location | `zirDbgStmt` (`Sema.zig:5846`), **before** the strip return | Append `{baseline, line, column}` to `stmts` and set the current stmt |
-| H4 local names | `addDbgVar` (`Sema.zig:5889`), before the strip return at `:5896` | `names[alloc] = name` |
-| H5 defer run | `.@"defer"` arm (`Sema.zig:1936-1950`) | Push `{defer_body_index, run_site_zir, baseline}` around `analyzeBodyInner(defer_body)`; pop after |
-| H6 inline call | `analyzeCall` inline path (`Sema.zig:7270-7300`) and its result return | Push frame `{callee: func IP index, call_src, parent frame, arg refs, block_inst}`; record the result ref |
-| H7 runtime call | `analyzeCall` (`Sema.zig:7085-7095`) | `calls[call] = {call_src, arg srcs via args_info.argSrc, func_val/instance}` |
-| H8 precise access locations | `analyzeLoad` (`Sema.zig:31163`), `storePtr2` (`:29984`), `fieldPtr` (`:26583`), `elemPtr` (`:27387`), `analyzeRef` (`:31102`) | Override the default location with the node-level `src` for the instruction each creates |
-| H9 move out | `analyzeFuncBodyInner` after `flushExports` (`PerThread.zig:3542-3551`) | Move `OwnFacts` out alongside the `Air` (change the return type to a struct) |
-| H10 serialize | `analyzeFuncBody` after `:2301`, before `:2313` | Serialize one record from pre-legalize AIR plus facts; free the facts |
-
-Records are produced on several threads (`pt.tid`). Each thread buffers its records, and the flush at the end of `Compilation.update` sorts them by instance ID, so output order is deterministic. Export runs with `-fno-emit-bin`, because analysis happens before the codegen branch at `PerThread.zig:2313`. For the spike, `-fincremental` together with `-femit-ownership` is a usage error.
-
-Stability: Sema sometimes overwrites instructions in place (for example `zirDbgStmt`'s replacement at `:5851-5859`, and `PerThread.zig:3494-3502`), and it orphans some indices (elided inline blocks). Facts describe the creating operation, not the tag. The checker walks only from `main_block`, so orphaned entries are ignored.
+The export traverses reachable bodies from the main block and excludes orphaned instructions. Collect records independently of thread scheduling and sort them by stable instance identity. Conflicting records for one identity are an error. Incremental compilation with export is unsupported and fails explicitly. Export-disabled builds with the spike patch retain the spike build identity; the unpatched entry point builds the qualified compiler byte for byte.
 
 ## 3. Export format
 
 ### 3.1 Container
 
-JSON Lines, UTF-8, `\n`-terminated. Keys are emitted in a fixed order with no floats. Line 1 is a header. Each later line is one analyzed function instance, sorted by `id`. The file is written as `<emit>.ownership.jsonl`, with the option modeled on `-femit-llvm-ir` (`src/main.zig:1646-1651`).
+The proposed format is versioned UTF-8 JSON Lines with a header, function records ordered by stable identity, and a completion footer. The header identifies the compiler build, source snapshot, target, optimization and strip mode. Each function record contains its stable identity, declaration, types, structured operands, actual instruction indices, reachable nested bodies, and source, inline and cleanup facts. Missing facts are explicit. The footer contains the record count and a digest over the preceding canonical records. A missing or invalid footer, duplicate conflicting identity, malformed reference, unsupported schema, or incomplete export fails closed. Partial output never produces a verdict.
 
-```json
-{"kind":"header","schema":"zig-ownership-export","version":1,"zig":"0.17.1","build_id":"<sha256>","contracts":"<sha256 of canonical contract set>","target":"x86_64-linux-musl","optimize":"Debug","strip":false}
-```
+Each operand has a typed representation for an instruction reference, constant, type, function instance or nested body as applicable. The checker normalizes these structured operands directly into the existing Python interpreter's representation. Printable AIR is neither an intermediate format nor an interchange contract. All analyzed bodies are exported regardless of the contract set.
 
-### 3.2 Stable instantiation identity
+### 3.2 Stable identities
 
-In process, a function is its InternPool `Index`. Equality and hashing for a `func` key are `generic_owner` plus `comptime_args` (plus `ty` and the coercion bit), or `owner_nav` for non-generic functions (`InternPool.zig:2800-2824`, `:2934-2955`, fields at `:2247-2299`). None of these values is stable across runs:
+An identity is a versioned deterministic encoding of the module, source declaration and complete function specialization, including function type and coercion discriminator. Module identity and declaration paths must not depend on raw InternPool indices, thread IDs, scheduling, generated counters or unstable printed names. An anonymous declaration may use its source location within the pinned source snapshot.
 
-- `Index` values are per-thread (`tid`).
-- Instance `Nav`s are named `{name}__func_{counter}` (`InternPool.zig:9804-9807`).
-- Anonymous types are named with the global `zcu.anon_name_counter` (`Sema.zig:35363-35378`).
+Specialization values are encoded recursively with explicit type and variant tags, lengths and deterministic field ordering. Encode every semantically relevant value, including aggregate contents, named and anonymous types, generic arguments, pointer base and offset or projection path, pointer type, and slice bounds. Encode referenced declarations and instances using their stable identities. Recursive values use deterministic back-references rather than allocation order. If a value cannot be encoded without unstable state, fail the export explicitly. Diagnose identity collisions or distinct records with the same identity. Informational fully qualified names may appear in records but never enter canonical identity bytes.
 
-The export therefore defines:
+### 3.3 Source diagnostics
 
-```
-id   = "f1:" ++ hex(sha256("zig-own-id\x001\x00" ++ decl ++ "\x00" ++ canon(comptime_args) ++ "\x00" ++ canon(fn_ty)))
-decl = module_name ":" file_sub_path "::" decl_chain
-```
-
-`decl_chain` is the container nesting from ZIR, where a struct returned by a function contributes the function's name. Examples: `std:array_list.zig::Aligned.append`, `std:mem/Allocator.zig::destroy`, `root:local_invalid.zig::main`.
-
-`canon` prints types and values structurally:
-
-- named types as `decl`;
-- generic types as `decl(args…)`;
-- anonymous types as `file:byte_offset_of_container_keyword` plus their captures;
-- pointer values to navs as the nav's `decl`;
-- `uav` constants by content.
-
-It never prints IP indices or counters. The two `DebugAllocator` configurations in `transfer/double_free_*` therefore yield distinct, reproducible IDs for `allocator()`.
-
-### 3.3 Record
-
-```text
-{ kind:"func", id, decl, fqn (informational, unstable), generic_owner (decl|null), comptime_args:[canon|null],
-  fn_ty, file, decl_line, strip,
-  params:[{index, zir_param_index, ty, name}],
-  body:[inst…],                         // main block, nested
-  insts:{ "<idx>":[tag, ty, operands…] },// operands: {"i":idx} | {"ip":canon} | {"body":[…]}
-  facts:{ src:{"<idx>":[line,col]}, frames:[…], cleanups:[…], names:{…}, calls:{…} } }
-```
-
-Bodies nest the way AIR does: `block`/`loop`/`dbg_inline_block` carry `body`, `cond_br` carries `then`/`else`, `try` carries `err`, and `switch_br` carries `cases`/`else`. Interned operands are rendered with `canon`. A function-reference operand is rendered as `{"fn": id}`, which resolves calls such as `f(a, p)` statically.
-
-### 3.4 Example: `copies/local_invalid.zig`, `main`
-
-This record is illustrative. Indices, hashes, and the elided std details are not from a real run. Lines are absolute.
-
-```json
-{"kind":"func","id":"f1:9c41…","decl":"root:local_invalid.zig::main","fqn":"local_invalid.main","generic_owner":null,"comptime_args":[],"fn_ty":"fn () @typeInfo(@typeInfo(@TypeOf(main)).@\"fn\".return_type.?).error_union.error_set!void","file":"local_invalid.zig","decl_line":9,"strip":false,"params":[],
- "body":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],
- "insts":{
-  "0":["dbg_stmt",null,{"line":10,"col":5}],
-  "1":["call","void",{"fn":"f1:print…"},{"ip":"\"fixture-start\\n\""}],
-  "2":["alloc","*std:heap/debug_allocator.zig::DebugAllocator(.{})"],
-  "3":["store_safe","void",{"i":2},{"ip":"std:heap/debug_allocator.zig::DebugAllocator(.{}).init"}],
-  "4":["dbg_var_ptr","void",{"i":2},"debug"],
-  "5":["call","std:mem/Allocator.zig::Allocator",{"fn":"f1:dbg.allocator…"},{"i":2}],
-  "6":["call","error{OutOfMemory}!*u8",{"fn":"f1:create(u8)…"},{"i":5}],
-  "7":["try","*u8",{"i":6},{"err":[{"cleanup":1,"body":[16]},17]}],
-  "8":["dbg_var_val","void",{"i":7},"p"],
-  "9":["store_safe","void",{"i":7},{"ip":"7"}],
-  "10":["dbg_var_val","void",{"i":7},"alias"],
-  "11":["call","void",{"fn":"f1:destroy(*u8)…"},{"i":5},{"i":7}],
-  "12":["call","void",{"fn":"f1:consume…"},{"i":7}],
-  "13":["block","void",{"cleanup":2,"body":[14]}],
-  "14":["call","std:heap/debug_allocator.zig::Check",{"fn":"f1:dbg.deinit…"},{"i":2}],
-  "15":["ret_safe","noreturn",{"ip":"{}"}],
-  "16":["call","std:heap/debug_allocator.zig::Check",{"fn":"f1:dbg.deinit…"},{"i":2}],
-  "17":["ret_safe","noreturn",{"i":7}]},
- "facts":{
-  "src":{"1":[10,20],"2":[11,5],"5":[13,26],"6":[14,22],"7":[14,15],"9":[15,8],"11":[17,6],"12":[18,5],"14":[12,15],"16":[12,15]},
-  "frames":[],
-  "cleanups":[{"id":1,"kind":"defer","defer_at":[12,5],"exit":"try","exit_at":[14,15]},{"id":2,"kind":"defer","defer_at":[12,5],"exit":"scope_end","exit_at":[19,1]}],
-  "names":{"2":"debug"},
-  "calls":{"6":{"call_at":[14,19],"args_at":[[14,15]]},"11":{"call_at":[17,6],"args_at":[[17,5],[17,15]]},"12":{"call_at":[18,5],"args_at":[[18,13]]}}}}
-```
-
-The checker's diagnostic for this record:
-
-```
-rejected local_invalid.zig:18:13 use after free through local
-  borrow: heap region from a.create(u8) at 14:19, carried by `alias` (same token as `p`, 16:11)
-  invalidated: a.destroy(p) at 17:6 [contract std:mem/Allocator.zig::destroy, trusted]
-  use: consume(alias) at 18:5 requires live region(arg0) (read at 6:61)
-```
+A diagnostic identifies the original borrow, invalidating operation and use with source files and spans. It retains inline call and cleanup context, including when debug information is stripped. Source context is export data, not a dependency on `dbg_stmt` or `dbg_inline_block` surviving in AIR.
 
 ## 4. Sidecar contracts
 
-### 4.1 Format
+### 4.1 Reviewed implementations
 
-The format is line-oriented and versioned, with one directive per line and `#` comments. It is designed to be reviewed as a diff.
+O4 reuses the existing Python contract implementations. A versioned binding identifies the reviewed implementation, its stable declaration and applicable instance or source scope. The scope includes relevant specialization values and the pinned source identity. A name or mangled-name match alone cannot authorize a contract. An out-of-scope or ambiguous binding is unproven. A general contract DSL is deferred.
 
-```
-ownership-contracts 1
+A contract describes reads, writes, invalidations, returns, allocation and deallocation requirements for each supported exit. It specifies whether an effect models implementation lifetime or a declared API restriction. A contract can be trusted when its implementation and scope have been reviewed, and the result reports that trust and its reason. The trusted dependency set is transitive through visible calls and other contracts.
 
-contract std.mem.Allocator.create
-  match std:mem/Allocator.zig::create          # all instances of this decl
-  trust trusted "zero-size branch returns @ptrFromInt (Allocator.zig:320-323); path-insensitive body check cannot discharge it"
-  on normal returns fresh child-of slot(handle(arg0))
-  on error  returns none
-end
+### 4.2 Body checking and trust
 
-contract std.mem.Allocator.destroy
-  match std:mem/Allocator.zig::destroy
-  trust trusted "body ends in vtable.free (runtime-indirect)"
-  on normal frees region(arg1) by handle(arg0)
-end
+A checked contract must cover all body effects and requirements for each exit, including return provenance and stores. Verification that encounters unsupported operations or unknown effects is `unproven`, not a demonstrated contradiction. A demonstrated effect outside the contract is a contradiction and the binding cannot be used to accept a caller. Report the body-check outcome separately from a reviewed trust decision. Trust may cover an unsupported verification boundary, but cannot turn a known contradictory effect into an accepted result.
 
-contract std.mem.Allocator.free
-  match std:mem/Allocator.zig::free
-  trust trusted "len==0 early return (Allocator.zig:474) not path-modeled"
-  on normal frees region(arg1) by handle(arg0) unless-empty
-end
-
-impl std.heap.ArenaAllocator
-  vtable std:heap/ArenaAllocator.zig::alloc std:heap/ArenaAllocator.zig::free   # identifies the handle
-  handle-slot slot(deref(handle.ptr), arena)
-end
-
-contract std.heap.ArenaAllocator.reset
-  match std:heap/ArenaAllocator.zig::reset
-  trust trusted "sub-allocation from nodes is pointer arithmetic"
-  on normal invalidates slot(*arg0, arena)
-end
-
-contract std.heap.ArenaAllocator.deinit
-  match std:heap/ArenaAllocator.zig::deinit
-  trust trusted "same"
-  on normal invalidates slot(origin(arg0), arena)      # arg0 is by value; origin = place it was loaded from
-end
-
-contract std.ArrayList.append
-  match std:array_list.zig::Aligned.append
-  trust trusted "capacity guard and zero-length free not path-modeled"
-  writes (*arg0).items opaque
-  on normal invalidates slot(*arg0, items); (*arg0).items := fresh child-of slot(*arg0, items) by handle(arg1)
-  on normal (*(*arg0).items).elem := old (*(*arg0).items).elem; (*(*arg0).items).elem := arg2   # elements move to the new storage
-  on error  invalidates-none
-end
-
-contract std.ArrayList.appendAssumeCapacity
-  match std:array_list.zig::Aligned.appendAssumeCapacity
-  trust trusted "capacity precondition is asserted, not modelled"
-  on normal (*(*arg0).items).elem := arg1                                                        # no invalidation
-end
-
-contract std.debug.print
-  match std:debug.zig::print
-  trust trusted "stderr lock and writer internals (globals, atomics)"
-  scope arg0 fields are integers, floats, bools, or byte strings   # other types may run format callbacks or follow pointers
-  requires live region(arg0)                                       # a byte string's bytes are read
-end
-
-contract std.debug.FullPanic(std.debug.defaultPanic)
-  match std:debug.zig::FullPanic.*
-  trust trusted "formats its arguments to stderr and aborts"
-  requires live region(argN)
-  noreturn
-end
-```
-
-**Effect atoms:**
-- `reads P`, `writes P [opaque]`;
-- `requires live region(E)`;
-- `frees region(E) by handle(H) [unless-empty]`;
-- `invalidates region(E) | slot(P, label) | none`;
-- `returns none | alias(E) | borrow(P) | fresh child-of slot(…)`;
-- `P := E` (store);
-- `noreturn`;
-- `effects none`;
-- `scope …`: the argument types an instance must have for the contract to apply. An instance outside its scope is `unproven(contract-scope)`.
-
-**Expressions:** `argN`, `*argN`, `(*argN).field`, `global(decl)`, `origin(argN)`, and `handle(argN)`. `handle(argN)` is the pair `(provenance of argN.ptr, vtable constant)`, matched to an `impl` by the vtable's function decls.
-
-`writes … opaque` marks allocator- or container-private state that R4 ignores.
-
-**SQLite row and statement lifetimes.** A successful `Connection.prepare` creates a statement identity for the C handle `Statement.stmt`. `Statement.step` invalidates the previous row on every exit. The row result carries the statement identity and the new row generation through by-value `Row` copies. `Statement.reset` invalidates the current row and keeps the statement. `Statement.finalize` invalidates both.
-
-`Row.column` returns a tagged `Value`. The text and blob payloads borrow the current row. `Row.dupe` returns an `OwnedValue` whose text or blob comes from the supplied allocator. `OwnedValue.deinit` frees that allocation. `Statement.parameterName` borrows the statement itself, so the name survives steps and resets.
-
-The AIR prototype trusts the pinned wrapper functions at the C boundary. It represents the potential text and blob payloads with the same abstract region and does not infer a column's tag or length from SQL. Its connection contract covers in-memory opens without diagnostic output, prepares, and closes with no outstanding statements. Other SQLite effects require their own summaries.
-
-**B-tree value pointers.** The AIR contract covers the pinned `stdx.btree.Auto(u32, u32)` instance initialized with `.init`, through its first insertion and a clear. The first `put` allocates the leaf. `getPtr` returns a mutable pointer into that leaf through a const receiver. `clearAndFree` frees the leaf with the original allocator and invalidates every such pointer. These are implementation lifetime effects. The shared `lockPointers` and `unlockPointers` counter models the declared Debug guard. A mutation while locked, an unknown key, or an insertion into a populated tree is unproven under this contract.
-
-### 4.2 Checking a contract against a visible body
-
-When the export contains an instance whose `decl` matches a contract:
-
-1. The checker computes that instance's body summary bottom-up, using callee summaries and contracts but **excluding the instance's own contract**.
-2. It checks refinement, per exit kind:
-   - body requirements ⊆ contract requirements;
-   - body invalidations ⊆ contract invalidations (a contract may over-approximate);
-   - body result provenance ⊆ contract result provenance;
-   - body stores ⊆ contract stores;
-   - the body has no unknown effects.
-
-   "Contract X subsumes body Y" means each region expression of Y, instantiated with formal parameters, is covered by X. A slot covers its children.
-3. The outcome is recorded:
-   - `checked`: refinement holds, and callers use the contract.
-   - `trust trusted "…"`: the check failed or was unproven, and the contract is still used. The failure reason is reported next to the stated reason.
-   - Untrusted and failing: callers see `unproven(contract-mismatch)`.
-
-   Contracts that match no analyzed body are `boundary` if the target is extern, a vtable slot, or a function-pointer type. Otherwise they are `unexercised`.
-
-Every result lists each contract used, with its `trust` state and the body-check outcome. These are the **trusted boundaries**, counted for Milestone D.
-
-Expected spike outcome: the allocator, arena, container, and print contracts are trusted, for the reasons in their `trust` lines. Those reasons come from the bodies:
-- `allocBytesAligned`'s runtime zero-size branch (`Allocator.zig:320-323`);
-- `free`'s `len == 0` return (`:474`);
-- `remap`'s `new_len == 0` path (`:385-388`);
-- `ensureTotalCapacityPrecise`'s free-then-reassign (`array_list.zig:1355-1380`).
-
-`ArenaAllocator.allocator` and `DebugAllocator.allocator` need no contract: their bodies return `{ptr = arg0, vtable = const}` (`ArenaAllocator.zig:34-44`), and the `impl` entry interprets that value.
+An unknown callback is unproven unless an explicit, identified and applicable callback protocol covers its effects. A function type or an unrecognized vtable alone does not establish such a protocol.
 
 ### 4.3 Container contracts and teardown (O3c)
 
@@ -381,35 +167,20 @@ The textual checker matches container operations by mangled name. Each contract 
 - `array_list.Aligned(T).{appendAssumeCapacity,addOneAssumeCapacity}` are a declared API restriction: capacity is asserted, not grown, so no storage moves.
 - `array_list.Aligned(T).pop` reads the last element cell; `allocatedSlice` reads the storage; `deinit` frees the storage through the allocator once.
 - `swiss.map.Custom(hash_map.StringContext,[]const u8,V).put` is a declared borrowing restriction: it retains a borrowed key descriptor, and table growth frees only table storage, never key payloads. `get` reads the key bytes and stored keys, with no lifetime effect. `deinit` frees table storage without reading or freeing key bytes. A failed `put` leaves the map's contents unchanged. `hash_map.StringContext.{hash,eql}` read their byte arguments.
-- A loop that traverses an indexed sequence and frees each element's payload is recognized statically and checked as **collection teardown**: one pass over the union of element cells, so every distinct element is freed once and the induction variable does not cause a second free. Other loops keep the ordinary fixpoint.
+- A collection-teardown summary applies only after proving the sequence, initialized range, index progression, destructor, early exits and distinct allocation bases. Otherwise interpret the loop normally or report `unproven(collection-teardown)`.
 
 These contracts are trusted boundaries for the same reason as the allocator and print contracts: their bodies contain remap, vtable, or runtime-zero-size branches the textual model does not follow. A client that stores an owned token into a container and then drops the container must rely on the container's contract, and every accepted result lists it.
 
-### 4.4 Contract identity and cache keys
+### 4.4 Fact and verdict identity
 
-Contract identity is `decl` plus the SHA-256 of the contract's canonical text (directives normalized, comments stripped). The set digest is the SHA-256 of the identities sorted by `decl`.
-
-The out-of-process checker is the only consumer of contracts, so they do not change Sema's output. They still enter the compiler's keys, so that an export and a future cached verdict can never be reused under different contracts:
-
-1. **Shared hasher.** `Compilation.create` seeds `cache.hash` (`src/Compilation.zig:1991-2015`). Patch 0009 adds the owned build ID right after `build_options.version` (hunk `@@ -1990,6 +1990,8 @@`). The spike patch adds, **only when `-femit-ownership` is set**, `"ownership-export-v1"` and the contract set digest. The comment at `:2014-2015` already establishes that whether a file is emitted matters.
-2. **Whole cache mode.** `addNonIncrementalStuffToCacheManifest` (`Compilation.zig:3357-3375`) adds each `--ownership-contracts` file to the manifest by content, the same way alive source files are added (`PerThread.zig:221-240`).
-3. **Incremental mode.** This mode is excluded for the spike. If enabled later, the digest is added to the artifact-directory hash at `Compilation.zig:2290-2312`.
-4. **Build runner.** The Maker graph hash already includes the owned cache ID (patch 0009, `lib/compiler/Maker.zig` `@@ -639,6 +650,7`). For the spike, contracts are passed on the CLI. A `std.Build` option is O5 work.
-
-The export header repeats `contracts`. The checker refuses to run on a header whose digest does not match the contract files it was given. With export disabled, none of these additions happen, so the qualified compiler's cache keys stay unchanged.
+Compiler fact identity depends on the compiler, source and export inputs, never the contract set. Contracts neither alter the exported bodies nor prune compiler facts. A verdict identity hashes the complete export, checker implementation, contract implementation and applicable scope, mode, budgets and roots. Any change to these inputs invalidates a reused verdict. Export and verdict identities are separate.
 
 ## 5. Checker architecture
 
-The checker is out of process for the spike. Python under buildlib is the default, because `run.py` is Python. Inputs are the export, the contracts, and budgets. The output is one JSON result.
+O4 extends the existing Python interpreter with a structured-export input. It preserves the implemented behavior of interpreting instantiated visible callees in the caller's abstract state, including caller memory, path alternatives and exit states. It does not introduce a second interpreter or a printable AIR roundtrip.
 
-### 5.1 Pipeline
+The checker validates the complete export, normalizes typed operands, computes CFG-based SSA liveness from uses, and interprets each root with the selected mode and deterministic budgets. Memory reachability is tracked independently. General recursion and SCC summaries are deferred; an unsupported recursive call is unproven. Report each root's verdict and its transitive trusted dependencies. Contract-based export pruning is deferred.
 
-1. Parse the header and verify the schema version and contract digest.
-2. Build the call graph from `call` operands. Callees are `{"fn": id}` (direct or comptime pointer), or runtime refs resolved by points-to.
-3. Compute SCCs, then analyze bottom-up. Within an SCC, iterate summaries to a fixpoint (budgeted).
-4. For each instance, run abstract interpretation over the structured AIR, producing a summary and violations.
-5. Run contract body checks (§4.2).
-6. Compute verdicts for the checked set and list trusted boundaries.
 
 ### 5.2 Per-function state and transfer
 
@@ -430,15 +201,15 @@ The checker is out of process for the spike. Python under buildlib is the defaul
 
 **Semantic equality.** Two configurations are equal only when every fact that can change a later transfer or verdict is equal: region status and lifetime certainty, region kind, allocator owner, extent, generation counters, error-exit alternatives, check bindings, the control destination and pending result, abstract memory, SSA environment and suspensions. Source locations are presentation and do not participate.
 
-**Exit-kind refinement.** A call returning `E!T` yields a pair of states `(S_ok, S_err)` from the callee's per-exit summary, tagged to the result ref. `try`, `is_non_err`/`is_err`, and `unwrap_errunion_*` on that ref select the matching state. Without this, `cleanup/errdefer_valid` would see `make`'s error-path `destroy` on its success branch and be falsely rejected.
+**Exit-kind refinement.** A call returning `E!T` yields a pair of states `(S_ok, S_err)` from the callee's per-exit configurations, tagged to the result ref. `try`, `is_non_err`/`is_err`, and `unwrap_errunion_*` on that ref select the matching state. Without this, `cleanup/errdefer_valid` would see `make`'s error-path `destroy` on its success branch and be falsely rejected.
 
 **Updates.** A store whose destination resolves to exactly one cell in a non-summary region does a strong update. Otherwise it does a weak update (union). Aggregate and field cells stay coherent: a store to a place replaces every cell below it, and rebuilds every enclosing aggregate cell from its fields, so a whole-object load and a field load see the same value. An enclosing cell that has no field breakdown at that step takes the union of its old value and the stored tokens. Allocations in loops use recency: the most recent region stays strongly updatable, and older ones are summarized.
 
 **Function exits.** The AIR checker propagates normal and error configurations, including their memory effects and error tags, into the caller. `try`, `catch`, and error-union branches select outcomes using those tags. An unknown tag keeps both possibilities. Allocator failure preserves the preallocation state. The supported list growth and Swiss insertion contracts preserve the pre-call container state on allocation failure. SQLite step invalidates the prior row on both outcomes. Frame-local memory leaves scope before a return join.
 
-A forced join preserves dead status when every alternative says dead. When only some alternatives say dead and can still reach the region, the joined status is `MaybeDead`. A concrete alias on a dead path keeps that region reachable. An opaque value on a dead path keeps it reachable when it covers a projection with a known alias in another alternative. Coverage includes an opaque containing aggregate and an overlapping wildcard element. An opaque sibling remains unknown when read independently.
+A forced join preserves dead status when every alternative says dead. When some alternatives say dead and a surviving path can reach the region, the joined status is `MaybeDead`. Never discard a dead alternative merely because another alternative reaches the region. A concrete alias on a dead path keeps that region reachable. An opaque value on a dead path keeps it reachable when it covers a projection with a known alias in another alternative. Coverage includes an opaque containing aggregate and an overlapping wildcard element. An opaque sibling remains unknown when read independently.
 
-Aggregate reconstruction combines simultaneous fields. A field with unknown contents keeps its opacity without making the entire aggregate partially initialized. Partial initialization from a missing aggregate persists through reconstruction and later joins. A use of `MaybeDead` remains unproven.
+Aggregate reconstruction combines simultaneous fields. A field with unknown contents keeps its opacity without making the entire aggregate partially initialized. Partial initialization from a missing aggregate persists through reconstruction and later joins. A use of `MaybeDead` is unproven unless a preserved feasible alternative proves the invalid use, in which case it is rejected.
 
 **Branch and loop joins** use the same reachability rule as function exits, with the current frame's live SSA values as an extra route.
 
@@ -450,39 +221,21 @@ Aggregate reconstruction combines simultaneous fields. A field with unknown cont
 
 **Scalars and derived pointers.** The AIR checker folds supported integer operations, booleans and known tags. Integer truncation uses the target width and signedness. Literal signed division and remainder round the quotient toward zero. Unsupported scalar results stay unknown and keep both predicate arms reachable. Pointer derivations retain their allocation region. A scalar bit cast stays unknown.
 
-Memory cells carry definite or partial initialization. Missing cells contribute partial initialization when a forced join merges them with present cells. A weak store through an unknown element leaves a partial wildcard cell. A concrete-index load ignores partial wildcard cells. A wildcard load over a partial cell gives unknown provenance. A copy with known coverage updates only the covered cells and carries their initialization. When source shape or contents cannot establish pointer provenance, the copy poisons the affected destination.
+Memory cells carry definite or partial initialization. Missing cells contribute partial initialization when a forced join merges them with present cells. A weak store through an unknown element leaves a partial wildcard cell. A concrete-index load includes possible contents from every overlapping wildcard, even when the concrete cell is definitely initialized. A partial wildcard cannot make an absent concrete cell definitely initialized. A wildcard load over a partial cell gives unknown provenance. A copy with known coverage updates only the covered cells and carries their initialization. When source shape or contents cannot establish pointer provenance, the copy poisons the affected destination.
 
 Trusted summaries describe effects and use the same deallocation checks as visible bodies. One free checks each distinct allocation base once, even when joined tokens have different borrow origins. The checker checks lifetime, allocation base, extent, and allocator identity before accepting the operation.
 
-**Predicates.** Constants and known booleans are tracked in values; `cmp_*`, arithmetic and `is_non_null`/`is_null` fold them. A `cond_br` on a known boolean explores only the feasible arm, and one on a repeated condition records an assumption so the matching arm on the second branch excludes the incompatible path. A call's success is tracked, so `is_non_err` on a call with no normal (or no error) exit folds to a constant and prunes the dead arm. Stores mark initialised cells and keep uncertain wildcard writes partial, which is separate from unknown provenance. `assume(condition, value)` proves a configuration infeasible when it contradicts an existing assumption.
+**Predicates.** Constants and known booleans are tracked in values; `cmp_*`, arithmetic and `is_non_null`/`is_null` fold them. A `cond_br` on a known boolean explores only the feasible arm. Predicate facts are scoped to the frame and definition, invalidated when that definition runs again, and intersected across all joined alternatives. Repeated conditions use only facts from the same still-valid definition. A call's success is tracked, so `is_non_err` on a call with no normal (or no error) exit folds to a constant and prunes the dead arm. Stores mark initialised cells and keep uncertain wildcard writes partial, which is separate from unknown provenance. `assume(condition, value)` proves a configuration infeasible when it contradicts an existing assumption.
 
 **Loads.** A load returns the tokens stored in the cell. **Provenance survives memory round trips.** This is BorrIR's first failure, avoided.
 
 ### 5.3 Calls
 
-For each `call`:
-1. Resolve the callee: an interned function, a token set of function values, or unknown.
-2. Take the summary or contract. A checked or trusted contract overrides the body summary.
-3. Instantiate it: map `argN` paths to caller values, create fresh regions as `heap(callsite·site)`, resolve `handle` and `origin`, apply requirements (R1/R2), invalidations, stores, and suspensions from callee writes (R4 with the argument's token as writer), and bind the result per exit kind.
+Resolve direct and known function values to stable instances. Interpret a visible callee with the caller's current state, or apply an applicable contract exactly once. An inline expansion similarly executes its expanded body or an applicable contract exactly once, never both. Carry normal and error outcomes, memory effects, requirements, diagnostics and transitive trust back to the caller. A missing callee, unknown callback or unsupported effect is unproven.
 
-A missing summary and contract, an unknown callee, or an unknown effect makes the caller `unproven(missing-effect, call site)`. A `noreturn` callee is instantiated like any other call: its summary or contract applies, including reads, writes, frees and callbacks before it exits, and only then is the caller's continuation dropped. The return type alone never justifies skipping the callee. Only individually modelled panic operations have a narrower rule: a trusted `panic` contract reads its arguments and ends the path. Error-return-trace instructions (`save_err_return_trace_index`, `set_err_return_trace`, `err_return_trace`) are modeled as no-ops on user regions.
+A `noreturn` call still applies its effects before the continuation ends. Only an individually modeled panic contract may provide narrower behavior. General recursion, broad alias and callback modeling are deferred.
 
-**Summaries for visible helpers** come from bodies. This is BorrIR's third failure, avoided: `take`'s `destroy` becomes `on normal frees region(arg1)` and reaches every caller.
-
-### 5.4 Summary content
-
-Each exit kind (`normal`, `error`) carries:
-- `requires` (live, free-capable) over parameter-relative regions;
-- `invalidates`;
-- `stores` to parameter pointees and globals;
-- `returns`;
-- `fresh` regions with their slot;
-- callee R4 writes;
-- `unknown` reasons.
-
-Globals are places. A callee's store to `global(escaped)` appears in its summary and updates the caller's memory, which `cleanup/errdefer_invalid` needs.
-
-### 5.5 Unknowns are never accepted
+### 5.4 Unknowns are never accepted
 
 Each of the following sets a reason and makes the function `unproven`:
 - `ptr_from_int`, or `int_from_ptr` flowing back into a pointer;
@@ -497,30 +250,31 @@ Each of the following sets a reason and makes the function `unproven`:
 
 Poison is per value, so an unknown that never reaches a check still marks the function unproven only through the missing-effect or unsupported rules. Those rules are function-wide on purpose.
 
-### 5.6 Budgets (deterministic; no wall-clock limits)
+### 5.5 Budgets (deterministic; no wall-clock limits)
 
 | Budget | Default (spike) | On exhaustion |
 | --- | --- | --- |
 | Instruction visits per instance | 2,000,000 | `unproven(budget:visits)` |
 | Alternatives per join destination | 4 | Merge, record `merges`, and report merged violations as `unproven(merged-alternatives:…)` |
 | Loop fixpoint iterations | 32 | `unproven(budget:loop)` |
-| SCC summary iterations | 16 | All SCC members unproven |
 | Regions per instance | 4,096 | Unproven |
 | Tokens per value | 64 (then `⊤`) | Uses of `⊤` are unproven |
 | Call-context depth for region naming | 2 | Deeper sites merged (sound, less precise) |
 
-### 5.7 BorrIR's audited failures, and how this design avoids them
+### 5.6 BorrIR's audited failures, and how this design avoids them
 
 | BorrIR failure | This design |
 | --- | --- |
 | Provenance lost on loads from memory | Abstract memory maps cells to tokens; a load returns the stored tokens (§5.2) |
 | Loans reset per basic block | State flows across the structured CFG with joins and loop fixpoints; no per-block reset |
-| No summaries for visible helpers | Bottom-up summaries from every exported body (§5.3) |
+| No effects for visible helpers | Interpret instantiated bodies in caller state (§5.3) |
 | `free` of a non-heap region not checked | R2 needs a heap child of the handle's slot; stack, global, and const regions are rejected |
 | Identity-function alias | `returns alias(arg0)` summary |
 | LLVM `readonly`/`noalias` used as ownership | Facts live only in the export; no optimizer-visible attributes |
 
-### 5.8 Result format
+### 5.7 Result format
+
+The following is illustrative, not an implemented O4 schema. The verdict identity and each source file and span must be included in the final format.
 
 ```json
 {"kind":"result","version":1,"export":"<sha256>","contracts":"<sha256>","verdict":"rejected",
@@ -530,7 +284,7 @@ Poison is per value, so an unknown that never reaches a check still marks the fu
  "measures":{"instances":312,"checked":3,"visits":48210}}
 ```
 
-The AIR prototype writes one JSON record per checked function with `runner.py module … --records=PATH`. A record carries `verdict`, `violations` and `unproven` reasons, and the trusted `contracts` it used. It also carries `requirements`: the preconditions inferred on the function's own parameters, which every caller must discharge. A `free-capable` requirement names the allocator regions the free used, and requires the allocation base. `discharged` lists the visible callees whose bodies were checked against this function's concrete arguments, so their requirements were discharged at these call sites. `missing` and `unresolved` name callees without a body or contract. A `budget:` reason names an exhausted budget.
+The existing textual AIR prototype writes one JSON record per checked function with `runner.py module … --records=PATH`. A record carries `verdict`, `violations` and `unproven` reasons, and the trusted `contracts` it used. It also carries `requirements`: the preconditions inferred on the function's own parameters, which every caller must discharge. A `free-capable` requirement names the allocator regions the free used, and requires the allocation base. `discharged` lists the visible callees whose bodies were checked against this function's concrete arguments, so their requirements were discharged at these call sites. `missing` and `unresolved` name callees without a body or contract. A `budget:` reason names an exhausted budget.
 
 ## 6. Fixture mapping
 
@@ -546,7 +300,7 @@ The AIR prototype writes one JSON record per checked function with `runner.py mo
 | T | token derivation |
 | X | transfer |
 | I | invalidation |
-| C | summary of a visible body |
+| C | effects of a visible body |
 | K | cleanup run (defer or errdefer) |
 | E | exit-kind split |
 | J, Lp | join, loop fixpoint |
@@ -578,11 +332,11 @@ The AIR prototype writes one JSON record per checked function with `runner.py mo
 | cleanup/errdefer_valid | accepted | Rh K E C | B cr ds | accepted | **Requires E**; without it, falsely rejected |
 | constness/mutable_value_invalid | rejected | Rh Rs(analyzeRef temp, Sema.zig:31149) M C(getPtr returns loaded field) I | B cr ds | rejected | `*const` receiver does not shield the returned `*u8` |
 | constness/mutable_value_valid | accepted | same | B cr ds | accepted | Write through the result is allowed |
-| container/element_invalid | rejected | Rb T(slice_elem_ptr on loaded `items`) I Lp J | B ls | rejected | Zero-iteration path also exists; `MaybeDead` suffices |
+| container/element_invalid | rejected | Rb T(slice_elem_ptr on loaded `items`) I Lp J | B ls | rejected | Requires a feasible invalidating path to remain distinguishable |
 | container/element_valid | accepted | Rb T K(`list.deinit`) Lp | B ls | accepted | Rests on trusted `ls` |
 | container/slice_invalid | rejected | Rb T M I Lp | B ls | rejected | |
 | container/slice_valid | accepted | Rb T Lp K | B ls | accepted | |
-| control_flow/branch_join_invalid | rejected | Rh I J | B cr ds | rejected | `MaybeDead` at the join |
+| control_flow/branch_join_invalid | rejected | Rh I J | B cr ds | rejected | A preserved dead alternative witnesses the violation |
 | control_flow/branch_join_valid | accepted | Rh J | B cr ds | accepted | |
 | control_flow/loop_join_invalid | rejected | Rh I Lp J | B cr ds | rejected | Also reports a back-edge double free (R2) inside the loop; the header property (use after) is reported too |
 | control_flow/loop_join_valid | accepted | Rh Lp | B cr ds | accepted | |
@@ -609,21 +363,21 @@ The AIR prototype writes one JSON record per checked function with `runner.py mo
 
 ### 6.3 Flags
 
-The design reaches every expected verdict, but each conditional result below must be taken into account.
+The table describes intended strict-mode verdicts, not completed O4 results. O4 must establish 48/48 fixture agreements in each mode and 8/8 client verdicts at k = 4. Default mode omits R4; strict mode enables it. The following conditions apply.
 
-- **All 40 rest on trusted contracts.** Without trusted `print` and `DebugAllocator.deinit` contracts, every fixture would be `unproven(missing-effect)`. Their bodies contain stderr locking, atomics, and asm. Every `accepted` is "accepted under trusted B".
-- **The allocator and container contracts cannot pass the body check** with a path-insensitive checker (§4.2). The `container/*` and `arena/*` pairs test the contract mechanism, not inference.
+- **The original 40 depend on trusted contracts.** Without trusted `print` and `DebugAllocator.deinit` contracts, every fixture would be `unproven(missing-effect)`. Their bodies contain stderr locking, atomics, and asm. Every `accepted` is "accepted under trusted B".
+- **The allocator and container contracts require trust** where their bodies cannot be verified (§4.2). The `container/*` and `arena/*` pairs test the contract mechanism, not inference.
 - **`disjoint/dynamic_index_unproven` depends on R4**, which goes beyond Zig semantics. O4 should assert the reason code, not just the verdict.
 - **`cleanup/errdefer_valid` depends on exit-kind refinement.** It is the one place where the design is deliberately path-sensitive.
 - **Gaps closed in the corpus.** Four pairs were added after this design: `copies/var_reload_*` (a `var` alias with a reload), `calls/runtime_pointer_*` (a truly runtime function pointer, `unproven` without a callback contract), `disjoint/overlap_*` (definite overlap, `rejected` under R4), and `arena/copy_deinit_*` (deinit through a by-value copy, `unproven`). O4 must reach these verdicts too.
 
 ## 7. Risks and open questions
 
-- **Comptime-generated code.** Comptime execution leaves no AIR. Its runtime residue is interned constants (handled), plus generic and type-generic instances, which can be numerous. `std.fmt` alone instantiates many functions per `print`. The export covers every analyzed instance, so its size scales with instantiations. Mitigation: a contract-matched decl may be exported header-only (ID, decl, and no body) when its contract is trusted. Comptime-pruned branches are invisible to the body check, which is correct: the check runs per instance.
-- **Function pointers.** Statically known pointers are resolved from interned operands. Runtime pointers are resolved through token sets of function values flowing through memory. Parameters with unknown function pointers, and vtables, need contracts keyed by vtable decl or function type, otherwise they are unproven. Open question: should a contract be allowed on a function *type* (callback protocol), not just a decl?
+- **Comptime-generated code.** Comptime execution leaves no AIR. Its runtime residue is interned constants (handled), plus generic and type-generic instances, which can be numerous. `std.fmt` alone instantiates many functions per `print`. The export covers every analyzed instance, so its size scales with instantiations. All analyzed bodies are exported, independent of contracts. Comptime-pruned branches are invisible to the body check, which is correct: the check runs per instance.
+- **Function pointers.** Statically known pointers are resolved from interned operands. Runtime pointers are resolved through token sets of function values flowing through memory. Unknown function pointers and vtables are unproven unless an explicit identified callback protocol applies.
 - **`@ptrCast`, `@intFromPtr`, `@ptrFromInt`.** `ptr_cast` keeps the token, which is safe for ownership but blind to type punning across fields. Integer round trips lose provenance and become unproven. `std` uses `@ptrFromInt` for zero-size sentinels (`Allocator.zig:320-323`). This is the main reason allocator contracts are trusted. Open: model comptime-known sentinel addresses as zero-size regions to recover body checks.
 - **Threads.** Out of scope. The model assumes one thread. Atomics on pointer cells are unproven. Thread-spawn APIs have no contract and are therefore unproven.
-- **Side-table cost.** About 16 bytes per AIR instruction (AIR itself is about 9 bytes per instruction plus `extra`), plus sparse maps. It lives only between Sema and serialization for one function. Serialization dominates: JSON for every std instance may exceed the AIR it describes by an order of magnitude. Measure in Milestone D, counted per analyzed instance. When export is off, the cost is one null check per hook. Byte identity is preserved only by not applying the patches (§0.5).
-- **R4 strictness.** It will reject legitimate Zig aliasing, for example intrusive lists or two cursors writing one buffer. Measure the rejection rate on BPOZ (O5) before treating R4 as default. A non-strict mode would drop R4 and accept the dynamic-index case.
+- **Side-table cost.** Measure export and analysis costs separately, including time, peak memory, record size and analyzed instance count. No side-table size or disabled-path cost is established yet. Byte identity is preserved only by not applying the patches (§0.5).
+- **R4 strictness.** It will reject legitimate Zig aliasing, for example intrusive lists or two cursors writing one buffer. Measure the rejection rate on BPOZ (O5) before treating R4 as default. Default mode drops R4; the fixture expectation for each mode must still account for other independent uncertainty.
 - **Identity canonicalization.** Anonymous types rendered by byte offset change when unrelated edits shift the file. Within one source snapshot this is acceptable, but cross-revision diffs of results will churn. Open: use the ZIR source hash of the container instead.
 - **Incremental compilation.** Excluded for the spike. Re-analysis would need record replacement keyed by `AnalUnit`, plus deletion handling.

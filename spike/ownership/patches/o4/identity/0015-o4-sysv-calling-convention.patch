@@ -1,0 +1,69 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+index 4b7a4104..9de8b38f 100644
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -40,3 +40,3 @@ pub const FunctionType = struct {
+     is_noinline: bool,
+-    calling_convention: enum { auto, unsupported },
++    calling_convention: union(enum) { auto, x86_64_sysv: ?u64, unsupported },
+ };
+@@ -170,3 +170,3 @@ const Encoder = struct {
+     fn functionType(self: *Encoder, f: FunctionType) error{ OutOfMemory, Unsupported }!void {
+-        if (f.calling_convention != .auto or f.params.len > 32) return error.Unsupported;
++        if (f.params.len > 32) return error.Unsupported;
+         try self.number(f.params.len);
+@@ -178,3 +178,13 @@ const Encoder = struct {
+         try self.byte(@intFromBool(f.is_noinline));
+-        try self.byte(0);
++        switch (f.calling_convention) {
++            .auto => try self.byte(0),
++            .x86_64_sysv => |alignment| {
++                try self.byte(1);
++                if (alignment) |n| {
++                    try self.byte(1);
++                    try self.number(n);
++                } else try self.byte(0);
++            },
++            .unsupported => return error.Unsupported,
++        }
+     }
+@@ -343 +353,21 @@ test "pointer and slice specializations retain type offset and extent" {
+ }
++
++
++test "calling convention and incoming alignment are part of identity" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(4), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const automatic = try encode(a, instance);
++    defer a.free(automatic);
++    instance.function_type.calling_convention = .{ .x86_64_sysv = null };
++    const sysv = try encode(a, instance);
++    defer a.free(sysv);
++    try std.testing.expect(!std.mem.eql(u8, automatic, sysv));
++    instance.function_type.calling_convention = .{ .x86_64_sysv = 16 };
++    const aligned = try encode(a, instance);
++    defer a.free(aligned);
++    try std.testing.expect(!std.mem.eql(u8, sysv, aligned));
++    instance.function_type.calling_convention = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+index aa7dd5bf..974ae2e0 100644
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -60,3 +60,7 @@ fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapsh
+     const f = ip.indexToFuncType(index) orelse return error.Unsupported;
+-    if (f.cc != .auto) return error.Unsupported;
++    const calling_convention: @FieldType(Identity.FunctionType, "calling_convention") = switch (f.cc) {
++        .auto => .auto,
++        .x86_64_sysv => |options| .{ .x86_64_sysv = options.incoming_stack_alignment },
++        else => return error.Unsupported,
++    };
+     const parameters = f.param_types.get(ip);
+@@ -71,3 +75,3 @@ fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapsh
+         .is_noinline = f.is_noinline,
+-        .calling_convention = .auto,
++        .calling_convention = calling_convention,
+     };

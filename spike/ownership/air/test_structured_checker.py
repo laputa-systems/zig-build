@@ -946,16 +946,110 @@ class StructuredCheckerTests(unittest.TestCase):
         key = frozenset({('stack:pool', (('field', 3),))})
         entry = InternEntry(token, 3, 5, b'cat')
         state = State(kind={'heap:key': 'heap', 'stack:pool': 'stack'},
-                      maps={key: MapSummary(frozenset({token}), frozenset({'heap:table'}), False, (entry,))})
+                      maps={key: MapSummary(frozenset({token}), frozenset({'heap:table'}), False, (entry,), (8, 1))})
         copied = clone_state(state)
         self.assertEqual(state_signature(state), state_signature(copied))
         rename_state(copied, 'heap:key', 'heap:renamed')
         self.assertEqual(copied.maps[key].entries[0].token.region, 'heap:renamed')
+        self.assertEqual(copied.maps[key].table_shape, (8, 1))
         altered = clone_state(state)
         altered.maps[key].entries = (dataclasses.replace(entry, value=6),)
+        altered.maps[key].table_shape = (16, 8)
         self.assertNotEqual(state_signature(state), state_signature(altered))
         merged = merge_states([state, altered], 'test')
         self.assertIsNone(merged.maps[key].entries)
+        self.assertIsNone(merged.maps[key].table_shape)
+
+    def test_intern_table_put_only_fails_when_allocation_may_occur(self):
+        from checker import state_signature
+        from contracts import INTERN_SOURCE, SWISS_SOURCE
+        table_type = '*swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
+        parameters = (table_type, 'mem.Allocator', '[]const u8', 'u32')
+        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig', INTERN_SOURCE)
+        arguments = [Instruction(str(i), 'arg', '', [], result_type=arg) for i, arg in enumerate(parameters)]
+        callee = Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig', SWISS_SOURCE)
+        checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        checker.active = ['caller']
+        state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
+        table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
+                                                      Value(constant=0), Value(constant=0), aggregate(()))))
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
+        keys = []
+        for index in range(16):
+            region = f'heap:key:{index}'
+            state.kind[region] = 'heap'
+            state.byte_regions.add(region)
+            state.allocation_lengths[region] = 1
+            state.byte_contents[(region, 0)] = bytes([index])
+            key = Value(frozenset({Token(region, (), (1, 1))}), length=1)
+            keys.append(key)
+            before = state_signature(state)
+            outcomes = checker.call(state, call, [table, allocator, key, Value(constant=index)], 'put', 'root')
+            self.assertEqual(len(outcomes), 2 if index in (0, 7, 14) else 1, index)
+            if len(outcomes) == 2:
+                self.assertEqual(state_signature(outcomes[1][0]), before)
+                self.assertEqual(outcomes[1][1].exit_kind, 'error')
+            state = outcomes[0][0]
+            self.assertEqual(outcomes[0][1].exit_kind, 'success')
+            if index in (6, 13):
+                overwrite = checker.call(state, call, [table, allocator, keys[0], Value(constant=99)], 'put', 'root')
+                self.assertEqual(len(overwrite), 1)
+                state = overwrite[0][0]
+        self.assertFalse(checker.unproven)
+
+    def test_intern_table_put_does_not_assume_unknown_capacity_or_dead_owners(self):
+        from contracts import INTERN_SOURCE, SWISS_SOURCE
+        table_type = '*swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
+        parameters = (table_type, 'mem.Allocator', '[]const u8', 'u32')
+        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig', INTERN_SOURCE)
+        arguments = [Instruction(str(i), 'arg', '', [], result_type=arg) for i, arg in enumerate(parameters)]
+        callee = Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig', SWISS_SOURCE)
+        checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        checker.active = ['caller']
+        state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:key': 'heap'})
+        table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        key = Value(frozenset({Token('heap:key', (), (1, 1))}), length=1)
+        state.byte_regions.add('heap:key')
+        state.allocation_lengths['heap:key'] = 1
+        state.byte_contents[('heap:key', 0)] = b'a'
+        checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
+                                                      Value(constant=0), Value(constant=0), aggregate(()))))
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
+        state = checker.call(state, call, [table, allocator, key, Value(constant=0)], 'put', 'root')[0][0]
+        map_key = frozenset({('stack:pool', (('field', 3),))})
+        ambiguous = clone_state(state)
+        ambiguous.byte_contents.clear()
+        first = checker.call(ambiguous, call, [table, allocator, key, Value(constant=1)], 'put', 'root')
+        self.assertEqual(len(first), 1)
+        self.assertIsNone(first[0][0].maps[map_key].table_shape)
+        second = checker.call(first[0][0], call, [table, allocator, key, Value(constant=1)], 'put', 'root')
+        self.assertEqual(len(second), 2)
+        for changed in ('capacity', 'table-dead', 'owner-dead', 'owner-uncertain', 'map-merged', 'table-write', 'receiver-write', 'entries'):
+            with self.subTest(changed=changed):
+                probe = clone_state(state)
+                if changed == 'capacity':
+                    probe.maps[map_key].table_shape = None
+                elif changed == 'table-dead':
+                    probe.status[next(iter(probe.maps[map_key].tables))] = (2, 1)
+                elif changed == 'owner-dead':
+                    probe.status['stack:gpa'] = (2, 1)
+                elif changed == 'owner-uncertain':
+                    probe.uncertain.add('stack:gpa')
+                elif changed == 'map-merged':
+                    probe.merges = frozenset({'test'})
+                elif changed == 'entries':
+                    probe.maps[map_key].entries = None
+                elif changed == 'table-write':
+                    region = next(iter(probe.maps[map_key].tables))
+                    checker.memory_store(probe, Value(frozenset({Token(region, (), (1, 1))})), Value(constant=0))
+                else:
+                    old = checker.memory_load(probe, table)
+                    checker.memory_store(probe, table, old)
+                outcomes = checker.call(probe, call, [table, allocator, key, Value(constant=0)], 'put', 'root')
+                self.assertEqual(len(outcomes), 2)
 
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (

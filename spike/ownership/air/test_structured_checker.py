@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, State, Value, structured_contract
+from checker import Checker, State, Token, Value, aggregate, structured_contract
 from contracts import ALLOCATOR_SOURCE, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
@@ -217,6 +217,37 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.instruction(state, Instruction('0', 'alloc', '', [], operands=(), source=source, result_type='*Outer'), 'main', 1)
         checker.instruction(state, Instruction('1', 'store_safe', '', [], operands=(Operand('ref', '0'), literal), source=source), 'main', 1)
         self.assertIn('unsupported-structured-operand', checker.unproven)
+
+    def test_byte_slices_have_shared_static_provenance_and_bounded_lengths(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        first = checker.value(state, Operand('byte_slice', 8, '[]const u8'))
+        other = checker.value(state, Operand('byte_slice', 3, '[]const u8'))
+        empty = checker.value(state, Operand('byte_slice', 0, '[]const u8'))
+        self.assertEqual((first.length, other.length, empty.length), (8, 3, 'zero'))
+        self.assertEqual(next(iter(first.tokens)).region, next(iter(other.tokens)).region)
+        checker.use(state, first)
+        self.assertFalse(checker.unproven)
+        checker.use(state, first, write=True)
+        self.assertIn('immutable-storage-write', checker.unproven)
+        checker.unproven.clear()
+        checker.free(state, empty, Value(), 'many', (1, 1))
+        self.assertFalse(checker.violations)
+        checker.free(state, first, Value(), 'many', (1, 1))
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R2'})
+
+    def test_sqlite_prepare_accepts_proven_literal_sql(self):
+        checker = Checker({}, [], lambda _: '', sqlite=True)
+        state = State(kind={'connection': 'sqlite-connection'})
+        wrapper = Value(frozenset({Token('wrapper', (), (1, 1))}))
+        handle = Value(frozenset({Token('connection', (), (1, 1))}))
+        checker.memory_store(state, wrapper, aggregate((handle, Value(constant=False))))
+        literal = checker.value(state, Operand('byte_slice', 40, '[]const u8'))
+        node = Instruction('1', 'call', '', [])
+        _, statement = checker.sqlite_effect(state, node, 'main', 'sqlite-prepare', [wrapper, literal])[0]
+        self.assertFalse(checker.unproven)
+        self.assertEqual(len(statement.fields), 2)
+        self.assertEqual(state.kind[next(iter(statement.fields[1].tokens)).region], 'sqlite-statement')
 
     def test_static_address_has_lifetime_but_unknown_contents(self):
         checker = Checker({}, [], lambda _: '')

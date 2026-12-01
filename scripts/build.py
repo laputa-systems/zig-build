@@ -316,6 +316,10 @@ def compile_stage(
         raise ValueError("the owned Linux compiler must be statically linked")
     if subprocess.check_output([compiler, "version"], env=env) != (version + "\n").encode():
         raise ValueError("the built compiler reports a different Zig version")
+    include = stage / "lib" / "zig" / "include"
+    (include / "arm_neon.h").rename(include / "arm_neon_zig.h")
+    shutil.copyfile(Path(resource) / "include" / "arm_neon.h", include / "arm_neon_llvm.h")
+    shutil.copyfile(ROOT / "cmake" / "arm_neon.h", include / "arm_neon.h")
     shutil.copyfile(source / "LICENSE", stage / "LICENSE")
     shutil.copytree(ROOT / "licenses", stage / "share" / "licenses")
     return compiler, link_inputs

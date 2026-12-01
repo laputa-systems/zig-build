@@ -37,6 +37,17 @@ else
     "$zig" cc -target "$arch-linux-gnu.2.28" fixture.c -o fixture-glibc
 fi
 
+cat > neon-bf16.c <<'C'
+#include <arm_neon.h>
+
+bfloat16x8_t load(const bfloat16_t *ptr) {
+    return vld1q_bf16(ptr);
+}
+C
+"$zig" cc -target aarch64-linux-musl -mcpu=cortex_a55+bf16 -c neon-bf16.c -o neon-bf16.o
+"$zig" translate-c -target aarch64-freestanding-none neon-bf16.c > neon-bf16.zig
+grep -Fq 'fn load(' neon-bf16.zig
+
 cat > unwind.cc <<'CPP'
 static void raise_answer() { throw 42; }
 int main() {

@@ -261,14 +261,24 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
         self.assertIn('arena-origin', checker.unproven)
 
+    def test_retained_debug_metadata_uses_the_exact_reviewed_fixture_configuration(self):
+        from contracts import DEBUG_ALLOCATOR_SOURCE, RETAINED_DEBUG_ALLOCATOR_RECEIVER
+        receiver = RETAINED_DEBUG_ALLOCATOR_RECEIVER
+        for offset, result, effect in ((14227, 'mem.Allocator', 'allocator-handle'), (22012, 'heap.Check', 'allocator-deinit')):
+            decl = f'std:heap/debug_allocator.zig::@{offset}'
+            self.assertEqual(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (receiver,), reviewed_fixtures=True)[1], effect)
+            self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (receiver,)))
+            mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
+            self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (mixed,), reviewed_fixtures=True))
+
     def test_arena_observe_requires_authorized_target_and_exact_source(self):
         declaration = 'std:mem.zig::@182998'
         parameters = ('*heap.ArenaAllocator',)
-        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', parameters, arena_observe=True)[1], 'observe')
+        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', parameters, reviewed_fixtures=True)[1], 'observe')
         self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', parameters))
-        self.assertIsNone(match_declaration(declaration, 'a' * 64, 'void', parameters, arena_observe=True))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('*u8',), arena_observe=True))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'u8', parameters, arena_observe=True))
+        self.assertIsNone(match_declaration(declaration, 'a' * 64, 'void', parameters, reviewed_fixtures=True))
+        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('*u8',), reviewed_fixtures=True))
+        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'u8', parameters, reviewed_fixtures=True))
 
     def test_arena_contracts_require_exact_source_and_signature(self):
         bindings = (

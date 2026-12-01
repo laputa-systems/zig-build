@@ -224,8 +224,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                     with export.open('rb') as stream:
                         capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite,
                                                       print_safe=print_safe, default_panic=print_safe,
-                                                      arena_observe=print_safe and kind == 'fixtures',
-                                                      array_list_u8=print_safe and kind == 'fixtures',
+                                                      reviewed_fixtures=print_safe and kind == 'fixtures',
                                                       intern_pool=print_safe and kind == 'clients' and 'stdx' in modules
                                                       and label in ('intern_growth_valid', 'intern_destroy_invalid'))
                     checker_seconds, checker_rss = measured_corpus_check(

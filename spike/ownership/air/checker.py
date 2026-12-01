@@ -29,8 +29,7 @@ class CorpusCapability:
     sqlite: bool = False
     print_safe: bool = False
     default_panic: bool = False
-    arena_observe: bool = False
-    array_list_u8: bool = False
+    reviewed_fixtures: bool = False
     intern_pool: bool = False
 
 
@@ -248,7 +247,7 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, arena_observe: bool = False, array_list_u8: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
     if (default_panic and function.declaration == 'std:debug.zig::@8186'
             and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
@@ -270,7 +269,7 @@ def structured_contract(function: Function, result_type: str | None, functions: 
         if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
             return function.declaration, 'panic', 'corrupt switch calls the reviewed default panic handler'
         return None
-    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, arena_observe=arena_observe, array_list_u8=array_list_u8, generated_error_return=generated_error_return)
+    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, reviewed_fixtures=reviewed_fixtures, generated_error_return=generated_error_return)
     if contract and contract[1] == 'print' and not parameters:
         calls = []
         def visit(nodes: list[Instruction]):
@@ -1154,9 +1153,8 @@ class Checker:
             contract = structured_contract(
                 callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
                 print_safe=self.corpus is not None and self.corpus.print_safe,
-                arena_observe=self.corpus is not None and self.corpus.arena_observe,
+                reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures,
                 default_panic=self.corpus is not None and self.corpus.default_panic,
-                array_list_u8=self.corpus is not None and self.corpus.array_list_u8,
                 generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
             )
             if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
@@ -1524,7 +1522,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, array_list_u8=self.corpus is not None and self.corpus.array_list_u8, arena_observe=self.corpus is not None and self.corpus.arena_observe) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:

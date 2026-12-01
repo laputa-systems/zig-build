@@ -105,16 +105,17 @@ SQLITE_SOURCE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc6120
 DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
 
 
-DEBUG_ALLOCATOR_RECEIVER = (
+DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER = (
     '*heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, '
-    '.safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, '
+    f'.safety = true, .thread_safe = true, .never_unmap = {retain}, .retain_metadata = {retain}, '
     '.verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, '
     '.canary = 10534666094765928719, .page_size = 131072 })'
+    for retain in ('false', 'true')
 )
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, arena_observe: bool = False, array_list_u8: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
     if (generated_error_return and declaration == 'std:lang.zig::@46745'
@@ -168,7 +169,7 @@ def match_declaration(declaration: str | None, source_digest: str | None,
             return declaration, 'print', 'reviewed default debug output with scalar arguments'
         if parameters == ('struct { []const u8 }',):
             return declaration, 'print-bytes', 'reviewed default debug output reads its byte slice'
-    container = match_container_binding(declaration, source_digest, result_type, parameters, array_list_u8=array_list_u8)
+    container = match_container_binding(declaration, source_digest, result_type, parameters, array_list_u8=reviewed_fixtures)
     if container is not None:
         return container
     if source_digest == ALLOCATOR_SOURCE:
@@ -178,7 +179,7 @@ def match_declaration(declaration: str | None, source_digest: str | None,
         if (declaration == 'std:mem/Allocator.zig::@7141' and parameters == ('mem.Allocator', '*u8')
                 and result_type == 'void'):
             return declaration, 'free-one', 'reviewed allocator vtable destruction for u8'
-    if (arena_observe and source_digest == MEM_SOURCE and declaration == 'std:mem.zig::@182998'
+    if (reviewed_fixtures and source_digest == MEM_SOURCE and declaration == 'std:mem.zig::@182998'
             and parameters == ('*heap.ArenaAllocator',) and result_type == 'void'):
         return declaration, 'observe', 'reviewed x86_64 arena pointer compiler barrier'
     if source_digest == ARENA_SOURCE:
@@ -192,7 +193,8 @@ def match_declaration(declaration: str | None, source_digest: str | None,
             if (declaration == f'std:heap/ArenaAllocator.zig::@{offset}' and parameters == expected_parameters
                     and result_type == expected_result):
                 return declaration, effect, 'reviewed arena allocator lifetime effect'
-    if source_digest == DEBUG_ALLOCATOR_SOURCE and parameters == (DEBUG_ALLOCATOR_RECEIVER,):
+    if source_digest == DEBUG_ALLOCATOR_SOURCE and (parameters == (DEBUG_ALLOCATOR_RECEIVER,)
+            or (reviewed_fixtures and parameters == (RETAINED_DEBUG_ALLOCATOR_RECEIVER,))):
         if declaration == 'std:heap/debug_allocator.zig::@14227' and result_type == 'mem.Allocator':
             return declaration, 'allocator-handle', 'reviewed allocator handle construction'
         if declaration == 'std:heap/debug_allocator.zig::@22012' and result_type == 'heap.Check':

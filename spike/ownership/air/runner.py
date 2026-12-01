@@ -82,7 +82,7 @@ def fixture_tables(items: list[tuple[Path, Path]]) -> list[tuple[str, str | None
         agreements = 0
         for path, modes in analyzed:
             expected = header(path)['expect']
-            if not strict and path.parent.name == 'disjoint' and path.stem in ('dynamic_index_unproven', 'overlap_invalid'):
+            if not strict and path.parent.name == 'disjoint' and path.stem == 'overlap_invalid':
                 expected = 'accepted'
             results = modes[index]
             observed = verdict(results)

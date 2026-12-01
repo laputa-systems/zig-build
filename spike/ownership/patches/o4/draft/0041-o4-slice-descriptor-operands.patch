@@ -1,0 +1,10 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -386,6 +386,7 @@
+         .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
+         .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,
+         .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .slice_ptr, .slice_len,
++        .ptr_slice_len_ptr, .ptr_slice_ptr_ptr,
+         .struct_field_ptr_index_0, .struct_field_ptr_index_1,
+         .struct_field_ptr_index_2, .struct_field_ptr_index_3 => try writeRef(out, data.ty_op.operand, zcu, false, refs),
+         .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr,

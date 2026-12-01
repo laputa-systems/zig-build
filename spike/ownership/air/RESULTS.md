@@ -666,4 +666,24 @@ The counts above deduplicate instance IDs within each strip configuration. For e
 | SQLite parameter name | `sqlite_parameter_name_invalid.zig:21:45–48` | deferred finalization at `20:28–30` | `26:20–38` |
 | SQLite row | `sqlite_step_invalid.zig:21:33–36` | `22:22–24` | `24:40–58` |
 
+Two stripped SQLite row exports from the same source path and independent caches were byte-identical (12,139,518 bytes, SHA-256 `634d28ab5c15397881c70af34d7d9f7f7ecf37768092814a45b47f1e1727c1c9`). Moving the source changed the export identity. Zig exposes file paths through `@src()`, so the canonical input digest includes them.
+
 Canonical export requires a non-incremental compilation. An explicit `-fincremental` request failed before emitting bytes. With a warm cache, changing a returned integer changed the source digest, returned operand and completed export digest. With export disabled the successful compilation emitted no facts, and an ordinary source error still failed compilation.
+
+On an Apple M5 Max with 48 GiB RAM, each pinned client passed the host-load gate immediately before and after a fresh-cache run. These are the observed ranges across eight different clients, with one run per client and strip configuration. The checker interval includes validating and decoding the export and running both modes.
+
+| Export | Compiler wall time | Checker wall time | Combined wall time |
+| --- | ---: | ---: | ---: |
+| Unstripped | 4.32–4.56 s | 1.27–7.06 s | 5.59–11.52 s |
+| Stripped | 2.84–3.01 s | 0.40–5.81 s | 3.24–8.80 s |
+
+The stripped intern clients each visited more than 91,000 instructions per mode. The growth client spent 2.00 s in default interpretation and 3.38 s in strict interpretation during its 5.81 s checker run. The other six stripped clients spent at most 0.45 s in the checker.
+
+To measure the cost of rechecking an edit, the stripped SQLite copy client ran five times in each configuration. Each repetition used the same source path and modules for ordinary compilation and export, with separate fresh caches for the two. It alternated which configuration ran first. The second invocation appended one newline and reused that configuration's cache. Every pair passed the host-load checks. Both exports in each pair were complete, and the source edit changed the export digest. The table gives median compiler wall time and the observed range. Checker time is excluded here.
+
+| Compilation | Cold | After the edit |
+| --- | ---: | ---: |
+| Ordinary compile-only | 0.341 s (0.339–0.361) | 0.240 s (0.237–0.244) |
+| Canonical export, 13,297,496 bytes | 2.988 s (2.963–3.042) | 2.974 s (2.953–3.091) |
+
+Keep R4 opt-in. It distinguished the overlapping fixture, while lifetime checking alone found every client violation. The measured scope supports checking these clients explicitly. The warm edit still required a complete export and a separate checker invocation.

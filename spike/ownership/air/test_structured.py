@@ -84,6 +84,7 @@ class StructuredTests(unittest.TestCase):
             [HEADER, dict(FUNC, body=[dict(NODE, source=dict(file='x', line=1, column=1,
                                                            context={'inline_calls': [None]}))]), FOOTER],
             [HEADER, FUNC, FOOTER, FUNC],
+            [HEADER, dict(FUNC, body=[]), FOOTER],
             [HEADER, dict(FUNC, body=[NODE, NODE]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 99}])]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'function': 'd' * 64}])]), FOOTER],

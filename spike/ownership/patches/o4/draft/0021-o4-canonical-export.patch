@@ -259,7 +259,7 @@
 +    try @import("../Ownership.zig").writeBody(air, w, air.getMainBody(), zcu, source, null);
 --- /dev/null
 +++ b/src/OwnershipExport.zig
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,105 @@
 +const std = @import("std");
 +const Compilation = @import("Compilation.zig");
 +const Declaration = @import("OwnershipDeclaration.zig");
@@ -345,9 +345,11 @@
 +        try out.writer.writeAll(",\"file\":");
 +        try std.json.Stringify.value(declaration.file, .{}, &out.writer);
 +        try out.writer.print(",\"source_digest\":\"{s}\",\"body\":", .{std.fmt.bytesToHex(source_digest, .lower)});
++        const main_body = body.air.getMainBody();
++        if (main_body.len == 0) return error.EmptyFunctionBody;
 +        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids);
 +        defer refs.deinit(a);
-+        try Ownership.writeBody(body.air, &out.writer, body.air.getMainBody(), zcu, &body.source, &refs);
++        try Ownership.writeBody(body.air, &out.writer, main_body, zcu, &body.source, &refs);
 +        try refs.validate();
 +        try out.writer.writeByte('}');
 +        record.* = .{ .id = id, .json = try out.toOwnedSlice() };

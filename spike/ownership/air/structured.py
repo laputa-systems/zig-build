@@ -211,6 +211,8 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                         raise ValueError(f'duplicate function: {name}')
                     indices, references = set(), set()
                     body = _body(record.get('body'), indices, references, function_refs)
+                    if not body:
+                        raise ValueError('empty function body')
                     missing = references - indices
                     if missing:
                         raise ValueError(f'unresolved instruction references: {sorted(missing)}')

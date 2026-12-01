@@ -29,6 +29,7 @@ class CorpusCapability:
     sqlite: bool = False
     print_safe: bool = False
     default_panic: bool = False
+    arena_observe: bool = False
 
 
 class CheckResult(TypedDict):
@@ -79,6 +80,10 @@ class Value:
 def aggregate(fields: tuple[Value, ...]) -> Value:
     return Value(frozenset(token for field in fields for token in field.tokens), fields,
                  poison=any(field.poison for field in fields))
+
+
+def contains_arena(value: Value, marker: str) -> bool:
+    return value.constant == marker or any(contains_arena(field, marker) for field in value.fields)
 
 
 def empty(value: Value) -> bool:
@@ -137,6 +142,8 @@ class State:
     suspended: dict[Token, tuple[str, Location]] = dataclasses.field(default_factory=dict)
     assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
     byte_regions: set[str] = dataclasses.field(default_factory=set)
+    arena_slots: dict[str, tuple[str, Path] | None] = dataclasses.field(default_factory=dict)
+    ambiguous_arenas: set[str] = dataclasses.field(default_factory=set)
     maps: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary] = dataclasses.field(default_factory=dict)
     lists: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], tuple[Count, Count]] = dataclasses.field(default_factory=dict)
     callers: list['Frame'] = dataclasses.field(default_factory=list)
@@ -164,7 +171,7 @@ def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
                  kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
-                 byte_regions=set(state.byte_regions), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
+                 byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
                  loc=state.loc, flow=state.flow, result=state.result)
 
@@ -234,7 +241,7 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, arena_observe: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
     if (default_panic and function.declaration == 'std:debug.zig::@8186'
             and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
@@ -256,7 +263,7 @@ def structured_contract(function: Function, result_type: str | None, functions: 
         if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
             return function.declaration, 'panic', 'corrupt switch calls the reviewed default panic handler'
         return None
-    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, generated_error_return=generated_error_return)
+    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, arena_observe=arena_observe, generated_error_return=generated_error_return)
     if contract and contract[1] == 'print' and not parameters:
         calls = []
         def visit(nodes: list[Instruction]):
@@ -638,6 +645,37 @@ class Checker:
         return value
 
     def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
+        def embedded_arenas(candidate: Value) -> set[str]:
+            markers = {candidate.constant} if isinstance(candidate.constant, str) and candidate.constant in state.arena_slots else set()
+            for field in candidate.fields:
+                markers.update(embedded_arenas(field))
+            return markers
+        marker = value.constant if isinstance(value.constant, str) and value.constant.startswith('arena:') else None
+        state.ambiguous_arenas.update(embedded_arenas(value) - {marker})
+        for arena_marker, slot in state.arena_slots.items():
+            if slot is not None and any(token.region == slot[0] for token in pointer.tokens) and marker != arena_marker:
+                state.ambiguous_arenas.add(arena_marker)
+        if marker in state.arena_slots:
+            if pointer.poison or len(pointer.tokens) != 1:
+                state.ambiguous_arenas.add(marker)
+            else:
+                token = next(iter(pointer.tokens))
+                slot = (token.region, token.path)
+                prior = state.arena_slots[marker]
+                if prior is None and not token.path and token.region.startswith('stack:') and not token.region.endswith(SUMMARY):
+                    overlapping = {other for other, existing in state.arena_slots.items() if other != marker and existing == slot}
+                    state.ambiguous_arenas.update(overlapping)
+                    if overlapping:
+                        state.ambiguous_arenas.add(marker)
+                    state.arena_slots[marker] = slot
+                elif prior != slot or value.origin not in (None, slot):
+                    state.ambiguous_arenas.add(marker)
+        for arena_marker, slot in state.arena_slots.items():
+            if slot is not None and any(token.region == slot[0] for token in value.tokens):
+                is_handle = value.constant == 'arena-handle:' + arena_marker
+                local = all(token.region.startswith('stack:') and not token.path for token in pointer.tokens)
+                if not is_handle or not local or pointer.poison or len(pointer.tokens) != 1:
+                    state.ambiguous_arenas.add(arena_marker)
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
             unknown_index = any(step[1] == '?' for step in token.path)
@@ -958,6 +996,11 @@ class Checker:
                 return [(state, value)]
             return [(state, dataclasses.replace(value, exit_kind='success')), (failure, Value(exit_kind='error'))]
         if not name or len(self.functions.get(name, [])) != 1:
+            for argument in args:
+                for marker, slot in state.arena_slots.items():
+                    if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
+                                             or contains_arena(argument, marker)):
+                        state.ambiguous_arenas.add(marker)
             self.unresolved.add((self.active[-1], state.loc, name or '<indirect>'))
             self.unknown('unresolved-callee')
             return done(Value(poison=True))
@@ -970,6 +1013,7 @@ class Checker:
             contract = structured_contract(
                 callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
                 print_safe=self.corpus is not None and self.corpus.print_safe,
+                arena_observe=self.corpus is not None and self.corpus.arena_observe,
                 default_panic=self.corpus is not None and self.corpus.default_panic,
                 generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
             )
@@ -998,9 +1042,23 @@ class Checker:
                     self.unknown('missing-effect')
                 return done(Value())
             if effect == 'allocator-handle':
-                return done(args[0] if args else Value(poison=True))
+                handle = args[0] if args else Value(poison=True)
+                if callee.declaration == 'std:heap/ArenaAllocator.zig::@1050':
+                    slots = {token.region for token in handle.tokens}
+                    markers = [marker for marker, slot in state.arena_slots.items() if slot is not None and slot[0] in slots]
+                    if (len(markers) == 1 and not handle.poison and len(handle.tokens) == 1
+                            and (next(iter(handle.tokens)).region, next(iter(handle.tokens)).path) == state.arena_slots[markers[0]]):
+                        handle = dataclasses.replace(handle, constant='arena-handle:' + markers[0])
+                    else:
+                        state.ambiguous_arenas.update(markers)
+                return done(handle)
             if effect == 'arena-init':
-                return done(Value())
+                marker = 'arena:' + frame + ':' + node.number
+                if marker in state.arena_slots:
+                    state.ambiguous_arenas.add(marker)
+                else:
+                    state.arena_slots[marker] = None
+                return done(Value(constant=marker))
             if effect == 'allocator-deinit':
                 handles = handle_regions(args[0]) if args else frozenset()
                 if not handles:
@@ -1011,13 +1069,26 @@ class Checker:
                         state.uncertain.discard(region)
                 return done(Value())
             if effect in ('arena-reset', 'arena-deinit'):
-                handles = handle_regions(args[0]) if args and effect == 'arena-reset' else frozenset([args[0].origin[0]]) if args and args[0].origin else frozenset()
-                if not handles or effect == 'arena-deinit':
+                receiver = args[0] if args else Value(poison=True)
+                loaded = self.memory_load(state, receiver) if effect == 'arena-reset' else receiver
+                marker = loaded.constant if isinstance(loaded.constant, str) and loaded.constant.startswith('arena:') else None
+                slot = state.arena_slots.get(marker) if marker else None
+                handles = handle_regions(receiver) if effect == 'arena-reset' else frozenset([loaded.origin[0]]) if loaded.origin else frozenset()
+                exact = (marker is not None and slot is not None and marker not in state.ambiguous_arenas
+                         and not state.merges and not loaded.poison and loaded.initialization == 'definite'
+                         and (loaded.origin == slot if effect == 'arena-deinit' else
+                              len(receiver.tokens) == 1 and not receiver.poison
+                              and (next(iter(receiver.tokens)).region, next(iter(receiver.tokens)).path) == slot))
+                if not exact:
                     self.unknown('arena-origin')
                 for region, owner in state.owner.items():
                     if owner & handles:
                         state.status[region] = state.loc
-                        state.uncertain.discard(region)
+                        if exact and owner == handles:
+                            state.uncertain.discard(region)
+                        else:
+                            self.unknown('arena-origin')
+                            state.uncertain.add(region)
                 return done(Value())
             if effect == 'print' and node.operands is None and not print_scope(node.text):
                 self.unknown('contract-scope')
@@ -1052,6 +1123,11 @@ class Checker:
                 return outcomes
             if effect.startswith('list-'):
                 return done(self.list_effect(state, node, frame, effect, args))
+        for argument in args:
+            for marker, slot in state.arena_slots.items():
+                if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
+                                         or contains_arena(argument, marker)):
+                    state.ambiguous_arenas.add(marker)
         if callee.declaration is None and not name.startswith(self.root_prefixes):
             self.missing.add(name)
             self.unknown('missing-effect')
@@ -1257,7 +1333,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, arena_observe=self.corpus is not None and self.corpus.arena_observe) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:
@@ -1635,6 +1711,10 @@ class Checker:
             return [state]
         elif tag in ('ret', 'ret_safe', 'ret_load'):
             state.result = self.memory_load(state, get(0)) if tag == 'ret_load' else get(0)
+            for marker, slot in state.arena_slots.items():
+                if slot is not None and (any(token.region == slot[0] for token in state.result.tokens)
+                                         or contains_arena(state.result, marker)):
+                    state.ambiguous_arenas.add(marker)
             if state.result.poison:
                 self.unknown('unknown-provenance')
             for token in state.result.tokens:
@@ -1656,6 +1736,8 @@ class Checker:
                 or (isinstance(operands[2], Operand) and operands[2].kind == 'constant' and operands[2].value == 0)
             )
             destination = get(0)
+            if not zero_length and state.arena_slots:
+                state.ambiguous_arenas.update(state.arena_slots)
             if not zero_length and not destination.tokens:
                 self.unknown('unknown-provenance')
             if not zero_length:
@@ -1907,6 +1989,11 @@ def rename_region(state: State, old: str, new: str):
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
     state.byte_regions = {new if region == old else region for region in state.byte_regions}
+    state.arena_slots = {marker: (new, slot[1]) if slot is not None and slot[0] == old else slot
+                         for marker, slot in state.arena_slots.items()}
+    for marker, slot in state.arena_slots.items():
+        if slot is not None and any(other != marker and other_slot == slot for other, other_slot in state.arena_slots.items()):
+            state.ambiguous_arenas.add(marker)
 
 
 def rename_state(state: State, old: str, new: str):
@@ -2172,6 +2259,12 @@ def merge_into(target: State, other: State):
     for key, value in other.env.items():
         target.env[key] = union([target.env[key], value]) if key in target.env else value
     target.byte_regions |= other.byte_regions
+    for marker in target.arena_slots.keys() | other.arena_slots.keys():
+        if marker not in target.arena_slots or marker not in other.arena_slots or target.arena_slots[marker] != other.arena_slots[marker]:
+            target.ambiguous_arenas.add(marker)
+        if marker not in target.arena_slots:
+            target.arena_slots[marker] = other.arena_slots[marker]
+    target.ambiguous_arenas |= other.ambiguous_arenas
     intersect_facts(target.assumptions, other.assumptions)
     for key, summary in other.maps.items():
         if key in target.maps:
@@ -2239,7 +2332,8 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())),
             tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
-            tuple(sorted(state.byte_regions)), state.flow, canonical(state.result, cache),
+            tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),
+            tuple(sorted(state.ambiguous_arenas)), state.flow, canonical(state.result, cache),
             tuple(sorted((place_key(k), canonical(v, cache)) for k, v in state.memory.items())), tuple(sorted((k, canonical(v, cache)) for k, v in state.env.items())),
             tuple(sorted((token_key(k), v) for k, v in state.suspended.items())), frames, maps,
             tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())))

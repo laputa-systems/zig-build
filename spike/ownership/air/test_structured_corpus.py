@@ -89,6 +89,7 @@ class StructuredCorpusTests(unittest.TestCase):
                 return output, 1.0, 42
             def check_fake(_export, _compiler, _source, _client, _strip, capability, output, _errors):
                 self.assertTrue(capability.print_safe)
+                self.assertTrue(capability.arena_observe)
                 self.assertFalse(capability.sqlite)
                 output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}]))
                 return 0.2, 55

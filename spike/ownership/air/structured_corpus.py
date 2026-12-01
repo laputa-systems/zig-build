@@ -222,7 +222,8 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                 if sqlite or print_safe:
                     with export.open('rb') as stream:
                         capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite,
-                                                      print_safe=print_safe, default_panic=print_safe)
+                                                      print_safe=print_safe, default_panic=print_safe,
+                                                      arena_observe=print_safe and kind == 'fixtures')
                     checker_seconds, checker_rss = measured_corpus_check(
                         export, compiler_digest, path, kind == 'clients', strip, capability, result_file, Path(directory) / 'checker.stderr')
                 else:

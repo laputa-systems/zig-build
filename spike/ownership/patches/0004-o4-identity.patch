@@ -1,0 +1,201 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+new file mode 100644
+--- /dev/null
++++ b/src/OwnershipIdentity.zig
+@@ -0,0 +1,196 @@
++const std = @import("std");
++
++pub const Declaration = struct {
++    snapshot: [32]u8,
++    module: []const u8,
++    file: []const u8,
++    path: []const []const u8,
++};
++
++pub const Type = union(enum) {
++    void,
++    bool,
++    int: struct { signed: bool, bits: u16 },
++    named_non_generic: Declaration,
++    unsupported,
++};
++
++pub const FunctionType = struct {
++    params: []const Type,
++    result: Type,
++    comptime_bits: u32,
++    noalias_bits: u32,
++    varargs: bool,
++    is_noinline: bool,
++    calling_convention: enum { auto, unsupported },
++};
++
++pub const Value = union(enum) {
++    runtime,
++    boolean: bool,
++    integer: struct { ty: Type, value: i64 },
++    type_value: Type,
++    unsupported,
++};
++
++pub const Instance = struct {
++    declaration: Declaration,
++    function_type: FunctionType,
++    uncoerced_type: FunctionType,
++    coerced: bool,
++    generic_owner: ?Declaration,
++    arguments: []const Value,
++};
++
++pub fn encode(allocator: std.mem.Allocator, instance: Instance) error{ OutOfMemory, Unsupported }![]u8 {
++    var encoder: Encoder = .{ .allocator = allocator };
++    errdefer encoder.bytes.deinit(allocator);
++    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x01");
++    try encoder.declaration(instance.declaration);
++    try encoder.functionType(instance.function_type);
++    try encoder.functionType(instance.uncoerced_type);
++    try encoder.byte(@intFromBool(instance.coerced));
++    if (instance.generic_owner) |owner| {
++        try encoder.byte(1);
++        try encoder.declaration(owner);
++    } else {
++        if (instance.arguments.len != 0) return error.Unsupported;
++        try encoder.byte(0);
++    }
++    try encoder.number(instance.arguments.len);
++    for (instance.arguments) |value| try encoder.value(value);
++    return encoder.bytes.toOwnedSlice(allocator);
++}
++
++const Encoder = struct {
++    allocator: std.mem.Allocator,
++    bytes: std.ArrayList(u8) = .empty,
++
++    fn byte(self: *Encoder, n: u8) error{OutOfMemory}!void {
++        try self.bytes.append(self.allocator, n);
++    }
++
++    fn number(self: *Encoder, n: u64) error{OutOfMemory}!void {
++        var data: [8]u8 = undefined;
++        std.mem.writeInt(u64, &data, n, .big);
++        try self.bytes.appendSlice(self.allocator, &data);
++    }
++
++    fn string(self: *Encoder, s: []const u8) error{OutOfMemory}!void {
++        try self.number(s.len);
++        try self.bytes.appendSlice(self.allocator, s);
++    }
++
++    fn declaration(self: *Encoder, d: Declaration) error{ OutOfMemory, Unsupported }!void {
++        if (d.module.len == 0 or d.file.len == 0 or d.path.len == 0) return error.Unsupported;
++        try self.bytes.appendSlice(self.allocator, &d.snapshot);
++        try self.string(d.module);
++        try self.string(d.file);
++        try self.number(d.path.len);
++        for (d.path) |part| {
++            if (part.len == 0) return error.Unsupported;
++            try self.string(part);
++        }
++    }
++
++    fn ty(self: *Encoder, t: Type) error{ OutOfMemory, Unsupported }!void {
++        switch (t) {
++            .void => try self.byte(0),
++            .bool => try self.byte(1),
++            .int => |i| {
++                try self.byte(2);
++                try self.byte(@intFromBool(i.signed));
++                try self.number(i.bits);
++            },
++            .named_non_generic => |d| {
++                try self.byte(3);
++                try self.declaration(d);
++            },
++            .unsupported => return error.Unsupported,
++        }
++    }
++
++    fn functionType(self: *Encoder, f: FunctionType) error{ OutOfMemory, Unsupported }!void {
++        if (f.calling_convention != .auto or f.params.len > 32) return error.Unsupported;
++        try self.number(f.params.len);
++        for (f.params) |param| try self.ty(param);
++        try self.ty(f.result);
++        try self.number(f.comptime_bits);
++        try self.number(f.noalias_bits);
++        try self.byte(@intFromBool(f.varargs));
++        try self.byte(@intFromBool(f.is_noinline));
++        try self.byte(0);
++    }
++
++    fn value(self: *Encoder, v: Value) error{ OutOfMemory, Unsupported }!void {
++        switch (v) {
++            .runtime => try self.byte(0),
++            .boolean => |b| {
++                try self.byte(1);
++                try self.byte(@intFromBool(b));
++            },
++            .integer => |i| {
++                switch (i.ty) {
++                    .int => {},
++                    else => return error.Unsupported,
++                }
++                try self.byte(2);
++                try self.ty(i.ty);
++                try self.number(@bitCast(i.value));
++            },
++            .type_value => |t| {
++                try self.byte(3);
++                try self.ty(t);
++            },
++            .unsupported => return error.Unsupported,
++        }
++    }
++};
++
++test "instance encoding separates semantic inputs and rejects unsupported values" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(7), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    const f: FunctionType = .{ .params = &.{.bool}, .result = .void, .comptime_bits = 1, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .arguments = &.{.{ .boolean = true }} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    const again = try encode(a, instance);
++    defer a.free(again);
++    try std.testing.expectEqualSlices(u8, first, again);
++    instance.arguments = &.{.{ .boolean = false }};
++    const second = try encode(a, instance);
++    defer a.free(second);
++    try std.testing.expect(!std.mem.eql(u8, first, second));
++    instance.arguments = &.{.unsupported};
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++    instance.arguments = &.{.{ .integer = .{ .ty = .unsupported, .value = 1 } }};
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++    instance.arguments = &.{.{ .type_value = .unsupported }};
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
++
++
++test "declarations, type flags and coercion affect identity" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "a.zig", .path = &.{ "a", "bc" } };
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const original = try encode(a, instance);
++    defer a.free(original);
++    instance.declaration.path = &.{ "ab", "c" };
++    const path = try encode(a, instance);
++    defer a.free(path);
++    try std.testing.expect(!std.mem.eql(u8, original, path));
++    instance.declaration = d;
++    instance.coerced = true;
++    const coerced = try encode(a, instance);
++    defer a.free(coerced);
++    try std.testing.expect(!std.mem.eql(u8, original, coerced));
++    instance.coerced = false;
++    instance.function_type.noalias_bits = 1;
++    const flags = try encode(a, instance);
++    defer a.free(flags);
++    try std.testing.expect(!std.mem.eql(u8, original, flags));
++    instance.function_type.calling_convention = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}

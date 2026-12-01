@@ -1,0 +1,21 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -397,6 +397,18 @@
+         .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr,
+         .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
+         .set_err_return_trace, .is_named_enum_value => try writeRef(out, data.un_op, zcu, false, refs),
++        .int_cast, .int_cast_safe => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .max, .bit_or => {
++            try writeRef(out, data.bin_op.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, data.bin_op.rhs, zcu, false, refs);
++        },
++        .ptr_add, .slice => {
++            const operands = air.extraData(Air.Bin, data.ty_pl.payload).data;
++            try writeRef(out, operands.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, operands.rhs, zcu, false, refs);
++        },
+         .store, .store_safe, .add, .add_safe, .add_wrap, .sub, .sub_safe,
+         .sub_wrap, .mul, .mul_safe, .mul_wrap, .cmp_eq, .cmp_neq, .cmp_lt,
+         .cmp_lte, .cmp_gt, .cmp_gte, .shr, .array_elem_val, .slice_elem_val,

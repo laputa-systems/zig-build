@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, State, Value
-from contracts import ALLOCATOR_SOURCE, SQLITE_SOURCE, match_declaration
+from checker import Checker, State, Value, structured_contract
+from contracts import ALLOCATOR_SOURCE, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
 
@@ -97,6 +97,32 @@ class StructuredCheckerTests(unittest.TestCase):
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_print_contract_is_scoped_to_reviewed_default_output_and_scalar_abi(self):
+        declaration = 'std:debug.zig::@13485'
+        for parameters in ((), ('struct { u8 }',)):
+            self.assertEqual(match_declaration(declaration, DEBUG_SOURCE, 'void', parameters, print_safe=True)[1], 'print')
+        for decl, digest, result, parameters, enabled in (
+            (declaration, DEBUG_SOURCE, 'void', (), False),
+            ('dep/std:debug.zig::@13485', DEBUG_SOURCE, 'void', (), True),
+            (declaration, 'f' * 64, 'void', (), True),
+            (declaration, DEBUG_SOURCE, 'u8', (), True),
+            (declaration, DEBUG_SOURCE, 'void', ('struct { []const u8 }',), True),
+            (declaration, DEBUG_SOURCE, 'void', ('root.Formatter',), True),
+        ):
+            self.assertIsNone(match_declaration(decl, digest, result, parameters, print_safe=enabled))
+
+    def test_erased_print_arguments_require_the_empty_tuple(self):
+        writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig')
+        def candidate(argument):
+            call = Instruction('0', 'call', '', [], operands=(Operand('function', 'writer'),
+                                                              Operand('ref', '1'), argument), result_type='void')
+            return Function('print', [], [call], 'std:debug.zig::@13485', 'debug.zig', DEBUG_SOURCE)
+        empty = Operand('aggregate', (), '@TypeOf(.{})')
+        formatter = Operand('aggregate', (), 'root.CustomFormatter')
+        self.assertEqual(structured_contract(candidate(empty), 'void', {'writer': [writer]}, print_safe=True)[1], 'print')
+        self.assertIsNone(structured_contract(candidate(formatter), 'void', {'writer': [writer]}, print_safe=True))
+        self.assertIsNone(structured_contract(candidate(empty), 'void', {}, print_safe=True))
 
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (

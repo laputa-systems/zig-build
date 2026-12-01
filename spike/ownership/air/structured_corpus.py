@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from checker import Checker, SQLiteCapability
+from checker import Checker, CorpusCapability
 from runner import BPOZ_REVISION, ROOT, SPIKE, client_modules, describe, header, validate_bpoz_checkout, verdict
 from structured import read_export
 
@@ -18,6 +18,14 @@ BUDGET = 2_000_000
 ALTERNATIVES = 4
 TARGET = 'x86_64-linux.5.10...7.2-musl'
 TARGET_ARGUMENT = 'x86_64-linux'
+PRINT_FIXTURE_INVENTORY = '13d0b748a78b988f37fa7898062ea8a68f8fc8181254b136fe51e27249388d2c'
+
+
+def fixture_inventory(paths: list[Path], root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(root)).encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
 
 
 def select_roots(functions, source: Path, client: bool) -> list[str]:
@@ -52,6 +60,10 @@ def interrupt(signum, _frame):
     raise Interrupted(signum)
 
 
+def peak_rss_bytes(usage) -> int:
+    return usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
+
+
 def measured_process(argv: list[str], output: Path, errors: Path) -> tuple[float, int]:
     if sys.platform not in ('darwin', 'linux'):
         raise ValueError('RSS measurement requires macOS or Linux')
@@ -76,8 +88,7 @@ def measured_process(argv: list[str], output: Path, errors: Path) -> tuple[float
     if process.returncode:
         diagnostic = errors.read_text(errors='replace')
         raise RuntimeError(f'{argv[0]} exit {process.returncode}; stderr:\n{diagnostic}')
-    rss_bytes = usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
-    return elapsed, rss_bytes
+    return elapsed, peak_rss_bytes(usage)
 
 
 def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work: Path, strip: bool, *, client: bool = False) -> tuple[Path, float, int]:
@@ -99,10 +110,10 @@ def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work:
     return output, elapsed, rss_bytes
 
 
-def check_export(export: Path, compiler_digest: str, source: Path, client: bool, strip: bool, sqlite: SQLiteCapability | None = None):
+def check_export(export: Path, compiler_digest: str, source: Path, client: bool, strip: bool, corpus: CorpusCapability | None = None):
     functions, digest = read_export(export)
-    if sqlite is not None and (not isinstance(sqlite, SQLiteCapability) or sqlite.export_digest != digest):
-        raise ValueError('SQLite capability does not match export')
+    if corpus is not None and (not isinstance(corpus, CorpusCapability) or corpus.export_digest != digest):
+        raise ValueError('corpus capability does not match export')
     with export.open('rb') as stream:
         metadata = json.loads(stream.readline())
     if (metadata['compiler_build_id'] != compiler_digest or metadata['strip'] != strip
@@ -113,7 +124,7 @@ def check_export(export: Path, compiler_digest: str, source: Path, client: bool,
     for strict in (True, False):
         start = time.monotonic()
         results = [Checker(functions, [], lambda _: '', strict, BUDGET, ALTERNATIVES,
-                           structured_sqlite=sqlite).check(root) for root in roots]
+                           corpus=corpus).check(root) for root in roots]
         modes['strict' if strict else 'default'] = {
             'verdict': verdict(results), 'records': results, 'check_seconds': time.monotonic() - start,
         }
@@ -121,15 +132,15 @@ def check_export(export: Path, compiler_digest: str, source: Path, client: bool,
 
 
 
-def measured_sqlite_check(export: Path, compiler_digest: str, source: Path, strip: bool,
-                          capability: SQLiteCapability, output: Path, errors: Path) -> tuple[float, int]:
+def measured_corpus_check(export: Path, compiler_digest: str, source: Path, client: bool, strip: bool,
+                          capability: CorpusCapability, output: Path, errors: Path) -> tuple[float, int]:
     start = time.monotonic()
     pid = os.fork()
     if pid == 0:
         try:
             with output.open('w') as out, errors.open('w') as err:
                 try:
-                    json.dump(check_export(export, compiler_digest, source, True, strip, capability), out)
+                    json.dump(check_export(export, compiler_digest, source, client, strip, capability), out)
                 except BaseException as error:
                     print(f'structured corpus: {error}', file=err, flush=True)
                     os._exit(1)
@@ -141,14 +152,19 @@ def measured_sqlite_check(export: Path, compiler_digest: str, source: Path, stri
     except BaseException:
         try:
             os.kill(pid, signal.SIGTERM)
-            os.waitpid(pid, 0)
+            deadline = time.monotonic() + 5
+            while not os.waitpid(pid, os.WNOHANG)[0]:
+                if time.monotonic() >= deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    break
+                time.sleep(0.01)
         except ProcessLookupError:
-            pass
+            os.waitpid(pid, 0)
         raise
     if os.waitstatus_to_exitcode(status):
         raise RuntimeError(f'checker failed; stderr:\n{errors.read_text(errors="replace")}')
-    rss_bytes = usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
-    return time.monotonic() - start, rss_bytes
+    return time.monotonic() - start, peak_rss_bytes(usage)
 
 
 def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: bool) -> int:
@@ -167,6 +183,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
         count = 48
     if len(paths) != count:
         raise ValueError(f'expected {count} {kind}, found {len(paths)}')
+    fixture_paths = paths if kind == 'fixtures' else []
     if case is not None:
         paths = [path for path in paths if str(path.relative_to(SPIKE / ('bpoz' if kind == 'clients' else 'fixtures')).with_suffix('')) == case]
         if len(paths) != 1:
@@ -186,18 +203,23 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
         label = str(path.relative_to(SPIKE / ('bpoz' if kind == 'clients' else 'fixtures')).with_suffix(''))
         modules = client_modules(path, bpoz) if bpoz is not None and kind == 'clients' else {}
         for strip in (False, True):
+            inventory = fixture_inventory(fixture_paths, SPIKE / 'fixtures') if fixture_paths and not modules else None
             with tempfile.TemporaryDirectory(prefix='structured-corpus-', dir=scratch) as directory:
                 export, export_seconds, export_rss = compile_export(compiler, path, modules, Path(directory), strip, client=kind == 'clients')
                 result_file = Path(directory) / 'checker.json'
-                if 'sqlite' in modules:
+                sqlite = 'sqlite' in modules
+                if sqlite:
                     assert bpoz is not None
                     if modules['sqlite'].resolve() != (bpoz / 'libs/sqlite/src/root.zig').resolve():
                         raise ValueError('SQLite module is outside the pinned checkout')
                     validate_bpoz_checkout(bpoz)
+                print_safe = (inventory == PRINT_FIXTURE_INVENTORY
+                              and fixture_inventory(fixture_paths, SPIKE / 'fixtures') == inventory)
+                if sqlite or print_safe:
                     with export.open('rb') as stream:
-                        capability = SQLiteCapability(hashlib.file_digest(stream, 'sha256').hexdigest())
-                    checker_seconds, checker_rss = measured_sqlite_check(
-                        export, compiler_digest, path, strip, capability, result_file, Path(directory) / 'checker.stderr')
+                        capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite, print_safe)
+                    checker_seconds, checker_rss = measured_corpus_check(
+                        export, compiler_digest, path, kind == 'clients', strip, capability, result_file, Path(directory) / 'checker.stderr')
                 else:
                     checker_args = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', str(export), compiler_digest, str(path),
                                     str(int(kind == 'clients')), str(int(strip))]

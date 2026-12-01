@@ -11,6 +11,9 @@ else:
     from parser import Function, Instruction
 
 
+type Count = int | Literal['many']
+
+
 class CheckResult(TypedDict):
     function: str
     verdict: str
@@ -71,6 +74,13 @@ def union(values: Iterable[Value]) -> Value:
 
 
 @dataclasses.dataclass
+class MapSummary:
+    keys: frozenset[Token] = frozenset()
+    tables: frozenset[str] = frozenset()
+    empty: bool = True
+
+
+@dataclasses.dataclass
 class State:
     env: dict[str, Value] = dataclasses.field(default_factory=dict)
     memory: dict[tuple[str, tuple[tuple[str, int | str], ...]], Value] = dataclasses.field(default_factory=dict)
@@ -87,23 +97,42 @@ class State:
     assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
     initialized: set[tuple[str, tuple[tuple[str, int | str], ...]]] = dataclasses.field(default_factory=set)
     byte_regions: set[str] = dataclasses.field(default_factory=set)
-    callers: list[dict[str, Value]] = dataclasses.field(default_factory=list)
+    maps: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary] = dataclasses.field(default_factory=dict)
+    lists: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], tuple[Count, Count]] = dataclasses.field(default_factory=dict)
+    callers: list['Frame'] = dataclasses.field(default_factory=list)
     merges: frozenset[str] = frozenset()
     loc: tuple[int, int] = (0, 0)
     flow: str = ''
     result: Value = dataclasses.field(default_factory=Value)
 
 
+@dataclasses.dataclass
+class Frame:
+    env: dict[str, Value]
+    checks: dict[str, tuple[str, bool]] = dataclasses.field(default_factory=dict)
+    success: dict[str, bool] = dataclasses.field(default_factory=dict)
+    assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
+    errors: dict[str, list[State]] = dataclasses.field(default_factory=dict)
+
+
 def clone_errors(errors: dict[str, list[State]]) -> dict[str, list[State]]:
     return {key: [clone_state(state) for state in states] for key, states in errors.items()}
+
+
+def clone_map(map_key: frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], summary: MapSummary) -> tuple[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary]:
+    return map_key, MapSummary(frozenset(summary.keys), frozenset(summary.tables), summary.empty)
+
+
+def clone_frame(frame: Frame) -> Frame:
+    return Frame(dict(frame.env), dict(frame.checks), dict(frame.success), dict(frame.assumptions), clone_errors(frame.errors))
 
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
                  kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), generation=dict(state.generation), suspended=dict(state.suspended),
                  errors=clone_errors(state.errors), checks=dict(state.checks), success=dict(state.success), assumptions=dict(state.assumptions), initialized=set(state.initialized),
-                 byte_regions=set(state.byte_regions),
-                 callers=[dict(env) for env in state.callers], merges=state.merges,
+                 byte_regions=set(state.byte_regions), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
+                 lists=dict(state.lists), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
                  loc=state.loc, flow=state.flow, result=state.result)
 
 
@@ -288,6 +317,11 @@ class Checker:
             return Value(frozenset([Token(region, (), state.loc)]))
         if re.search(r'(?:\bnull\b|@\.null)', operand):
             return Value(constant=False)
+        literal = typed and re.fullmatch(r'\[\](?:const )?u8, ("(?:[^"\\]|\\.)*")\[(\d+)\.\.(\d+)\]', typed[1])
+        if literal:
+            region = 'global:literal:' + literal[1] + '[' + literal[2] + '..' + literal[3] + ']'
+            state.kind[region] = 'global'
+            return Value(frozenset([Token(region, (), state.loc)]))
         if pointer_type(operand) and 'undefined' in operand:
             return Value(poison=True)
         if pointer_type(operand) and operand.startswith('<') and not re.search(r'\bnull\b', operand):
@@ -317,12 +351,23 @@ class Checker:
         if effect == 'list-storage':
             items = args[0].fields[0] if args[0].fields else Value(poison=True)
             return Value(items.tokens, poison=items.poison)
-        items_pointer = Value(frozenset(Token(t.region, t.path + (('field', 0),), t.borrow, t.identity) for t in args[0].tokens), poison=args[0].poison)
-        if effect in ('list-grow', 'list-append', 'list-add'):
-            handle = args[1] if len(args) > 1 else Value(poison=True)
-            region = fresh(state, 'heap:' + frame + ':' + node.number)
+        if not args[0].tokens or args[0].poison:
+            self.unknown('unknown-provenance')
+            return Value(poison=True)
+        list_key = frozenset((token.region, token.path) for token in args[0].tokens)
+        count, capacity = state.lists.get(list_key, (0, 0))
+        if list_key not in state.lists:
+            struct = args[0] if args[0].fields else self.memory_load(state, args[0])
+            if len(struct.fields) > 1 and isinstance(struct.fields[1].constant, int):
+                capacity = max(struct.fields[1].constant, 0)
+        items_pointer = Value(frozenset(Token(token.region, token.path + (('field', 0),), token.borrow, token.identity)
+                                        for token in args[0].tokens), poison=args[0].poison)
+        handle = args[1] if len(args) > 1 else Value(poison=True)
+
+        def grow(required: int):
             old = self.memory_load(state, items_pointer)
-            content = union(load_cell(state.memory, t.region, t.path + (('elem', '?'),)) for t in old.tokens)
+            content = union(load_cell(state.memory, token.region, token.path + (('elem', '?'),)) for token in old.tokens)
+            region = fresh(state, heap_site('list', list_key))
             state.kind[region] = 'heap'
             state.owner[region] = handle_regions(handle)
             if not state.owner[region]:
@@ -330,22 +375,50 @@ class Checker:
             state.extent[region] = 'many'
             state.status.pop(region, None)
             state.uncertain.discard(region)
-            storage = Token(region, (), state.loc)
             if content.tokens or content.poison or content.fields:
                 write_cell(state.memory, region, (('elem', '?'),), content)
-            self.free(state, old, handle, 'many', state.loc)
-            self.memory_store(state, items_pointer, Value(frozenset([storage])))
-        items = self.memory_load(state, items_pointer)
-        slot = Value(frozenset(element(t) for t in items.tokens), poison=items.poison or not items.tokens)
-        if effect in ('list-append', 'list-push'):
-            self.memory_store(state, slot, args[-1])
+            self.free(state, old, handle, 'many', state.loc, trusted=True)
+            self.memory_store(state, items_pointer, Value(frozenset([Token(region, (), state.loc)])))
+            if count == MANY or capacity == MANY:
+                return MANY
+            return max(count + required, capacity * 2, 1)
+
+        def full() -> bool:
+            return count != MANY and capacity != MANY and count >= capacity
+
+        if effect == 'list-grow':
+            required = args[2].constant if len(args) > 2 and isinstance(args[2].constant, int) else 1
+            if full() or (count != MANY and count + required > capacity) or not self.memory_load(state, items_pointer).tokens:
+                capacity = grow(required)
+            if count != MANY:
+                count = min(count, capacity) if capacity != MANY else count
+            state.lists[list_key] = (count, capacity)
             return Value()
-        if effect in ('list-add', 'list-slot'):
+        if effect in ('list-append', 'list-push', 'list-add', 'list-slot'):
+            if full() or not self.memory_load(state, items_pointer).tokens:
+                if effect in ('list-push', 'list-slot') and count != MANY:
+                    self.unknown('capacity')
+                    return Value(poison=True)
+                capacity = grow(1)
+            elif (count == MANY or capacity == MANY) and effect in ('list-append', 'list-add'):
+                capacity = grow(1)
+            items = self.memory_load(state, items_pointer)
+            slot = Value(frozenset(element(token) for token in items.tokens), poison=items.poison or not items.tokens)
+            if effect in ('list-append', 'list-push'):
+                self.memory_store(state, slot, args[-1], definite=True)
+                state.lists[list_key] = (count if count == MANY else count + 1, capacity)
+                return Value()
+            state.lists[list_key] = (count if count == MANY else count + 1, capacity)
             return slot
         if effect == 'list-pop':
+            items = self.memory_load(state, items_pointer)
+            slot = Value(frozenset(element(token) for token in items.tokens), poison=items.poison or not items.tokens)
+            state.lists[list_key] = (count if count == MANY else max(count - 1, 0), capacity)
             return self.memory_load(state, slot)
         if effect == 'list-deinit':
-            self.free(state, items, args[1] if len(args) > 1 else Value(poison=True), 'many', state.loc)
+            items = self.memory_load(state, items_pointer)
+            self.free(state, items, handle, 'many', state.loc, trusted=True)
+            state.lists.pop(list_key, None)
         return Value()
 
     def normalize(self, state: State):
@@ -376,30 +449,41 @@ class Checker:
             value.origin = (t.region, t.path)
         return value
 
-    def memory_store(self, state: State, pointer: Value, value: Value):
+    def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
-            strong = len(pointer.tokens) == 1 and not token.region.endswith(SUMMARY) and not any(step[1] == '?' for step in token.path)
-            if not strong:
-                cell = (token.region, token.path)
-                occupied = cell in state.memory or any(region == token.region and len(path) > len(token.path) and path[:len(token.path)] == token.path
-                                                      for region, path in state.memory)
-                if not occupied:
-                    strong = True
-            write_cell(state.memory, token.region, token.path, value if strong else union([read_cell(state.memory, token.region, token.path), value]))
-            state.initialized.add((token.region, token.path))
+            unknown_index = any(step[1] == '?' for step in token.path)
+            strong = len(pointer.tokens) == 1 and not token.region.endswith(SUMMARY) and not unknown_index
+            cell = (token.region, token.path)
+            occupied = cell in state.memory or any(region == token.region and len(path) > len(token.path) and path[:len(token.path)] == token.path
+                                                  for region, path in state.memory)
+            if not strong and not occupied and definite:
+                strong = True
+            if strong:
+                write_cell(state.memory, token.region, token.path, value)
+            else:
+                merged = union([read_cell(state.memory, token.region, token.path), value])
+                if not occupied and not definite:
+                    merged = Value(merged.tokens, merged.fields, merged.origin, True, merged.exit_kind, merged.length, merged.constant)
+                write_cell(state.memory, token.region, token.path, merged)
+            if not unknown_index or definite:
+                state.initialized.add((token.region, token.path))
         if pointer.poison or not pointer.tokens:
             self.unknown('unknown-provenance')
 
-    def free(self, state: State, value: Value, handle: Value, extent: str, loc: tuple[int, int]):
+    def free(self, state: State, value: Value, handle: Value, extent: str, loc: tuple[int, int], *, trusted: bool = False):
         if value.length == 'zero':
             return
         if value.poison or not value.tokens:
-            self.unknown('unknown-provenance')
+            if not trusted:
+                self.unknown('unknown-provenance')
+            return
         elementwise = value.origin is not None and any(step[0] == 'elem' for step in value.origin[1])
-        ambiguous = len({token.region for token in value.tokens}) > 1 and not elementwise and not self.teardown_depth
+        ambiguous = len({token.region for token in value.tokens}) > 1 and not elementwise and not self.teardown_depth and not trusted
 
         def invalid(borrow: tuple[int, int], invalidated: tuple[int, int]):
+            if trusted:
+                return
             if ambiguous:
                 self.unknown('ambiguous-free')
             else:
@@ -407,6 +491,10 @@ class Checker:
 
         for token in value.tokens:
             kind = state.kind.get(token.region, 'unknown')
+            if token.region in state.status and trusted:
+                state.status[token.region] = loc
+                state.uncertain.discard(token.region)
+                continue
             if any(step[0] == 'field' for step in token.path):
                 invalid(token.borrow, loc)
                 continue
@@ -443,6 +531,51 @@ class Checker:
                     state.uncertain.add(token.region)
                 else:
                     state.uncertain.discard(token.region)
+
+    def swiss_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
+        if not args or not args[0].tokens or args[0].poison:
+            self.unknown('unknown-provenance')
+            for arg in args:
+                self.use(state, arg)
+            return Value(poison=True)
+        map_key = frozenset((token.region, token.path) for token in args[0].tokens)
+        summary = state.maps.get(map_key, MapSummary())
+        handle = args[1] if len(args) > 1 else Value(poison=True)
+        if effect == 'swiss-get':
+            key = args[1] if len(args) > 1 else Value(poison=True)
+            self.use(state, args[0])
+            self.use(state, key)
+            if summary.empty:
+                return Value(constant=False)
+            for token in summary.keys:
+                self.use(state, Value(frozenset([token])))
+            return Value()
+        if effect == 'swiss-put':
+            key = args[2] if len(args) > 2 else Value(poison=True)
+            if key.poison or not key.tokens:
+                self.unknown('unknown-provenance')
+            self.use(state, args[0])
+            self.use(state, handle)
+            self.use(state, key)
+            tables = summary.tables
+            if not tables:
+                table = fresh(state, heap_site('map', map_key) + ':table')
+                state.kind[table] = 'heap'
+                state.owner[table] = handle_regions(handle)
+                state.extent[table] = 'many'
+                state.status.pop(table, None)
+                state.uncertain.discard(table)
+                if not state.owner[table]:
+                    self.unknown('allocator-handle')
+                tables = frozenset([table])
+            state.maps[map_key] = MapSummary(summary.keys | key.tokens, tables, False)
+            return Value()
+        self.use(state, args[0])
+        self.use(state, handle)
+        for table in summary.tables:
+            self.free(state, Value(frozenset([Token(table, (), state.loc)])), handle, 'many', state.loc, trusted=True)
+        state.maps.pop(map_key, None)
+        return Value()
 
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[tuple[State, Value]]:
         def done(value: Value) -> list[tuple[State, Value]]:
@@ -509,9 +642,7 @@ class Checker:
                     self.use(state, arg)
                 return done(Value())
             if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
-                for index, arg in enumerate(args):
-                    self.use(state, arg, write=effect != 'swiss-get' and index == 0)
-                return done(Value())
+                return done(self.swiss_effect(state, node, frame, effect, args))
             if effect.startswith('list-'):
                 return done(self.list_effect(state, node, frame, effect, args))
         if not name.startswith(self.root_prefixes):
@@ -523,11 +654,15 @@ class Checker:
             return done(Value(poison=True))
         fallback = clone_state(state)
         fallback.errors = {}
-        before_env = state.env
+        before = Frame(state.env, state.checks, state.success, state.assumptions, state.errors)
         before_loc = state.loc
         frame_id = frame + '/' + node.number
         state.env = {}
-        state.callers.append(before_env)
+        state.checks = {}
+        state.success = {}
+        state.assumptions = {}
+        state.errors = {}
+        state.callers.append(before)
         self.active.append(name)
         self.discharged.add(name)
         normal, errors = self.function(self.functions[name][0], state, args, frame_id)
@@ -551,11 +686,15 @@ class Checker:
 
     def resume(self, state: State, frame_id: str, loc: tuple[int, int]) -> State:
         discard_frame(state.memory, frame_id)
-        state.env = state.callers.pop() if state.callers else {}
+        frame = state.callers.pop() if state.callers else Frame({})
+        state.env = frame.env
+        state.checks = frame.checks
+        state.success = frame.success
+        state.assumptions = frame.assumptions
+        state.errors = frame.errors
         state.loc = loc
         state.flow = ''
         state.result = Value()
-        state.errors = {}
         return state
 
     def function(self, fn: Function, state: State, args: list[Value], frame: str) -> tuple[list[tuple[State, Value]], list[State]]:
@@ -639,46 +778,164 @@ class Checker:
             joined.extend(self.select(groups[flow], site + ('' if not flow else ':' + flow)))
         return joined
 
-    def element_free(self, body: list[Instruction]) -> bool:
-        tainted: set[str] = set()
-        found = False
+    def teardown(self, state: State, body: list[Instruction]) -> tuple[str, str] | None:
+        nodes: list[Instruction] = []
+
+        def clean(operand: str) -> str:
+            return operand.strip().rstrip('!')
+
+        def collect(instructions: list[Instruction]):
+            for node in instructions:
+                nodes.append(node)
+                for arm in node.arms:
+                    collect(arm)
+
+        def contains(instructions: list[Instruction], marker: str) -> bool:
+            return any(node.number == marker or node.tag == marker or any(contains(arm, marker) for arm in node.arms)
+                       for node in instructions)
+
+        collect(body)
+        definitions = {node.number: node for node in nodes}
+        if self.active:
+            enclosing: list[Instruction] = []
+
+            def collect_enclosing(instructions: list[Instruction]):
+                for node in instructions:
+                    enclosing.append(node)
+                    for arm in node.arms:
+                        collect_enclosing(arm)
+
+            collect_enclosing(self.functions[self.active[-1]][0].body)
+            for node in enclosing:
+                definitions.setdefault(node.number, node)
+        tainted: dict[str, tuple[str, str]] = {}
+        destructor: tuple[str, str, str] | None = None
         propagation = {'ptr_cast', 'bit_cast', 'addrspace_cast', 'optional_payload', 'unwrap_errunion_payload',
                        'wrap_errunion_payload', 'intcast', 'trunc', 'optional_payload_ptr', 'unwrap_errunion_payload_ptr',
                        'struct_field_ptr', 'slice_elem_ptr', 'ptr_elem_ptr', 'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr',
                        'aggregate_init', 'union_init', 'splat'}
+        for node in nodes:
+            refs = re.findall(r'%([0-9]+)', node.text)
+            tag = node.tag
+            if tag in ('slice_elem_val', 'ptr_elem_val', 'array_elem_val'):
+                operands = parts(node.text)
+                if len(operands) >= 2:
+                    tainted[node.number] = (clean(operands[1]), clean(operands[0]))
+            elif tag == 'load':
+                if refs and refs[-1] in tainted:
+                    tainted[node.number] = tainted[refs[-1]]
+            elif tag.startswith('struct_field_ptr_index_') or tag in propagation:
+                if refs and refs[-1] in tainted:
+                    tainted[node.number] = tainted[refs[-1]]
+            elif tag in ('store', 'store_safe', 'memcpy', 'memmove', 'memset', 'memset_safe'):
+                if len(refs) >= 2 and refs[1] in tainted:
+                    tainted[refs[0]] = tainted[refs[1]]
+            elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
+                functions = re.findall(r"\(function '([^']+)'\)", node.text)
+                contract = contract_match(functions[-1]) if functions else None
+                if contract and contract[1] in ('free-one', 'free-many'):
+                    sources = [ref for ref in refs if ref in tainted]
+                    if sources:
+                        if destructor is not None:
+                            return None
+                        destructor = (node.number, *tainted[sources[-1]])
+        if destructor is None:
+            return None
+        destructor_ref, index, sequence = destructor
+        if not re.fullmatch(r'%[0-9]+', index):
+            return None
+        index_ref = index[1:]
+        index_node = definitions.get(index_ref)
+        if index_node is None or index_node.tag != 'load':
+            return None
+        load_operands = parts(index_node.text)
+        if len(load_operands) < 2 or not re.fullmatch(r'%[0-9]+', clean(load_operands[1])):
+            return None
+        slot = clean(load_operands[1])[1:]
+        slot_value = state.env.get(slot)
+        if slot_value is None or not slot_value.tokens:
+            return None
+        for token in slot_value.tokens:
+            if load_cell(state.memory, token.region, token.path).constant != 0:
+                return None
+        updates = []
+        for node in nodes:
+            refs = re.findall(r'%([0-9]+)', node.text)
+            if node.tag in ('store', 'store_safe') and refs and refs[0] == slot:
+                updates.append(node)
+        if len(updates) != 1:
+            return None
+        update_refs = re.findall(r'%([0-9]+)', updates[0].text)
+        update = definitions.get(update_refs[1]) if len(update_refs) > 1 else None
+        if update is None or update.tag not in ('add', 'add_safe', 'add_wrap'):
+            return None
+        add_operands = [clean(operand) for operand in parts(update.text)]
+        if index not in add_operands or not any(operand in ('@.one_usize', '@.one_u64', '1') for operand in add_operands):
+            return None
 
-        def visit(instructions: list[Instruction]):
-            nonlocal found
-            for node in instructions:
-                if found:
-                    return
-                refs = re.findall(r'%([0-9]+)', node.text)
-                tag = node.tag
-                if tag in ('slice_elem_val', 'ptr_elem_val', 'array_elem_val'):
-                    tainted.add(node.number)
-                elif tag == 'load':
-                    if refs and refs[-1] in tainted:
-                        tainted.add(node.number)
-                elif tag.startswith('struct_field_ptr_index_') or tag in propagation:
-                    if refs and refs[-1] in tainted:
-                        tainted.add(node.number)
-                elif tag in ('store', 'store_safe', 'memcpy', 'memmove', 'memset', 'memset_safe'):
-                    if len(refs) >= 2 and refs[1] in tainted:
-                        tainted.add(refs[0])
-                elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
-                    functions = re.findall(r"\(function '([^']+)'\)", node.text)
-                    contract = contract_match(functions[-1]) if functions else None
-                    if contract and contract[1] in ('free-one', 'free-many') and any(ref in tainted for ref in refs):
-                        found = True
-                        return
-                for arm in node.arms:
-                    visit(arm)
+        def resolve(ref: str) -> str:
+            ref = clean(ref)
+            seen = set()
+            while re.fullmatch(r'%[0-9]+', ref) and ref not in seen:
+                seen.add(ref)
+                node = definitions.get(ref[1:])
+                if node is None or node.tag not in ('bit_cast', 'ptr_cast', 'addrspace_cast', 'intcast', 'trunc'):
+                    break
+                operands = parts(node.text)
+                if not operands or not re.fullmatch(r'%[0-9]+', clean(operands[-1])):
+                    break
+                ref = clean(operands[-1])
+            return ref
 
-        visit(body)
-        return found
+        guard = None
+        for node in nodes:
+            if node.tag not in ('cond_br', 'switch_br') or len(node.arms) != 2:
+                continue
+            condition = re.search(r'%([0-9]+)', node.text)
+            comparison = definitions.get(condition[1]) if condition else None
+            if comparison is None or comparison.tag not in ('cmp_lt', 'cmp_lte', 'cmp_neq', 'cmp_gt', 'cmp_gte'):
+                continue
+            operands = [resolve(operand) for operand in parts(comparison.text)]
+            if index not in operands:
+                continue
+            others = [operand for operand in operands if operand != index]
+            if len(others) != 1 or not re.fullmatch(r'%[0-9]+', others[0]):
+                continue
+            bound = definitions.get(others[0][1:])
+            if bound is None or bound.tag not in ('slice_len', 'ptr_slice_len_ptr'):
+                continue
+            bound_operands = parts(bound.text)
+            if not bound_operands or resolve(bound_operands[-1]) != sequence:
+                continue
+            if contains(node.arms[0], destructor_ref) and not contains(node.arms[1], destructor_ref):
+                continue_arm, exit_arm = node.arms
+            elif contains(node.arms[1], destructor_ref) and not contains(node.arms[0], destructor_ref):
+                continue_arm, exit_arm = node.arms[1], node.arms[0]
+            else:
+                continue
+            if not contains(exit_arm, 'br') and not contains(exit_arm, 'ret'):
+                continue
+            if not (contains(continue_arm, 'repeat') or contains(body, 'repeat')):
+                continue
+            guard = node
+            break
+        if guard is None:
+            return None
+        if sum(1 for node in nodes if node.tag == 'repeat') != 1:
+            return None
+        if any(node.tag in ('ret', 'ret_safe', 'ret_load', 'trap', 'unreach') for node in nodes):
+            return None
+        for node in nodes:
+            refs = re.findall(r'%([0-9]+)', node.text)
+            if node.tag in ('store', 'store_safe', 'memcpy', 'memmove') and refs and refs[0] == sequence[1:]:
+                return None
+        return index_ref, sequence
 
     def instruction(self, state: State, node: Instruction, frame: str, baseline: int) -> list[State]:
         tag, text = node.tag, node.text
+        state.assumptions.pop(node.number, None)
+        state.checks.pop(node.number, None)
+        state.success.pop(node.number, None)
         if tag == 'arg':
             return [state]
         operands = parts(text)
@@ -852,7 +1109,11 @@ class Checker:
         elif tag in ('loop', 'loop_switch_br'):
             if not node.arms:
                 return [state]
-            if self.element_free(node.arms[0]):
+            shape = self.teardown(state, node.arms[0])
+            if shape:
+                sequence = self.value(state, shape[1])
+                if sequence.length == 'zero':
+                    return [clone_state(state)]
                 head = [clone_state(state)]
                 produced = []
                 self.iterations += 1
@@ -871,12 +1132,15 @@ class Checker:
                         output.flow = ''
                         backedges.append(output)
                     else:
+                        if output.flow == 'br:' + node.number:
+                            output.flow = ''
                         exits.append(output)
+                widen_loop(head + backedges)
                 return self.join(head + exits + backedges, 'loop:' + frame + ':' + node.number)
             head = [clone_state(state)]
             previous = None
             exits = []
-            for _ in range(32):
+            for iteration in range(32):
                 produced = []
                 self.iterations += 1
                 for head_state in head:
@@ -890,12 +1154,15 @@ class Checker:
                         output.flow = ''
                         backedges.append(output)
                     else:
+                        if output.flow == 'br:' + node.number:
+                            output.flow = ''
                         exits.append(output)
-                candidates = head + backedges
+                widen_loop(head + backedges)
+                candidates = head + backedges if iteration == 0 else backedges
                 self.normalize_alternatives(candidates)
                 head = self.select(candidates, 'loop:' + frame + ':' + node.number)
-                signature = (tuple(sorted(state_signature(candidate) for candidate in head)),
-                             tuple(sorted(state_signature(candidate) for candidate in exits)))
+                signature = (tuple(sorted((state_signature(candidate) for candidate in head), key=hash)),
+                             tuple(sorted((state_signature(candidate) for candidate in exits), key=hash)))
                 if signature == previous:
                     break
                 previous = signature
@@ -931,11 +1198,19 @@ class Checker:
         elif tag in ('unreach', 'trap'):
             return []
         elif tag in ('memset', 'memset_safe', 'memcpy', 'memmove'):
+            zero_length = len(operands) >= 3 and operands[2] in ('@.zero_usize', '0')
             destination = get(0)
-            if not destination.tokens:
+            if not zero_length and not destination.tokens:
                 self.unknown('unknown-provenance')
-            self.use(state, destination, write=True)
-            if tag not in ('memset', 'memset_safe'):
+            if not zero_length:
+                self.use(state, destination, write=True)
+            if tag in ('memset', 'memset_safe') and not zero_length:
+                for token in destination.tokens:
+                    if token.region in state.byte_regions:
+                        write_cell(state.memory, token.region, token.path, Value())
+                        write_cell(state.memory, token.region, token.path + (('elem', '?'),), Value())
+                        state.initialized.add((token.region, token.path))
+            if tag not in ('memset', 'memset_safe') and not zero_length:
                 source = get(1)
                 if not source.tokens:
                     self.unknown('unknown-provenance')
@@ -944,7 +1219,7 @@ class Checker:
                 if content.poison and not all(token.region in state.byte_regions for token in destination.tokens):
                     self.unknown('memory-copy')
                 for token in destination.tokens:
-                    copy_into(state.memory, token, content)
+                    copy_into(state.memory, token, content, deep=len(operands) < 3)
                     state.initialized.add((token.region, token.path))
         elif tag == 'slice':
             out = get(1)
@@ -983,7 +1258,7 @@ class Checker:
             out.poison = True
         elif tag in ('add_with_overflow', 'sub_with_overflow', 'mul_with_overflow', 'shl_with_overflow'):
             out.fields = (Value(), Value())
-        elif tag in ('slice_len', 'is_null', 'is_non_null'):
+        elif tag == 'slice_len':
             value = get(len(operands) - 1)
             if value.poison:
                 self.unknown('unknown-provenance')
@@ -1015,7 +1290,7 @@ class Checker:
                 kept.initialized &= state.initialized
             else:
                 unique[key] = state
-        ordered = [unique[key] for key in sorted(unique)]
+        ordered = list(unique.values())
         self.peak_alternatives = max(self.peak_alternatives, len(ordered))
         if len(ordered) <= self.alternatives:
             return ordered
@@ -1030,7 +1305,7 @@ class Checker:
             unique = {}
             for alternative in alternatives:
                 unique.setdefault(state_signature(alternative), alternative)
-            ordered = [unique[signature] for signature in sorted(unique)]
+            ordered = list(unique.values())
             if len(ordered) > self.alternatives:
                 site = 'errors:' + key
                 self.merges.add(site)
@@ -1038,6 +1313,7 @@ class Checker:
             state.errors[key] = ordered
 
     def check(self, name: str) -> CheckResult:
+        _CANONICAL.clear()
         self.unproven.clear()
         self.violations.clear()
         self.contracts.clear()
@@ -1081,7 +1357,46 @@ type Memory = dict[tuple[str, Path], Value]
 
 
 SUMMARY = '#0'
+MANY: Literal['many'] = 'many'
 CURRENT = 2
+
+
+def widen_max(left: Count, right: Count) -> Count:
+    if left == MANY or right == MANY:
+        return MANY
+    return max(left, right)
+
+
+def widen_min(left: Count, right: Count) -> Count:
+    if left == MANY:
+        return right
+    if right == MANY:
+        return left
+    return min(left, right)
+
+
+def widen_loop(states: list[State]):
+    keys = {key for state in states for key in state.lists}
+    for key in keys:
+        values = {state.lists.get(key) for state in states}
+        if len(values) > 1:
+            for state in states:
+                if key in state.lists:
+                    state.lists[key] = (MANY, MANY)
+    places = {place for state in states for place in state.memory}
+    for place in places:
+        values = [state.memory.get(place) for state in states]
+        present = [value for value in values if value is not None]
+        if len(present) < 2 or any(value.tokens or value.fields or value.poison or value.length != 'unknown' for value in present):
+            continue
+        if len({canonical(value) for value in present}) > 1:
+            for state in states:
+                if place in state.memory:
+                    state.memory[place] = Value()
+
+
+def heap_site(kind: str, key: frozenset[tuple[str, tuple[tuple[str, int | str], ...]]]) -> str:
+    return 'heap:' + kind + ':' + '|'.join(region + repr(path) for region, path in sorted(key))
 
 
 def fresh(state: State, site: str) -> str:
@@ -1095,6 +1410,10 @@ def generations(state: State, site: str) -> list[int]:
     return sorted({int(region[len(prefix):]) for region in state.kind if region.startswith(prefix) and region[len(prefix):].isdecimal()})
 
 
+def rename_token(token: Token, old: str, new: str) -> Token:
+    return Token(new, token.path, token.borrow, token.identity) if token.region == old else token
+
+
 def rename_value(value: Value, old: str, new: str) -> Value:
     if not any(t.region == old for t in value.tokens) and not value.fields:
         return value
@@ -1104,16 +1423,30 @@ def rename_value(value: Value, old: str, new: str) -> Value:
     return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant)
 
 
-def rename_state(state: State, old: str, new: str):
+def rename_region(state: State, old: str, new: str):
     memory: Memory = {}
     for (region, path), value in state.memory.items():
         key = (new if region == old else region, path)
         renamed = rename_value(value, old, new)
         memory[key] = union([memory[key], renamed]) if key in memory else renamed
     state.memory = memory
+    def renamed(alternative: State) -> State:
+        rename_state(alternative, old, new)
+        return alternative
+
     state.env = {key: rename_value(value, old, new) for key, value in state.env.items()}
-    state.callers = [{key: rename_value(value, old, new) for key, value in env.items()} for env in state.callers]
+    state.callers = [Frame({key: rename_value(value, old, new) for key, value in frame.env.items()},
+                           dict(frame.checks), dict(frame.success), dict(frame.assumptions),
+                           {key: [renamed(alternative) for alternative in alternatives]
+                            for key, alternatives in frame.errors.items()})
+                      for frame in state.callers]
     state.result = rename_value(state.result, old, new)
+    state.maps = {(frozenset((new if region == old else region, path) for region, path in key)):
+                  MapSummary(frozenset(rename_token(token, old, new) for token in summary.keys),
+                             frozenset(new if table == old else table for table in summary.tables), summary.empty)
+                  for key, summary in state.maps.items()}
+    state.lists = {(frozenset((new if region == old else region, path) for region, path in key)): value
+                   for key, value in state.lists.items()}
     for error_states in state.errors.values():
         for error_state in error_states:
             rename_state(error_state, old, new)
@@ -1138,6 +1471,16 @@ def rename_state(state: State, old: str, new: str):
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
     state.initialized = {(new if region == old else region, path) for region, path in state.initialized}
     state.byte_regions = {new if region == old else region for region in state.byte_regions}
+
+
+def rename_state(state: State, old: str, new: str):
+    rename_region(state, old, new)
+    state.generation = {site.replace(old, new): count for site, count in state.generation.items()}
+    derived = {region: region.replace(old, new) for region in list(state.kind)
+               if region.startswith(('heap:list:', 'heap:map:')) and old in region}
+    for source, target in derived.items():
+        if source in state.kind:
+            rename_region(state, source, target)
 
 
 def copied_content(state: State, source: Value) -> Value:
@@ -1175,7 +1518,18 @@ def with_content(value: Value, content: Value) -> Value:
                  value.origin, value.poison or content.poison, value.exit_kind, content.length)
 
 
-def copy_into(memory: Memory, token: Token, content: Value):
+def copy_into(memory: Memory, token: Token, content: Value, *, deep: bool = True):
+    if not deep:
+        for key in [key for key in memory if key[0] == token.region and key[1][:len(token.path)] == token.path and len(key[1]) > len(token.path)]:
+            old = memory[key]
+            memory[key] = union([old, with_content(old, content)])
+        target = token.path[:-1] if token.path and token.path[-1][0] == 'elem' else token.path
+        key = (token.region, target + (('elem', '?'),))
+        old = memory.get(key, Value())
+        memory[key] = union([old, with_content(old, content)])
+        key = (token.region, token.path)
+        memory[key] = with_content(memory.get(key, Value()), content)
+        return
     for key in [key for key in memory if key[0] == token.region and key[1][:len(token.path)] == token.path]:
         memory[key] = with_content(memory[key], content)
     target = token.path[:-1] if token.path and token.path[-1][0] == 'elem' else token.path
@@ -1291,11 +1645,29 @@ def reaches(state: State, result: Value, region: str, frame: str | None) -> str:
     else:
         exited = frame_stack(frame)
         values = [value for (cell_region, _), value in state.memory.items() if not cell_region.startswith(exited)]
-    values += [value for env in state.callers for value in env.values()]
+    values += [value for frame in state.callers for value in frame.env.values()]
+    for summary in state.maps.values():
+        values.append(Value(frozenset(summary.keys) | frozenset(Token(table, (), (0, 0)) for table in summary.tables)))
     values.append(result)
     if any(token.region == region for value in values for token in value.tokens):
         return 'token'
     return 'poison' if any(value.poison for value in values) else ''
+
+
+def intersect_facts(target: dict, other: dict):
+    for key in set(target) | set(other):
+        if target.get(key) != other.get(key):
+            target.pop(key, None)
+
+
+def merge_frames(target: Frame, other: Frame):
+    for key, value in other.env.items():
+        target.env[key] = union([target.env[key], value]) if key in target.env else value
+    intersect_facts(target.checks, other.checks)
+    intersect_facts(target.success, other.success)
+    intersect_facts(target.assumptions, other.assumptions)
+    for key, alternatives in other.errors.items():
+        target.errors.setdefault(key, []).extend(clone_state(alternative) for alternative in alternatives)
 
 
 def merge_into(target: State, other: State):
@@ -1317,16 +1689,27 @@ def merge_into(target: State, other: State):
         target.env[key] = union([target.env[key], value]) if key in target.env else value
     target.initialized &= other.initialized
     target.byte_regions |= other.byte_regions
-    for key, value in other.success.items():
-        if key in target.success and target.success[key] != value:
-            del target.success[key]
+    intersect_facts(target.checks, other.checks)
+    intersect_facts(target.success, other.success)
+    intersect_facts(target.assumptions, other.assumptions)
+    for key, summary in other.maps.items():
+        if key in target.maps:
+            current = target.maps[key]
+            target.maps[key] = MapSummary(current.keys | summary.keys, current.tables | summary.tables,
+                                          current.empty and summary.empty)
         else:
-            target.success[key] = value
-    for key, value in other.assumptions.items():
-        if key in target.assumptions and target.assumptions[key] != value:
-            del target.assumptions[key]
+            target.maps[key] = summary
+    for key, (count, capacity) in other.lists.items():
+        if key in target.lists:
+            current_count, current_capacity = target.lists[key]
+            target.lists[key] = (widen_max(current_count, count), widen_min(current_capacity, capacity))
         else:
-            target.assumptions[key] = value
+            target.lists[key] = (count, 0)
+    if len(target.callers) == len(other.callers):
+        for target_frame, other_frame in zip(target.callers, other.callers):
+            merge_frames(target_frame, other_frame)
+    else:
+        target.callers = []
 
 
 def merge_states(states: list[State], site: str) -> State:
@@ -1348,21 +1731,45 @@ def merge_states(states: list[State], site: str) -> State:
 
 
 
-def canonical(value: Value) -> str:
-    tokens = sorted(repr(token) for token in value.tokens)
-    fields = [canonical(field) for field in value.fields]
-    return repr((tokens, fields, value.origin, value.poison, value.exit_kind, value.length, value.constant))
+def canonical(value: Value):
+    cached = _CANONICAL.get(id(value))
+    if cached is not None and cached[0] is value:
+        return cached[1]
+    key = (tuple(sorted(token_key(token) for token in value.tokens)),
+           tuple(canonical(field) for field in value.fields),
+           value.origin, value.poison, value.exit_kind, value.length, value.constant)
+    _CANONICAL[id(value)] = (value, key)
+    return key
 
 
-def state_signature(state: State, soft: bool = True) -> str:
-    return repr((sorted(state.status.items()), sorted(state.uncertain), sorted(state.kind.items()),
-                 sorted((region, sorted(owner)) for region, owner in state.owner.items()), sorted(state.extent.items()),
-                 sorted(state.generation.items()), sorted(state.checks.items()), sorted(state.success.items()),
-                 sorted(state.assumptions.items()) if soft else (),
-                 sorted((region, path) for region, path in state.initialized) if soft else (), sorted(state.byte_regions), state.flow, canonical(state.result),
-                 sorted((key, tuple(state_signature(alternative) for alternative in alternatives)) for key, alternatives in state.errors.items()),
-                 sorted((repr(k), canonical(v)) for k, v in state.memory.items()), sorted((k, canonical(v)) for k, v in state.env.items()),
-                 sorted((repr(k), v) for k, v in state.suspended.items())))
+_CANONICAL: dict[int, tuple[Value, tuple]] = {}
+
+
+def token_key(token: Token):
+    return token.region, tuple((name, str(index)) for name, index in token.path), token.borrow, token.identity
+
+
+def place_key(place):
+    return place[0], tuple((name, str(index)) for name, index in place[1])
+
+
+def state_signature(state: State, soft: bool = True) -> tuple:
+    frames = tuple((tuple(sorted((key, canonical(value)) for key, value in frame.env.items())),
+                    tuple(sorted(frame.checks.items())), tuple(sorted(frame.success.items())), tuple(sorted(frame.assumptions.items())),
+                    tuple(sorted((key, tuple(state_signature(alternative) for alternative in alternatives))
+                                 for key, alternatives in frame.errors.items())))
+                   for frame in state.callers)
+    maps = tuple(sorted((tuple(sorted(place_key(item) for item in key)), tuple(sorted(token_key(token) for token in summary.keys)),
+                         tuple(sorted(summary.tables)), summary.empty) for key, summary in state.maps.items()))
+    return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
+            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())),
+            tuple(sorted(state.generation.items())), tuple(sorted(state.checks.items())), tuple(sorted(state.success.items())),
+            tuple(sorted(state.assumptions.items())) if soft else (),
+            tuple(sorted((region, path) for region, path in state.initialized)) if soft else (), tuple(sorted(state.byte_regions)), state.flow, canonical(state.result),
+            tuple(sorted((key, tuple(state_signature(alternative) for alternative in alternatives)) for key, alternatives in state.errors.items())),
+            tuple(sorted((place_key(k), canonical(v)) for k, v in state.memory.items())), tuple(sorted((k, canonical(v)) for k, v in state.env.items())),
+            tuple(sorted((token_key(k), v) for k, v in state.suspended.items())), frames, maps,
+            tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())))
 
 
 SCALAR_TAGS = frozenset('add add_safe sub sub_safe mul mul_safe div div_floor div_trunc div_exact rem mod cmp_eq cmp_neq cmp_lt cmp_lte cmp_gt cmp_gte cmp_lte_errors_len bool_not not and or xor bit_and bit_or shl shl_exact shr min max add_wrap sub_wrap mul_wrap add_sat sub_sat shl_sat abs clz ctz popcount byte_swap bit_reverse int_cast fpext reduce get_union_tag is_named_enum_value tag_name error_name int_from_error error_from_int error_set_has_value ret_addr is_null is_non_null is_err is_non_err unwrap_errunion_err wrap_errunion_err err_name int_from_bool slice_len breakpoint fence'.split())

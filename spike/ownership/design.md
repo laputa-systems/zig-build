@@ -335,15 +335,13 @@ end
 
 `writes … opaque` marks allocator- or container-private state that R4 ignores.
 
-**Result borrowing an argument.** This is the SQLite case from the first-acceptance target:
+**SQLite row and statement lifetimes.** A successful `Connection.prepare` creates a statement identity for the C handle `Statement.stmt`. `Statement.step` invalidates the previous row on every exit. The row result carries the statement identity and the new row generation through by-value `Row` copies. `Statement.reset` invalidates the current row and keeps the statement. `Statement.finalize` invalidates both.
 
-```
-contract sqlite.Row.text
-  on normal returns borrow(slot(*arg0 .stmt, row))
-contract sqlite.Statement.step
-  on normal invalidates slot(*arg0, row)
-  on error  invalidates slot(*arg0, row)
-```
+`Row.column` returns a tagged `Value`. The text and blob payloads borrow the current row. `Row.dupe` returns an `OwnedValue` whose text or blob comes from the supplied allocator. `OwnedValue.deinit` frees that allocation. `Statement.parameterName` borrows the statement itself, so the name survives steps and resets.
+
+The AIR prototype trusts the pinned wrapper functions at the C boundary. It represents the potential text and blob payloads with the same abstract region and does not infer a column's tag or length from SQL. Its connection contract covers in-memory opens without diagnostic output, prepares, and closes with no outstanding statements. Other SQLite effects require their own summaries.
+
+**B-tree value pointers.** The AIR contract covers the pinned `stdx.btree.Auto(u32, u32)` instance initialized with `.init`, through its first insertion and a clear. The first `put` allocates the leaf. `getPtr` returns a mutable pointer into that leaf through a const receiver. `clearAndFree` frees the leaf with the original allocator and invalidates every such pointer. These are implementation lifetime effects. The shared `lockPointers` and `unlockPointers` counter models the declared Debug guard. A mutation while locked, an unknown key, or an insertion into a populated tree is unproven under this contract.
 
 ### 4.2 Checking a contract against a visible body
 

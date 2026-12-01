@@ -20,6 +20,7 @@ class CheckResult(TypedDict):
     violations: list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]]
     unproven: list[str]
     contracts: list[str]
+    contract_instances: list[str]
     missing: list[str]
     unresolved: list[tuple[str, tuple[int, int], str]]
     requirements: list[Requirement]
@@ -43,6 +44,7 @@ class Token:
 
 type SliceLength = int | Literal['zero', 'unknown']
 type Initialization = Literal['definite', 'partial']
+type Constant = bool | int | str | None
 
 
 @dataclasses.dataclass
@@ -53,8 +55,13 @@ class Value:
     poison: bool = False
     exit_kind: str = 'normal'
     length: SliceLength = 'unknown'
-    constant: bool | int | None = None
+    constant: Constant = None
     initialization: Initialization = 'definite'
+
+
+def aggregate(fields: tuple[Value, ...]) -> Value:
+    return Value(frozenset(token for field in fields for token in field.tokens), fields,
+                 poison=any(field.poison for field in fields))
 
 
 def empty(value: Value) -> bool:
@@ -66,7 +73,7 @@ def empty(value: Value) -> bool:
 type Path = tuple[tuple[str, int | str], ...]
 type TokenKey = tuple[str, tuple[tuple[str, str], ...], tuple[int, int], str]
 type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
-type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, bool | int | None, Initialization]
+type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, Constant, Initialization]
 type CanonicalCache = dict[int, tuple[Value, Canonical]]
 
 
@@ -206,8 +213,9 @@ def source_line(source: str, function: str) -> int:
 
 
 class Checker:
-    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4):
+    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False):
         self.functions = functions
+        self.sqlite = sqlite
         self.root_prefixes = tuple(root_prefixes)
         self.source_for = source_for
         self.strict = strict
@@ -216,6 +224,7 @@ class Checker:
         self.unproven: set[str] = set()
         self.violations: set[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]] = set()
         self.contracts: set[str] = set()
+        self.contract_instances: set[str] = set()
         self.missing: set[str] = set()
         self.unresolved: set[tuple[str, tuple[int, int], str]] = set()
         self.requirements: set[Requirement] = set()
@@ -295,7 +304,7 @@ class Checker:
             'cmp_lt': lambda a, b: a < b, 'cmp_lte': lambda a, b: a <= b,
             'cmp_gt': lambda a, b: a > b, 'cmp_gte': lambda a, b: a >= b,
         }
-        if tag in comparisons and len(constants) >= 2 and all(constant is not None for constant in constants[:2]):
+        if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
         return Value()
 
@@ -330,6 +339,8 @@ class Checker:
         pieces = parts(typed[1]) if typed else []
         if len(pieces) == 2 and pieces[1].startswith('.{') and pieces[1].endswith('}'):
             return self.constant_aggregate(state, pieces[1])
+        if len(pieces) == 2 and re.fullmatch(r'\.[a-zA-Z_]\w*', pieces[1]):
+            return Value(constant=pieces[1])
         glob = re.search(r'&([\w.]+)', operand)
         if glob:
             region = 'global:' + glob[1]
@@ -362,7 +373,7 @@ class Checker:
                 fields.append(Value(poison=True))
             else:
                 fields.append(self.value(state, '<_, ' + field + '>'))
-        return Value(frozenset(t for f in fields for t in f.tokens), tuple(fields), poison=any(f.poison for f in fields))
+        return aggregate(tuple(fields))
 
     def list_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if not args:
@@ -597,6 +608,186 @@ class Checker:
         state.maps.pop(map_key, None)
         return Value()
 
+    def btree_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
+        def unsupported(reason: str) -> Value:
+            self.unknown('btree-' + reason)
+            return Value(poison=True)
+
+        if not args or args[0].poison or len(args[0].tokens) != 1 or state.merges:
+            return unsupported('receiver')
+        receiver = args[0]
+        tree = self.memory_load(state, receiver)
+        if tree.poison or len(tree.fields) != 7:
+            return unsupported('shape')
+        used, root, stability, *_ = tree.fields
+        token = next(iter(receiver.tokens))
+
+        if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
+            return unsupported('receiver')
+
+        def store_tree_fields(used: Value, root: Value, locks: int, prefix: Value, lowest: Value, highest: Value):
+            guard = aggregate((Value(constant=locks),))
+            self.memory_store(state, receiver, aggregate((used, root, guard, prefix, lowest, highest, tree.fields[6])))
+
+        if len(stability.fields) != 1:
+            return unsupported('lock-depth')
+        lock_state = stability.fields[0].constant
+        locks = 0 if lock_state == '.unlocked' else lock_state
+        if type(locks) is not int or locks < 0:
+            return unsupported('lock-depth')
+        if effect in ('btree-lock', 'btree-unlock'):
+            if effect == 'btree-unlock' and locks == 0:
+                return unsupported('unbalanced-unlock')
+            next_depth = locks + (1 if effect == 'btree-lock' else -1)
+            store_tree_fields(used, root, next_depth, tree.fields[3], tree.fields[4], tree.fields[5])
+            return Value()
+        if effect != 'btree-get' and locks:
+            return unsupported('locked-mutation')
+
+        if used.constant == 0 and root.constant is False:
+            if effect in ('btree-get', 'btree-clear'):
+                return Value(constant=False) if effect == 'btree-get' else Value()
+            key = args[2].constant
+            owners = handle_regions(args[1])
+            if type(key) is not int or not owners or args[1].poison:
+                return unsupported('insertion')
+            region = fresh(state, 'btree-leaf:' + frame + ':' + node.number)
+            state.kind[region] = 'heap'
+            state.owner[region] = owners
+            state.extent[region] = 'one'
+            write_cell(state.memory, region, (('field', 0),), Value(constant=key))
+            write_cell(state.memory, region, (('field', 1),), args[3])
+            leaf = Value(frozenset({Token(region, (), state.loc)}))
+            store_tree_fields(Value(constant=1), leaf, 0, Value(), Value(constant=key), Value(constant=key))
+            return Value()
+
+        if used.constant != 1 or root.poison or len(root.tokens) != 1:
+            return unsupported('shape')
+        leaf = next(iter(root.tokens))
+        if not leaf.region.startswith('btree-leaf:') or leaf.region.endswith(SUMMARY) or leaf.path:
+            return unsupported('leaf')
+        self.use(state, root)
+        if leaf.region in state.status:
+            return Value(poison=True)
+        if effect == 'btree-get':
+            key = args[1].constant
+            stored_key = read_cell(state.memory, leaf.region, (('field', 0),)).constant
+            if type(key) is not int or type(stored_key) is not int:
+                return unsupported('key')
+            if key != stored_key:
+                return Value(constant=False)
+            return Value(frozenset({Token(leaf.region, (('field', 1),), state.loc, frame + ':' + node.number)}))
+        if effect != 'btree-clear':
+            return unsupported('multi-entry-mutation')
+        self.free(state, root, args[1], 'one', state.loc)
+        store_tree_fields(Value(constant=0), Value(constant=False), 0, Value(constant=0),
+                          Value(constant=False), Value(constant=False))
+        return Value()
+
+    def sqlite_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> list[tuple[State, Value]]:
+        def fresh_value(kind: str, owners: frozenset[str] = frozenset()) -> Value:
+            region = fresh(state, kind + ':' + frame + ':' + node.number)
+            state.kind[region] = kind
+            state.owner[region] = owners
+            return Value(frozenset({Token(region, (), state.loc)}))
+
+        def invalidate(region: str):
+            state.status[region] = state.loc
+            state.uncertain.discard(region)
+
+        def unsupported(reason: str) -> list[tuple[State, Value]]:
+            self.unknown('sqlite-' + reason)
+            return [(state, Value(poison=True))]
+
+        if not args or (state.merges and effect != 'sqlite-close'):
+            return unsupported('contract-scope')
+        if effect == 'sqlite-open':
+            if args[0].poison or args[0].tokens:
+                return unsupported('open-options')
+            return [(state, aggregate((fresh_value('sqlite-connection'), Value(constant=False))))]
+
+        receiver = args[0]
+        if effect not in ('sqlite-column', 'sqlite-dupe'):
+            if len(receiver.tokens) != 1 or receiver.poison:
+                return unsupported('receiver')
+            address = next(iter(receiver.tokens))
+            if address.region.endswith(SUMMARY) or any(index == '?' for _, index in address.path):
+                return unsupported('receiver')
+            if state.merges and (address.region, address.path) not in state.initialized:
+                return unsupported('receiver')
+            receiver = self.memory_load(state, receiver)
+        if effect == 'sqlite-owned-deinit':
+            if len(receiver.fields) != 1 or len(receiver.fields[0].fields) != 5:
+                return unsupported('owned-value')
+            self.free(state, receiver.fields[0].fields[3], args[1], 'many', state.loc)
+            self.memory_store(state, args[0], Value(poison=True))
+            return [(state, Value())]
+
+        if effect in ('sqlite-prepare', 'sqlite-close'):
+            kind, field = 'sqlite-connection', 0
+        elif effect in ('sqlite-column', 'sqlite-dupe'):
+            kind, field = 'sqlite-row', 0
+        else:
+            kind, field = 'sqlite-statement', 1
+        if receiver.poison or len(receiver.fields) <= field:
+            return unsupported('receiver')
+        handle = receiver.fields[field]
+        if len(handle.tokens) != 1 or handle.poison:
+            return unsupported('handle')
+        token = next(iter(handle.tokens))
+        region = token.region
+        if token.path or region.endswith(SUMMARY) or state.kind.get(region) != kind:
+            return unsupported('handle')
+        self.use(state, handle)
+        if region in state.status:
+            return [(state, Value(poison=True))]
+
+        if effect == 'sqlite-prepare':
+            if not args[1].tokens or args[1].poison:
+                return unsupported('sql-provenance')
+            self.use(state, args[1])
+            stmt = fresh_value('sqlite-statement', frozenset({region}))
+            return [(state, aggregate((args[0], stmt)))]
+        if effect == 'sqlite-close':
+            if any(child_kind == 'sqlite-statement'
+                   and (state.merges or region in state.owner[child])
+                   and (child not in state.status or child in state.uncertain)
+                   for child, child_kind in state.kind.items()):
+                return unsupported('outstanding-statements')
+            invalidate(region)
+            return [(state, Value())]
+        if effect == 'sqlite-parameter-name':
+            borrow = Value(frozenset({Token(region, (), state.loc)}))
+            return [(clone_state(state), Value(constant=False)), (state, borrow)]
+        if effect in ('sqlite-column', 'sqlite-dupe'):
+            if effect == 'sqlite-dupe':
+                owners = handle_regions(args[1])
+                if not owners or args[1].poison:
+                    return unsupported('allocator')
+                payload = fresh_value('heap', owners)
+                allocation = next(iter(payload.tokens)).region
+                state.extent[allocation] = 'many'
+                state.byte_regions.add(allocation)
+            else:
+                payload = Value(frozenset({Token(region, (), state.loc)}))
+            value = aggregate((Value(), Value(), Value(), payload, payload))
+            return [(state, aggregate((value,)) if effect == 'sqlite-dupe' else value)]
+
+        self.use(state, receiver.fields[0])
+        for child, child_kind in state.kind.items():
+            if child_kind == 'sqlite-row' and region in state.owner[child] and child not in state.status:
+                invalidate(child)
+        if effect == 'sqlite-finalize':
+            invalidate(region)
+        if effect != 'sqlite-step':
+            return [(state, Value())]
+        error = clone_state(state)
+        error.errors = {}
+        state.errors[node.number] = [error]
+        done = clone_state(state)
+        row = fresh_value('sqlite-row', frozenset({region}))
+        return [(done, Value(constant=False)), (state, aggregate((row,)))]
+
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[tuple[State, Value]]:
         def done(value: Value) -> list[tuple[State, Value]]:
             return [(state, value)]
@@ -604,11 +795,13 @@ class Checker:
             self.unresolved.add((self.active[-1], state.loc, name or '<indirect>'))
             self.unknown('unresolved-callee')
             return done(Value(poison=True))
-        contract = contract_match(name)
+        contract = contract_match(name, sqlite=self.sqlite)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
-            state.success[node.number] = True
+            self.contract_instances.add(name)
+            if effect != 'sqlite-step':
+                state.success[node.number] = True
             if effect in ('allocate-one', 'allocate-many'):
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
@@ -663,6 +856,10 @@ class Checker:
                 return done(Value())
             if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
                 return done(self.swiss_effect(state, node, frame, effect, args))
+            if effect.startswith('btree-'):
+                return done(self.btree_effect(state, node, frame, effect, args))
+            if effect.startswith('sqlite-'):
+                return self.sqlite_effect(state, node, frame, effect, args)
             if effect.startswith('list-'):
                 return done(self.list_effect(state, node, frame, effect, args))
         if not name.startswith(self.root_prefixes):
@@ -1343,6 +1540,7 @@ class Checker:
         self.unproven.clear()
         self.violations.clear()
         self.contracts.clear()
+        self.contract_instances.clear()
         self.missing.clear()
         self.unresolved.clear()
         self.requirements.clear()
@@ -1362,7 +1560,7 @@ class Checker:
                 args.append(Value(frozenset([Token(region, (), (source_line(self.source_for(name), name), 1))])) if pointer_type(node.text) or 'mem.Allocator' in node.text else Value())
         self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
-        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
+        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'contract_instances': sorted(self.contract_instances), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
 
 
 PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')

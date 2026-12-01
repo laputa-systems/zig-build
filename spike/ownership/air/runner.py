@@ -66,7 +66,7 @@ def analyze_fixture(item: tuple[Path, Path]) -> tuple[Path, list[list[CheckResul
         checker = Checker(functions, [path.stem + '.'], lambda _name: source, strict, alternatives=ALTERNATIVES)
         results = [checker.check(name) for name in names if len(functions[name]) == 1]
         if len(results) != len(names):
-            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': [], 'visits': 0, 'iterations': 0})
+            results.append({'function': path.stem, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'contract_instances': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': [], 'visits': 0, 'iterations': 0})
         outputs.append(results)
     return path, outputs
 
@@ -130,13 +130,22 @@ def fixtures(check: bool) -> int:
 BPOZ_REVISION = '391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa'
 
 
-def client_dump(client: Path, bpoz: Path) -> Path:
+def client_modules(client: Path, bpoz: Path) -> dict[str, Path]:
+    return {name: bpoz / 'libs' / name / 'src' / 'root.zig'
+            for name in ('sqlite', 'stdx') if f'@import("{name}")' in client.read_text()}
+
+
+def client_dump(client: Path, modules: dict[str, Path]) -> Path:
     scratch = ROOT / '.work/tmp/airzig/bpoz-run' / client.stem
     scratch.mkdir(parents=True, exist_ok=True)
     output = scratch / 'dump.txt'
     env = dict(os.environ, TMPDIR=str(ROOT / '.work/tmp'), ZIG_GLOBAL_CACHE_DIR=str(scratch.parent / 'global'))
     command = [str(ZIG), 'build-exe', '-target', 'x86_64-linux', '-O', 'Debug', '-fno-llvm', '--verbose-air', '-fno-emit-bin',
-               '--cache-dir', str(scratch / 'cache'), '--dep', 'stdx', '-Mroot=' + str(client), '-Mstdx=' + str(bpoz / 'libs/stdx/src/root.zig')]
+               '--cache-dir', str(scratch / 'cache')]
+    for module in modules:
+        command.extend(('--dep', module))
+    command.append('-Mroot=' + str(client))
+    command.extend(f'-M{name}={path}' for name, path in modules.items())
     with output.open('wb') as stream:
         result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, env=env, cwd=ROOT)
     if result.returncode:
@@ -144,16 +153,18 @@ def client_dump(client: Path, bpoz: Path) -> Path:
     return output
 
 
-def analyze_client(client: Path, dump: Path, stdx: Path) -> CheckResult:
+def analyze_client(client: Path, dump: Path, modules: dict[str, Path]) -> CheckResult:
     sources = {client.stem: client.read_text()}
-    for path in stdx.rglob('*.zig'):
-        sources['.'.join(path.relative_to(stdx).with_suffix('').parts)] = path.read_text()
+    if 'stdx' in modules:
+        stdx = modules['stdx'].parent
+        for path in stdx.rglob('*.zig'):
+            sources['.'.join(path.relative_to(stdx).with_suffix('').parts)] = path.read_text()
 
     def source_for(name: str) -> str:
         matches = [key for key in sources if name.startswith(key + '.')]
         return sources[max(matches, key=len)] if matches else ''
 
-    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, alternatives=ALTERNATIVES)
+    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, alternatives=ALTERNATIVES, sqlite='sqlite' in modules)
     return checker.check(client.stem + '.main')
 
 
@@ -161,6 +172,10 @@ def clients(bpoz: Path, check: bool) -> int:
     revision = subprocess.run(['git', '-C', str(bpoz), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     if revision != BPOZ_REVISION:
         raise ValueError(f'big-pile-of-zig is at {revision}, expected {BPOZ_REVISION}')
+    dirty = subprocess.run(['git', '-C', str(bpoz), 'status', '--porcelain', '--untracked-files=all', '--',
+                            'libs/sqlite/src', 'libs/stdx/src'], capture_output=True, text=True, check=True).stdout
+    if dirty:
+        raise ValueError('big-pile-of-zig SQLite or stdx sources differ from the pinned revision')
     paths = sorted((SPIKE / 'bpoz').glob('*.zig'))
     if not ZIG.is_file():
         raise ValueError(f'prototype compiler is missing: {ZIG}')
@@ -168,7 +183,8 @@ def clients(bpoz: Path, check: bool) -> int:
     print('client | expected | checker | agreement | reason | trusted contracts used')
     print('--- | --- | --- | --- | --- | ---')
     for path in paths:
-        result = analyze_client(path, client_dump(path, bpoz), bpoz / 'libs/stdx/src')
+        modules = client_modules(path, bpoz)
+        result = analyze_client(path, client_dump(path, modules), modules)
         expected = header(path)['expect']
         reason, contracts = describe([result])
         print(f"{path.stem} | {expected} | {result['verdict']} | {'yes' if result['verdict'] == expected else 'no'} | {reason} | {contracts}")
@@ -216,7 +232,7 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
         if os.environ.get('AIR_PROGRESS'):
             print(f'checking {index}/{len(names)} {name}', file=sys.stderr, flush=True)
         if len(functions[name]) != 1:
-            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': [], 'visits': 0, 'iterations': 0})
+            results.append({'function': name, 'verdict': 'unproven', 'violations': [], 'unproven': ['unresolved-callee'], 'contracts': [], 'contract_instances': [], 'missing': [], 'unresolved': [], 'requirements': [], 'discharged': [], 'alternatives': 0, 'merges': [], 'visits': 0, 'iterations': 0})
             continue
         checker = Checker(functions, prefixes, source_for, strict, visit_budget, alternatives)
         results.append(checker.check(name))

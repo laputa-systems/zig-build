@@ -1,6 +1,6 @@
 import unittest
 
-from checker import Checker, CheckResult, Frame, State, Token, Value, canonical, merge_states, state_signature, union
+from checker import Checker, CheckResult, Frame, State, Token, Value, aggregate, canonical, merge_states, state_signature, union
 from parser import Function, Instruction, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
@@ -18,6 +18,75 @@ class CheckerTests(unittest.TestCase):
             all_functions.update(functions)
         checker = Checker(all_functions, ['example.'], lambda _: 'fn main() void {}', strict)
         return checker.check('example.main')
+
+    def test_sqlite_row_invalidation_is_shared_by_statement_aliases(self):
+        step_name = 'root.Statement.step'
+        checker = Checker({step_name: [Function(step_name, [])]}, [], lambda _: '', sqlite=True)
+        statement = Token('statement', (), (1, 1))
+        first_row = Token('first-row', (), (3, 1))
+        connection = Value(frozenset({Token('connection-wrapper', (), (1, 1))}))
+        state = State(
+            kind={'statement': 'sqlite-statement', 'other-statement': 'sqlite-statement',
+                  'first-row': 'sqlite-row', 'other-row': 'sqlite-row'},
+            owner={'first-row': frozenset({'statement'}), 'other-row': frozenset({'other-statement'})},
+        )
+        original = Value(frozenset({Token('original', (), (1, 1))}))
+        alias = Value(frozenset({Token('alias', (), (5, 1))}))
+        checker.memory_store(state, original, aggregate((connection, Value(frozenset({statement})))))
+        checker.memory_store(state, alias, checker.memory_load(state, original))
+
+        column = Instruction('1', 'call', '', [])
+        row = aggregate((Value(frozenset({first_row})),))
+        _, value = checker.sqlite_effect(state, column, 'main', 'sqlite-column', [row, Value(constant=0)])[0]
+        self.assertEqual(value.fields[3].tokens, value.fields[4].tokens)
+        self.assertEqual({token.region for token in value.fields[4].tokens}, {'first-row'})
+        state.env['10'] = value.fields[4]
+
+        step = Instruction('2', 'call', '', [])
+        state.loc = (6, 5)
+        done, current = checker.call(state, step, [alias], step_name, 'main')
+        checker.instruction(state, Instruction('3', 'is_non_err', '%2)', []), 'main', 1)
+        self.assertIsNone(state.env['3'].constant)
+        stale_read = Instruction('5', 'slice_elem_val', '%10, @.zero_usize)', [])
+        checker.instruction(state, Instruction('4', 'cond_br', '%3, {', [[], [stale_read]]), 'main', 1)
+        self.assertIn(('R1', (0, 0), (6, 5), (6, 5)), checker.violations)
+        for outcome in (done[0], current[0], state.errors['2'][0]):
+            self.assertEqual(outcome.status, {'first-row': (6, 5)})
+        self.assertIs(done[1].constant, False)
+        replacement = next(iter(current[1].tokens)).region
+        self.assertNotIn(replacement, state.errors['2'][0].kind)
+
+        reset = Instruction('3', 'call', '', [])
+        state.loc = (7, 5)
+        checker.sqlite_effect(state, reset, 'main', 'sqlite-reset', [original])
+        self.assertEqual(state.status, {'first-row': (6, 5), replacement: (7, 5)})
+        self.assertFalse(checker.unproven)
+
+
+    def test_sqlite_close_requires_definite_finalization_after_a_merge(self):
+        checker = Checker({}, [], lambda _: '')
+        db = Value(frozenset({Token('connection-wrapper', (), (1, 1))}))
+        handle = Value(frozenset({Token('connection', (), (1, 1))}))
+        state = State(
+            kind={'connection': 'sqlite-connection', 'statement': 'sqlite-statement'},
+            owner={'statement': frozenset({'connection'})},
+            status={'statement': (3, 1)},
+            uncertain={'statement'},
+            merges=frozenset({'return:exercise'}),
+            loc=(4, 1),
+        )
+        checker.memory_store(state, db, aggregate((handle, Value(constant=False))))
+        close = Instruction('1', 'call', '', [])
+        checker.sqlite_effect(state, close, 'main', 'sqlite-close', [db])
+        self.assertIn('sqlite-outstanding-statements', checker.unproven)
+        self.assertNotIn('connection', state.status)
+
+        checker.unproven.clear()
+        state.uncertain.clear()
+        checker.sqlite_effect(state, close, 'main', 'sqlite-close', [db])
+        self.assertFalse(checker.unproven)
+        self.assertEqual(state.status['connection'], (4, 1))
+
 
     def test_ret_load_reads_return_slot(self):
         result = self.check('''
@@ -911,6 +980,8 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result['unproven'], [])
         self.assertTrue(any('swiss' in name and 'put' in name for name in result['contracts']))
         self.assertTrue(any('swiss' in name and 'deinit' in name for name in result['contracts']))
+        self.assertIn(SWISS + '.put', result['contract_instances'])
+        self.assertIn(SWISS + '.deinit', result['contract_instances'])
 
     def test_swiss_map_get_reads_the_key_and_catches_dead_bytes(self):
         result = self.check(f"""

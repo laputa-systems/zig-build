@@ -1,5 +1,7 @@
 import re
 
+BTREE_U32_MAP = r'btree\.map\.Custom\(u32,u32,btree\.map\.AutoContext\(u32\),\.\{ \.max = 31, \.width = null \}\)'
+
 CONTRACTS = (
     (r'lang\.returnError', 'observe', 'error return trace bookkeeping'),
     (r'debug\.print(?:__func_\d+)?', 'print', 'stderr and writer internals'),
@@ -29,11 +31,30 @@ CONTRACTS = (
     (r'swiss\.map\.Custom\(.*StringContext.*\)\.get', 'swiss-get', 'reads the key and stored key bytes; no ownership effect'),
     (r'swiss\.map\.Custom\(.*StringContext.*\)\.put', 'swiss-put', 'retains a borrowed key descriptor; table growth does not free key payloads'),
     (r'swiss\.map\.Custom\(.*StringContext.*\)\.deinit', 'swiss-deinit', 'frees table storage without reading or freeing key payloads'),
+    (BTREE_U32_MAP + r'\.put', 'btree-put', 'creates the first leaf in an empty tree'),
+    (BTREE_U32_MAP + r'\.getPtr', 'btree-get', 'returns an interior pointer to the matching value in the single leaf'),
+    (BTREE_U32_MAP + r'\.lockPointers', 'btree-lock', 'adds a shared pointer stability guard'),
+    (BTREE_U32_MAP + r'\.unlockPointers', 'btree-unlock', 'releases one shared pointer stability guard'),
+    (BTREE_U32_MAP + r'\.clearAndFree', 'btree-clear', 'frees the single leaf when no stability guard remains'),
 )
 
 
-def match(name: str) -> tuple[str, str, str] | None:
-    for pattern, effect, reason in CONTRACTS:
+SQLITE_CONTRACTS = (
+    (r'root\.Connection\.openMemory', 'sqlite-open', 'opens an unshared in-memory connection without a diagnostic output'),
+    (r'root\.Connection\.prepare', 'sqlite-prepare', 'reads the SQL and creates a statement tied to the connection'),
+    (r'root\.Connection\.close', 'sqlite-close', 'releases a connection with no outstanding statements'),
+    (r'root\.Statement\.step', 'sqlite-step', 'replaces the current row on success, completion, and error'),
+    (r'root\.Statement\.reset', 'sqlite-reset', 'invalidates the current row and keeps the statement'),
+    (r'root\.Statement\.finalize', 'sqlite-finalize', 'invalidates the statement and its current row'),
+    (r'root\.Statement\.parameterName', 'sqlite-parameter-name', 'borrows parameter metadata from the statement'),
+    (r'root\.Row\.column', 'sqlite-column', 'borrows the payload in the text and blob cases'),
+    (r'root\.Row\.dupe', 'sqlite-dupe', 'copies text and blob into independently allocated storage'),
+    (r'root\.OwnedValue\.deinit', 'sqlite-owned-deinit', 'frees the text or blob allocation with the supplied allocator'),
+)
+
+
+def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
+    for pattern, effect, reason in (CONTRACTS + SQLITE_CONTRACTS if sqlite else CONTRACTS):
         if re.fullmatch(pattern, name):
             return pattern, effect, reason
     return None

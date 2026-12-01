@@ -91,6 +91,8 @@ def _operand(value: object, depth: int = 0) -> Operand:
             raise ValueError('structured literal requires a type')
         type_name = _string(value['type'], 'operand type')
         if kind == 'static_address':
+            if not type_name.startswith(('*', '[*')):
+                raise ValueError('static address requires a pointer type')
             address = _declaration(value[kind])
             if not address.rsplit('::', 1)[1].startswith('@'):
                 raise ValueError('static address requires a declaration offset')

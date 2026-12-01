@@ -1,0 +1,92 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -15 +15 @@
+-    array: struct { child: *const Type, len: u64 },
++    array: struct { child: *const Type, len: u64, sentinel: ?*const Value },
+@@ -37 +37 @@
+-        sentinel: enum { none, unsupported },
++        sentinel: ?*const Value,
+@@ -168 +168 @@
+-                try self.byte(10);
++                try self.byte(if (array.sentinel == null) 10 else 16);
+@@ -170,0 +171 @@
++                if (array.sentinel) |item| try self.value(item.*, depth + 1);
+@@ -211 +212 @@
+-                if (p.address_space != .generic or p.sentinel != .none) return error.Unsupported;
++                if (p.address_space != .generic) return error.Unsupported;
+@@ -225 +226,4 @@
+-                try self.byte(0);
++                if (p.sentinel) |item| {
++                    try self.byte(1);
++                    try self.value(item.*, depth + 1);
++                } else try self.byte(0);
+@@ -416 +420 @@
+-    var pointer: Type = .{ .pointer = .{ .child = &child, .size = .one, .alignment = 0, .is_const = false, .is_volatile = false, .is_allowzero = false, .address_space = .generic, .vector_index = null, .host_size = 0, .bit_offset = 0, .sentinel = .none } };
++    var pointer: Type = .{ .pointer = .{ .child = &child, .size = .one, .alignment = 0, .is_const = false, .is_volatile = false, .is_allowzero = false, .address_space = .generic, .vector_index = null, .host_size = 0, .bit_offset = 0, .sentinel = null } };
+@@ -439 +443 @@
+-    pointer.pointer.sentinel = .unsupported;
++    pointer.pointer.sentinel = &.unsupported;
+@@ -441 +445 @@
+-    pointer.pointer.sentinel = .none;
++    pointer.pointer.sentinel = null;
+@@ -452 +456 @@
+-    var pointer: Type = .{ .pointer = .{ .child = &child, .size = .many, .alignment = 63, .is_const = false, .is_volatile = false, .is_allowzero = false, .address_space = .generic, .vector_index = null, .host_size = 0, .bit_offset = 0, .sentinel = .none } };
++    var pointer: Type = .{ .pointer = .{ .child = &child, .size = .many, .alignment = 63, .is_const = false, .is_volatile = false, .is_allowzero = false, .address_space = .generic, .vector_index = null, .host_size = 0, .bit_offset = 0, .sentinel = null } };
+@@ -594,3 +598,5 @@
+-        .{ .array = .{ .child = &.bool, .len = 2 } },
+-        .{ .array = .{ .child = &.bool, .len = 3 } },
+-        .{ .array = .{ .child = &.{ .int = .{ .bits = 8, .signed = false } }, .len = 2 } },
++        .{ .array = .{ .child = &.bool, .len = 2, .sentinel = null } },
++        .{ .array = .{ .child = &.bool, .len = 3, .sentinel = null } },
++        .{ .array = .{ .child = &.{ .int = .{ .bits = 8, .signed = false } }, .len = 2, .sentinel = null } },
++        .{ .array = .{ .child = &.bool, .len = 2, .sentinel = &.{ .boolean = false } } },
++        .{ .array = .{ .child = &.bool, .len = 2, .sentinel = &.{ .boolean = true } } },
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -21 +21,4 @@
+-    const source = try Declaration.resolve(a, zcu, func_index);
++    const source = Declaration.resolve(a, zcu, func_index) catch |err| {
++        log.debug("function declaration: {t}", .{err});
++        return err;
++    };
+@@ -149 +152,4 @@
+-            else => error.Unsupported,
++            else => {
++                log.debug("unsupported simple type {t}", .{simple});
++                return error.Unsupported;
++            },
+@@ -157 +162,0 @@
+-            if (array.sentinel != .none) return error.Unsupported;
+@@ -160 +165,5 @@
+-            break :array_type .{ .array = .{ .child = child, .len = array.len } };
++            break :array_type .{ .array = .{
++                .child = child,
++                .len = array.len,
++                .sentinel = try sentinelValue(a, zcu, array.sentinel, snapshot, depth + 1),
++            } };
+@@ -189 +198 @@
+-            if (pointer.sentinel != .none or pointer.flags.address_space != .generic) return error.Unsupported;
++            if (pointer.flags.address_space != .generic) return error.Unsupported;
+@@ -203 +212 @@
+-                .sentinel = .none,
++                .sentinel = try sentinelValue(a, zcu, pointer.sentinel, snapshot, depth + 1),
+@@ -224 +233,4 @@
+-        else => error.Unsupported,
++        else => |key| {
++            log.debug("unsupported type key {t}", .{key});
++            return error.Unsupported;
++        },
+@@ -227,0 +240,7 @@
++fn sentinelValue(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, depth: u8) !?*const Identity.Value {
++    if (index == .none) return null;
++    const sentinel = try a.create(Identity.Value);
++    sentinel.* = try value(a, zcu, index, snapshot, depth);
++    return sentinel;
++}
++
+@@ -374 +393,4 @@
+-        else => error.Unsupported,
++        else => |key| {
++            log.debug("unsupported value key {t}", .{key});
++            return error.Unsupported;
++        },

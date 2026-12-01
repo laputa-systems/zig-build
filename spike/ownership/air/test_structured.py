@@ -74,6 +74,7 @@ class StructuredTests(unittest.TestCase):
                     {'undefined': False, 'type': 'u8'}, {'undefined': True},
                     {'static_address': 'std:heap/../main.zig::@15', 'type': '*const VTable'},
                     {'static_address': 'std:heap/PageAllocator.zig::vtable', 'type': '*const VTable'},
+                    {'static_address': 'std:heap/PageAllocator.zig::@15', 'type': 'u8'},
                     {'static_address': 'std:heap/PageAllocator.zig::@15'}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])

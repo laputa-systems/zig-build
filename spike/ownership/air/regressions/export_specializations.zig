@@ -58,3 +58,11 @@ noinline fn fromCallback(comptime callback: fn (u8) u8, value: u8) u8 {
 export fn callbacks(value: u8) u8 {
     return fromCallback(first, value) +% fromCallback(second, value);
 }
+
+noinline fn fromSentinel(comptime T: type, value: u8) u8 {
+    return if (T == [:0]const u8) value else value +% 1;
+}
+
+export fn sentinels(value: u8) u8 {
+    return fromSentinel([:0]const u8, value) +% fromSentinel([:1]const u8, value);
+}

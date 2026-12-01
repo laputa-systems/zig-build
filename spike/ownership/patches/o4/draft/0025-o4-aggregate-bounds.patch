@@ -1,0 +1,63 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -94,2 +94,7 @@
+-fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, depth: usize) anyerror!void {
+-    if (depth > 64) {
++fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index) !void {
++    var remaining: usize = 1024;
++    try writeAggregateElement(out, zcu, index, 0, &remaining);
++}
++
++fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, depth: usize, remaining: *usize) anyerror!void {
++    if (depth >= 64) {
+@@ -96,0 +102,4 @@
++        return;
++    }
++    if (remaining.* == 0) {
++        try out.writeAll("{\"unsupported\":\"aggregate expansion limit\"}");
+@@ -98,0 +108 @@
++    remaining.* -= 1;
+@@ -110,2 +120,2 @@
+-            if (value.storage == .repeated_elem and length > 1024) {
+-                try out.writeAll("{\"unsupported\":\"repeated aggregate expansion limit\"}");
++            if (length > remaining.*) {
++                try out.writeAll("{\"unsupported\":\"aggregate expansion limit\"}");
+@@ -122 +132 @@
+-                try writeAggregateValue(out, zcu, element, depth + 1);
++                try writeAggregateElement(out, zcu, element, depth + 1, remaining);
+@@ -183 +193 @@
+-            .aggregate, .undef => try writeAggregateValue(out, zcu, interned, 0),
++            .aggregate, .undef => try writeAggregateValue(out, zcu, interned),
+@@ -415 +425 @@
+-    try writeAggregateValue(&out.writer, &zcu, item, 0);
++    try writeAggregateValue(&out.writer, &zcu, item);
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -8,0 +9 @@
++const log = std.log.scoped(.ownership_identity);
+@@ -51,0 +53 @@
++    var unsupported: usize = 0;
+@@ -54 +56,10 @@
+-        const encoded = try Instance.encode(a, zcu, index, inputs);
++        const encoded = Instance.encode(a, zcu, index, inputs) catch |err| switch (err) {
++            error.Unsupported => {
++                unsupported += 1;
++                const ip = &zcu.intern_pool;
++                const function = ip.indexToKey(index).func;
++                log.debug("unsupported function {s}", .{ip.getNav(function.owner_nav).fqn.toSlice(ip)});
++                continue;
++            },
++            else => |failure| return failure,
++        };
+@@ -58,0 +70,4 @@
++    if (unsupported != 0) {
++        log.debug("{d}/{d} function identities unsupported", .{ unsupported, bodies.count() });
++        return error.Unsupported;
++    }
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -45,0 +46,4 @@
++    .log_scope_levels = if (build_options.enable_logging)
++        &.{.{ .scope = .ownership_identity, .level = .debug }}
++    else
++        &.{},

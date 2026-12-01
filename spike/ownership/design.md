@@ -135,7 +135,7 @@ The proposed format is versioned UTF-8 JSON Lines with a header, function record
 
 Source spans carry one-based file coordinates. The optional source context contains an `inline_calls` list of call-site spans ordered from innermost to outermost and a Boolean `cleanup` marker. The control-flow graph records which exits execute a cleanup.
 
-Operands carry instruction references, types, function instances, or typed values. Version 4 carries aggregate elements in order and identifies undefined elements explicitly. An address of a file-scope declaration uses the same stable declaration key as a function. The checker can establish the address's lifetime and must establish the pointee's contents separately. The checker normalizes these operands directly into the existing Python interpreter. All analyzed bodies are exported regardless of the contract set.
+Operands carry instruction references, types, function instances, or typed values. Version 4 carries aggregate elements in order and identifies undefined elements explicitly. Aggregate expansion emits an unsupported operand when it reaches the node or nesting budget. An address of a file-scope declaration uses the same stable declaration key as a function. The checker can establish the address's lifetime and must establish the pointee's contents separately. The checker normalizes these operands directly into the existing Python interpreter. All analyzed bodies are exported regardless of the contract set.
 
 ### 3.2 Stable identities
 

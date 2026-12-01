@@ -122,7 +122,8 @@ export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
     cd "$O4_DIR/source" || exit 1
     digest=$(cat src/main.zig src/Compilation.zig src/Zcu/PerThread.zig \
         src/Ownership.zig src/Sema.zig src/OwnershipSource.zig \
-        src/OwnershipDeclaration.zig | shasum -a 256)
+        src/OwnershipDeclaration.zig src/OwnershipInventory.zig \
+        src/OwnershipInventoryDigest.zig | shasum -a 256)
     "$OFFICIAL_ZIG" build -Doptimize=ReleaseFast -Ddebug-extensions=true \
         -Denable-llvm=false -Duse-llvm=true -Dno-langref=true \
         "-Dversion-string=0.17.1+ownership.${digest%% *}" --prefix "$O4_DIR/out" -j2
@@ -137,7 +138,7 @@ jaq -c 'select(.name == "export_pair.stale") | .body[] | recurse(.arms[][]?) |
     select(.tag == "call" or .tag == "load") | {tag, result_type, source}' "$O4_DIR/air-fstrip.jsonl"
 ```
 
-The ownership probe bypasses the ZIR and ZOIR caches so its source facts use the bytes AstGen analyzed. This check primes the ordinary ZIR cache, changes a source literal while preserving the file metadata used by that cache, and checks the exported return literal.
+The ownership probe bypasses the ZIR and ZOIR caches so its source facts use the bytes AstGen analyzed. This check primes the ordinary ZIR cache, changes a source literal while preserving the file metadata used by that cache, and checks the exported return literal. It also checks that the post-Sema inventory captures embedded bytes, tracks strip options, stays stable on repeat and relocation, and emits no inventory after a source-analysis failure.
 
 ```sh
 sh bootstrap/buildlib-run -- -B spike/ownership/air/regressions/check_probe_inputs.py "$O4_DIR/out/bin/zig"

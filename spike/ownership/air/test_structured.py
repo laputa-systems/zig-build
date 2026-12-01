@@ -52,6 +52,20 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
 
+    def test_byte_slice_requires_const_bytes_and_bounded_length(self):
+        literals = [{'byte_slice': 8, 'type': '[]const u8'}, {'byte_slice': 0, 'type': '[]const u8'}]
+        node = dict(NODE, operands=literals)
+        operands = self.parse([HEADER, dict(FUNC, body=[node]), FOOTER])[FUNCTION_ID][0].body[0].operands
+        self.assertEqual([(operand.kind, operand.value) for operand in operands], [('byte_slice', 8), ('byte_slice', 0)])
+        for bad in ({'byte_slice': -1, 'type': '[]const u8'},
+                    {'byte_slice': 1 << 64, 'type': '[]const u8'},
+                    {'byte_slice': True, 'type': '[]const u8'},
+                    {'byte_slice': 8, 'type': '[]u8'},
+                    {'byte_slice': 8, 'type': '[*]const u8'},
+                    {'byte_slice': 8, 'type': '[]const u8', 'offset': 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
+
     def test_typed_error_and_error_union_literals(self):
         literals = [
             {'error': 'Shared', 'type': 'error{Shared}'},

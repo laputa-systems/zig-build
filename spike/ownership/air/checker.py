@@ -331,6 +331,8 @@ class Checker:
         if value.poison or value.initialization == 'partial':
             self.unknown('unknown-provenance')
         for token in value.tokens:
+            if write and state.kind.get(token.region) == 'const':
+                self.unknown('immutable-storage-write')
             if state.kind.get(token.region) == 'param':
                 self.requirements.add(('live', token.region, token.path, ()))
             dead = state.status.get(token.region)
@@ -427,6 +429,12 @@ class Checker:
                 return dataclasses.replace(self.value(state, operand.value[0]), exit_kind='success')
             if operand.kind == 'undefined':
                 return Value(poison=True, initialization='partial')
+            if operand.kind == 'byte_slice' and type(operand.value) is int:
+                region = 'global:literal-bytes#0'
+                state.kind[region] = 'const'
+                state.byte_regions.add(region)
+                return Value(frozenset([Token(region, (), state.loc)]),
+                             length='zero' if operand.value == 0 else operand.value)
             if operand.kind == 'static_address' and isinstance(operand.value, str):
                 region = 'global:decl:' + operand.value
                 state.kind[region] = 'global'

@@ -348,7 +348,6 @@ class Checker:
         self.peak_alternatives = 0
         self.merges: set[str] = set()
         self.iterations = 0
-        self.canonical_cache: CanonicalCache = {}
         self.teardown_depth = 0
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
 
@@ -1904,7 +1903,7 @@ class Checker:
                         if output.flow == 'br:' + node.number:
                             output.flow = ''
                         exits.append(output)
-                widen_loop(head + backedges, self.canonical_cache)
+                widen_loop(head + backedges)
                 return self.join(head + exits + backedges, 'loop:' + frame + ':' + node.number)
             head = [clone_state(state)]
             previous = None
@@ -1930,11 +1929,11 @@ class Checker:
                 exits = self.join(exits, site + ':exit')
                 if not backedges:
                     break
-                widen_loop(head + backedges, self.canonical_cache)
+                widen_loop(head + backedges)
                 self.normalize_alternatives(backedges)
                 head = self.select(backedges, site)
-                signature = (frozenset(state_signature(candidate, cache=self.canonical_cache) for candidate in head),
-                             frozenset(state_signature(candidate, cache=self.canonical_cache) for candidate in exits))
+                signature = (frozenset(state_signature(candidate) for candidate in head),
+                             frozenset(state_signature(candidate) for candidate in exits))
                 if signature == previous:
                     break
                 previous = signature
@@ -2062,8 +2061,9 @@ class Checker:
 
     def select(self, states: list[State], site: str) -> list[State]:
         unique = {}
+        cache: CanonicalCache = {}
         for state in states:
-            key = state_signature(state, soft=False, cache=self.canonical_cache)
+            key = state_signature(state, soft=False, cache=cache)
             if key in unique:
                 kept = unique[key]
                 for ref, value in list(kept.assumptions.items()):
@@ -2079,7 +2079,6 @@ class Checker:
         return [merge_states(ordered, site)]
 
     def check(self, name: str) -> CheckResult:
-        self.canonical_cache.clear()
         self.unproven.clear()
         self.violations.clear()
         self.contracts.clear()
@@ -2144,7 +2143,8 @@ def widen_min(left: Count, right: Count) -> Count:
     return min(left, right)
 
 
-def widen_loop(states: list[State], cache: CanonicalCache | None = None):
+def widen_loop(states: list[State]):
+    cache: CanonicalCache = {}
     keys = {key for state in states for key in state.lists}
     for key in keys:
         values = {state.lists.get(key) for state in states}

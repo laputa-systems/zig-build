@@ -10,6 +10,14 @@ SWISS = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
 SWISS_FUNCTIONS = dict(ALLOCATOR, **{SWISS + '.' + name: [Function(SWISS + '.' + name, [])] for name in ('get', 'put', 'deinit')})
 
 class CheckerTests(unittest.TestCase):
+    def test_branch_selection_rechecks_changed_value_provenance(self):
+        checker = Checker({}, [], lambda _: '')
+        left = State(env={'0': Value()})
+        right = State(env={'0': Value()})
+        self.assertEqual(len(checker.select([left, right], 'before')), 1)
+        right.env['0'].poison = True
+        self.assertEqual(len(checker.select([left, right], 'after')), 2)
+
     def check(self, lines: str, strict: bool = False, functions: dict[str, list[Function]] | None = None, *, alternatives: int = 4) -> CheckResult:
         body = [line for line in lines.splitlines() if line]
         function = Function('example.main', body)

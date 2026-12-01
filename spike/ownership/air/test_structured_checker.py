@@ -11,6 +11,11 @@ from parser import Function, Instruction, Operand, SourceLocation
 from structured import read_export
 
 
+ROOT_ID = 'c' * 64
+CREATE_ID = 'd' * 64
+DESTROY_ID = 'e' * 64
+
+
 class StructuredCheckerTests(unittest.TestCase):
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
                          inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE):
@@ -32,7 +37,7 @@ class StructuredCheckerTests(unittest.TestCase):
         ] if through_slot else []
         loads = [instruction(10, 'load', (ref(8),), result_type='*u8')] if through_slot else []
         loads.append(instruction(6, 'load', (ref(10 if through_slot else 3),), result_type='u8'))
-        release = instruction(5, 'call', (Operand('function', 'destroy-id'), ref(0), ref(3)),
+        release = instruction(5, 'call', (Operand('function', DESTROY_ID), ref(0), ref(3)),
                               result_type='void', source=SourceLocation('release.zig', 9, 14, 'inline release'))
         if inline_block:
             release = instruction(11, 'dbg_inline_block', arms=[[
@@ -40,7 +45,7 @@ class StructuredCheckerTests(unittest.TestCase):
             ]], result_type='void')
         body = [
             instruction(0, 'alloc', result_type='*mem.Allocator'),
-            instruction(1, 'call', (Operand('function', 'create-id'), ref(0)), result_type=allocation_type),
+            instruction(1, 'call', (Operand('function', CREATE_ID), ref(0)), result_type=allocation_type),
             instruction(3, 'try', (ref(1),), arms=[[instruction(2, 'ret_safe', (zero,))]], result_type='*u8'),
             instruction(4, 'store', (ref(3), zero)),
             *before_release,
@@ -66,11 +71,11 @@ class StructuredCheckerTests(unittest.TestCase):
             {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
-            {'kind': 'func', 'id': 'root-id', 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
+            {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
-            {'kind': 'func', 'id': 'create-id', 'decl': 'std:mem/Allocator.zig::create',
+            {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::create',
              'file': 'mem/Allocator.zig', 'body': [], 'source_digest': source_digest},
-            {'kind': 'func', 'id': 'destroy-id', 'decl': 'std:mem/Allocator.zig::destroy',
+            {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::destroy',
              'file': 'mem/Allocator.zig', 'body': [], 'source_digest': source_digest},
         ]
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
@@ -81,7 +86,7 @@ class StructuredCheckerTests(unittest.TestCase):
             path.write_bytes(data)
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
-        return Checker(functions, [], lambda _: '').check('root-id')
+        return Checker(functions, [], lambda _: '').check(ROOT_ID)
 
     def test_shared_transfers_keep_cross_file_locations_and_trust(self):
         valid = self.check_allocation(stale=False)
@@ -91,7 +96,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(stale['violations'], [
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
         ])
-        self.assertEqual(stale['contract_instances'], ['create-id', 'destroy-id'])
+        self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID])
 
     def test_inline_expansion_applies_teardown_once(self):
         for stale in (False, True):
@@ -124,6 +129,6 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
 
     def test_unreviewed_declaration_does_not_get_a_contract(self):
-        result = self.check_allocation(stale=False, source_digest='wrong')
+        result = self.check_allocation(stale=False, source_digest='f' * 64)
         self.assertEqual(result['verdict'], 'unproven')
         self.assertFalse(result['contract_instances'])

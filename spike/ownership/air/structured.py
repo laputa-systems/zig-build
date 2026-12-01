@@ -31,6 +31,26 @@ def _optional_string(value: object, label: str) -> str | None:
     return None if value is None else _string(value, label)
 
 
+def _sha256(value: object, label: str) -> str:
+    digest = _string(value, label)
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError(f'{label} must be a lowercase SHA-256 hex digest')
+    return digest
+
+
+def _declaration(value: object, file: str) -> str:
+    declaration = _string(value, 'function declaration')
+    key = re.fullmatch(
+        r'(?:root|std|dep(?:/[A-Za-z0-9_-]+)+):([^:]+)::(@(?:0|[1-9][0-9]*)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
+        declaration,
+    )
+    if (not key or key[1] != file or '\\' in file
+            or any(part in ('', '.', '..') for part in file.split('/'))
+            or re.search(r'__func_[0-9]+(?:[.]|$)', key[2])):
+        raise ValueError('invalid stable function declaration')
+    return declaration
+
+
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
             or type(record.get('version')) is not int or record['version'] != 1):
@@ -39,9 +59,7 @@ def _header(record: dict[str, object]) -> None:
                          'target', 'optimize', 'strip'}:
         raise ValueError('missing or unexpected export header fields')
     for key in ('compiler_build_id', 'inputs_sha256'):
-        digest = _string(record[key], key)
-        if not re.fullmatch(r'[0-9a-f]{64}', digest):
-            raise ValueError(f'{key} must be a lowercase SHA-256 hex digest')
+        _sha256(record[key], key)
     _string(record['target'], 'target')
     _string(record['optimize'], 'optimize')
     if type(record['strip']) is not bool:
@@ -65,6 +83,8 @@ def _operand(value: object) -> Operand:
     elif kind == 'constant':
         if item is not None and type(item) not in (bool, int, str):
             raise ValueError('invalid constant')
+    elif kind == 'function':
+        item = _sha256(item, 'function reference')
     else:
         item = _string(item, kind)
     type_name = _string(value['type'], 'constant type') if 'type' in value and kind == 'constant' else None
@@ -161,7 +181,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 elif kind == 'func':
                     if record.keys() - {'kind', 'id', 'decl', 'file', 'body', 'source_digest'}:
                         raise ValueError('unexpected function fields')
-                    name = _string(record.get('id'), 'function id')
+                    name = _sha256(record.get('id'), 'function id')
                     if name in result:
                         raise ValueError(f'duplicate function: {name}')
                     indices, references = set(), set()
@@ -169,10 +189,11 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     missing = references - indices
                     if missing:
                         raise ValueError(f'unresolved instruction references: {sorted(missing)}')
-                    result[name] = [Function(name, [], body,
-                                             _string(record.get('decl'), 'function declaration'),
-                                             _string(record.get('file'), 'function file'),
-                                             _optional_string(record.get('source_digest'), 'source digest'))]
+                    file = _string(record.get('file'), 'function file')
+                    source_digest = record.get('source_digest')
+                    if source_digest is not None:
+                        source_digest = _sha256(source_digest, 'source digest')
+                    result[name] = [Function(name, [], body, _declaration(record.get('decl'), file), file, source_digest)]
                 elif kind == 'complete':
                     count = _index(record.get('functions'), 'function count')
                     if not result or count != len(result):

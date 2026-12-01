@@ -39,7 +39,7 @@
 +    defer allocator.free(sorted);
 +    std.mem.sort(Record, sorted, {}, lessThan);
 +    for (sorted, 0..) |record, i| {
-+        if (record.id.len == 0 or !std.unicode.utf8ValidateSlice(record.json) or
++        if (!digestValid(record.id) or !std.unicode.utf8ValidateSlice(record.json) or
 +            std.mem.indexOfAny(u8, record.json, "\r\n") != null)
 +            return error.InvalidRecord;
 +        if (i > 0 and std.mem.eql(u8, sorted[i - 1].id, record.id)) return error.DuplicateFunction;
@@ -92,8 +92,8 @@
 +    .optimize = "Debug",
 +    .strip = false,
 +};
-+const test_a: Record = .{ .id = "a", .json = "{\"kind\":\"func\",\"id\":\"a\",\"decl\":\"a\",\"file\":\"a.zig\",\"body\":[]}" };
-+const test_b: Record = .{ .id = "b", .json = "{\"kind\":\"func\",\"id\":\"b\",\"decl\":\"b\",\"file\":\"b.zig\",\"body\":[]}" };
++const test_a: Record = .{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .json = "{\"kind\":\"func\",\"id\":\"" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "\",\"decl\":\"root:a.zig::a\",\"file\":\"a.zig\",\"body\":[]}" };
++const test_b: Record = .{ .id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .json = "{\"kind\":\"func\",\"id\":\"" ++ "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++ "\",\"decl\":\"root:b.zig::b\",\"file\":\"b.zig\",\"body\":[]}" };
 +
 +test "sorts by id and hashes exactly the preceding lines" {
 +    const first = try encode(testing.allocator, test_header, &.{ test_b, test_a });
@@ -116,8 +116,8 @@
 +    try testing.expectError(error.EmptyExport, encode(testing.allocator, test_header, &.{}));
 +    try testing.expectError(error.DuplicateFunction, encode(testing.allocator, test_header, &.{ test_a, test_a }));
 +    try testing.expectError(error.InvalidHeader, encode(testing.allocator, .{ .compiler_build_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", .inputs_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .target = "x", .optimize = "Debug", .strip = false }, &.{test_a}));
-+    try testing.expectError(error.InvalidRecord, encode(testing.allocator, test_header, &.{.{ .id = "other", .json = test_a.json }}));
-+    try testing.expectError(error.InvalidRecord, encode(testing.allocator, test_header, &.{.{ .id = "a", .json = "{}\n{}" }}));
-+    try testing.expectError(error.DuplicateField, encode(testing.allocator, test_header, &.{.{ .id = "a", .json = "{\"kind\":\"func\",\"id\":\"a\",\"id\":\"a\"}" }}));
++    try testing.expectError(error.InvalidRecord, encode(testing.allocator, test_header, &.{.{ .id = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", .json = test_a.json }}));
++    try testing.expectError(error.InvalidRecord, encode(testing.allocator, test_header, &.{.{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .json = "{}\n{}" }}));
++    try testing.expectError(error.DuplicateField, encode(testing.allocator, test_header, &.{.{ .id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .json = "{\"kind\":\"func\",\"id\":\"a\",\"id\":\"a\"}" }}));
 +    try testing.expectError(error.InvalidHeader, encode(testing.allocator, .{ .compiler_build_id = test_header.compiler_build_id, .inputs_sha256 = test_header.inputs_sha256, .target = "\xff", .optimize = "Debug", .strip = false }, &.{test_a}));
 +}

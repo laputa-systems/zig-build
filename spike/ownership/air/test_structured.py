@@ -12,7 +12,8 @@ HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1,
           'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False}
 FOOTER = {'kind': 'complete', 'functions': 1}
 NODE = {'index': 0, 'tag': 'ret', 'operands': [], 'arms': [], 'source': None, 'result_type': None}
-FUNC = {'kind': 'func', 'id': 'pkg.main', 'decl': 'main', 'file': 'main.zig', 'body': [NODE]}
+FUNCTION_ID = 'c' * 64
+FUNC = {'kind': 'func', 'id': FUNCTION_ID, 'decl': 'root:main.zig::main', 'file': 'main.zig', 'body': [NODE]}
 
 
 class StructuredTests(unittest.TestCase):
@@ -29,24 +30,28 @@ class StructuredTests(unittest.TestCase):
 
     def test_typed_nodes_and_nested_references(self):
         node = {'index': 3, 'tag': 'call', 'operands': [
-            {'function': 'pkg.main'}, {'ref': 0}, {'type': '*u8'},
+            {'function': FUNCTION_ID}, {'ref': 0}, {'type': '*u8'},
             {'constant': 42, 'type': 'usize'}, {'constant': None},
             {'unsupported': 'not implemented'}], 'arms': [[NODE]],
             'source': {'file': 'main.zig', 'line': 2, 'column': 7, 'context': 'call'},
             'result_type': 'error{Fail}!void'}
-        fn = dict(FUNC, body=[node], source_digest='abc')
-        result = self.parse([HEADER, fn, FOOTER])['pkg.main'][0]
+        fn = dict(FUNC, body=[node], source_digest='a' * 64)
+        result = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0]
         self.assertEqual((result.name, result.declaration, result.source_file, result.source_digest),
-                         ('pkg.main', 'main', 'main.zig', 'abc'))
+                         (FUNCTION_ID, 'root:main.zig::main', 'main.zig', 'a' * 64))
         call = result.body[0]
         self.assertEqual([(op.kind, op.value, op.type_name) for op in call.operands], [
-            ('function', 'pkg.main', None), ('ref', '0', None), ('type', '*u8', None),
+            ('function', FUNCTION_ID, None), ('ref', '0', None), ('type', '*u8', None),
             ('constant', 42, 'usize'), ('constant', None, None), ('unsupported', 'not implemented', None)])
         self.assertEqual((call.source.file, call.source.line, call.source.column, call.source.context),
                          ('main.zig', 2, 7, 'call'))
         self.assertEqual(call.result_type, 'error{Fail}!void')
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
+
+    def test_dependency_declaration_with_byte_offset(self):
+        fn = dict(FUNC, decl='dep/outer/inner:main.zig::@377')
+        self.assertEqual(self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].declaration, fn['decl'])
 
     def test_invalid_streams(self):
         invalid = [
@@ -60,18 +65,25 @@ class StructuredTests(unittest.TestCase):
             [HEADER, FUNC, dict(FOOTER, sha256='invalid digest')],
             [HEADER, FUNC, FUNC, dict(FOOTER, functions=2)],
             [HEADER, dict(FUNC, fqn='unstable.__func_42'), FOOTER],
+            [HEADER, dict(FUNC, id='pkg.main.__func_42'), FOOTER],
+            [HEADER, dict(FUNC, id=41), FOOTER],
+            [HEADER, dict(FUNC, decl='pkg.main.__func_42'), FOOTER],
+            [HEADER, dict(FUNC, decl='root:main.zig::call__func_42'), FOOTER],
+            [HEADER, dict(FUNC, decl='root:other.zig::main'), FOOTER],
+            [HEADER, dict(FUNC, decl='root:main.zig::@0377'), FOOTER],
+            [HEADER, dict(FUNC, source_digest='invalid'), FOOTER],
             [HEADER, FUNC, dict(FOOTER, fqn='unstable')],
             [HEADER, dict(FUNC, body=[dict(NODE, raw_intern_index=41)]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, source=dict(file='x', line=1, column=1, frame_index=12))]), FOOTER],
             [HEADER, FUNC, FOOTER, FUNC],
             [HEADER, dict(FUNC, body=[NODE, NODE]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 99}])]), FOOTER],
-            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'function': 'missing'}])]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'function': 'd' * 64}])]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, index=True)]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, tag='br')]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, tag='try', operands=[{'constant': 0}])]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, tag='call')]), FOOTER],
-            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 0, 'function': 'pkg.main'}])]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 0, 'function': FUNCTION_ID}])]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, source={'file': 'x', 'line': 0, 'column': 1})]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, source={'file': 'x', 'line': 4, 'column': 1,
                                                         'end_line': 3, 'end_column': 1})]), FOOTER],

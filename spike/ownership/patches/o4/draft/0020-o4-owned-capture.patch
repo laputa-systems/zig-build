@@ -69,7 +69,7 @@
 +    }
 --- /dev/null
 +++ b/src/OwnershipCapture.zig
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,143 @@
 +const std = @import("std");
 +const Air = @import("Air.zig");
 +const InternPool = @import("InternPool.zig");
@@ -201,8 +201,14 @@
 +    };
 +    var failed = std.atomic.Value(bool).init(false);
 +    var threads: [8]std.Thread = undefined;
-+    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &capture, a, io, air, &source, @as(u32, @intCast(index + 1)), &failed });
++    var started: usize = 0;
++    defer for (threads[0..started]) |thread| thread.join();
++    for (&threads, 0..) |*thread, index| {
++        thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &capture, a, io, air, &source, @as(u32, @intCast(index + 1)), &failed });
++        started += 1;
++    }
 +    for (threads) |thread| thread.join();
++    started = 0;
 +    try std.testing.expect(!failed.load(.monotonic));
 +    try capture.seal(io);
 +    try std.testing.expectEqual(@as(usize, threads.len), (try capture.sealedBodies(io)).count());

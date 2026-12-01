@@ -15,7 +15,7 @@ class ContainerBindingsTests(unittest.TestCase):
         state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
         receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
         allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
-        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), Value())))
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         key = frozenset({('stack:list', ())})
         for count in range(1, 130):
             checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
@@ -43,11 +43,68 @@ class ContainerBindingsTests(unittest.TestCase):
         state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
         receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
         allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
-        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), Value())))
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
         checker.byte_list_effect(state, 'list-byte-deinit', [receiver, allocator])
         self.assertFalse(checker.unproven)
         self.assertEqual(len(state.status), 1)
+
+    def test_byte_list_rejects_use_after_empty_and_nonempty_deinit(self):
+        for populated in (False, True):
+            with self.subTest(populated=populated):
+                checker = Checker({}, [], lambda _: '')
+                state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+                receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+                if populated:
+                    checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+                checker.byte_list_effect(state, 'list-byte-deinit', [receiver, allocator])
+                self.assertFalse(checker.unproven)
+                checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+                self.assertIn('list-state', checker.unproven)
+
+    def test_byte_list_requires_live_matching_storage_and_owner(self):
+        for mutation in ('replacement', 'interior', 'stale', 'extent', 'owner'):
+            for effect in ('list-byte-append', 'list-byte-deinit'):
+                with self.subTest(mutation=mutation, effect=effect):
+                    checker = Checker({}, [], lambda _: '')
+                    state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+                    receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+                    allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                    checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+                    checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+                    key = frozenset({('stack:list', ())})
+                    region = state.list_storage[key]
+                    pointer = Value(frozenset({Token('stack:list', (('field', 0),), (1, 1))}))
+                    if mutation in ('replacement', 'interior'):
+                        token = Token('heap:replacement' if mutation == 'replacement' else region,
+                                      (('elem', 1),) if mutation == 'interior' else (), (1, 1))
+                        checker.memory_store(state, pointer, Value(frozenset({token}), length=1))
+                    elif mutation == 'stale':
+                        state.status[region] = (2, 1)
+                    elif mutation == 'extent':
+                        state.allocation_lengths[region] = 128
+                    else:
+                        allocator = Value(frozenset({Token('stack:other', (), (1, 1))}))
+                    old_status = dict(state.status)
+                    checker.byte_list_effect(state, effect, [receiver, allocator, Value(constant=8)])
+                    self.assertIn('list-storage', checker.unproven)
+                    self.assertEqual(state.status, old_status)
+                    self.assertEqual(state.lists[key], (1, 129))
+
+    def test_byte_list_requires_unlocked_pointer_stability_for_growth_and_deinit(self):
+        for lock in (Value(), aggregate((Value(constant=1),))):
+            for effect in ('list-byte-append', 'list-byte-deinit'):
+                with self.subTest(lock=lock, effect=effect):
+                    checker = Checker({}, [], lambda _: '')
+                    state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+                    receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+                    allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                    checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), lock)))
+                    checker.byte_list_effect(state, effect, [receiver, allocator, Value(constant=7)])
+                    self.assertIn('list-pointer-stability', checker.unproven)
+                    self.assertFalse(state.status)
 
     def test_only_reviewed_byte_slice_and_array_list_specializations_match(self):
         cases = (

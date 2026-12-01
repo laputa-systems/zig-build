@@ -1,0 +1,14 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -7123,7 +7123,10 @@
+             } },
+         });
+         sema.appendRefsAssumeCapacity(runtime_args);
+-        if (sema.ownership_source) |source| source.setLocation(call_ref, call_src);
++        if (sema.ownership_source) |source| {
++            source.setLocation(call_ref, call_src);
++            if (operation == .@"error return") try source.error_trace.put(gpa, call_ref.toIndex().?, {});
++        }
+ 
+         const actual_ret_ty = sema.typeOf(call_ref);
+ 

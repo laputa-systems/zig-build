@@ -12,7 +12,7 @@ else:
 TRACE_BOOKKEEPING_TAGS = frozenset({
     'alloc', 'struct_field_ptr_index_0', 'struct_field_ptr_index_1',
     'struct_field_ptr_index_2', 'struct_field_ptr_index_3', 'array_to_slice',
-    'store', 'store_safe', 'set_err_return_trace', 'err_return_trace',
+    'store', 'store_safe', 'set_err_return_trace', 'err_return_trace', 'call_never_tail',
 })
 
 
@@ -215,6 +215,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         if not isinstance(operands, list) or not isinstance(arms, list):
             raise ValueError('instruction operands and arms must be arrays')
         operands = tuple(_operand(item) for item in operands)
+        if (origin is not None and tag == 'call_never_tail'
+                and (len(operands) != 1 or operands[0].kind != 'function' or arms or raw['result_type'] != 'void')):
+            raise ValueError('invalid compiler error return call')
         if tag in {'br', 'repeat', 'try'} and (not operands or operands[0].kind != 'ref'):
             raise ValueError(f'{tag} requires a reference as its first operand')
         if tag.startswith('call') and not operands:

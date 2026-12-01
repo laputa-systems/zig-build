@@ -118,3 +118,28 @@ noinline fn tagOf(comptime T: type, value: u8) u8 {
 export fn tags(value: u8) u8 {
     return tagOf(@typeInfo(First).@"union".tag_type.?, value) +% tagOf(@typeInfo(Second).@"union".tag_type.?, value);
 }
+
+noinline fn fallible(x: u8) !u8 {
+    if (x == 0) return error.Zero;
+    return x;
+}
+
+noinline fn explicit(x: u8) error{Zero}!u8 {
+    return x;
+}
+
+noinline fn handle(comptime f: fn (u8) error{Zero}!u8, x: u8) u8 {
+    return f(x) catch 1;
+}
+
+export fn coerced(x: u8) u8 {
+    return handle(fallible, x) +% handle(explicit, x);
+}
+
+noinline fn withEmpty(comptime context: anytype, x: u8) u8 {
+    return if (@TypeOf(context) == void) x else x +% 1;
+}
+
+export fn emptyContext(x: u8) u8 {
+    return withEmpty({}, x) +% withEmpty(true, x);
+}

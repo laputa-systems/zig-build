@@ -77,9 +77,13 @@ DEBUG_ALLOCATOR_RECEIVER = (
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
+    if (generated_error_return and declaration == 'std:lang.zig::@46745'
+            and source_digest == '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
+            and not parameters and result_type == 'void'):
+        return declaration, 'observe', 'compiler records the return address in its error trace'
     if source_digest == BTREE_SOURCE:
         tree = BTREE_RECEIVER
         put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'

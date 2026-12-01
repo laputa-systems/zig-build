@@ -118,6 +118,14 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, 'u32', parameters))
                 self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, result, tuple(p.replace('u32', 'u64') for p in parameters)))
 
+    def test_only_generated_calls_can_bind_the_error_trace_writer(self):
+        declaration = 'std:lang.zig::@46745'
+        digest = '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
+        self.assertEqual(match_declaration(declaration, digest, 'void', (), generated_error_return=True)[1], 'observe')
+        self.assertIsNone(match_declaration(declaration, digest, 'void', ()))
+        self.assertIsNone(match_declaration(declaration, '0' * 64, 'void', (), generated_error_return=True))
+        self.assertIsNone(match_declaration(declaration, digest, 'void', ('*u8',), generated_error_return=True))
+
     def test_print_contract_is_scoped_to_reviewed_default_output_and_scalar_abi(self):
         declaration = 'std:debug.zig::@13485'
         for parameters in ((), ('struct { u8 }',)):

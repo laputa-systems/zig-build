@@ -233,9 +233,9 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
-    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe)
+    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, generated_error_return=generated_error_return)
     if contract and contract[1] == 'print' and not parameters:
         calls = []
         def visit(nodes: list[Instruction]):
@@ -944,7 +944,11 @@ class Checker:
         else:
             if node.result_type is None:
                 self.unknown('missing-call-type')
-            contract = structured_contract(callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe)
+            contract = structured_contract(
+                callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
+                print_safe=self.corpus is not None and self.corpus.print_safe,
+                generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
+            )
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)

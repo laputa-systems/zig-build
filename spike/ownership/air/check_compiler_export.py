@@ -27,7 +27,7 @@ def check_stream(work: Path, compiler: Path, source: Path, *, strip: bool,
     for cache in ('first', 'second'):
         argv = command(compiler, source, work / cache, strip=strip,
                        force_error_tracing=force_error_tracing)
-        outputs.append(subprocess.run(argv, cwd=work, capture_output=True, check=True).stdout)
+        outputs.append(subprocess.run(argv, cwd=work, stdout=subprocess.PIPE, check=True).stdout)
     if outputs[0] != outputs[1]:
         raise ValueError('ownership export changed across fresh caches')
     stream = work / 'facts.jsonl'
@@ -60,6 +60,8 @@ def check_stream(work: Path, compiler: Path, source: Path, *, strip: bool,
         ('abi', 'accepted', b'noinline fn fromAbi('),
         ('members', 'accepted', b'noinline fn fieldCount('),
         ('tags', 'accepted', b'noinline fn tagOf('),
+        ('coerced', 'accepted', b'noinline fn handle('),
+        ('emptyContext', 'accepted', b'noinline fn withEmpty('),
         ('sentinels', 'accepted', b'noinline fn fromSentinel('),
     )
     for name, verdict, generic_declaration in cases:

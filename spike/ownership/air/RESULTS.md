@@ -558,3 +558,11 @@ The textual reference uses `k = 4` and a 2,000,000 instruction-visit budget per 
 The shared interpreter passes the typed JSONL allocation/free pair, including the cross-file invalidation location and transitive matched instance IDs. The decoder rejects missing or incorrect completion digests, unresolved references, duplicate IDs, unsupported schemas, and incomplete streams. The separate CFG unit tests cover a branch join, a loop backedge, block operands, and error paths. The liveness regressions also check multiple parameters and an alias that survives in memory after its original SSA binding dies. The reader requires the compiler and input identities independently of the contracts. Run the 103 tests with `make ownership-test`.
 
 The new Zig pair in `regressions/export_pair.zig` also reaches accepted and R1 on fresh textual AIR. The invalidation uses the outer source line in that trace because the inline destructor runs in `inline_release.zig`. The compiled structured pair, stripped diagnostics, stable compiler identities, and the final 48/48 and 8/8 structured qualification remain open.
+
+The 42/48 textual reference has three causes across its six remaining disagreements. The fixture expectations and root selection are pinned for migration.
+
+| Fixtures | Observed reason | Trace |
+| --- | --- | --- |
+| `arena/{copy_deinit,deinit,reset}_valid` | `arena-origin` | By-value `ArenaAllocator.deinit` is unconditionally marked uncertain. The checker sees the load's source place in these controls, but needs to distinguish the original arena state from an aliasing or copied state before that place can discharge the teardown requirement. |
+| `copies/slice_{valid,invalid}` | `unknown-provenance` | The one-element array initializer stores its pointer as a field path. The slice projection loads an element path and misses the stored pointer. Typed aggregate and projection facts must preserve the same array element identity through both operations. |
+| `constness/mutable_value_valid` | `unknown-provenance` | The program's `main` binds the map argument when it calls `getPtr`. The standalone `getPtr` root returns a pointer loaded from a field of an otherwise opaque parameter. The checker must describe that returned alias and its parameter precondition. |

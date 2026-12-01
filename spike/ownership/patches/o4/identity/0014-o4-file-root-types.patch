@@ -1,0 +1,112 @@
+diff --git a/src/OwnershipDeclaration.zig b/src/OwnershipDeclaration.zig
+index 7d30cf34..267062ee 100644
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -55,2 +55,29 @@ fn resolveNav(allocator: std.mem.Allocator, zcu: *Zcu, nav_index: InternPool.Nav
+
++pub fn resolveFileRootType(allocator: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index) !Declaration {
++    const ip = &zcu.intern_pool;
++    if (index == .none) return error.Unsupported;
++    const container = switch (ip.indexToKey(index)) {
++        .struct_type => |container| container,
++        else => return error.Unsupported,
++    };
++    const declared = switch (container) {
++        .declared => |declared| declared,
++        else => return error.Unsupported,
++    };
++    const captures = switch (declared.captures) {
++        .owned => |items| items.get(ip),
++        .external => |items| items,
++    };
++    if (captures.len != 0) return error.Unsupported;
++    const tracked = declared.zir_index.resolveFull(ip) orelse return error.Unsupported;
++    if (tracked.inst != .main_struct_inst or zcu.fileRootType(tracked.file) != index) return error.Unsupported;
++    const file = zcu.fileByIndex(tracked.file);
++    const module = file.mod orelse return error.Unsupported;
++    return .{
++        .module = try classifyModule(allocator, module, zcu.root_mod, zcu.std_mod),
++        .file = file.sub_file_path,
++        .byte_offset = 0,
++    };
++}
++
+ fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+index c7f62551..aa7dd5bf 100644
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -24,4 +24,4 @@ pub fn encode(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.In
+         .declaration = decl,
+-        .function_type = try functionType(a, ip, func.ty),
+-        .uncoerced_type = try functionType(a, ip, func.uncoerced_ty),
++        .function_type = try functionType(a, zcu, func.ty, snapshot),
++        .uncoerced_type = try functionType(a, zcu, func.uncoerced_ty, snapshot),
+         .coerced = func.ty != func.uncoerced_ty,
+@@ -57,3 +57,4 @@ fn moduleIdentity(a: std.mem.Allocator, module: Declaration.Declaration.Module)
+
+-fn functionType(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) !Identity.FunctionType {
++fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8) !Identity.FunctionType {
++    const ip = &zcu.intern_pool;
+     const f = ip.indexToFuncType(index) orelse return error.Unsupported;
+@@ -62,6 +63,6 @@ fn functionType(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.I
+     const params = try a.alloc(Identity.Type, parameters.len);
+-    for (parameters, params) |parameter, *result| result.* = try ty(a, ip, parameter, 0);
++    for (parameters, params) |parameter, *result| result.* = try ty(a, zcu, parameter, 0, snapshot);
+     return .{
+         .params = params,
+-        .result = try ty(a, ip, f.return_type, 0),
++        .result = try ty(a, zcu, f.return_type, 0, snapshot),
+         .comptime_bits = f.comptime_bits,
+@@ -74,3 +75,4 @@ fn functionType(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.I
+
+-fn ty(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index, depth: u8) anyerror!Identity.Type {
++fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snapshot: [32]u8) anyerror!Identity.Type {
++    const ip = &zcu.intern_pool;
+     if (index == .none or depth == 64) return error.Unsupported;
+@@ -83,2 +85,13 @@ fn ty(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index, dept
+         },
++        .struct_type => root_type: {
++            const source = try Declaration.resolveFileRootType(a, zcu, index);
++            const path = try a.alloc([]const u8, 1);
++            path[0] = "file-root-type";
++            break :root_type .{ .named_non_generic = .{
++                .snapshot = snapshot,
++                .module = try moduleIdentity(a, source.module),
++                .file = source.file,
++                .path = path,
++            } };
++        },
+         .int_type => |integer| .{ .int = .{ .signed = integer.signedness == .signed, .bits = integer.bits } },
+@@ -87,3 +100,3 @@ fn ty(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index, dept
+             const child = try a.create(Identity.Type);
+-            child.* = try ty(a, ip, pointer.child, depth + 1);
++            child.* = try ty(a, zcu, pointer.child, depth + 1, snapshot);
+             break :pointer_type .{ .pointer = .{
+@@ -116,4 +129,4 @@ fn ty(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index, dept
+             const payload = try a.create(Identity.Type);
+-            errors.* = try ty(a, ip, error_union.error_set_type, depth + 1);
+-            payload.* = try ty(a, ip, error_union.payload_type, depth + 1);
++            errors.* = try ty(a, zcu, error_union.error_set_type, depth + 1, snapshot);
++            payload.* = try ty(a, zcu, error_union.payload_type, depth + 1, snapshot);
+             break :union_type .{ .error_union = .{ .error_set = errors, .payload = payload } };
+@@ -127,3 +140,3 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+     if (index == .none) return .runtime;
+-    if (ip.typeOf(index) == .type_type) return .{ .type_value = try ty(a, ip, index, 0) };
++    if (ip.typeOf(index) == .type_type) return .{ .type_value = try ty(a, zcu, index, 0, snapshot) };
+     return switch (ip.indexToKey(index)) {
+@@ -149,3 +162,3 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+             break :slice_value .{ .slice = .{
+-                .ty = try ty(a, ip, slice.ty, 0),
++                .ty = try ty(a, zcu, slice.ty, 0, snapshot),
+                 .ptr = try pointerValue(a, zcu, pointer, snapshot),
+@@ -155,3 +168,3 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+         .int => |integer| .{ .integer = .{
+-            .ty = try ty(a, ip, integer.ty, 0),
++            .ty = try ty(a, zcu, integer.ty, 0, snapshot),
+             .value = switch (integer.storage) {
+@@ -173,3 +186,3 @@ fn pointerValue(a: std.mem.Allocator, zcu: *Zcu, pointer: InternPool.Key.Ptr, sn
+     return .{
+-        .ty = try ty(a, &zcu.intern_pool, pointer.ty, 0),
++        .ty = try ty(a, zcu, pointer.ty, 0, snapshot),
+         .base = try stableDeclaration(a, source, snapshot),

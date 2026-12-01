@@ -1,0 +1,227 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -21,0 +22,2 @@
++    reified_container: struct { declaration: Declaration, kind: enum { structure, union_type }, layout: enum { auto, @"extern", @"packed" }, argument: ?*const Type, tag_usage: enum { none, safety, tagged }, fields: []const ReifiedField },
++    reified_enum: struct { declaration: Declaration, tag_type: *const Type, nonexhaustive: bool, fields: []const ReifiedEnumField },
+@@ -46,0 +49,4 @@
++pub const ReifiedField = struct { name: []const u8, ty: Type, alignment: u32, is_comptime: bool, default: ?*const Value };
++
++pub const ReifiedEnumField = struct { name: []const u8, value: Value };
++
+@@ -204,0 +211,22 @@
++            },
++            .reified_container => |item| {
++                try self.byte(19);
++                try self.declaration(item.declaration);
++                try self.byte(@intFromEnum(item.kind));
++                try self.byte(@intFromEnum(item.layout));
++                try self.byte(@intFromEnum(item.tag_usage));
++                if (item.argument) |arg| {
++                    try self.byte(1);
++                    try self.ty(arg.*, depth + 1);
++                } else try self.byte(0);
++                try self.number(item.fields.len);
++                for (item.fields) |field| {
++                    try self.string(field.name);
++                    try self.ty(field.ty, depth + 1);
++                    try self.number(field.alignment);
++                    try self.byte(@intFromBool(field.is_comptime));
++                    if (field.default) |default| {
++                        try self.byte(1);
++                        try self.value(default.*, depth + 1);
++                    } else try self.byte(0);
++                }
+@@ -205,0 +234,11 @@
++            .reified_enum => |item| {
++                try self.byte(18);
++                try self.declaration(item.declaration);
++                try self.ty(item.tag_type.*, depth + 1);
++                try self.byte(@intFromBool(item.nonexhaustive));
++                try self.number(item.fields.len);
++                for (item.fields) |field| {
++                    try self.string(field.name);
++                    try self.value(field.value, depth + 1);
++                }
++            },
+@@ -207 +246,5 @@
+-                if (owner.* != .declared_container or owner.declared_container.kind != .union_type) return error.Unsupported;
++                if (owner.* == .declared_container) {
++                    if (owner.declared_container.kind != .union_type) return error.Unsupported;
++                } else if (owner.* == .reified_container) {
++                    if (owner.reified_container.kind != .union_type) return error.Unsupported;
++                } else return error.Unsupported;
+@@ -349 +392 @@
+-                    .generated_union_tag => {},
++                    .generated_union_tag, .reified_enum => {},
+@@ -858,0 +902,28 @@
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
++
++test "reified enum keys preserve source and all semantic inputs" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"site"} };
++    const int_type: Type = .{ .int = .{ .signed = false, .bits = 8 } };
++    var fields = [_]ReifiedEnumField{.{ .name = "first", .value = .{ .integer = .{ .ty = int_type, .value = 1 } } }};
++    var parameter: Type = .{ .reified_enum = .{ .declaration = d, .tag_type = &int_type, .nonexhaustive = false, .fields = &fields } };
++    const f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&parameter)), .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    fields[0].name = "second";
++    const renamed = try encode(a, instance);
++    defer a.free(renamed);
++    try std.testing.expect(!std.mem.eql(u8, first, renamed));
++    fields[0].name = "first";
++    fields[0].value.integer.value = 2;
++    const changed = try encode(a, instance);
++    defer a.free(changed);
++    try std.testing.expect(!std.mem.eql(u8, first, changed));
++    fields[0].value.integer.value = 1;
++    parameter.reified_enum.nonexhaustive = true;
++    const open = try encode(a, instance);
++    defer a.free(open);
++    try std.testing.expect(!std.mem.eql(u8, first, open));
++    fields[0].value = .unsupported;
+@@ -860,0 +932,29 @@
++
++test "reified container keys preserve ordered field attributes" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"site"} };
++    var fields = [_]ReifiedField{.{ .name = "first", .ty = .bool, .alignment = 0, .is_comptime = false, .default = null }};
++    var parameter: Type = .{ .reified_container = .{ .declaration = d, .kind = .structure, .layout = .auto, .argument = null, .tag_usage = .none, .fields = &fields } };
++    const f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&parameter)), .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    fields[0].alignment = 1;
++    const aligned = try encode(a, instance);
++    defer a.free(aligned);
++    try std.testing.expect(!std.mem.eql(u8, first, aligned));
++    fields[0].alignment = 0;
++    fields[0].ty = .void;
++    const changed = try encode(a, instance);
++    defer a.free(changed);
++    try std.testing.expect(!std.mem.eql(u8, first, changed));
++    fields[0].ty = .bool;
++    const default: Value = .{ .boolean = true };
++    fields[0].default = &default;
++    fields[0].is_comptime = true;
++    const known = try encode(a, instance);
++    defer a.free(known);
++    try std.testing.expect(!std.mem.eql(u8, first, known));
++    fields[0].ty = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -260,0 +261,7 @@
++        .reified => |item| {
++            return switch (kind) {
++                .enumeration => reifiedEnum(a, zcu, index, item.zir_index, depth + 1, snapshot),
++                .structure, .union_type => reifiedContainer(a, zcu, index, item.zir_index, kind, depth + 1, snapshot),
++                .opaque_type => error.Unsupported,
++            };
++        },
+@@ -267,4 +273,0 @@
+-        else => |key| {
+-            log.debug("unsupported container source {t}", .{key});
+-            return error.Unsupported;
+-        },
+@@ -322,0 +326,97 @@
++}
++
++fn reifiedEnum(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, site: InternPool.TrackedInst.Index, depth: u8, snapshot: [32]u8) !Identity.Type {
++    if (depth >= 64) return error.Unsupported;
++    const ip = &zcu.intern_pool;
++    const source = try reifiedSite(a, zcu, site, .reify_enum, snapshot);
++    const item = ip.loadEnumType(index);
++    if (!item.is_reified or item.int_tag_type == .none) return error.Unsupported;
++    const names = item.field_names.get(ip);
++    const values = item.field_values.get(ip);
++    if (names.len != values.len) return error.Unsupported;
++    const fields = try a.alloc(Identity.ReifiedEnumField, names.len);
++    for (names, values, fields) |name, field_value, *result| {
++        if (field_value == .none) return error.Unsupported;
++        result.* = .{ .name = name.toSlice(ip), .value = try value(a, zcu, field_value, snapshot, depth + 1) };
++    }
++    const tag_type = try a.create(Identity.Type);
++    tag_type.* = try ty(a, zcu, item.int_tag_type, depth + 1, snapshot);
++    return .{ .reified_enum = .{ .declaration = source, .tag_type = tag_type, .nonexhaustive = item.nonexhaustive, .fields = fields } };
++}
++
++fn reifiedSite(a: std.mem.Allocator, zcu: *Zcu, site: InternPool.TrackedInst.Index, opcode: std.zig.Zir.Inst.Extended, snapshot: [32]u8) !Identity.Declaration {
++    const ip = &zcu.intern_pool;
++    const tracked = site.resolveFull(ip) orelse return error.Unsupported;
++    const file = zcu.fileByIndex(tracked.file);
++    const zir = if (file.zir) |*item| item else return error.Unsupported;
++    const instruction = zir.instructions.get(@backingInt(tracked.inst));
++    switch (instruction.tag) {
++        .extended => if (instruction.data.extended.opcode != opcode) return error.Unsupported,
++        .struct_init, .struct_init_ref, .struct_init_anon => if (opcode != .reify_struct) return error.Unsupported,
++        else => return error.Unsupported,
++    }
++    const baseline: Zcu.LazySrcLoc.Baseline = .{ .inst = site, .node = .main };
++    const resolved_file, const node = baseline.resolve(zcu) orelse return error.Unsupported;
++    if (resolved_file != tracked.file) return error.Unsupported;
++    const module = file.mod orelse return error.Unsupported;
++    const module_kind = try Declaration.classifyModule(a, module, zcu.root_mod, zcu.std_mod);
++    const tree = try file.getTree(zcu);
++    const path = try a.alloc([]const u8, 1);
++    path[0] = try std.fmt.allocPrint(a, "reify-byte:{d}", .{tree.tokenStart(tree.firstToken(node))});
++    return .{ .snapshot = snapshot, .module = try moduleIdentity(a, module_kind), .file = file.sub_file_path, .path = path };
++}
++
++fn reifiedContainer(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, site: InternPool.TrackedInst.Index, kind: @FieldType(@FieldType(Identity.Type, "declared_container"), "kind"), depth: u8, snapshot: [32]u8) !Identity.Type {
++    if (depth >= 64) return error.Unsupported;
++    const ip = &zcu.intern_pool;
++    const is_struct = kind == .structure;
++    const source = try reifiedSite(a, zcu, site, if (is_struct) .reify_struct else .reify_union, snapshot);
++    const structure = if (is_struct) ip.loadStructType(index) else null;
++    const union_type = if (!is_struct) ip.loadUnionType(index) else null;
++    const layout = if (structure) |item| item.layout else union_type.?.layout;
++    const names = if (structure) |item| item.field_names.get(ip) else union_type.?.reified_field_names.get(ip);
++    const types = if (structure) |item| item.field_types.get(ip) else union_type.?.field_types.get(ip);
++    const aligns = if (structure) |item| item.field_aligns.get(ip) else union_type.?.field_aligns.get(ip);
++    const defaults = if (structure) |item| item.field_defaults.get(ip) else &.{};
++    if (names.len != types.len or (aligns.len != 0 and aligns.len != names.len) or (defaults.len != 0 and defaults.len != names.len)) return error.Unsupported;
++    const fields = try a.alloc(Identity.ReifiedField, names.len);
++    for (names, types, 0..) |name, field_type, i| {
++        if (field_type == .none) return error.Unsupported;
++        const default = if (defaults.len == 0 or defaults[i] == .none) null else item: {
++            const v = try a.create(Identity.Value);
++            v.* = try value(a, zcu, defaults[i], snapshot, depth + 1);
++            break :item v;
++        };
++        fields[i] = .{
++            .name = name.toSlice(ip),
++            .ty = try ty(a, zcu, field_type, depth + 1, snapshot),
++            .alignment = if (aligns.len == 0) @backingInt(InternPool.Alignment.none) else @backingInt(aligns[i]),
++            .is_comptime = if (structure) |item| item.field_is_comptime_bits.get(ip, i) else false,
++            .default = default,
++        };
++    }
++    const argument_index: InternPool.Index = if (structure) |item| switch (layout) {
++        .@"packed" => if (item.packed_backing_mode == .explicit) item.packed_backing_int_type else .none,
++        else => .none,
++    } else switch (layout) {
++        .@"packed" => if (union_type.?.packed_backing_mode == .explicit) union_type.?.packed_backing_int_type else .none,
++        else => if (union_type.?.enum_tag_mode == .explicit) union_type.?.enum_tag_type else .none,
++    };
++    const argument_required = if (structure) |item| layout == .@"packed" and item.packed_backing_mode == .explicit else switch (layout) {
++        .@"packed" => union_type.?.packed_backing_mode == .explicit,
++        else => union_type.?.enum_tag_mode == .explicit,
++    };
++    if (argument_required and argument_index == .none) return error.Unsupported;
++    const argument = if (argument_index == .none) null else item: {
++        const t = try a.create(Identity.Type);
++        t.* = try ty(a, zcu, argument_index, depth + 1, snapshot);
++        break :item t;
++    };
++    return .{ .reified_container = .{
++        .declaration = source,
++        .kind = if (is_struct) .structure else .union_type,
++        .layout = switch (layout) { .auto => .auto, .@"extern" => .@"extern", .@"packed" => .@"packed" },
++        .argument = argument,
++        .tag_usage = if (union_type) |item| switch (item.tag_usage) { .none => .none, .safety => .safety, .tagged => .tagged } else .none,
++        .fields = fields,
++    } };

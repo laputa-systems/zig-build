@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, rename_state, structured_contract, union
 from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
@@ -703,6 +704,63 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertFalse(checker.unproven)
         effect('deinit', allocator)
         self.assertIn('intern-table-initialization', checker.unproven)
+
+    def test_intern_table_compares_current_checked_bytes_and_preserves_ids(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(loc=(1, 1), kind={'stack:pool': 'stack', 'stack:gpa': 'stack',
+                                       'heap:key': 'heap', 'stack:query': 'stack'})
+        table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        key = Value(frozenset({Token('heap:key', (), (2, 1))}), length=3)
+        query = Value(frozenset({Token('stack:query', (), (2, 1))}), length=3)
+        checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
+                                                      Value(constant=0), Value(constant=0), aggregate(()))))
+        data = {'heap:key': b'cat', 'stack:query': b'cat'}
+        def region(value):
+            return next(iter(value.tokens)).region
+        def span(_state, value):
+            return (region(value), 0, value.length) if value.tokens and type(value.length) is int else None
+        def read(_state, value):
+            return data.get(region(value)) if value.tokens else None
+        node = Instruction('1', 'call', '', [], operands=())
+        def apply(effect, *args):
+            return checker.intern_table_effect(state, node, 'root', 'swiss-' + effect, [table, *args])
+        with patch('checker.live_byte_span', side_effect=span), patch('checker.known_bytes', side_effect=read):
+            apply('put', allocator, key, Value(constant=0))
+            self.assertEqual(apply('get', query).constant, 0)
+            data['stack:query'] = b'dog'
+            self.assertIs(apply('get', query).constant, False)
+            data['heap:key'] = b'dog'
+            self.assertIsNone(apply('get', query).constant)
+            self.assertIsNone(apply('get', key).constant)
+            data['heap:key'] = b'cat'
+            data['stack:query'] = b'cat'
+            apply('put', allocator, query, Value(constant=42))
+            self.assertEqual(apply('get', key).constant, 42)
+            data['stack:query'] = None
+            self.assertIsNone(apply('get', query).constant)
+            short = dataclasses.replace(query, length=2)
+            self.assertIs(apply('get', short).constant, False)
+            state.status['heap:key'] = (3, 1)
+            self.assertIsNone(apply('get', query).constant)
+            self.assertTrue(checker.violations)
+
+    def test_intern_table_facts_survive_clone_and_fail_closed_on_merge(self):
+        from checker import InternEntry, MapSummary, state_signature
+        token = Token('heap:key', (), (1, 1))
+        key = frozenset({('stack:pool', (('field', 3),))})
+        entry = InternEntry(token, 3, 5, b'cat')
+        state = State(kind={'heap:key': 'heap', 'stack:pool': 'stack'},
+                      maps={key: MapSummary(frozenset({token}), frozenset({'heap:table'}), False, (entry,))})
+        copied = clone_state(state)
+        self.assertEqual(state_signature(state), state_signature(copied))
+        rename_state(copied, 'heap:key', 'heap:renamed')
+        self.assertEqual(copied.maps[key].entries[0].token.region, 'heap:renamed')
+        altered = clone_state(state)
+        altered.maps[key].entries = (dataclasses.replace(entry, value=6),)
+        self.assertNotEqual(state_signature(state), state_signature(altered))
+        merged = merge_states([state, altered], 'test')
+        self.assertIsNone(merged.maps[key].entries)
 
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (

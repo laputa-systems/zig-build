@@ -131,6 +131,15 @@ class MapSummary:
     keys: frozenset[Token] = frozenset()
     tables: frozenset[str] = frozenset()
     empty: bool = True
+    entries: tuple['InternEntry', ...] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class InternEntry:
+    token: Token | None
+    length: SliceLength
+    value: int | None
+    inserted_bytes: bytes | None
 
 
 @dataclasses.dataclass
@@ -165,8 +174,16 @@ class Frame:
     assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
 
 
+def known_bytes(state: State, value: Value) -> bytes | None:
+    return None
+
+
+def live_byte_span(state: State, value: Value) -> tuple[str, int, int] | None:
+    return None
+
+
 def clone_map(map_key: frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], summary: MapSummary) -> tuple[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary]:
-    return map_key, MapSummary(frozenset(summary.keys), frozenset(summary.tables), summary.empty)
+    return map_key, MapSummary(frozenset(summary.keys), frozenset(summary.tables), summary.empty, summary.entries)
 
 
 def clone_frame(frame: Frame) -> Frame:
@@ -1074,6 +1091,54 @@ class Checker:
                 else:
                     state.uncertain.discard(token.region)
 
+    def intern_key_comparison(self, state: State, key: Value, entries: tuple[InternEntry, ...] | None) -> tuple[str, int | None, int | None, bytes | None]:
+        def read(value: Value) -> tuple[bool, bytes | None, int | None]:
+            length = 0 if value.length == 'zero' else value.length if type(value.length) is int and value.length >= 0 else None
+            if value.poison or value.initialization != 'definite' or length is None:
+                return False, None, length
+            if len(value.tokens) != 1:
+                return False, None, length
+            token = next(iter(value.tokens))
+            if (token.region not in state.kind or token.region in state.status or token.region in state.uncertain
+                    or token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path)):
+                return False, None, length
+            span = live_byte_span(state, value)
+            if span is None or span[0] != token.region or span[2] != length:
+                return False, None, length
+            data = known_bytes(state, value)
+            if length == 0:
+                data = b''
+            if data is not None and len(data) != length:
+                data = None
+            return True, data, length
+
+        valid, query_bytes, query_length = read(key)
+        if not valid or entries is None:
+            return 'unknown', None, None, query_bytes
+        matched = []
+        uncertain = False
+        for index, entry in enumerate(entries):
+            stored = Value(frozenset({entry.token}) if entry.token is not None else frozenset(), length=entry.length)
+            live, data, length = read(stored)
+            if not live:
+                uncertain = True
+            elif query_length != length:
+                continue
+            elif query_bytes is None or data is None:
+                uncertain = True
+            elif query_bytes != data:
+                continue
+            elif entry.inserted_bytes != data:
+                uncertain = True
+            else:
+                matched.append(index)
+        if uncertain or len(matched) > 1:
+            return 'unknown', None, None, query_bytes
+        if not matched:
+            return 'miss', None, None, query_bytes
+        index = matched[0]
+        return 'hit', entries[index].value, index, query_bytes
+
     def intern_table_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if (not args or len(args[0].tokens) != 1 or args[0].poison or
                 args[0].initialization != 'definite' or state.merges):
@@ -1112,9 +1177,38 @@ class Checker:
             if effect == 'swiss-put' and summary:
                 for token in summary.keys:
                     self.use(state, Value(frozenset([token])))
+        entries = () if summary is None else summary.entries
+        comparison = self.intern_key_comparison(state, key, entries) if effect != 'swiss-deinit' else None
         value = self.swiss_effect(state, node, frame, effect, args)
+        if effect == 'swiss-get' and comparison is not None:
+            match, found, _, _ = comparison
+            if match == 'miss':
+                return Value(constant=False)
+            if match == 'hit' and found is not None:
+                return Value(constant=found)
         if effect == 'swiss-put':
-            tables = state.maps[map_key].tables
+            current = state.maps[map_key]
+            match, _, matched_index, query_bytes = comparison
+            if summary is None:
+                match = 'miss'
+            if match == 'unknown':
+                self.unknown('intern-key-insertion')
+                current.keys = summary.keys if summary is not None else frozenset()
+                current.entries = None
+            elif match == 'hit':
+                current.keys = summary.keys if summary is not None else frozenset()
+                if entries is not None and matched_index is not None:
+                    scalar = args[3].constant if len(args) > 3 and not args[3].poison and args[3].initialization == 'definite' else None
+                    scalar = scalar if type(scalar) is int and 0 <= scalar < 1 << 32 else None
+                    updated = list(entries)
+                    updated[matched_index] = dataclasses.replace(updated[matched_index], value=scalar)
+                    current.entries = tuple(updated)
+            elif entries is not None and (len(key.tokens) == 1 or not key.tokens and key.length == 'zero'):
+                scalar = args[3].constant if len(args) > 3 and not args[3].poison and args[3].initialization == 'definite' else None
+                scalar = scalar if type(scalar) is int and 0 <= scalar < 1 << 32 else None
+                token = next(iter(key.tokens)) if key.tokens else None
+                current.entries = entries + (InternEntry(token, key.length, scalar, query_bytes),)
+            tables = current.tables
             stamp = Value(frozenset(Token(r, (), state.loc) for r in tables), constant='intern-table-storage', poison=True)
             self.memory_store(state, args[0], stamp)
         elif effect == 'swiss-deinit':
@@ -2479,13 +2573,18 @@ def rename_region(state: State, old: str, new: str):
     state.callers = [Frame({key: rename_value(value, old, new) for key, value in frame.env.items()},
                            dict(frame.assumptions)) for frame in state.callers]
     state.result = rename_value(state.result, old, new)
+    existed = new in state.kind
     state.maps = {(frozenset((new if region == old else region, path) for region, path in key)):
                   MapSummary(frozenset(rename_token(token, old, new) for token in summary.keys),
-                             frozenset(new if table == old else table for table in summary.tables), summary.empty)
+                             frozenset(new if table == old else table for table in summary.tables), summary.empty,
+                             None if summary.entries is None or (existed and
+                                  (any(region in (old, new) for region, _ in key)
+                                   or any(entry.token is not None and entry.token.region in (old, new) for entry in summary.entries)))
+                             else tuple(dataclasses.replace(entry, token=rename_token(entry.token, old, new))
+                                        if entry.token is not None else entry for entry in summary.entries))
                   for key, summary in state.maps.items()}
     state.lists = {(frozenset((new if region == old else region, path) for region, path in key)): value
                    for key, value in state.lists.items()}
-    existed = new in state.kind
     renamed_storage = {}
     storage_conflicts = set()
     for key, value in state.list_storage.items():
@@ -2805,13 +2904,16 @@ def merge_into(target: State, other: State):
             target.arena_slots[marker] = other.arena_slots[marker]
     target.ambiguous_arenas |= other.ambiguous_arenas
     intersect_facts(target.assumptions, other.assumptions)
+    for key in target.maps.keys() - other.maps.keys():
+        target.maps[key].entries = None
     for key, summary in other.maps.items():
         if key in target.maps:
             current = target.maps[key]
             target.maps[key] = MapSummary(current.keys | summary.keys, current.tables | summary.tables,
-                                          current.empty and summary.empty)
+                                          current.empty and summary.empty,
+                                          current.entries if current.entries == summary.entries else None)
         else:
-            target.maps[key] = summary
+            target.maps[key] = MapSummary(summary.keys, summary.tables, summary.empty)
     for key, (count, capacity) in other.lists.items():
         if key in target.lists:
             current_count, current_capacity = target.lists[key]
@@ -2866,7 +2968,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
     frames = tuple((tuple(sorted((key, canonical(value, cache)) for key, value in frame.env.items())),
                     tuple(sorted(frame.assumptions.items()))) for frame in state.callers)
     maps = tuple(sorted((tuple(sorted(place_key(item) for item in key)), tuple(sorted(token_key(token) for token in summary.keys)),
-                         tuple(sorted(summary.tables)), summary.empty) for key, summary in state.maps.items()))
+                         tuple(sorted(summary.tables)), summary.empty, repr(summary.entries)) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_lengths.items())),
             tuple(sorted(state.generation.items())),

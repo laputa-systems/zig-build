@@ -1,0 +1,150 @@
+import unittest
+
+from container_bindings import match_container_binding
+from checker import Checker, State, Token, Value, aggregate, clone_state, merge_states, state_signature
+from parser import Function, Instruction, Operand
+
+
+ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
+
+
+class ContainerBindingsTests(unittest.TestCase):
+    def test_byte_list_capacity_and_unknown_remap(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+        receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), Value())))
+        key = frozenset({('stack:list', ())})
+        for count in range(1, 130):
+            checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+            self.assertEqual(state.lists[key], (count, 129))
+            self.assertFalse(checker.unproven)
+        checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=8)])
+        self.assertIn('list-remap', checker.unproven)
+        self.assertFalse(state.status)
+
+        checker.unproven.clear()
+        unknown = State(kind={'stack:list': 'stack'})
+        checker.byte_list_effect(unknown, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+        self.assertIn('list-state', checker.unproven)
+        self.assertFalse(unknown.lists)
+
+        checker.unproven.clear()
+        preinitialized = State(kind={'stack:list': 'stack'})
+        checker.memory_store(preinitialized, receiver, aggregate((Value(length=1), Value(constant=8), Value())))
+        checker.byte_list_effect(preinitialized, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+        self.assertIn('list-state', checker.unproven)
+        self.assertFalse(preinitialized.lists)
+
+    def test_byte_list_deinit_frees_only_known_allocation(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+        receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), Value())))
+        checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+        checker.byte_list_effect(state, 'list-byte-deinit', [receiver, allocator])
+        self.assertFalse(checker.unproven)
+        self.assertEqual(len(state.status), 1)
+
+    def test_only_reviewed_byte_slice_and_array_list_specializations_match(self):
+        cases = (
+            ('std:mem/Allocator.zig::@7994', ALLOCATOR, ('mem.Allocator', 'usize'), 'error{OutOfMemory}![]u8', 'allocate-byte-slice'),
+            ('std:mem/Allocator.zig::@17875', ALLOCATOR, ('mem.Allocator', '[]u8'), 'void', 'free-byte-slice'),
+        )
+        for decl, digest, args, result, effect in cases:
+            with self.subTest(decl=decl):
+                self.assertEqual(match_container_binding(decl, digest, result, args)[1], effect)
+                self.assertIsNone(match_container_binding(decl, '0' * 64, result, args))
+                self.assertIsNone(match_container_binding(decl.replace('std:', 'root:'), digest, result, args))
+                self.assertIsNone(match_container_binding(decl, digest, 'void!' + result, args))
+                self.assertIsNone(match_container_binding(decl, digest, result, args + ('u8',)))
+                changed = tuple(arg.replace('u8', 'u16') for arg in args)
+                if changed != args:
+                    self.assertIsNone(match_container_binding(decl, digest, result, changed))
+        for decl, args, result, effect in (
+            ('std:array_list.zig::@47740', ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8'), 'error{OutOfMemory}!void', 'list-byte-append'),
+            ('std:array_list.zig::@31869', ('*array_list.Aligned(u8,null)', 'mem.Allocator'), 'void', 'list-byte-deinit'),
+        ):
+            self.assertIsNone(match_container_binding(decl, ARRAY_LIST, result, args))
+            self.assertEqual(match_container_binding(decl, ARRAY_LIST, result, args, array_list_u8=True)[1], effect)
+            self.assertIsNone(match_container_binding(decl, '0' * 64, result, args, array_list_u8=True))
+            self.assertIsNone(match_container_binding(decl, ARRAY_LIST, result, args + ('u8',), array_list_u8=True))
+
+    def test_byte_slice_allocation_and_free_require_full_known_extent(self):
+        alloc_id, free_id = 'a' * 64, 'b' * 64
+        def function(identity, declaration, types):
+            args = [Instruction(str(i), 'arg', '', [], result_type=ty) for i, ty in enumerate(types)]
+            return Function(identity, [], args, declaration=declaration, source_digest=ALLOCATOR)
+        functions = {
+            alloc_id: [function(alloc_id, 'std:mem/Allocator.zig::@7994', ('mem.Allocator', 'usize'))],
+            free_id: [function(free_id, 'std:mem/Allocator.zig::@17875', ('mem.Allocator', '[]u8'))],
+        }
+        checker = Checker(functions, [], lambda _: '')
+        checker.active = ['root']
+        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        def allocate(size):
+            state = State(kind={'stack:allocator': 'stack'})
+            call = Instruction('1', 'call', '', [], operands=(Operand('function', alloc_id),), result_type='error{OutOfMemory}![]u8')
+            outcomes = checker.call(state, call, [handle, Value(constant=size)], alloc_id, 'root')
+            return outcomes[0]
+        def free(state, value):
+            call = Instruction('2', 'call', '', [], operands=(Operand('function', free_id),), result_type='void')
+            checker.call(state, call, [handle, value], free_id, 'root')
+        state, empty = allocate(0)
+        self.assertEqual(empty.length, 'zero')
+        free(state, empty)
+        self.assertFalse(state.status)
+        self.assertFalse(checker.unproven)
+        free(state, Value(length=0))
+        self.assertFalse(checker.unproven)
+        state, allocated = allocate(4)
+        self.assertEqual(allocated.length, 4)
+        self.assertEqual(state_signature(state), state_signature(clone_state(state)))
+        short = Value(allocated.tokens, length=1)
+        free(state, short)
+        self.assertIn('free-extent', checker.unproven)
+        self.assertFalse(state.status)
+        checker.unproven.clear()
+        state, allocated = allocate(4)
+        changed = clone_state(state)
+        region = next(iter(allocated.tokens)).region
+        changed.allocation_lengths[region] = 8
+        self.assertNotEqual(state_signature(state), state_signature(changed))
+        self.assertNotIn(region, merge_states([state, changed], 'test').allocation_lengths)
+        free(state, Value(frozenset({Token(region, (('elem', 1),), (1, 1))}), length=4))
+        self.assertIn('free-base', checker.unproven)
+        checker.unproven.clear()
+        state, allocated = allocate(4)
+        free(state, allocated)
+        self.assertFalse(checker.unproven)
+        self.assertEqual(len(state.status), 1)
+        state, allocated = allocate(None)
+        self.assertIn('allocation-length', checker.unproven)
+        free(state, allocated)
+        self.assertIn('free-extent', checker.unproven)
+
+        checker.unproven.clear()
+        state, allocated = allocate(4)
+        missing_handle = Value()
+        call = Instruction('2', 'call', '', [], operands=(Operand('function', free_id),), result_type='void')
+        checker.call(state, call, [missing_handle, allocated], free_id, 'root')
+        self.assertIn('allocator-handle', checker.unproven)
+        self.assertFalse(state.status)
+
+        checker.unproven.clear()
+        other_handle = Value(frozenset({Token('stack:other', (), (1, 1))}))
+        checker.call(state, call, [other_handle, allocated], free_id, 'root')
+        self.assertTrue(checker.violations)
+        self.assertFalse(state.status)
+
+        checker.unproven.clear()
+        free(state, Value(allocated.tokens, length=4, initialization='partial'))
+        self.assertIn('free-extent', checker.unproven)
+        self.assertFalse(state.status)
+
+
+if __name__ == '__main__':
+    unittest.main()

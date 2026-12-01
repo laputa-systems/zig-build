@@ -196,17 +196,18 @@
   "inputs": {
     "bootstrap/python.lock": "6cd240e467b68eacb875ff35f466f44a8cb9d68d1f2204a42039dea8f1fbced3",
     "sources.lock.json": "004cde316f4a56c6119e0bdba4b2450dbe44bd81f9f6bc5736d663dde397c8ba",
-    "spike/ownership/air/checker.py": "21159b9ce80354627600a3d7ff32d7138714552a5f0350849c9d6fd243f3ef9b",
-    "spike/ownership/air/contracts.py": "83ce2f6c887c2ffd5dc755f71131f352e2f4fe3503c5ce0ce5cb8d966020dc45",
+    "spike/ownership/air/checker.py": "6da01dd7d37bcb54ddc1ae4ea20d290af2ad2094efc46b7f6ffaeb1598843de4",
+    "spike/ownership/air/contracts.py": "58a65fe75ffd2fcbbbcc7ba6a5505520888ccf16b0752e3d00560f9f20e3f10f",
     "spike/ownership/air/liveness.py": "3563f01992968de1572b049991c682a7cc011829d905db9d705e95a193806f10",
     "spike/ownership/air/parser.py": "978276cf7da7df3c17556cfa51eae733ba68dedb0072934a0dc24156b01d2ab8",
     "spike/ownership/air/replay/intern_destroy_invalid.air.gz": "0975159e4e1b111c619bb7e4aa5ce4a5685d3f2d85f6df39e0c77c6292594031",
     "spike/ownership/air/replay/intern_growth_valid.air.gz": "a0ab54724a6e8172094de47adea7548b8ca5f0ea14c8f6b52e2bd84b0bc68b99",
-    "spike/ownership/air/runner.py": "961173f4179cb832b804987b4d9f7357c2bfa4b622839a0c77f451bc8edc9411",
+    "spike/ownership/air/runner.py": "054ccc3e8baf2e6fe0f709f304c18d36702f4b293e436db087fa6bb7a30c98d8",
     "spike/ownership/air/structured.py": "23ebbee3263ac1ce0d555e7fa75fa353fb9052653dd9e233926b4d9c4ac3d5bb",
     "spike/ownership/bpoz/intern_destroy_invalid.zig": "031bd588a4e33eecc29e033864dbfc675b1081002b8feeceb6347c0bbf537d3b",
     "spike/ownership/bpoz/intern_growth_valid.zig": "fa973d40a174a4bea20fe9825861f9182f340867889524945cf00f1192c0b74c",
-    "spike/ownership/patches/0001-air-dump-qualified-callee-names.patch": "52c31acd1ddc5059c6345239a6eb4d21a8d6cdc3ec15a4f6f4203d0a6a285d99"
+    "spike/ownership/patches/0001-air-dump-qualified-callee-names.patch": "52c31acd1ddc5059c6345239a6eb4d21a8d6cdc3ec15a4f6f4203d0a6a285d99",
+    "spike/ownership/air/container_bindings.py": "01c76452123de36eaf284a95659fd2e2ba32716255b185ae57cef507f3599a8d"
   },
   "mode": "default",
   "schema": 1,

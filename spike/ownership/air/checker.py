@@ -30,6 +30,7 @@ class CorpusCapability:
     print_safe: bool = False
     default_panic: bool = False
     arena_observe: bool = False
+    array_list_u8: bool = False
 
 
 class CheckResult(TypedDict):
@@ -138,6 +139,7 @@ class State:
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
+    allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, Location]] = dataclasses.field(default_factory=dict)
     assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
@@ -169,7 +171,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), generation=dict(state.generation), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_lengths=dict(state.allocation_lengths), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
@@ -241,7 +243,7 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, arena_observe: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, arena_observe: bool = False, array_list_u8: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
     if (default_panic and function.declaration == 'std:debug.zig::@8186'
             and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
@@ -263,7 +265,7 @@ def structured_contract(function: Function, result_type: str | None, functions: 
         if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
             return function.declaration, 'panic', 'corrupt switch calls the reviewed default panic handler'
         return None
-    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, arena_observe=arena_observe, generated_error_return=generated_error_return)
+    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, arena_observe=arena_observe, array_list_u8=array_list_u8, generated_error_return=generated_error_return)
     if contract and contract[1] == 'print' and not parameters:
         calls = []
         def visit(nodes: list[Instruction]):
@@ -535,6 +537,73 @@ class Checker:
             else:
                 fields.append(self.value(state, '<_, ' + field + '>'))
         return aggregate(tuple(fields))
+
+    def byte_list_effect(self, state: State, effect: str, args: list[Value]) -> Value:
+        if len(args) < 2 or len(args[0].tokens) != 1 or args[0].poison or args[0].initialization != 'definite':
+            self.unknown('list-state')
+            return Value(poison=True)
+        key = frozenset((token.region, token.path) for token in args[0].tokens)
+        pointer = Value(frozenset(Token(token.region, token.path + (('field', 0),), token.borrow, token.identity)
+                                  for token in args[0].tokens))
+        if key not in state.lists:
+            struct = self.memory_load(state, args[0])
+            if (struct.poison or struct.initialization != 'definite' or len(struct.fields) < 2
+                    or struct.fields[0].length not in ('zero', 0) or struct.fields[0].poison
+                    or struct.fields[0].initialization != 'definite'
+                    or type(struct.fields[1].constant) is not int or struct.fields[1].constant != 0):
+                self.unknown('list-state')
+                return Value(poison=True)
+            state.lists[key] = (0, 0)
+        count, capacity = state.lists[key]
+        if type(count) is not int or type(capacity) is not int:
+            self.unknown('list-state')
+            return Value(poison=True)
+        struct = self.memory_load(state, args[0])
+        if (struct.poison or struct.initialization != 'definite' or len(struct.fields) < 2
+                or struct.fields[0].length != ('zero' if count == 0 else count)
+                or struct.fields[1].constant != capacity):
+            self.unknown('list-state')
+            return Value(poison=True)
+        if effect == 'list-byte-deinit':
+            if capacity:
+                owners = handle_regions(args[1]) if not args[1].poison and args[1].initialization == 'definite' else frozenset()
+                if len(owners) != 1:
+                    self.unknown('allocator-handle')
+                    return Value(poison=True)
+                self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
+            state.lists.pop(key, None)
+            return Value()
+        if len(args) < 3:
+            self.unknown('missing-effect')
+            return Value(poison=True)
+        if count >= capacity:
+            if capacity:
+                self.unknown('list-remap')
+                state.lists[key] = (MANY, MANY)
+                return Value(poison=True)
+            owners = handle_regions(args[1]) if not args[1].poison and args[1].initialization == 'definite' else frozenset()
+            if len(owners) != 1:
+                self.unknown('allocator-handle')
+                return Value(poison=True)
+            capacity = count + 1 + (count + 1) // 2 + 128
+            region = fresh(state, heap_site('list', key))
+            state.kind[region] = 'heap'
+            state.owner[region] = owners
+            state.extent[region] = 'many'
+            state.byte_regions.add(region)
+            self.memory_store(state, pointer, Value(frozenset({Token(region, (), state.loc)}), length='zero'))
+            capacity_pointer = Value(frozenset(Token(token.region, token.path + (('field', 1),), token.borrow, token.identity)
+                                               for token in args[0].tokens))
+            self.memory_store(state, capacity_pointer, Value(constant=capacity))
+        items = self.memory_load(state, pointer)
+        if not items.tokens or items.poison:
+            self.unknown('list-state')
+            return Value(poison=True)
+        slot = Value(frozenset(element(token) for token in items.tokens))
+        self.memory_store(state, slot, args[2], definite=True)
+        self.memory_store(state, pointer, dataclasses.replace(items, length=count + 1))
+        state.lists[key] = (count + 1, capacity)
+        return Value()
 
     def list_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if not args:
@@ -1015,6 +1084,7 @@ class Checker:
                 print_safe=self.corpus is not None and self.corpus.print_safe,
                 arena_observe=self.corpus is not None and self.corpus.arena_observe,
                 default_panic=self.corpus is not None and self.corpus.default_panic,
+                array_list_u8=self.corpus is not None and self.corpus.array_list_u8,
                 generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
             )
         if contract:
@@ -1023,6 +1093,45 @@ class Checker:
             self.contract_instances.add(name)
             if effect in FALLIBLE_EFFECTS and error_union_call(node):
                 failure = clone_state(state)
+            if effect == 'allocate-byte-slice':
+                size = (args[1].constant if len(args) > 1 and not args[1].poison
+                        and args[1].initialization == 'definite' else None)
+                if type(size) is int and size == 0:
+                    failure = None
+                    return done(Value(length='zero'))
+                if type(size) is not int or size < 0:
+                    self.unknown('allocation-length')
+                    size = None
+                region = fresh(state, 'heap:' + frame + ':' + node.number)
+                state.kind[region] = 'heap'
+                state.byte_regions.add(region)
+                state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
+                                       and args[0].initialization == 'definite' else frozenset())
+                if not state.owner[region]:
+                    self.unknown('allocator-handle')
+                state.extent[region] = 'many'
+                if size is not None:
+                    state.allocation_lengths[region] = size
+                state.status.pop(region, None)
+                state.uncertain.discard(region)
+                return done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
+            if effect == 'free-byte-slice':
+                if len(args) < 2:
+                    self.unknown('missing-effect')
+                    return done(Value())
+                memory = args[1]
+                if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
+                    return done(Value())
+                if (memory.poison or memory.initialization != 'definite' or type(memory.length) is not int or not memory.tokens
+                        or any(state.allocation_lengths.get(token.region) != memory.length for token in memory.tokens)):
+                    self.unknown('free-extent')
+                    return done(Value())
+                owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
+                if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
+                    self.unknown('allocator-handle')
+                    return done(Value())
+                self.free(state, memory, args[0], 'many', state.loc)
+                return done(Value())
             if effect in ('allocate-one', 'allocate-many'):
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
@@ -1121,6 +1230,8 @@ class Checker:
                 if failure is not None:
                     return done(outcomes[0][1])
                 return outcomes
+            if effect.startswith('list-byte-'):
+                return done(self.byte_list_effect(state, effect, args))
             if effect.startswith('list-'):
                 return done(self.list_effect(state, node, frame, effect, args))
         for argument in args:
@@ -1333,7 +1444,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, arena_observe=self.corpus is not None and self.corpus.arena_observe) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, array_list_u8=self.corpus is not None and self.corpus.array_list_u8, arena_observe=self.corpus is not None and self.corpus.arena_observe) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:
@@ -1987,6 +2098,12 @@ def rename_region(state: State, old: str, new: str):
     if old in state.extent:
         extent = state.extent.pop(old)
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
+    old_length = state.allocation_lengths.pop(old, None)
+    if not existed:
+        if old_length is not None:
+            state.allocation_lengths[new] = old_length
+    elif old_length is None or state.allocation_lengths.get(new) != old_length:
+        state.allocation_lengths.pop(new, None)
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
     state.byte_regions = {new if region == old else region for region in state.byte_regions}
     state.arena_slots = {marker: (new, slot[1]) if slot is not None and slot[0] == old else slot
@@ -2247,6 +2364,7 @@ def merge_into(target: State, other: State):
     target.kind.update(other.kind)
     target.owner.update(other.owner)
     target.extent.update(other.extent)
+    intersect_facts(target.allocation_lengths, other.allocation_lengths)
     for site, count in other.generation.items():
         target.generation[site] = max(target.generation.get(site, 0), count)
     target.status.update(other.status)
@@ -2329,7 +2447,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
     maps = tuple(sorted((tuple(sorted(place_key(item) for item in key)), tuple(sorted(token_key(token) for token in summary.keys)),
                          tuple(sorted(summary.tables)), summary.empty) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
-            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())),
+            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_lengths.items())),
             tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
             tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),
@@ -2339,7 +2457,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())))
 
 
-FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'list-grow', 'list-append', 'list-add',
+FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add',
                               'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
                               'sqlite-column', 'sqlite-dupe'))
 

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from checker import Checker, CorpusCapability
+from contracts import contract_set_digest
 from runner import BPOZ_REVISION, ROOT, SPIKE, client_modules, describe, header, validate_bpoz_checkout, verdict
 from structured import read_export
 
@@ -194,11 +195,11 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
     with compiler.open('rb') as binary:
         compiler_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
     implementation = hashlib.sha256()
-    for filename in ('checker.py', 'contracts.py', 'liveness.py', 'parser.py', 'runner.py', 'structured.py', 'structured_corpus.py'):
+    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'parser.py', 'runner.py', 'structured.py', 'structured_corpus.py'):
         data = Path(__file__).with_name(filename).read_bytes()
         implementation.update(filename.encode() + b'\0' + hashlib.sha256(data).digest())
     checker_digest = implementation.hexdigest()
-    contracts_digest = hashlib.sha256(Path(__file__).with_name('contracts.py').read_bytes()).hexdigest()
+    contracts_digest = contract_set_digest()
     failures = []
     scratch = ROOT / '.work/tmp'
     scratch.mkdir(parents=True, exist_ok=True)
@@ -223,7 +224,8 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                     with export.open('rb') as stream:
                         capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite,
                                                       print_safe=print_safe, default_panic=print_safe,
-                                                      arena_observe=print_safe and kind == 'fixtures')
+                                                      arena_observe=print_safe and kind == 'fixtures',
+                                                      array_list_u8=print_safe and kind == 'fixtures')
                     checker_seconds, checker_rss = measured_corpus_check(
                         export, compiler_digest, path, kind == 'clients', strip, capability, result_file, Path(directory) / 'checker.stderr')
                 else:

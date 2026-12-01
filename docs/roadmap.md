@@ -5,7 +5,7 @@ This is the single plan for this repository: all current and future work, and th
 ## Status
 
 - **State:** `active 2026-11-30`. The zxsh campaign is paused at Z2 in `big-pile-of-zig`; this campaign is the work in progress.
-- **Campaign:** `zig` — ownership-checked Zig spike, slice `O3d` (semantic foundation). The release is published and installed (`R2` `release-9572e4f…`, producer `L5` `release-79a87118…`).
+- **Campaign:** `zig` — ownership-checked Zig spike, slice `O3d` (semantic foundation). The release is published and installed (`R2` `release-9572e4f…`, producer `L5` `release-79a87118…`), `zig` is in `usr`'s default tool set on the three supported targets (`U2`, `usr@2409cd64`), and `sentry` runs the owned compiler through PATH (E-051).
 - **Integration:** `master` is clean and green; the last accepted code revision is the release `9572e4f`, and every commit since is documentation.
 - **Parked:** `spike/ownership` at `68ec62e` (pushed, not merged). `O3c` steps A, B and D are done; step C's `intern_growth_valid` acceptance is deferred behind `O3d`. A review at `68ec62e` found five incorrect acceptances in the checker (predicate identity across calls, retained Swiss keys, collection teardown, partial copies, unknown-index initialization); none involves a forced merge or an exhausted budget, so raising `k` cannot fix them.
 - **Next:** `O3d` — make the primitive rules conservative, land the review's invariant tests, then resume `O3c` step C and replay the intern pair at `k = 4`. `O4` (Sema exporter) follows.

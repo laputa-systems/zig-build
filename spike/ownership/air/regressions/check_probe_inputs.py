@@ -28,6 +28,16 @@ def answer(probe_records: list[dict]) -> int:
     return value
 
 
+def inventory(probe_records: list[dict]) -> tuple[str, str]:
+    (entry,) = [record for record in probe_records if record.get('kind') == 'ownership-input-inventory']
+    if entry.get('complete') is not False or entry.get('scope') != 'content-only':
+        raise ValueError('inventory record must identify its diagnostic scope')
+    content, configuration = (entry[key] for key in ('sha256', 'module_configuration_sha256'))
+    if not all(re.fullmatch(r'[0-9a-f]{64}', value) for value in (content, configuration)):
+        raise ValueError('inventory returned an invalid digest')
+    return content, configuration
+
+
 def check_fresh_source(zig: Path, work: Path) -> None:
     work.mkdir()
     source = work / 'input.zig'
@@ -38,17 +48,22 @@ def check_fresh_source(zig: Path, work: Path) -> None:
     subprocess.run(cmd, check=True)
     if not any(path.is_file() for path in (cache / 'z').iterdir()):
         raise ValueError('ordinary compilation failed to populate the ZIR cache')
-    before = answer(records(subprocess.run(probe, capture_output=True, text=True, check=True).stderr))
+    before_records = records(subprocess.run(probe, capture_output=True, text=True, check=True).stderr)
     stat = source.stat()
     source.write_text('export fn answer() u8 { return 42; }\n')
     os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     after_stat = source.stat()
     if (stat.st_size, stat.st_ino, stat.st_mtime_ns) != (after_stat.st_size, after_stat.st_ino, after_stat.st_mtime_ns):
         raise ValueError('source metadata changed during the fixture')
-    after = answer(records(subprocess.run(probe, capture_output=True, text=True, check=True).stderr))
+    after_records = records(subprocess.run(probe, capture_output=True, text=True, check=True).stderr)
+    before, after = answer(before_records), answer(after_records)
     print(f'warm ZIR cache: before={before} after={after}')
     if (before, after) != (41, 42):
         raise ValueError('probe did not analyze the current source bytes')
+    previous_content, previous_config = inventory(before_records)
+    content, configuration = inventory(after_records)
+    if content == previous_content or configuration != previous_config:
+        raise ValueError('inventory did not isolate the changed source bytes')
 
 
 def check_inventory(zig: Path, first: Path, relocated: Path) -> None:
@@ -61,12 +76,7 @@ def check_inventory(zig: Path, first: Path, relocated: Path) -> None:
         run = subprocess.run([*command(zig, folder / 'input.zig'), '--ownership-probe', *options],
                              capture_output=True, text=True, check=True)
         probe_records = records(run.stderr)
-        (inventory,) = [record for record in probe_records if record.get('kind') == 'ownership-input-inventory']
-        if inventory.get('complete') is not False or inventory.get('scope') != 'content-only':
-            raise ValueError('inventory record must identify its diagnostic scope')
-        content, configuration = (inventory[key] for key in ('sha256', 'module_configuration_sha256'))
-        if not all(re.fullmatch(r'[0-9a-f]{64}', value) for value in (content, configuration)):
-            raise ValueError('inventory returned an invalid digest')
+        content, configuration = inventory(probe_records)
         return content, configuration, answer(probe_records)
 
     original = observe(first)

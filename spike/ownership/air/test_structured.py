@@ -52,6 +52,26 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
 
+    def test_typed_aggregate_and_undefined(self):
+        operand = {'aggregate': [{'constant': 7, 'type': 'u8'},
+                                 {'aggregate': [{'undefined': True, 'type': '*u8'}], 'type': 'Inner'}],
+                   'type': 'Outer'}
+        fn = dict(FUNC, body=[dict(NODE, operands=[operand])])
+        parsed = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].body[0].operands[0]
+        self.assertEqual(parsed.kind, 'aggregate')
+        self.assertEqual(parsed.type_name, 'Outer')
+        self.assertEqual(parsed.value[0].value, 7)
+        self.assertEqual(parsed.value[1].value[0].kind, 'undefined')
+        self.assertEqual(parsed.value[1].value[0].type_name, '*u8')
+        for bad in ({'aggregate': [{'ref': 99}], 'type': 'Outer'},
+                    {'aggregate': [{'function': FUNCTION_ID}], 'type': 'Outer'},
+                    {'aggregate': [{'constant': 1}], 'type': 'Outer'},
+                    {'aggregate': [], 'type': ''},
+                    {'aggregate': [], 'type': 'Outer', 'ref': 0},
+                    {'undefined': False, 'type': 'u8'}, {'undefined': True}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
+
     def test_dependency_declaration_with_byte_offset(self):
         fn = dict(FUNC, decl='dep/outer/inner:main.zig::@377')
         self.assertEqual(self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].declaration, fn['decl'])

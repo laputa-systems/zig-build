@@ -389,6 +389,13 @@ class Checker:
                     self.unknown('unresolved-ssa-reference')
                     return Value(poison=True)
                 return state.env[operand.value]
+            if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
+                return aggregate(tuple(self.value(state, field) for field in operand.value))
+            if operand.kind == 'undefined':
+                return Value(poison=True, initialization='partial')
+            if operand.kind == 'unsupported':
+                self.unknown('unsupported-structured-operand')
+                return Value(poison=True)
             if operand.kind == 'constant':
                 if operand.value is None and operand_type(operand).startswith('?'):
                     return Value(constant=False)

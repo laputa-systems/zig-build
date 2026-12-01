@@ -8,7 +8,7 @@ from pathlib import Path
 @dataclasses.dataclass(frozen=True)
 class Operand:
     kind: str
-    value: str | int | bool | None
+    value: str | int | bool | None | tuple[Operand, ...]
     type_name: str | None = None
 
 

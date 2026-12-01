@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 import json
 import os
 import re
@@ -98,6 +99,29 @@ def check_inventory(zig: Path, first: Path, relocated: Path) -> None:
     print('input inventory passed repeat, relocation, embed, option and error checks')
 
 
+def instructions(body: list[dict]) -> Iterator[dict]:
+    for instruction in body:
+        yield instruction
+        for arm in instruction['arms']:
+            yield from instructions(arm)
+
+
+def check_inline_frames(zig: Path, work: Path) -> None:
+    work.mkdir()
+    source = work / 'export_frames.zig'
+    source.write_bytes(Path(__file__).with_name(source.name).read_bytes())
+    for mode in ('-fno-strip', '-fstrip'):
+        run = subprocess.run([*command(zig, source), '--ownership-probe', mode],
+                             capture_output=True, text=True, check=True)
+        (root,) = [record for record in records(run.stderr) if record.get('name') == 'export_frames.inspect']
+        (load,) = [node for node in instructions(root['body'])
+                   if node['tag'] == 'load' and node['result_type'] == 'u8']
+        location = load['source']
+        if location['line'] != 2 or [site['line'] for site in location['context']['inline_calls']] != [6, 10]:
+            raise ValueError(f'inline source stack was incomplete under {mode}')
+    print('nested inline source spans passed debug and stripped checks')
+
+
 if __name__ == '__main__':
     scratch = Path(__file__).resolve().parents[4] / '.work' / 'tmp'
     scratch.mkdir(parents=True, exist_ok=True)
@@ -106,3 +130,4 @@ if __name__ == '__main__':
         work = Path(folder)
         check_fresh_source(compiler, work / 'warm')
         check_inventory(compiler, work / 'first', work / 'relocated')
+        check_inline_frames(compiler, work / 'frames')

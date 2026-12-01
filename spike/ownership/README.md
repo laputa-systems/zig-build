@@ -138,7 +138,7 @@ jaq -c 'select(.name == "export_pair.stale") | .body[] | recurse(.arms[][]?) |
     select(.tag == "call" or .tag == "load") | {tag, result_type, source}' "$O4_DIR/air-fstrip.jsonl"
 ```
 
-The ownership probe bypasses the ZIR and ZOIR caches so its source facts use the bytes AstGen analyzed. This check primes the ordinary ZIR cache, changes a source literal while preserving the file metadata used by that cache, and checks the exported return literal. It also checks that the post-Sema inventory captures embedded bytes, tracks strip options, stays stable on repeat and relocation, and emits no inventory after a source-analysis failure.
+The ownership probe bypasses the ZIR and ZOIR caches so its source facts use the bytes AstGen analyzed. This check primes the ordinary ZIR cache, changes a source literal while preserving the file metadata used by that cache, and checks the exported return literal. It also checks that the post-Sema inventory captures embedded bytes, tracks strip options, stays stable on repeat and relocation, and emits no inventory after a source-analysis failure. The same command checks two nested inline call sites in debug and stripped output.
 
 ```sh
 sh bootstrap/buildlib-run -- -B spike/ownership/air/regressions/check_probe_inputs.py "$O4_DIR/out/bin/zig"

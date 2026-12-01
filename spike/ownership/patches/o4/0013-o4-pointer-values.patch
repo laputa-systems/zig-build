@@ -1,0 +1,166 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+index 532c38c1..4b7a4104 100644
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -43,2 +43,4 @@ pub const FunctionType = struct {
+
++pub const PointerValue = struct { ty: Type, base: Declaration, byte_offset: u64 };
++
+ pub const Value = union(enum) {
+@@ -48,2 +50,4 @@ pub const Value = union(enum) {
+     type_value: Type,
++    pointer: PointerValue,
++    slice: struct { ty: Type, ptr: PointerValue, len: u64 },
+     unsupported,
+@@ -197,2 +201,16 @@ const Encoder = struct {
+             },
++            .pointer => |ptr| {
++                try self.byte(4);
++                try self.pointerValue(ptr);
++            },
++            .slice => |slice| {
++                switch (slice.ty) {
++                    .pointer => |p| if (p.size != .slice) return error.Unsupported,
++                    else => return error.Unsupported,
++                }
++                try self.byte(5);
++                try self.ty(slice.ty, 0);
++                try self.pointerValue(slice.ptr);
++                try self.number(slice.len);
++            },
+             .unsupported => return error.Unsupported,
+@@ -200,2 +218,12 @@ const Encoder = struct {
+     }
++
++    fn pointerValue(self: *Encoder, ptr: PointerValue) error{ OutOfMemory, Unsupported }!void {
++        switch (ptr.ty) {
++            .pointer => {},
++            else => return error.Unsupported,
++        }
++        try self.ty(ptr.ty, 0);
++        try self.declaration(ptr.base);
++        try self.number(ptr.byte_offset);
++    }
+ };
+@@ -286 +314,30 @@ test "pointer properties and error unions distinguish types" {
+ }
++
++test "pointer and slice specializations retain type offset and extent" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(9), .module = "root", .file = "main.zig", .path = &.{"item"} };
++    const child: Type = .{ .int = .{ .signed = false, .bits = 8 } };
++    var pointer: Type = .{ .pointer = .{ .child = &child, .size = .many, .alignment = 63, .is_const = false, .is_volatile = false, .is_allowzero = false, .address_space = .generic, .vector_index = null, .host_size = 0, .bit_offset = 0, .sentinel = .none } };
++    var slice_type = pointer;
++    slice_type.pointer.size = .slice;
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var args = [_]Value{.{ .slice = .{ .ty = slice_type, .ptr = .{ .ty = pointer, .base = d, .byte_offset = 0 }, .len = 3 } }};
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .arguments = &args };
++    const initial = try encode(a, instance);
++    defer a.free(initial);
++    args[0].slice.ptr.byte_offset = 1;
++    const offset = try encode(a, instance);
++    defer a.free(offset);
++    try std.testing.expect(!std.mem.eql(u8, initial, offset));
++    args[0].slice.ptr.byte_offset = 0;
++    args[0].slice.len = 4;
++    const length = try encode(a, instance);
++    defer a.free(length);
++    try std.testing.expect(!std.mem.eql(u8, initial, length));
++    args[0].slice.len = 3;
++    pointer.pointer.is_const = true;
++    args[0].slice.ptr.ty = pointer;
++    const changed_type = try encode(a, instance);
++    defer a.free(changed_type);
++    try std.testing.expect(!std.mem.eql(u8, initial, changed_type));
++}
+diff --git a/src/OwnershipDeclaration.zig b/src/OwnershipDeclaration.zig
+index f5055564..7d30cf34 100644
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -30,4 +30,13 @@ pub fn resolve(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.I
+     };
+-    const nav = ip.getNav(owner.owner_nav);
++    return resolveNav(allocator, zcu, owner.owner_nav, false);
++}
++
++pub fn resolveGlobal(allocator: std.mem.Allocator, zcu: *Zcu, nav_index: InternPool.Nav.Index) !Declaration {
++    return resolveNav(allocator, zcu, nav_index, true);
++}
++
++fn resolveNav(allocator: std.mem.Allocator, zcu: *Zcu, nav_index: InternPool.Nav.Index, top_level: bool) !Declaration {
++    const nav = zcu.intern_pool.getNav(nav_index);
+     const analysis = nav.analysis orelse return error.Unsupported;
++    if (top_level and zcu.namespacePtr(analysis.namespace).parent.unwrap() != null) return error.Unsupported;
+     const baseline: Zcu.LazySrcLoc.Baseline = .{ .inst = analysis.zir_index, .node = .main };
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+index 833392ee..c7f62551 100644
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -17,10 +17,6 @@ pub fn encode(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.In
+     const source = try Declaration.resolve(a, zcu, func_index);
+-    const module = try moduleIdentity(a, source.module);
+-    const offset = try std.fmt.allocPrint(a, "byte:{d}", .{source.byte_offset});
+-    const path = try a.alloc([]const u8, 1);
+-    path[0] = offset;
+-    const decl: Identity.Declaration = .{ .snapshot = snapshot, .module = module, .file = source.file, .path = path };
++    const decl = try stableDeclaration(a, source, snapshot);
+     const arguments = try a.alloc(Identity.Value, func.comptime_args.get(ip).len);
+     for (func.comptime_args.get(ip), arguments) |argument, *result| {
+-        result.* = try value(a, ip, argument);
++        result.* = try value(a, zcu, argument, snapshot);
+     }
+@@ -36,2 +32,10 @@ pub fn encode(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.In
+
++fn stableDeclaration(a: std.mem.Allocator, source: Declaration.Declaration, snapshot: [32]u8) !Identity.Declaration {
++    const module = try moduleIdentity(a, source.module);
++    const offset = try std.fmt.allocPrint(a, "byte:{d}", .{source.byte_offset});
++    const path = try a.alloc([]const u8, 1);
++    path[0] = offset;
++    return .{ .snapshot = snapshot, .module = module, .file = source.file, .path = path };
++}
++
+ fn moduleIdentity(a: std.mem.Allocator, module: Declaration.Declaration.Module) ![]const u8 {
+@@ -120,3 +124,4 @@ fn ty(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index, dept
+
+-fn value(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) !Identity.Value {
++fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8) !Identity.Value {
++    const ip = &zcu.intern_pool;
+     if (index == .none) return .runtime;
+@@ -129,2 +134,22 @@ fn value(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) !
+         },
++        .ptr => |pointer| .{ .pointer = try pointerValue(a, zcu, pointer, snapshot) },
++        .slice => |slice| slice_value: {
++            const pointer = switch (ip.indexToKey(slice.ptr)) {
++                .ptr => |p| p,
++                else => return error.Unsupported,
++            };
++            const len = switch (ip.indexToKey(slice.len)) {
++                .int => |n| switch (n.storage) {
++                    .u64 => |v| v,
++                    .i64 => |v| std.math.cast(u64, v) orelse return error.Unsupported,
++                    .big_int => return error.Unsupported,
++                },
++                else => return error.Unsupported,
++            };
++            break :slice_value .{ .slice = .{
++                .ty = try ty(a, ip, slice.ty, 0),
++                .ptr = try pointerValue(a, zcu, pointer, snapshot),
++                .len = len,
++            } };
++        },
+         .int => |integer| .{ .integer = .{
+@@ -140 +165,14 @@ fn value(a: std.mem.Allocator, ip: *const InternPool, index: InternPool.Index) !
+ }
++
++fn pointerValue(a: std.mem.Allocator, zcu: *Zcu, pointer: InternPool.Key.Ptr, snapshot: [32]u8) !Identity.PointerValue {
++    const nav = switch (pointer.base_addr) {
++        .nav => |index| index,
++        else => return error.Unsupported,
++    };
++    const source = try Declaration.resolveGlobal(a, zcu, nav);
++    return .{
++        .ty = try ty(a, &zcu.intern_pool, pointer.ty, 0),
++        .base = try stableDeclaration(a, source, snapshot),
++        .byte_offset = pointer.byte_offset,
++    };
++}

@@ -14,3 +14,11 @@ export fn escape(value: u8) *u8 {
     var local = value;
     return identity(&local);
 }
+
+noinline fn fromSized(comptime n: usize, value: usize) usize {
+    return n +% value;
+}
+
+export fn wide(value: usize) usize {
+    return fromSized(0, value) +% fromSized(@as(usize, 1) << 63, value);
+}

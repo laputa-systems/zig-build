@@ -1,0 +1,126 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -13,0 +14,3 @@
++    primitive: enum { usize, isize, comptime_int, anyopaque, noreturn, type },
++    array: struct { child: *const Type, len: u64 },
++    optional: *const Type,
+@@ -61 +64 @@
+-    integer: struct { ty: Type, value: i64 },
++    integer: struct { ty: Type, value: i128 },
+@@ -81 +84 @@
+-    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x01");
++    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x02");
+@@ -138,0 +142,13 @@
++            .primitive => |primitive| {
++                try self.byte(9);
++                try self.byte(@intFromEnum(primitive));
++            },
++            .array => |array| {
++                try self.byte(10);
++                try self.number(array.len);
++                try self.ty(array.child.*, depth + 1);
++            },
++            .optional => |child| {
++                try self.byte(11);
++                try self.ty(child.*, depth + 1);
++            },
+@@ -229,0 +246,4 @@
++                    .primitive => |primitive| switch (primitive) {
++                        .usize, .isize, .comptime_int => {},
++                        else => return error.Unsupported,
++                    },
+@@ -234 +254,3 @@
+-                try self.number(@bitCast(i.value));
++                const bits: u128 = @bitCast(i.value);
++                try self.number(@truncate(bits));
++                try self.number(@truncate(bits >> 64));
+@@ -458,0 +481,63 @@
++
++test "native size and full-width integer values retain their identity" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "f.zig", .path = &.{"f"} };
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 1, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var instance: Instance = .{
++        .declaration = d,
++        .function_type = f,
++        .uncoerced_type = f,
++        .coerced = false,
++        .generic_owner = d,
++        .arguments = &.{},
++    };
++    const args = [_]Value{
++        .{ .integer = .{ .ty = .{ .primitive = .usize }, .value = std.math.maxInt(u64) } },
++        .{ .integer = .{ .ty = .{ .int = .{ .bits = 64, .signed = false } }, .value = std.math.maxInt(u64) } },
++        .{ .integer = .{ .ty = .{ .primitive = .comptime_int }, .value = -1 } },
++        .{ .integer = .{ .ty = .{ .primitive = .comptime_int }, .value = std.math.maxInt(u64) } },
++    };
++    var encodings: [args.len][]const u8 = undefined;
++    var completed: usize = 0;
++    defer for (encodings[0..completed]) |bytes| a.free(bytes);
++    for (&args, 0..) |*item, index| {
++        instance.arguments = item[0..1];
++        encodings[index] = try encode(a, instance);
++        completed += 1;
++        for (encodings[0..index]) |earlier| {
++            try std.testing.expect(!std.mem.eql(u8, earlier, encodings[index]));
++        }
++    }
++}
++
++test "arrays and optionals retain element type and array length" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "f.zig", .path = &.{"f"} };
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 1, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var instance: Instance = .{
++        .declaration = d,
++        .function_type = f,
++        .uncoerced_type = f,
++        .coerced = false,
++        .generic_owner = d,
++        .arguments = &.{},
++    };
++    const types = [_]Type{
++        .{ .array = .{ .child = &.bool, .len = 2 } },
++        .{ .array = .{ .child = &.bool, .len = 3 } },
++        .{ .array = .{ .child = &.{ .int = .{ .bits = 8, .signed = false } }, .len = 2 } },
++        .{ .optional = &.bool },
++        .{ .optional = &.{ .int = .{ .bits = 8, .signed = false } } },
++    };
++    for (types, 0..) |item, index| {
++        instance.arguments = &.{.{ .type_value = item }};
++        const encoded = try encode(a, instance);
++        defer a.free(encoded);
++        for (types[0..index]) |other| {
++            instance.arguments = &.{.{ .type_value = other }};
++            const earlier = try encode(a, instance);
++            defer a.free(earlier);
++            try std.testing.expect(!std.mem.eql(u8, earlier, encoded));
++        }
++    }
++}
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -87,0 +88,6 @@
++            .usize => .{ .primitive = .usize },
++            .isize => .{ .primitive = .isize },
++            .comptime_int => .{ .primitive = .comptime_int },
++            .anyopaque => .{ .primitive = .anyopaque },
++            .noreturn => .{ .primitive = .noreturn },
++            .type => .{ .primitive = .type },
+@@ -94,0 +101,11 @@
++        .array_type => |array| array_type: {
++            if (array.sentinel != .none) return error.Unsupported;
++            const child = try a.create(Identity.Type);
++            child.* = try ty(a, zcu, array.child, depth + 1, snapshot);
++            break :array_type .{ .array = .{ .child = child, .len = array.len } };
++        },
++        .opt_type => |optional| optional_type: {
++            const child = try a.create(Identity.Type);
++            child.* = try ty(a, zcu, optional, depth + 1, snapshot);
++            break :optional_type .{ .optional = child };
++        },
+@@ -252 +269 @@
+-                .u64 => |n| std.math.cast(i64, n) orelse return error.Unsupported,
++                .u64 => |n| n,

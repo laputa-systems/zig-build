@@ -38,22 +38,27 @@ def check_stream(work: Path, compiler: Path, source: Path, strip: bool) -> None:
         raise ValueError('ownership header does not identify the strip option')
 
     declaration_prefix = f'root:{source.name}::@'
-    specializations = {
-        identity for identity, body in functions.items()
-        if body[0].declaration == declaration_prefix + '0'
-    }
-    if len(specializations) != 2:
-        raise ValueError('two specializations of one declaration must have distinct IDs')
-
     source_bytes = source.read_bytes()
-    for name, verdict in (('live', 'accepted'), ('escape', 'rejected')):
+    cases = (
+        ('live', 'accepted', b'noinline fn tagged('),
+        ('escape', 'rejected', None),
+        ('wide', 'accepted', b'noinline fn fromSized('),
+    )
+    for name, verdict, generic_declaration in cases:
         offset = source_bytes.index(f'export fn {name}('.encode())
         (identity,) = [key for key, body in functions.items()
                        if body[0].declaration == f'{declaration_prefix}{offset}']
         result = Checker(functions, [], lambda _: '', False, alternatives=4).check(identity)
         if result['verdict'] != verdict or result['unproven']:
             raise ValueError(f'{name}, strip={strip}: {result}')
-        if name == 'live':
+        if generic_declaration is not None:
+            generic_offset = source_bytes.index(generic_declaration)
+            specializations = {
+                key for key, body in functions.items()
+                if body[0].declaration == f'{declaration_prefix}{generic_offset}'
+            }
+            if len(specializations) != 2:
+                raise ValueError('two specializations of one declaration must have distinct IDs')
             calls = [
                 node.operands[0].value for node in functions[identity][0].body
                 if node.tag == 'call' and node.operands

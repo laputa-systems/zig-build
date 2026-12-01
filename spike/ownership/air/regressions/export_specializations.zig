@@ -66,3 +66,27 @@ noinline fn fromSentinel(comptime T: type, value: u8) u8 {
 export fn sentinels(value: u8) u8 {
     return fromSentinel([:0]const u8, value) +% fromSentinel([:1]const u8, value);
 }
+
+noinline fn pick(comptime text: []const u8, value: u8) u8 {
+    return value +% text[0];
+}
+
+export fn strings(value: u8) u8 {
+    return pick("ab", value) +% pick("ac", value);
+}
+
+noinline fn label(comptime tag: @EnumLiteral(), value: u8) u8 {
+    return if (tag == .first) value else value +% 1;
+}
+
+export fn labels(value: u8) u8 {
+    return label(.first, value) +% label(.second, value);
+}
+
+noinline fn fromAbi(comptime T: type, value: u8) u8 {
+    return if (T == c_ulong) value else value +% 1;
+}
+
+export fn abi(value: u8) u8 {
+    return fromAbi(c_ulong, value) +% fromAbi(c_uint, value);
+}

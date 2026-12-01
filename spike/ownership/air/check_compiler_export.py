@@ -55,6 +55,9 @@ def check_stream(work: Path, compiler: Path, source: Path, *, strip: bool,
         ('scoped', 'accepted', b'noinline fn value('),
         ('nested', 'accepted', b'noinline fn fromSignature('),
         ('callbacks', 'accepted', b'noinline fn fromCallback('),
+        ('strings', 'accepted', b'noinline fn pick('),
+        ('labels', 'accepted', b'noinline fn label('),
+        ('abi', 'accepted', b'noinline fn fromAbi('),
         ('sentinels', 'accepted', b'noinline fn fromSentinel('),
     )
     for name, verdict, generic_declaration in cases:

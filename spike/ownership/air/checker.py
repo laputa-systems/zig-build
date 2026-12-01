@@ -24,8 +24,10 @@ type Count = int | Literal['many']
 
 
 @dataclasses.dataclass(frozen=True)
-class SQLiteCapability:
+class CorpusCapability:
     export_digest: str
+    sqlite: bool = False
+    print_safe: bool = False
 
 
 class CheckResult(TypedDict):
@@ -231,9 +233,27 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None, *, sqlite: bool = False) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
-    return match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite)
+    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe)
+    if contract and contract[1] == 'print' and not parameters:
+        calls = []
+        def visit(nodes: list[Instruction]):
+            for node in nodes:
+                if node.tag == 'call' and node.operands:
+                    target = node.operands[0]
+                    entries = functions.get(target.value, []) if isinstance(target, Operand) and target.kind == 'function' and isinstance(target.value, str) else []
+                    if len(entries) == 1 and entries[0].declaration == 'std:Io/Writer.zig::@28102':
+                        calls.append(node)
+                for arm in node.arms:
+                    visit(arm)
+        visit(function.body)
+        if len(calls) != 1 or len(calls[0].operands) != 3:
+            return None
+        argument = calls[0].operands[2]
+        if not isinstance(argument, Operand) or argument.kind != 'aggregate' or argument.value != () or argument.type_name != '@TypeOf(.{})':
+            return None
+    return contract
 
 
 def instruction_location(node: Instruction) -> Location:
@@ -269,12 +289,12 @@ def source_line(source: str, function: str) -> int:
 
 
 class Checker:
-    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, structured_sqlite: SQLiteCapability | None = None):
+    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None):
         self.functions = functions
         self.sqlite = sqlite
-        if structured_sqlite is not None and not isinstance(structured_sqlite, SQLiteCapability):
-            raise ValueError('invalid structured SQLite capability')
-        self.structured_sqlite = structured_sqlite
+        if corpus is not None and not isinstance(corpus, CorpusCapability):
+            raise ValueError('invalid structured corpus capability')
+        self.corpus = corpus
         self.root_prefixes = tuple(root_prefixes)
         self.source_for = source_for
         self.strict = strict
@@ -910,7 +930,7 @@ class Checker:
         else:
             if node.result_type is None:
                 self.unknown('missing-call-type')
-            contract = structured_contract(callee, node.result_type, sqlite=self.structured_sqlite is not None)
+            contract = structured_contract(callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
@@ -957,7 +977,7 @@ class Checker:
                         state.status[region] = state.loc
                         state.uncertain.discard(region)
                 return done(Value())
-            if effect == 'print' and not print_scope(node.text):
+            if effect == 'print' and node.operands is None and not print_scope(node.text):
                 self.unknown('contract-scope')
             if effect in ('print', 'panic'):
                 for arg in args:
@@ -1185,7 +1205,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type, sqlite=self.structured_sqlite is not None) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:

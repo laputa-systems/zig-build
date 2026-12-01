@@ -61,6 +61,7 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
 
 
 ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 SQLITE_SOURCE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
 DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
 
@@ -74,7 +75,7 @@ DEBUG_ALLOCATOR_RECEIVER = (
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
     if sqlite and source_digest == SQLITE_SOURCE:
@@ -105,6 +106,9 @@ def match_declaration(declaration: str | None, source_digest: str | None,
             if (declaration == f'dep/sqlite:root.zig::@{offset}' and parameters == expected_parameters
                     and result_type == expected_result):
                 return declaration, effect, 'reviewed SQLite lifetime effect'
+    if (print_safe and source_digest == DEBUG_SOURCE and declaration == 'std:debug.zig::@13485'
+            and result_type == 'void' and parameters in ((), ('struct { u8 }',))):
+        return declaration, 'print', 'reviewed default debug output with scalar arguments'
     if source_digest == ALLOCATOR_SOURCE:
         if (declaration == 'std:mem/Allocator.zig::@6009' and parameters == ('mem.Allocator',)
                 and result_type == 'error{OutOfMemory}!*u8'):

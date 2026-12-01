@@ -1,4 +1,7 @@
+import os
+import shutil
 import subprocess
+import tarfile
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,14 +31,32 @@ for directory in series:
         raise ValueError(f"empty ownership patch group: {directory}")
     patches.extend(group)
 release_patches = sorted((checkout / "patches").glob("*.patch"))
+with tarfile.open(archive) as source_archive:
+    original_backups = {
+        Path(*Path(member.name).parts[1:])
+        for member in source_archive.getmembers()
+        if member.name.endswith(".orig") and len(Path(member.name).parts) > 1
+    }
+git_env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+git_diff = ["git", "-c", "core.quotePath=false", "diff", "--no-index", "--no-ext-diff",
+            "--no-textconv", "--no-renames", "--no-color", "--full-index", "--diff-algorithm=myers",
+            "--no-indent-heuristic", "--unified=3",
+            "--src-prefix=a/", "--dst-prefix=b/"]
 with TemporaryDirectory(prefix="ownership-compose-", dir=checkout / ".work" / "tmp") as temporary:
     work = Path(temporary)
     release_source = prepare_source(archive, work / "release")
     composed = unpack(archive, work / "composed")
     apply(composed, patches)
     apply(composed, release_patches)
-    diff = subprocess.run(["git", "diff", "--no-index", "--binary", "--", str(release_source), str(composed)],
-                          stdout=subprocess.PIPE)
+    release_backups = {path.relative_to(release_source) for path in release_source.rglob("*.orig")} - original_backups
+    composed_backups = {path.relative_to(composed) for path in composed.rglob("*.orig")} - original_backups
+    for relative in composed_backups - release_backups:
+        (composed / relative).unlink()
+    for relative in release_backups:
+        (composed / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(release_source / relative, composed / relative)
+    diff = subprocess.run([*git_diff, "--binary", "--", str(release_source), str(composed)],
+                          stdout=subprocess.PIPE, env=git_env)
     if diff.returncode != 1:
         raise ValueError(f"ownership overlay diff failed or was empty: {diff.returncode}")
     overlay = diff.stdout.replace(("a" + str(release_source) + "/").encode(), b"a/")
@@ -45,7 +66,7 @@ with TemporaryDirectory(prefix="ownership-compose-", dir=checkout / ".work" / "t
     destination = checkout / "patches" / "9999-ownership.patch"
     destination.write_bytes(overlay)
     apply(release_source, [destination])
-    comparison = subprocess.run(["git", "diff", "--no-index", "--quiet", "--", str(release_source), str(composed)])
+    comparison = subprocess.run([*git_diff, "--quiet", "--", str(release_source), str(composed)], env=git_env)
     if comparison.returncode != 0:
         destination.unlink()
         raise ValueError("release overlay does not reproduce the composed source")

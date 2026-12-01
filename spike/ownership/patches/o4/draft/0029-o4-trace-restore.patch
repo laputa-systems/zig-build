@@ -1,0 +1,29 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -6149,6 +6149,7 @@
+         const stack_trace_ty = try sema.getStdLangType(src, .StackTrace);
+         const ptr_stack_trace_ty = try pt.singleMutPtrType(stack_trace_ty);
+         const err_return_trace = try block.addTy(.err_return_trace, ptr_stack_trace_ty);
++        if (sema.ownership_source) |source| try source.error_trace.put(gpa, err_return_trace.toIndex().?, {});
+         const field_name = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, "index", .no_embedded_nulls);
+         const field_ptr = try sema.structFieldPtr(block, src, err_return_trace, field_name, src, stack_trace_ty);
+         try sema.storePtr2(block, src, field_ptr, src, saved_error_trace_index, src, .store);
+@@ -6174,6 +6175,7 @@
+         const stack_trace_ty = try sema.getStdLangType(src, .StackTrace);
+         const ptr_stack_trace_ty = try pt.singleMutPtrType(stack_trace_ty);
+         const err_return_trace = try then_block.addTy(.err_return_trace, ptr_stack_trace_ty);
++        if (sema.ownership_source) |source| try source.error_trace.put(gpa, err_return_trace.toIndex().?, {});
+         const field_name = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, "index", .no_embedded_nulls);
+         const field_ptr = try sema.structFieldPtr(&then_block, src, err_return_trace, field_name, src, stack_trace_ty);
+         try sema.storePtr2(&then_block, src, field_ptr, src, saved_error_trace_index, src, .store);
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -248,7 +248,7 @@
+     switch (tag) {
+         .arg, .alloc, .ret_ptr, .block, .dbg_inline_block, .loop,
+         .trap, .unreach, .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val,
+-        .dbg_arg_inline, .save_err_return_trace_index => {},
++        .dbg_arg_inline, .save_err_return_trace_index, .err_return_trace => {},
+         .load, .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int, .array_to_slice,
+         .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
+         .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,

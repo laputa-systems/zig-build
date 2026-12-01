@@ -1,0 +1,41 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -7121,11 +7121,7 @@
+             } },
+         });
+         sema.appendRefsAssumeCapacity(runtime_args);
+-        if (sema.ownership_source) |source| {
+-            if (source.entries.items[@backingInt(call_ref.toIndex().?)]) |*fact| {
+-                if (call_src.offset != .unneeded) fact.location = call_src;
+-            }
+-        }
++        if (sema.ownership_source) |source| source.setLocation(call_ref, call_src);
+ 
+         const actual_ret_ty = sema.typeOf(call_ref);
+ 
+@@ -31272,7 +31268,9 @@
+         const is_non_null = try block.addUnOp(.is_non_null, ptr);
+         try sema.addSafetyCheck(block, src, is_non_null, .unwrap_null);
+     }
+-    return block.addTyOp(.load, elem_ty, ptr);
++    const load = try block.addTyOp(.load, elem_ty, ptr);
++    if (sema.ownership_source) |source| source.setLocation(load, src);
++    return load;
+ }
+ 
+ fn analyzeSlicePtr(
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -69,6 +69,12 @@
+     };
+ }
+ 
++pub fn setLocation(source: *OwnershipSource, ref: Air.Inst.Ref, location: Zcu.LazySrcLoc) void {
++    if (location.offset == .unneeded) return;
++    const index = ref.toIndex() orelse return;
++    if (source.entries.items[@backingInt(index)]) |*fact| fact.location = location;
++}
++
+ pub const Resolved = struct {
+     file: *Zcu.File,
+     line: u32,

@@ -1,0 +1,26 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -249,7 +249,7 @@
+         .arg, .alloc, .ret_ptr, .block, .dbg_inline_block, .loop,
+         .trap, .unreach, .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val,
+         .dbg_arg_inline, .save_err_return_trace_index, .err_return_trace => {},
+-        .load, .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int, .array_to_slice,
++        .load, .ptr_cast, .bit_cast, .error_cast, .int_from_ptr, .ptr_from_int, .array_to_slice,
+         .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
+         .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
+         .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,
+@@ -276,6 +276,14 @@
+         .cond_br => try writeRef(out, air.unwrapCondBr(index).condition, zcu, false, refs),
+         .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union, zcu, false, refs),
+         .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr, zcu, false, refs),
++        .aggregate_init => {
++            const length: usize = @intCast(air.typeOfIndex(index, &zcu.intern_pool).arrayLen(zcu));
++            const elements: []const Air.Inst.Ref = @ptrCast(air.extra.items[data.ty_pl.payload..][0..length]);
++            for (elements, 0..) |element, i| {
++                if (i != 0) try out.writeByte(',');
++                try writeRef(out, element, zcu, false, refs);
++            }
++        },
+         .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+             const call = air.unwrapCall(index);
+             try writeRef(out, call.callee, zcu, true, refs);

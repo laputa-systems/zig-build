@@ -70,7 +70,7 @@ def main() -> None:
             work.mkdir()
             stream = work / 'facts.jsonl'
             with stream.open('wb') as output:
-                subprocess.run(command(compiler, source, work, strip=strip), cwd=work, stdout=output, check=True)
+                subprocess.run(command(compiler, source, work, strip=strip), cwd=work, stdout=output, check=True, timeout=120)
             print(f'strip={strip}', flush=True)
             check_pair(stream, source)
 

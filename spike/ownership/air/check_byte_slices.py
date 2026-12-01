@@ -18,7 +18,7 @@ def main() -> None:
             stream = work / f'{strip}.jsonl'
             with stream.open('wb') as out:
                 subprocess.run(command(compiler, source, work / str(strip), strip=strip),
-                               cwd=work, stdout=out, check=True)
+                               cwd=work, stdout=out, check=True, timeout=120)
             functions, _ = read_export(stream)
             for name, expected in (('literal', ('byte_slice', 8)), ('emptyLiteral', ('byte_slice', 0)),
                                    ('projectedLiteral', ('unsupported', None)),

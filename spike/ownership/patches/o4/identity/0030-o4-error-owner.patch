@@ -1,0 +1,82 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -14 +14 @@
+-    primitive: enum { usize, isize, comptime_int, anyopaque, noreturn, type, c_char, c_short, c_ushort, c_int, c_uint, c_long, c_ulong, c_longlong, c_ulonglong, enum_literal },
++    primitive: enum { usize, isize, comptime_int, anyopaque, noreturn, type, c_char, c_short, c_ushort, c_int, c_uint, c_long, c_ulong, c_longlong, c_ulonglong, enum_literal, f16, f32, f64, f80, f128, c_longdouble, comptime_float },
+@@ -43,0 +44 @@
++    inferred_error_set_owner: *const Instance,
+@@ -306,0 +308,5 @@
++            .inferred_error_set_owner => |owner| {
++                try self.byte(20);
++                try self.byte(1);
++                try self.instance(owner.*, depth + 1);
++            },
+@@ -310 +316 @@
+-                    .error_set, .inferred_error_set_self, .anyerror => {},
++                    .error_set, .inferred_error_set_self, .inferred_error_set_owner, .anyerror => {},
+@@ -962,0 +969,39 @@
++
++test "foreign inferred error sets identify the full owner and bound recursion" {
++    const a = std.testing.allocator;
++    const declaration: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"outer"} };
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    var owner: Instance = .{ .declaration = declaration, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = declaration, .enclosing_container = null, .arguments = &.{.{ .boolean = false }} };
++    var parameter: Type = .{ .inferred_error_set_owner = &owner };
++    const outer_f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&parameter)), .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const outer: Instance = .{ .declaration = declaration, .function_type = outer_f, .uncoerced_type = outer_f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const first = try encode(a, outer);
++    defer a.free(first);
++    owner.declaration.file = "other.zig";
++    const other = try encode(a, outer);
++    defer a.free(other);
++    try std.testing.expect(!std.mem.eql(u8, first, other));
++    owner.declaration.file = "main.zig";
++    owner.arguments = &.{.{ .boolean = true }};
++    const specialized = try encode(a, outer);
++    defer a.free(specialized);
++    try std.testing.expect(!std.mem.eql(u8, first, specialized));
++    owner.function_type = outer_f;
++    try std.testing.expectError(error.Unsupported, encode(a, outer));
++}
++
++test "float types have distinct identities" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    var parameter: Type = .{ .primitive = .f16 };
++    const f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&parameter)), .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const baseline = try encode(a, instance);
++    defer a.free(baseline);
++    for ([_]@FieldType(Type, "primitive"){ .f32, .f64, .f80, .f128, .c_longdouble, .comptime_float }) |kind| {
++        parameter = .{ .primitive = kind };
++        const other = try encode(a, instance);
++        defer a.free(other);
++        try std.testing.expect(!std.mem.eql(u8, baseline, other));
++    }
++}
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -111,4 +110,0 @@
+-fn expectInferredOwner(owner: InternPool.Index, inferred_owner: InternPool.Index) error{Unsupported}!void {
+-    if (owner == .none or owner != inferred_owner) return error.Unsupported;
+-}
+-
+@@ -126 +122 @@
+-    try expectInferredOwner(owner orelse return error.Unsupported, inferred_owner);
++    if (owner == null or owner.? != inferred_owner) return ty(a, zcu, index, depth + 1, snapshot);
+@@ -147 +143 @@
+-            inline .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong, .enum_literal => |tag| .{ .primitive = @field(@FieldType(Identity.Type, "primitive"), @tagName(tag)) },
++            inline .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong, .enum_literal, .f16, .f32, .f64, .f80, .f128, .c_longdouble, .comptime_float => |tag| .{ .primitive = @field(@FieldType(Identity.Type, "primitive"), @tagName(tag)) },
+@@ -162,0 +159,5 @@
++        .inferred_error_set_type => |function_index| inferred: {
++            const function = try a.create(Identity.Instance);
++            function.* = try resolveInstance(a, zcu, function_index, snapshot, depth + 1);
++            break :inferred .{ .inferred_error_set_owner = function };
++        },
+@@ -554,6 +554,0 @@
+-test "inferred error set belongs to the current function only" {
+-    try expectInferredOwner(.void_type, .void_type);
+-    try std.testing.expectError(error.Unsupported, expectInferredOwner(.void_type, .bool_type));
+-    try std.testing.expectError(error.Unsupported, expectInferredOwner(.none, .none));
+-}
+-

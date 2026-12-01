@@ -390,7 +390,7 @@ Step E fixes the five incorrect acceptances the review found at `68ec62e`, then 
 - **Swiss summaries retain key descriptors.** A map records its retained borrowed keys, its table storage and emptiness. `deinit` and growth free table storage without reading or freeing key bytes; `get` reads every retained descriptor, so a key freed before a query with different live equal bytes is rejected.
 - **Collection teardown needs a proven traversal.** The one-pass teardown applies only when a static taint names the sequence, the index progression, the destructor, the exit arm and a single `repeat`; otherwise the loop is ordinary interpretation. A finite two-iteration loop that frees element zero twice is rejected or unproven, never accepted.
 - **Copies have a footprint.** A copy replaces only the cells it covers. A partial copy of the first pointer field leaves the untouched dangling second field rejected.
-- **Unknown-index writes stay weak.** A write through an unknown Boolean index does not initialize the unread slot; a later read of that slot is unproven.
+- **Unknown-index writes stay partial.** A write through an unknown element index writes a `partial` wildcard cell. A later load through a concrete index ignores that cell, and a wildcard load over any partial cell is unknown, so the unread slot stays unproven. The `disjoint/dynamic_index_unproven` control now records that uncertainty in default mode as well as strict mode.
 
 The replay exposed four modelling defects, all fixed:
 
@@ -410,9 +410,9 @@ Measured with the checked-in dumps, analysis only (AIR generation excluded), at 
 
 | k | growth | destroy | growth visits / alts / merges | destroy visits / alts / merges | client wall s |
 | --- | --- | --- | --- | --- | --- |
-| 1 | unproven | unproven | 3,528 / 5 / 12 | 3,111 / 5 / 10 | 0.95 |
-| 2 | unproven | unproven | 43,053 / 11 / 8 | 31,170 / 11 / 7 | 11.2 |
-| 4 | accepted | rejected | 20,844 / 17 / 4 | 13,581 / 10 / 4 | 8.2 |
-| 8 | accepted | rejected | 118,564 / 123 / 3 | 36,991 / 63 / 3 | 22.8 |
+| 1 | unproven | unproven | 3,528 / 5 / 12 | 3,111 / 5 / 10 | 1.0 |
+| 2 | unproven | unproven | 43,053 / 11 / 8 | 31,170 / 11 / 7 | 12.3 |
+| 4 | accepted | rejected | 20,844 / 17 / 4 | 13,581 / 10 / 4 | 8.3 |
+| 8 | accepted | rejected | 118,564 / 123 / 3 | 36,991 / 63 / 3 | 22.3 |
 
-The destroy rejection still needs `k ≥ 4`; the growth acceptance does not need more than `k = 4`, and `k = 8` costs four times the visits for the same verdicts. The 20,000-visit module lane over `intern.zig` reports 7 accepted, 0 rejected and 15 unproven at every bound: `k = 2` takes 11.8 s and 142,389 visits, `k = 4` 28.3 s and 142,644 visits, `k = 8` 19.0 s and 142,615 visits, with 8–10 forced merges and peak alternatives 11–30. At `k = 1` the same verdicts complete in 1.0 s at a 2,000-visit budget; at the 20,000-visit budget merged configurations grow enough that one function does not finish within ten minutes, so the `k = 1` module row is recorded at the smaller budget. Client and module budgets are measured separately because the module lane checks every function root, including the Swiss map bodies, while the client lane checks one root per client.
+The destroy rejection still needs `k ≥ 4`; the growth acceptance does not need more than `k = 4`, and `k = 8` costs four times the visits for the same verdicts. The 20,000-visit module lane over `intern.zig` reports 7 accepted, 0 rejected and 15 unproven at every bound: `k = 2` takes 23.8 s and 120,753 visits, `k = 4` 14.1 s and 140,043 visits, `k = 8` 15.6 s and 140,951 visits, with 7–10 forced merges and peak alternatives 13–25; `budget:visits` is 4 functions. At `k = 1` the same verdicts complete in 0.7 s and 11,354 visits at a 2,000-visit budget with 16 forced merges; at the 20,000-visit budget merged configurations grow enough that one function does not finish within ten minutes, so the `k = 1` module row is recorded at the smaller budget. Client and module budgets are measured separately because the module lane checks every function root, including the Swiss map bodies, while the client lane checks one root per client.

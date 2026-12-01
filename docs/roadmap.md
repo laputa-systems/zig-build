@@ -4,14 +4,15 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **State:** `active 2026-11-30`. The zxsh campaign is paused at Z2 in `big-pile-of-zig`; this campaign is the work in progress.
-- **Campaign:** `zig` — ownership-checked Zig spike, slice `O3c` step C (intern pair done; SQLite and B-tree clients next). The release is published and installed (`R2` `release-9572e4f…`, producer `L5` `release-79a87118…`), `zig` is in `usr`'s default tool set on the three supported targets (`U2`, `usr@a13c8dae`), and `sentry` runs the owned compiler through PATH (E-051).
+- **State:** `active 2026-12-01`. The zxsh campaign is paused at Z2 in `big-pile-of-zig`; this campaign is the work in progress.
+- **Campaign:** `zig` — ownership-checked Zig spike on `spike/ownership`. The textual AIR client slice `O3c` is complete. The release is published and installed (`R2` `release-9572e4f…`, producer `L5` `release-79a87118…`), `zig` is in `usr`'s default tool set on the three supported targets (`U2`, `usr@a13c8dae`), and `sentry` runs the owned compiler through PATH (E-051).
 - **Integration:** `master` is clean and green; the last accepted code revision is the release `9572e4f`, and every commit since is documentation plus the ownership spike.
 - **Landed:** `O3d` at `dc3fb5b`: the review's five incorrect acceptances are fixed with the reviewed 61-test suite (predicate frame and definition scope, retained Swiss keys, proven traversal for teardown, copy footprint, partial unknown-index writes), and the replay fixes fold optionals, give string literals static provenance, name container storage by the container, and widen loop-carried lists and scalars.
-- **Next:** `O3c` step C: the SQLite and B-tree client pairs and their required verdicts. The intern pair is done: `intern_growth_valid` accepted and `intern_destroy_invalid` rejected with R1 at `k = 4`. `O4` (Sema exporter) follows.
-- **Evidence:** `spike/ownership/air/RESULTS.md` Step E — 42/48 fixtures in both modes with every disagreement `unproven`, 71 unit tests, BPOZ clients 2/2 at `k = 4`, and client and module k = 1, 2, 4, 8 budgets reported separately.
+- **Landed on the spike:** `O3c` adds the SQLite row and statement contracts, the single-leaf B-tree contract, and paired clients of the pinned BPOZ APIs.
+- **Next:** `O4`, the opt-in Sema exporter. The design remains the owner review point before compiler changes.
+- **Evidence:** `spike/ownership/air/RESULTS.md` records 8/8 client verdicts at `k = 4`, 42/48 standalone fixtures in each mode, and 73 unit tests. The six standalone disagreements remain `unproven`.
 - **Owner queue:** clean `m1-max` disk space (matrix scratch, build directories, `zigbuild-arm64` volume, retired OrbStack VM and images).
-- **First command:** `git worktree add .work/wt/ownership spike/ownership`; the AIR compiler and dumps under `.work/tmp` are disposable and rebuilt per `spike/ownership/README.md`.
+- **Checkout:** Use the existing `.work/wt/ownership` worktree, or create it with `git worktree add .work/wt/ownership spike/ownership`. Rebuild the AIR compiler and dumps with `spike/ownership/README.md`.
 - **Resume prompt:** "resume the roadmap".
 
 ## Charter

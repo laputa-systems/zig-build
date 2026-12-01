@@ -416,3 +416,63 @@ Measured with the checked-in dumps, analysis only (AIR generation excluded), at 
 | 8 | accepted | rejected | 118,564 / 123 / 3 | 36,991 / 63 / 3 | 22.3 |
 
 The destroy rejection still needs `k ≥ 4`; the growth acceptance does not need more than `k = 4`, and `k = 8` costs four times the visits for the same verdicts. The 20,000-visit module lane over `intern.zig` reports 7 accepted, 0 rejected and 15 unproven at every bound: `k = 2` takes 23.8 s and 120,753 visits, `k = 4` 14.1 s and 140,043 visits, `k = 8` 15.6 s and 140,951 visits, with 7–10 forced merges and peak alternatives 13–25; `budget:visits` is 4 functions. At `k = 1` the same verdicts complete in 0.7 s and 11,354 visits at a 2,000-visit budget with 16 forced merges; at the 20,000-visit budget merged configurations grow enough that one function does not finish within ten minutes, so the `k = 1` module row is recorded at the smaller budget. Client and module budgets are measured separately because the module lane checks every function root, including the Swiss map bodies, while the client lane checks one root per client.
+
+## Pinned SQLite and B-tree clients (O3c)
+
+The client gate agrees on all eight clients at `k = 4` using the pinned BPOZ revision and the Debug `x86_64-linux` AIR compiler. Each row describes the client's `main` and its reachable effects.
+
+| Client | Verdict | Borrow, invalidation, and use |
+| --- | --- | --- |
+| `btree_free_invalid` | R1 | `getPtr` at 16:30, `clearAndFree` at 18:22, write at 19:5 |
+| `btree_mutable_valid` | accepted | Writes through the pointer obtained from a const receiver while the tree is locked |
+| `intern_destroy_invalid` | R1 | `intern.zig` at 115:38 and 101:49, client use at 7:49 |
+| `intern_growth_valid` | accepted | Reads the retained payload after pool and table growth |
+| `sqlite_dupe_valid` | accepted | Reads the allocated copy after another step and statement finalization |
+| `sqlite_parameter_name_invalid` | R1 | `parameterName` at 21:45, deferred `finalize` at 20:28, read at 26:20 |
+| `sqlite_parameter_name_valid` | accepted | Reads the borrowed name after step and reset |
+| `sqlite_step_invalid` | R1 | `column` at 21:33, next `step` at 22:22, read at 24:40 |
+
+At `k = 4`, the clients have no unresolved calls, unproven reasons, or open parameter requirements. The records identify 39 distinct trusted function instances. The B-tree results rely on the single-leaf contract and the guards documented in [the design](../design.md#41-format).
+
+The suite has 73 passing unit tests. The standalone corpus still agrees on 42 of 48 fixtures in each mode, with the same six disagreements. The native Debug smoke used the owned Zig 0.17.1 compiler on macOS arm64. `sqlite_dupe_valid` printed `first` and `sqlite_parameter_name_valid` printed `:name` against the pinned vendored SQLite. `btree_mutable_valid` exited cleanly.
+
+The bounds below use the default budget of 2,000,000 visits per client root, including callees. The peak counts alternatives before a forced merge. Each wall-time and process RSS sample includes AIR parsing and analysis on macOS arm64. The timed process reads existing dumps. These are single-run samples from a busy host.
+
+| k | Agreement | Peak alternatives | Forced merge sites | Visits | Loop iterations | Wall s | Peak MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 5/8 | 5 | 39 | 7,393 | 20 | 1.37 | 72.2 |
+| 2 | 5/8 | 11 | 23 | 75,038 | 254 | 14.70 | 144.4 |
+| 4 | 8/8 | 17 | 10 | 35,270 | 80 | 9.17 | 100.2 |
+| 8 | 8/8 | 123 | 6 | 156,480 | 710 | 24.19 | 129.3 |
+
+At `k = 1` and `k = 2`, both intern clients lose definite lifetime information. The `k = 2` runs also reach the loop budget. The SQLite copy becomes unproven when a contract receives a merged state. The rejection cases for SQLite and B-tree still report R1. The module measurements above use their own visit budgets.
+
+Run the [client gate](../README.md#run-the-air-prototype) to generate the dumps. Then replay them from the same worktree with the owned Python runtime.
+
+```sh
+BPOZ=/path/to/pinned/big-pile-of-zig
+export TMPDIR="$PWD/.work/tmp"
+export BUILDLIB_CACHE="$TMPDIR/buildlib-cache"
+export PYTHONPATH="$PWD/spike/ownership/air"
+for k in 1 2 4 8; do
+    OWNERSHIP_ALTERNATIVES="$k" sh bootstrap/buildlib-run -- -B - "$BPOZ" <<'PY'
+from pathlib import Path
+from resource import RUSAGE_SELF, getrusage
+from time import perf_counter
+import json
+import sys
+from runner import ALTERNATIVES, ROOT, SPIKE, analyze_client, client_modules, header
+
+start = perf_counter()
+results = []
+for client in sorted((SPIKE / 'bpoz').glob('*.zig')):
+    dump = ROOT / '.work/tmp/airzig/bpoz-run' / client.stem / 'dump.txt'
+    result = analyze_client(client, dump, client_modules(client, Path(sys.argv[1])))
+    results.append({'expected': header(client)['expect'], **result})
+rss = getrusage(RUSAGE_SELF).ru_maxrss
+peak_mib = rss / (2**20 if sys.platform == 'darwin' else 2**10)
+print(json.dumps({'bound': ALTERNATIVES, 'wall_seconds': perf_counter() - start,
+                  'peak_mib': peak_mib, 'results': results}))
+PY
+done
+```

@@ -569,7 +569,7 @@ The 42/48 textual reference has three causes across its six remaining disagreeme
 
 ### Compiled source probe
 
-The versioned experimental compiler built from the patch series through `0007` on macOS arm64. Its source recipe digest was `86b1950409a3692008df8ee2fa230340f33efc61ee7008b2eefab2ffbb8dbeaa` and executable SHA-256 was `18054f8105d6e96aa014051b8d261fde87f5e470f17c0167d6d00081c3f617e0`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
+The versioned experimental compiler built from the patch series through `0008` on macOS arm64. Its source recipe digest was `9c17854ab42eee268839aa56bd53bf1d7cce3af0aabaae224db7b4bea9506c98` and executable SHA-256 was `f8c1a70428242f440b2e9e595d344331c4323ed6197f6d661a5903f82e5a21ec`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
 
 | Stale path operation | Source in both modes |
 | --- | --- |
@@ -577,4 +577,4 @@ The versioned experimental compiler built from the patch series through `0007` o
 | Void call inside the inline release | `inline_release.zig:4:22` |
 | Load through the stale pointer | `export_pair.zig:22:5` |
 
-The typed probe remains incomplete. In particular, the void call's callee is an explicitly unsupported interned operand and the stream has no canonical header or completion. The structured checker rejected it. The standalone identity and stream modules passed three and two Zig tests respectively. A separate Zig driver produced bytes that the structured reader validated.
+A read-only stderr descriptor makes the probe exit with status 1. The typed probe remains incomplete. In particular, the void call's callee is an explicitly unsupported interned operand and the stream has no canonical header or completion. The structured checker rejected it. The standalone identity and stream modules passed three and two Zig tests respectively. A separate Zig driver produced bytes that the structured reader validated.

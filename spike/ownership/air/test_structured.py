@@ -7,7 +7,9 @@ from pathlib import Path
 from structured import parse_export
 
 
-HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1}
+HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1,
+          'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
+          'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False}
 FOOTER = {'kind': 'complete', 'functions': 1}
 NODE = {'index': 0, 'tag': 'ret', 'operands': [], 'arms': [], 'source': None, 'result_type': None}
 FUNC = {'kind': 'func', 'id': 'pkg.main', 'decl': 'main', 'file': 'main.zig', 'body': [NODE]}
@@ -50,6 +52,10 @@ class StructuredTests(unittest.TestCase):
         invalid = [
             [], [HEADER], [HEADER, FOOTER],
             [dict(HEADER, version=2), FUNC, FOOTER],
+            [{k: v for k, v in HEADER.items() if k != 'compiler_build_id'}, FUNC, FOOTER],
+            [dict(HEADER, inputs_sha256='not a hash'), FUNC, FOOTER],
+            [dict(HEADER, strip=0), FUNC, FOOTER],
+            [dict(HEADER, contracts_sha256='c' * 64), FUNC, FOOTER],
             [HEADER, FUNC, dict(FOOTER, functions=2)],
             [HEADER, FUNC, dict(FOOTER, sha256='invalid digest')],
             [HEADER, FUNC, FUNC, dict(FOOTER, functions=2)],

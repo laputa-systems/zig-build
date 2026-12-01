@@ -12,7 +12,7 @@ from structured import read_export
 
 
 class StructuredCheckerTests(unittest.TestCase):
-    def check_allocation(self, *, stale: bool, source_digest: str = ALLOCATOR_SOURCE):
+    def check_allocation(self, *, stale: bool, through_slot: bool = False, source_digest: str = ALLOCATOR_SOURCE):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -25,7 +25,12 @@ class StructuredCheckerTests(unittest.TestCase):
             return Operand('ref', str(index))
 
         allocation_type = 'error{OutOfMemory}!*u8'
-        load = instruction(6, 'load', (ref(3),), result_type='u8')
+        before_release = [
+            instruction(8, 'alloc', result_type='**u8'),
+            instruction(9, 'store', (ref(8), ref(3))),
+        ] if through_slot else []
+        loads = [instruction(10, 'load', (ref(8),), result_type='*u8')] if through_slot else []
+        loads.append(instruction(6, 'load', (ref(10 if through_slot else 3),), result_type='u8'))
         release = instruction(5, 'call', (Operand('function', 'destroy-id'), ref(0), ref(3)),
                               result_type='void', source=SourceLocation('release.zig', 9, 14, 'inline release'))
         body = [
@@ -33,7 +38,8 @@ class StructuredCheckerTests(unittest.TestCase):
             instruction(1, 'call', (Operand('function', 'create-id'), ref(0)), result_type=allocation_type),
             instruction(3, 'try', (ref(1),), arms=[[instruction(2, 'ret_safe', (zero,))]], result_type='*u8'),
             instruction(4, 'store', (ref(3), zero)),
-            *((release, load) if stale else (load, release)),
+            *before_release,
+            *((release, *loads) if stale else (*loads, release)),
             instruction(7, 'ret_safe', (void,)),
         ]
 
@@ -52,7 +58,9 @@ class StructuredCheckerTests(unittest.TestCase):
                     'result_type': node.result_type, 'source': source}
 
         records = [
-            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1},
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1,
+             'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
+             'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': 'root-id', 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
             {'kind': 'func', 'id': 'create-id', 'decl': 'std:mem/Allocator.zig::create',
@@ -79,6 +87,14 @@ class StructuredCheckerTests(unittest.TestCase):
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
         ])
         self.assertEqual(stale['contract_instances'], ['create-id', 'destroy-id'])
+
+    def test_liveness_preserves_a_stored_alias_after_free(self):
+        self.assertEqual(self.check_allocation(stale=False, through_slot=True)['verdict'], 'accepted')
+        stale = self.check_allocation(stale=True, through_slot=True)
+        self.assertEqual(stale['verdict'], 'rejected')
+        self.assertEqual(stale['violations'], [
+            ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
+        ])
 
     def test_liveness_preserves_later_argument_binding(self):
         source = SourceLocation('pair.zig', 2, 5)

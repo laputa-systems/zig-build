@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from pathlib import Path
 
 if __package__:
@@ -28,6 +29,23 @@ def _index(value: object, label: str, minimum: int = 0) -> int:
 
 def _optional_string(value: object, label: str) -> str | None:
     return None if value is None else _string(value, label)
+
+
+def _header(record: dict[str, object]) -> None:
+    if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
+            or type(record.get('version')) is not int or record['version'] != 1):
+        raise ValueError('invalid or unsupported export header')
+    if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
+                         'target', 'optimize', 'strip'}:
+        raise ValueError('missing or unexpected export header fields')
+    for key in ('compiler_build_id', 'inputs_sha256'):
+        digest = _string(record[key], key)
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError(f'{key} must be a lowercase SHA-256 hex digest')
+    _string(record['target'], 'target')
+    _string(record['optimize'], 'optimize')
+    if type(record['strip']) is not bool:
+        raise ValueError('strip must be a boolean')
 
 
 def _operand(value: object) -> Operand:
@@ -134,9 +152,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 record = _object(json.loads(line.decode('utf-8'), object_pairs_hook=_unique_object), 'record')
                 kind = record.get('kind')
                 if not header:
-                    if (kind != 'header' or record.get('schema') != 'zig-ownership-export'
-                            or type(record.get('version')) is not int or record['version'] != 1):
-                        raise ValueError('invalid or unsupported export header')
+                    _header(record)
                     header = True
                 elif complete:
                     raise ValueError('record after complete footer')

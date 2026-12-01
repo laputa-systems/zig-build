@@ -1391,6 +1391,30 @@ class CheckerTests(unittest.TestCase):
                 self.assertEqual(result['verdict'], 'rejected')
                 self.assertEqual({v[0] for v in result['violations']}, {'R1'})
 
+    def test_unknown_index_write_can_replace_an_initialized_pointer(self):
+        for stale in (False, True):
+            for path in ((('elem', 0),), (('elem', 0), ('field', 1))):
+                with self.subTest(stale=stale, path=path):
+                    checker = Checker({}, [], lambda _: '')
+                    state = State(kind={'heap:other': 'heap'},
+                                  owner={'heap:other': frozenset({'stack:allocator'})},
+                                  extent={'heap:other': 'one'})
+                    exact = Value(frozenset({Token('stack:slots', path, (1, 1))}))
+                    wildcard = Value(frozenset({Token('stack:slots', (('elem', '?'), *path[1:]), (2, 1))}))
+                    allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                    live = Value(frozenset({Token('heap:live', (), (1, 1))}))
+                    other = Value(frozenset({Token('heap:other', (), (2, 1))}))
+                    checker.memory_store(state, exact, live)
+                    checker.memory_store(state, wildcard, other)
+                    if stale:
+                        checker.free(state, other, allocator, 'one', (3, 1))
+                    pointer = checker.memory_load(state, exact)
+                    self.assertEqual(pointer.initialization, 'definite')
+                    self.assertEqual(pointer.tokens, live.tokens | other.tokens)
+                    checker.use(state, pointer)
+                    self.assertFalse(checker.unproven)
+                    self.assertEqual({item[0] for item in checker.violations}, {'R1'} if stale else set())
+
     def test_unknown_index_write_does_not_initialize_a_concrete_slot(self):
         writes = {
             'unknown': ('%3 = load(bool, <*bool, &example.flag>)\n  %4 = slice_elem_ptr(*u8, %1, %3)', 'unproven'),

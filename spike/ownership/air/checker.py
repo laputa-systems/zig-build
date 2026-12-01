@@ -1733,15 +1733,18 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
     if path and path[-1] == ('slice', 'ptr'):
         parent = read_cell(memory, region, path[:-1])
         return Value(parent.tokens, poison=parent.poison, initialization=parent.initialization)
-    if path and path[-1][0] == 'elem':
-        index = path[-1][1]
+    if any(kind == 'elem' for kind, _ in path):
         cells = [value for (cell_region, cell_path), value in memory.items()
-                 if cell_region == region and len(cell_path) == len(path) and cell_path[:-1] == path[:-1]
-                 and cell_path[-1][0] == 'elem' and (index == '?' or cell_path[-1][1] in (index, '?'))
-                 and (cell_path[-1][1] != '?' or index == '?' or value.initialization == 'definite')]
+                 if cell_region == region and len(cell_path) == len(path)
+                 and all(left == right or (left[0] == right[0] == 'elem' and '?' in (left[1], right[1]))
+                         for left, right in zip(path, cell_path))]
         if cells:
             found = union(cells)
-            if index == '?' and any(value.initialization == 'partial' for value in cells):
+            exact = memory.get((region, path))
+            concrete = all(index != '?' for _, index in path)
+            if concrete and exact is not None and exact.initialization == 'definite':
+                return dataclasses.replace(found, initialization='definite')
+            if any(value.initialization == 'partial' for value in cells):
                 found.poison = True
             return found
     return read_cell(memory, region, path)

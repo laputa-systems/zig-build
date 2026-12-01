@@ -56,7 +56,7 @@
 +    const header_json = try std.json.Stringify.valueAlloc(allocator, .{
 +        .kind = "header",
 +        .schema = "zig-ownership-export",
-+        .version = @as(u8, 1),
++        .version = @as(u8, 2),
 +        .compiler_build_id = header.compiler_build_id,
 +        .inputs_sha256 = header.inputs_sha256,
 +        .target = header.target,

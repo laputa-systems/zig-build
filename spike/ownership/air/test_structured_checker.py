@@ -74,7 +74,7 @@ class StructuredCheckerTests(unittest.TestCase):
                     'result_type': node.result_type, 'source': source}
 
         records = [
-            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1,
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 2,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',

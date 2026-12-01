@@ -645,3 +645,25 @@ All fixture verdicts matched their declared expectations, including the strict-o
 The development compiler with SHA-256 `d9a4688e44df9efae3ec4aad93355d475fdfcfdd7fbf0cb530f68142714c487c` and checker at `5c56979e7` agreed on both pinned intern clients. The retained string stayed readable after 600 additional insertions. Reading it after destroying the pool produced exactly R1. The borrow spans `intern.zig:115:38–71`, the invalidating free spans `intern.zig:101:49–62`, and the use spans `intern_destroy_invalid.zig:7:49–67`. Both results had zero unproven reasons in default and strict mode, with and without stripping.
 
 Each client interpreted eight distinct function bodies. The unstripped exports contained 2,124 function instances and each client relied on 16 additional trusted instances. Stripped exports contained 1,334 and each client relied on 15. These results used the pinned BPOZ source, Debug x86-64 Linux target and checker limits from the preceding section. Reproduce by selecting the client cases `intern_growth_valid` and `intern_destroy_invalid`.
+
+### Coverage and cost of the eight pinned clients
+
+On the same compiler and checker, all 48 standalone fixtures also matched in both strip modes. Default mode accepted 25, rejected 20 and left three unproven. Strict mode accepted 24, rejected 21 and left the same three unproven. Its additional rejection was `disjoint/overlap_invalid`. The three expected unproven cases were `arena/copy_deinit_unproven`, `calls/runtime_pointer_unproven` and `disjoint/dynamic_index_unproven`.
+
+Both modes accepted four of eight client roots (50%), rejected four (50%) and left zero unproven. Each rejection reported one R1. Strict mode added zero rejections across the eight clients. Every root listed its trusted instances and had zero unresolved calls, missing effects or outstanding parameter requirements. The checker implementation digest was `8d57083f6fba7cb4191b935617d206d5741c65cde9509bf628997b05af279e89` and the contract digest was `35c7b0c72e5d14ca38382ea2f19071cbbb8286e90781016c076a6e8575c7f4b7`.
+
+| Export | Distinct interpreted bodies across clients | Distinct trusted-only instances | Distinct trusted declarations | Export size per client (bytes) | Max exporter RSS (bytes) | Max checker RSS (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unstripped | 26 | 87 | 31 | 36,982,881–39,016,072 | 331,055,104 | 208,060,416 |
+| Stripped | 26 | 79 | 30 | 12,139,518–13,530,184 | 240,648,192 | 104,595,456 |
+
+The counts above deduplicate instance IDs within each strip configuration. For each client the runner compiles from a fresh cache, validates and decodes the complete export, then checks `main` in both modes in a separate process. RSS is the largest process high-water mark observed across the eight clients in that column.
+
+| Rejected client | Borrow | Invalidation | Use |
+| --- | --- | --- | --- |
+| B-tree value | `btree_free_invalid.zig:16:30–33` | `18:22–27` | `19:13–16` |
+| Interned name | `intern.zig:115:38–71` | `intern.zig:101:49–62` | `intern_destroy_invalid.zig:7:49–67` |
+| SQLite parameter name | `sqlite_parameter_name_invalid.zig:21:45–48` | deferred finalization at `20:28–30` | `26:20–38` |
+| SQLite row | `sqlite_step_invalid.zig:21:33–36` | `22:22–24` | `24:40–58` |
+
+Canonical export requires a non-incremental compilation. An explicit `-fincremental` request failed before emitting bytes. With a warm cache, changing a returned integer changed the source digest, returned operand and completed export digest. With export disabled the successful compilation emitted no facts, and an ordinary source error still failed compilation.

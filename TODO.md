@@ -1,5 +1,5 @@
 Prefix: ZIG
-Next: 2
+Next: 4
 
 # Open work
 ### ZIG-1 · P3 · Define numeric build-time and binary-size gates for the distributed Zig
@@ -10,4 +10,13 @@ Next: 2
 - **Recommendation:** After the first verified prerelease, record median build time and binary size per target in docs/evidence.md and add explicit thresholds to the root Makefile.
 - **Fix with:** make-it-fast
 - **Effort:** S
+
+### ZIG-3 · P3 · Zig 0.17.1's self-hosted backend exhausts memory on aarch64 macOS
+
+- **Area:** Compiler
+- **Where:** tests/provenance.sh (backend selection); upstream src/codegen/aarch64
+- **Problem:** `zig build-exe main.zig -fno-llvm` with `pub fn main() void {}` grows past 2 GB within 5 s on m1-max (macOS 27.2.1, arm64) with the official 0.17.1 seed and the zig-build compiler alike; left running, memorystatus killed it at 80 GB of compressed memory and one run made the host reboot. provenance.sh therefore uses -fllvm off x86-64, so the non-LLVM backend is unqualified there.
+- **Recommendation:** Reduce the empty-program case under a hard RSS cap, find the looping stage (codegen or MachO link), fix it in a laputa-systems/zig fork with an upstream draft, then restore -fno-llvm coverage on aarch64 hosts.
+- **Fix with:** root-cause
+- **Effort:** M
 

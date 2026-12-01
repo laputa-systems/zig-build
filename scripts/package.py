@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from buildlib import elf, hashing, locks, release, targets
 
-from build import build_environment, native_build_target
+from build import build_environment, native_build_target, verify_macho_dependencies
 from fetch import ROOT, WORK
 from prepare import unpack
 from process import check_interrupted, run_cli, run_owned
@@ -128,7 +128,9 @@ def verify(
         identity_file = Path("share/zig-build/identity.json")
         if hashing.sha256_file(staged / identity_file) != hashing.sha256_file(prefix / identity_file):
             raise ValueError("archive provenance differs from stage 2")
-        if elf.interpreter(zig) is not None or elf.dependencies(zig):
+        if target == "aarch64-apple-darwin":
+            verify_macho_dependencies(zig, env)
+        elif elf.interpreter(zig) is not None or elf.dependencies(zig):
             raise ValueError("archive compiler has an ELF interpreter or dynamic dependency")
         sdk_roots = list((build / "sdk").iterdir())
         if len(sdk_roots) != 1:

@@ -10,12 +10,25 @@ from tempfile import TemporaryDirectory
 
 from buildlib import hashing, locks, release, targets, tools
 
-from build import LLVM_VERSION, native_build_target, open_sdk, require_no_build_paths
+from build import LLVM_VERSION, check_macho_dependencies, native_build_target, open_sdk, require_no_build_paths
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
 from qualify import compare_native, failed_steps, native_matrix_args, native_os, run_matrix
 from release import TARGETS, assemble
+
+
+def check_macho_allowlist() -> None:
+    system = "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
+    libcxx = "\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0, current version 1.0.0)\n"
+    framework = "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (version 1)\n"
+    check_macho_dependencies("compiler:\n" + system + libcxx + framework)
+    for output in ("compiler:\n" + system, "compiler:\n" + system + libcxx + "\t/tmp/evil.dylib (version 1)\n"):
+        try:
+            check_macho_dependencies(output)
+        except ValueError:
+            continue
+        raise ValueError("Mach-O dependency check accepted an invalid dependency set")
 
 
 def check_sdk_archive_digest(work: Path) -> None:
@@ -304,6 +317,7 @@ def main() -> int:
         ninja = install_tool(tool_lock, "gluon", target) / "ninja"
         check_build_cancellation(signal.SIGINT)
         check_build_cancellation(signal.SIGTERM)
+        check_macho_allowlist()
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
             check_release_assembly(Path(work), source_lock.get("zig").version)
             check_sdk_archive_digest(Path(work))

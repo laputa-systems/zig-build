@@ -10,11 +10,11 @@ TARGET ?= $(shell uname -m)-linux-musl
 
 build:
 	mkdir -p "$(TMPDIR)"
-	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)"
+	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" "$(ZIG_MAXRSS)"
 
 build-stage1:
 	mkdir -p "$(TMPDIR)"
-	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" --stage1-only
+	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" "$(ZIG_MAXRSS)" --stage1-only
 
 fetch:
 	mkdir -p "$(TMPDIR)"

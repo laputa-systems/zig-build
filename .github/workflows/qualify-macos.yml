@@ -1,0 +1,49 @@
+name: macOS qualification
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: "${{ github.workflow }}-${{ github.head_ref || github.run_id }}"
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+jobs:
+  pin:
+    name: Read LLVM producer pin
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      producer: ${{ steps.pin.outputs.producer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Read LLVM producer revision
+        id: pin
+        run: python3 scripts/producer_pin.py
+  qualify:
+    name: Build (aarch64-apple-darwin)
+    needs: pin
+    if: needs.pin.outputs.producer != ''
+    runs-on: xcode-27
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: source
+      - uses: ./.github/actions/build
+        with:
+          target: aarch64-apple-darwin
+          producer_revision: ${{ needs.pin.outputs.producer }}

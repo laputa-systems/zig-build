@@ -1,0 +1,292 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+index 9de8b38f..f14c6090 100644
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -14,2 +14,7 @@ pub const Type = union(enum) {
+     named_non_generic: Declaration,
++    declared_container: struct {
++        kind: enum { structure, enumeration, union_type, opaque_type },
++        declaration: Declaration,
++        captures: []const Capture,
++    },
+     pointer: struct {
+@@ -43,2 +48,9 @@ pub const FunctionType = struct {
+
++pub const Capture = union(enum) {
++    comptime_value: *const Value,
++    runtime_type: *const Type,
++    nav_value: Declaration,
++    nav_reference: Declaration,
++};
++
+ pub const PointerValue = struct { ty: Type, base: Declaration, byte_offset: u64 };
+@@ -50,2 +62,3 @@ pub const Value = union(enum) {
+     type_value: Type,
++    aggregate: struct { ty: Type, elements: []const Value },
+     pointer: PointerValue,
+@@ -80,3 +93,3 @@ pub fn encode(allocator: std.mem.Allocator, instance: Instance) error{ OutOfMemo
+     try encoder.number(instance.arguments.len);
+-    for (instance.arguments) |value| try encoder.value(value);
++    for (instance.arguments) |item| try encoder.value(item, 0);
+     return encoder.bytes.toOwnedSlice(allocator);
+@@ -129,2 +142,16 @@ const Encoder = struct {
+             },
++            .declared_container => |container| {
++                try self.byte(8);
++                try self.byte(@intFromEnum(container.kind));
++                try self.declaration(container.declaration);
++                try self.number(container.captures.len);
++                for (container.captures) |capture| {
++                    switch (capture) {
++                        .comptime_value => |item| { try self.byte(0); try self.value(item.*, depth + 1); },
++                        .runtime_type => |item| { try self.byte(1); try self.ty(item.*, depth + 1); },
++                        .nav_value => |item| { try self.byte(2); try self.declaration(item); },
++                        .nav_reference => |item| { try self.byte(3); try self.declaration(item); },
++                    }
++                }
++            },
+             .pointer => |p| {
+@@ -191,3 +218,4 @@ const Encoder = struct {
+
+-    fn value(self: *Encoder, v: Value) error{ OutOfMemory, Unsupported }!void {
++    fn value(self: *Encoder, v: Value, depth: u8) error{ OutOfMemory, Unsupported }!void {
++        if (depth == 64) return error.Unsupported;
+         switch (v) {
+@@ -204,3 +232,3 @@ const Encoder = struct {
+                 try self.byte(2);
+-                try self.ty(i.ty, 0);
++                try self.ty(i.ty, depth + 1);
+                 try self.number(@bitCast(i.value));
+@@ -209,3 +237,9 @@ const Encoder = struct {
+                 try self.byte(3);
+-                try self.ty(t, 0);
++                try self.ty(t, depth + 1);
++            },
++            .aggregate => |aggregate| {
++                try self.byte(6);
++                try self.ty(aggregate.ty, depth + 1);
++                try self.number(aggregate.elements.len);
++                for (aggregate.elements) |element| try self.value(element, depth + 1);
+             },
+@@ -213,3 +247,3 @@ const Encoder = struct {
+                 try self.byte(4);
+-                try self.pointerValue(ptr);
++                try self.pointerValue(ptr, depth + 1);
+             },
+@@ -221,4 +255,4 @@ const Encoder = struct {
+                 try self.byte(5);
+-                try self.ty(slice.ty, 0);
+-                try self.pointerValue(slice.ptr);
++                try self.ty(slice.ty, depth + 1);
++                try self.pointerValue(slice.ptr, depth + 1);
+                 try self.number(slice.len);
+@@ -229,3 +263,3 @@ const Encoder = struct {
+
+-    fn pointerValue(self: *Encoder, ptr: PointerValue) error{ OutOfMemory, Unsupported }!void {
++    fn pointerValue(self: *Encoder, ptr: PointerValue, depth: u8) error{ OutOfMemory, Unsupported }!void {
+         switch (ptr.ty) {
+@@ -234,3 +268,3 @@ const Encoder = struct {
+         }
+-        try self.ty(ptr.ty, 0);
++        try self.ty(ptr.ty, depth);
+         try self.declaration(ptr.base);
+@@ -373 +407,52 @@ test "calling convention and incoming alignment are part of identity" {
+ }
++
++test "declared containers include source, kind, capture kind and value" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(7), .module = "std", .file = "heap.zig", .path = &.{"container-byte:42"} };
++    var captured: Value = .{ .boolean = true };
++    var captures = [_]Capture{.{ .comptime_value = &captured }};
++    var container: Type = .{ .declared_container = .{ .kind = .structure, .declaration = d, .captures = &captures } };
++    const f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&container)), .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    captured.boolean = false;
++    const changed = try encode(a, instance);
++    defer a.free(changed);
++    try std.testing.expect(!std.mem.eql(u8, first, changed));
++    captured.boolean = true;
++    container.declared_container.kind = .enumeration;
++    const other_kind = try encode(a, instance);
++    defer a.free(other_kind);
++    try std.testing.expect(!std.mem.eql(u8, first, other_kind));
++    container.declared_container.kind = .structure;
++    captures[0] = .{ .nav_value = d };
++    const nav_value = try encode(a, instance);
++    defer a.free(nav_value);
++    captures[0] = .{ .nav_reference = d };
++    const nav_reference = try encode(a, instance);
++    defer a.free(nav_reference);
++    try std.testing.expect(!std.mem.eql(u8, nav_value, nav_reference));
++    captures[0] = .{ .comptime_value = &captured };
++    captured = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
++
++test "aggregate capture retains its type and elements" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(8), .module = "root", .file = "config.zig", .path = &.{"file-root-type"} };
++    var elements = [_]Value{.{ .boolean = true }, .{ .boolean = false }};
++    var captured: Value = .{ .aggregate = .{ .ty = .{ .named_non_generic = d }, .elements = &elements } };
++    const captures = [_]Capture{.{ .comptime_value = &captured }};
++    const container: Type = .{ .declared_container = .{ .kind = .structure, .declaration = d, .captures = &captures } };
++    const f: FunctionType = .{ .params = &.{container}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    elements[1].boolean = true;
++    const second = try encode(a, instance);
++    defer a.free(second);
++    try std.testing.expect(!std.mem.eql(u8, first, second));
++    elements[1] = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+index 974ae2e0..e00634dc 100644
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -20,3 +20,3 @@ pub fn encode(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.In
+     for (func.comptime_args.get(ip), arguments) |argument, *result| {
+-        result.* = try value(a, zcu, argument, snapshot);
++        result.* = try value(a, zcu, argument, snapshot, 0);
+     }
+@@ -89,13 +89,6 @@ fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snaps
+         },
+-        .struct_type => root_type: {
+-            const source = try Declaration.resolveFileRootType(a, zcu, index);
+-            const path = try a.alloc([]const u8, 1);
+-            path[0] = "file-root-type";
+-            break :root_type .{ .named_non_generic = .{
+-                .snapshot = snapshot,
+-                .module = try moduleIdentity(a, source.module),
+-                .file = source.file,
+-                .path = path,
+-            } };
+-        },
++        .struct_type => |container| try containerType(a, zcu, index, container, .structure, depth + 1, snapshot),
++        .enum_type => |container| try containerType(a, zcu, index, container, .enumeration, depth + 1, snapshot),
++        .union_type => |container| try containerType(a, zcu, index, container, .union_type, depth + 1, snapshot),
++        .opaque_type => |container| try containerType(a, zcu, index, container, .opaque_type, depth + 1, snapshot),
+         .int_type => |integer| .{ .int = .{ .signed = integer.signedness == .signed, .bits = integer.bits } },
+@@ -141,6 +134,75 @@ fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snaps
+
+-fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8) !Identity.Value {
++fn containerType(
++    a: std.mem.Allocator,
++    zcu: *Zcu,
++    index: InternPool.Index,
++    container: InternPool.Key.ContainerType,
++    kind: @FieldType(@FieldType(Identity.Type, "declared_container"), "kind"),
++    depth: u8,
++    snapshot: [32]u8,
++) anyerror!Identity.Type {
++    if (depth >= 64) return error.Unsupported;
++    const ip = &zcu.intern_pool;
++    const declared = switch (container) {
++        .declared => |item| item,
++        else => return error.Unsupported,
++    };
++    const tracked = declared.zir_index.resolveFull(ip) orelse return error.Unsupported;
++    if (tracked.inst == .main_struct_inst) {
++        const source = try Declaration.resolveFileRootType(a, zcu, index);
++        const path = try a.alloc([]const u8, 1);
++        path[0] = "file-root-type";
++        return .{ .named_non_generic = .{ .snapshot = snapshot, .module = try moduleIdentity(a, source.module), .file = source.file, .path = path } };
++    }
++    const file = zcu.fileByIndex(tracked.file);
++    const zir = if (file.zir) |*item| item else return error.Unsupported;
++    const instruction = zir.instructions.get(@backingInt(tracked.inst));
++    if (instruction.tag != .extended) return error.Unsupported;
++    const expected = switch (kind) {
++        .structure => std.zig.Zir.Inst.Extended.struct_decl,
++        .enumeration => std.zig.Zir.Inst.Extended.enum_decl,
++        .union_type => std.zig.Zir.Inst.Extended.union_decl,
++        .opaque_type => std.zig.Zir.Inst.Extended.opaque_decl,
++    };
++    if (instruction.data.extended.opcode != expected) return error.Unsupported;
++    const baseline: Zcu.LazySrcLoc.Baseline = .{ .inst = declared.zir_index, .node = .main };
++    const resolved_file, const node = baseline.resolve(zcu) orelse return error.Unsupported;
++    if (resolved_file != tracked.file) return error.Unsupported;
++    const module = file.mod orelse return error.Unsupported;
++    const module_kind = try Declaration.classifyModule(a, module, zcu.root_mod, zcu.std_mod);
++    const tree = try file.getTree(zcu);
++    const offset = tree.tokenStart(tree.firstToken(node));
++    const path = try a.alloc([]const u8, 1);
++    path[0] = try std.fmt.allocPrint(a, "container-byte:{d}", .{offset});
++    const source: Identity.Declaration = .{ .snapshot = snapshot, .module = try moduleIdentity(a, module_kind), .file = file.sub_file_path, .path = path };
++    const captures = switch (declared.captures) {
++        .owned => |items| items.get(ip),
++        .external => |items| items,
++    };
++    const encoded = try a.alloc(Identity.Capture, captures.len);
++    for (captures, encoded) |capture, *result| {
++        result.* = switch (capture.unwrap()) {
++            .@"comptime" => |captured| comptime_value: {
++                if (captured == .none) return error.Unsupported;
++                const item = try a.create(Identity.Value);
++                item.* = try value(a, zcu, captured, snapshot, depth + 1);
++                break :comptime_value .{ .comptime_value = item };
++            },
++            .runtime => |captured| runtime_type: {
++                const item = try a.create(Identity.Type);
++                item.* = try ty(a, zcu, captured, depth + 1, snapshot);
++                break :runtime_type .{ .runtime_type = item };
++            },
++            .nav_val => |nav| .{ .nav_value = try stableDeclaration(a, try Declaration.resolveGlobal(a, zcu, nav), snapshot) },
++            .nav_ref => |nav| .{ .nav_reference = try stableDeclaration(a, try Declaration.resolveGlobal(a, zcu, nav), snapshot) },
++        };
++    }
++    return .{ .declared_container = .{ .kind = kind, .declaration = source, .captures = encoded } };
++}
++
++fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, depth: u8) anyerror!Identity.Value {
++    if (depth == 64) return error.Unsupported;
+     const ip = &zcu.intern_pool;
+     if (index == .none) return .runtime;
+-    if (ip.typeOf(index) == .type_type) return .{ .type_value = try ty(a, zcu, index, 0, snapshot) };
++    if (ip.typeOf(index) == .type_type) return .{ .type_value = try ty(a, zcu, index, depth + 1, snapshot) };
+     return switch (ip.indexToKey(index)) {
+@@ -151,3 +213,3 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+         },
+-        .ptr => |pointer| .{ .pointer = try pointerValue(a, zcu, pointer, snapshot) },
++        .ptr => |pointer| .{ .pointer = try pointerValue(a, zcu, pointer, snapshot, depth + 1) },
+         .slice => |slice| slice_value: {
+@@ -166,4 +228,4 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+             break :slice_value .{ .slice = .{
+-                .ty = try ty(a, zcu, slice.ty, 0, snapshot),
+-                .ptr = try pointerValue(a, zcu, pointer, snapshot),
++                .ty = try ty(a, zcu, slice.ty, depth + 1, snapshot),
++                .ptr = try pointerValue(a, zcu, pointer, snapshot, depth + 1),
+                 .len = len,
+@@ -171,4 +233,18 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+         },
++        .aggregate => |aggregate| aggregate_value: {
++            const elements = switch (aggregate.storage) {
++                .elems => |items| items,
++                else => return error.Unsupported,
++            };
++            const translated = try a.alloc(Identity.Value, elements.len);
++            for (elements, translated) |element, *result| {
++                result.* = try value(a, zcu, element, snapshot, depth + 1);
++            }
++            break :aggregate_value .{ .aggregate = .{
++                .ty = try ty(a, zcu, aggregate.ty, depth + 1, snapshot),
++                .elements = translated,
++            } };
++        },
+         .int => |integer| .{ .integer = .{
+-            .ty = try ty(a, zcu, integer.ty, 0, snapshot),
++            .ty = try ty(a, zcu, integer.ty, depth + 1, snapshot),
+             .value = switch (integer.storage) {
+@@ -183,3 +259,3 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+
+-fn pointerValue(a: std.mem.Allocator, zcu: *Zcu, pointer: InternPool.Key.Ptr, snapshot: [32]u8) !Identity.PointerValue {
++fn pointerValue(a: std.mem.Allocator, zcu: *Zcu, pointer: InternPool.Key.Ptr, snapshot: [32]u8, depth: u8) !Identity.PointerValue {
+     const nav = switch (pointer.base_addr) {
+@@ -190,3 +266,3 @@ fn pointerValue(a: std.mem.Allocator, zcu: *Zcu, pointer: InternPool.Key.Ptr, sn
+     return .{
+-        .ty = try ty(a, zcu, pointer.ty, 0, snapshot),
++        .ty = try ty(a, zcu, pointer.ty, depth, snapshot),
+         .base = try stableDeclaration(a, source, snapshot),

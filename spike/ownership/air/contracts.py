@@ -58,3 +58,24 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
         if re.fullmatch(pattern, name):
             return pattern, effect, reason
     return None
+
+
+ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
+
+
+def match_declaration(declaration: str | None, source_digest: str | None,
+                      result_type: str | None) -> tuple[str, str, str] | None:
+    if declaration is None or result_type is None:
+        return None
+    if source_digest == ALLOCATOR_SOURCE:
+        if declaration == 'std:mem/Allocator.zig::create' and result_type == 'error{OutOfMemory}!*u8':
+            return declaration, 'allocate-one', 'reviewed allocator vtable allocation for u8'
+        if declaration == 'std:mem/Allocator.zig::destroy' and result_type == 'void':
+            return declaration, 'free-one', 'reviewed allocator vtable destruction'
+    if source_digest == DEBUG_ALLOCATOR_SOURCE:
+        if declaration == 'std:heap/debug_allocator.zig::DebugAllocator.allocator' and result_type == 'mem.Allocator':
+            return declaration, 'allocator-handle', 'reviewed allocator handle construction'
+        if declaration == 'std:heap/debug_allocator.zig::DebugAllocator.deinit' and result_type == 'heap.Check':
+            return declaration, 'allocator-deinit', 'reviewed allocator backing teardown'
+    return None

@@ -10,11 +10,13 @@ import subprocess
 import sys
 
 if __package__:
-    from .checker import Checker, CheckResult
+    from .checker import Checker, CheckResult, Location
     from .parser import Function, parse_dump
+    from .structured import read_export
 else:
-    from checker import Checker, CheckResult
+    from checker import Checker, CheckResult, Location
     from parser import Function, parse_dump
+    from structured import read_export
 
 ROOT = Path(__file__).resolve().parents[3]
 SPIKE = ROOT / 'spike/ownership'
@@ -49,8 +51,15 @@ def verdict(results: list[CheckResult]) -> str:
     return 'accepted'
 
 
+def format_location(location: Location) -> str:
+    prefix = f'{location[2]}:' if len(location) >= 3 else ''
+    span = f'-{location[4]}:{location[5]}' if len(location) == 6 else ''
+    context = f' [{location[3]}]' if len(location) >= 4 and location[3] else ''
+    return f'{prefix}{location[0]}:{location[1]}{span}{context}'
+
+
 def describe(results: list[CheckResult]) -> tuple[str, str]:
-    reasons = sorted({f'{rule}(borrow={borrow[0]}:{borrow[1]},invalidated={invalidated[0]}:{invalidated[1]},use={use[0]}:{use[1]})'
+    reasons = sorted({f'{rule}(borrow={format_location(borrow)},invalidated={format_location(invalidated)},use={format_location(use)})'
                       for result in results for rule, borrow, invalidated, use in result['violations']} |
                      {reason for result in results for reason in result['unproven']})
     contracts = sorted({name for result in results for name in result['contracts']})
@@ -298,6 +307,36 @@ def module(dump: Path, root: Path, module_dir: Path, strict: bool, visit_budget:
     return report_gate([(result['function'], None, result['verdict']) for result in results]) if check else 0
 
 
+def structured(export: Path, roots: list[str], *, strict: bool, alternatives: int, visit_budget: int) -> int:
+    if not roots or alternatives < 1 or visit_budget < 1:
+        raise ValueError('structured checking requires selected roots and positive budgets')
+    functions, export_digest = read_export(export)
+    selected = []
+    for root in roots:
+        matches = [name for name, entries in functions.items() if name == root or entries[0].declaration == root]
+        if len(matches) != 1:
+            raise ValueError(f'expected one structured root for {root}, got {len(matches)}')
+        selected.append(matches[0])
+    if len(set(selected)) != len(selected):
+        raise ValueError('duplicate structured root')
+    implementation = hashlib.sha256()
+    for filename in ('checker.py', 'contracts.py', 'liveness.py', 'parser.py', 'runner.py', 'structured.py'):
+        source = Path(__file__).with_name(filename).read_bytes()
+        implementation.update(filename.encode() + b'\0' + hashlib.sha256(source).digest())
+    print(json.dumps({
+        'export_sha256': export_digest,
+        'checker_sha256': implementation.hexdigest(),
+        'contracts_sha256': hashlib.sha256(Path(__file__).with_name('contracts.py').read_bytes()).hexdigest(),
+        'mode': 'strict' if strict else 'default',
+        'alternative_bound': alternatives,
+        'visit_budget': visit_budget,
+        'roots': selected,
+        'records': [Checker(functions, [], lambda _: '', strict, visit_budget, alternatives).check(root)
+                    for root in selected],
+    }, sort_keys=True))
+    return 0
+
+
 def main() -> int:
     if sys.argv[1:] in (['fixtures'], ['fixtures', '--check']):
         return fixtures('--check' in sys.argv[2:])
@@ -305,6 +344,13 @@ def main() -> int:
         return clients(Path(sys.argv[2]).resolve(), '--check' in sys.argv[3:])
     if len(sys.argv) == 3 and sys.argv[1] == 'replay-intern':
         return replay_intern(Path(sys.argv[2]).resolve())
+    if len(sys.argv) >= 4 and sys.argv[1] == 'structured':
+        options = sys.argv[3:]
+        strict = '--strict' in options
+        roots = [option for option in options if not option.startswith('--')]
+        if any(option.startswith('--') and option != '--strict' for option in options):
+            raise ValueError('invalid structured option')
+        return structured(Path(sys.argv[2]), roots, strict=strict, alternatives=ALTERNATIVES, visit_budget=2_000_000)
     if len(sys.argv) >= 5 and sys.argv[1] == 'module':
         options = sys.argv[5:]
         strict = '--strict' in options
@@ -322,7 +368,7 @@ def main() -> int:
             raise ValueError('alternative bound must be positive')
         records = Path(outputs[0].split('=', 1)[1]) if outputs else None
         return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget, check, records, alternatives)
-    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | replay-intern BPOZ_CHECKOUT | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--alternatives=N] [--records=PATH]')
+    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | replay-intern BPOZ_CHECKOUT | structured FACTS ROOT [...] [--strict] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--alternatives=N] [--records=PATH]')
 
 if __name__ == '__main__':
     try:

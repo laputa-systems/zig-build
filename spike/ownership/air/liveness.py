@@ -1,6 +1,9 @@
 from collections.abc import Callable, Iterable
 
-from parser import Instruction
+if __package__:
+    from .parser import Instruction
+else:
+    from parser import Instruction
 
 
 def live_after(

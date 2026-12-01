@@ -5,10 +5,19 @@ from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .parser import Function, Instruction
+    from .contracts import match_declaration
+    from .liveness import live_after
+    from .parser import Function, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from parser import Function, Instruction
+    from contracts import match_declaration
+    from liveness import live_after
+    from parser import Function, Instruction, Operand
+
+
+type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
+                 | tuple[int, int, str, str, int, int])
+type InputOperand = str | Operand
 
 
 type Count = int | Literal['many']
@@ -17,12 +26,12 @@ type Count = int | Literal['many']
 class CheckResult(TypedDict):
     function: str
     verdict: str
-    violations: list[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]]
+    violations: list[tuple[str, Location, Location, Location]]
     unproven: list[str]
     contracts: list[str]
     contract_instances: list[str]
     missing: list[str]
-    unresolved: list[tuple[str, tuple[int, int], str]]
+    unresolved: list[tuple[str, Location, str]]
     requirements: list[Requirement]
     discharged: list[str]
     alternatives: int
@@ -38,7 +47,7 @@ type Requirement = tuple[str, str, tuple[tuple[str, int | str], ...], tuple[str,
 class Token:
     region: str
     path: tuple[tuple[str, int | str], ...]
-    borrow: tuple[int, int]
+    borrow: Location
     identity: str = ''
 
 
@@ -71,7 +80,7 @@ def empty(value: Value) -> bool:
 
 
 type Path = tuple[tuple[str, int | str], ...]
-type TokenKey = tuple[str, tuple[tuple[str, str], ...], tuple[int, int], str]
+type TokenKey = tuple[str, tuple[tuple[str, str], ...], Location, str]
 type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
 type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, Constant, Initialization]
 type CanonicalCache = dict[int, tuple[Value, Canonical]]
@@ -111,20 +120,20 @@ class MapSummary:
 class State:
     env: dict[str, Value] = dataclasses.field(default_factory=dict)
     memory: dict[tuple[str, tuple[tuple[str, int | str], ...]], Value] = dataclasses.field(default_factory=dict)
-    status: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    status: dict[str, Location] = dataclasses.field(default_factory=dict)
     uncertain: set[str] = dataclasses.field(default_factory=set)
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
-    suspended: dict[Token, tuple[str, tuple[int, int]]] = dataclasses.field(default_factory=dict)
+    suspended: dict[Token, tuple[str, Location]] = dataclasses.field(default_factory=dict)
     assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
     byte_regions: set[str] = dataclasses.field(default_factory=set)
     maps: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary] = dataclasses.field(default_factory=dict)
     lists: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], tuple[Count, Count]] = dataclasses.field(default_factory=dict)
     callers: list['Frame'] = dataclasses.field(default_factory=list)
     merges: frozenset[str] = frozenset()
-    loc: tuple[int, int] = (0, 0)
+    loc: Location = (0, 0)
     flow: str = ''
     result: Value = dataclasses.field(default_factory=Value)
 
@@ -180,12 +189,52 @@ def parts(text: str) -> list[str]:
     return result
 
 
-def pointer_type(text: str) -> bool:
-    return bool(re.search(r'(^|[,( <])(?:\*|\[\*|\[\]|\?\*|\?\[)', text))
+def operand_type(operand: InputOperand) -> str:
+    if isinstance(operand, str):
+        return operand
+    if operand.kind == 'type' and isinstance(operand.value, str):
+        return operand.value
+    return operand.type_name or ''
 
 
-def byte_type(text: str) -> bool:
-    return bool(re.search(r'\[\]\s*(?:const\s+)?u8|\[\*\]\s*(?:const\s+)?u8|\[\d+\]\s*(?:const\s+)?u8', text))
+def pointer_type(operand: InputOperand) -> bool:
+    return bool(re.search(r'(^|[,( <])(?:\*|\[\*|\[\]|\?\*|\?\[)', operand_type(operand)))
+
+
+def byte_type(operand: InputOperand) -> bool:
+    return bool(re.search(r'\[\]\s*(?:const\s+)?u8|\[\*\]\s*(?:const\s+)?u8|\[\d+\]\s*(?:const\s+)?u8',
+                          operand_type(operand)))
+
+
+def operand_ref(operand: InputOperand) -> str | None:
+    if isinstance(operand, Operand):
+        return operand.value if operand.kind == 'ref' and isinstance(operand.value, str) else None
+    ref = re.fullmatch(r'%([0-9]+)!?', operand.strip().rstrip(')'))
+    return ref[1] if ref else None
+
+
+def branch_target(node: Instruction) -> str | None:
+    if node.operands is not None:
+        return operand_ref(node.operands[0]) if node.operands else None
+    match = re.search(r'%([0-9]+)', node.text)
+    return match[1] if match else None
+
+
+def structured_uses(node: Instruction) -> Iterable[str]:
+    assert node.operands is not None
+    inputs = node.operands[1:] if node.tag in ('br', 'repeat') else node.operands
+    return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
+
+
+def instruction_location(node: Instruction) -> Location:
+    source = node.source
+    if source is None:
+        return (0, 0)
+    if source.end_line is not None and source.end_column is not None:
+        return source.line, source.column, source.file, source.context or '', source.end_line, source.end_column
+    if source.context is None:
+        return source.line, source.column, source.file
+    return source.line, source.column, source.file, source.context
 
 
 def source_line(source: str, function: str) -> int:
@@ -212,11 +261,11 @@ class Checker:
         self.visit_budget = visit_budget
         self.alternatives = alternatives
         self.unproven: set[str] = set()
-        self.violations: set[tuple[str, tuple[int, int], tuple[int, int], tuple[int, int]]] = set()
+        self.violations: set[tuple[str, Location, Location, Location]] = set()
         self.contracts: set[str] = set()
         self.contract_instances: set[str] = set()
         self.missing: set[str] = set()
-        self.unresolved: set[tuple[str, tuple[int, int], str]] = set()
+        self.unresolved: set[tuple[str, Location, str]] = set()
         self.requirements: set[Requirement] = set()
         self.discharged: set[str] = set()
         self.visits = 0
@@ -227,11 +276,12 @@ class Checker:
         self.iterations = 0
         self.canonical_cache: CanonicalCache = {}
         self.teardown_depth = 0
+        self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
 
-    def violation(self, state: State, rule: str, borrow: tuple[int, int], invalidated: tuple[int, int], use: tuple[int, int]):
+    def violation(self, state: State, rule: str, borrow: Location, invalidated: Location, use: Location):
         if state.merges:
             self.unknown('merged-alternatives:' + ','.join(sorted(state.merges)))
         else:
@@ -264,7 +314,8 @@ class Checker:
                     if certainty:
                         state.suspended[candidate] = (certainty, state.loc)
 
-    def scalar(self, state: State, tag: str, operands: list[str]) -> Value:
+    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand]) -> Value:
+        operands = tuple(operands)
         values = [self.value(state, operand) for operand in operands]
         constants = [value.constant if not value.poison and value.initialization == 'definite' else None for value in values]
         if tag in ('bool_not', 'not') and len(constants) == 1 and isinstance(constants[0], bool):
@@ -284,7 +335,11 @@ class Checker:
             return Value(constant=int(constants[0]))
         if tag in ('div_trunc', 'rem') and len(constants) == 2:
             numerator, denominator = constants
-            integer_literals = all(re.fullmatch(r'<[ui](?:size|[0-9]+),\s*-?[0-9]+>', operand) for operand in operands)
+            integer_literals = all(
+                re.fullmatch(r'<[ui](?:size|[0-9]+),\s*-?[0-9]+>', operand) if isinstance(operand, str)
+                else operand.kind == 'constant' and re.fullmatch(r'[ui](?:size|[0-9]+)', operand_type(operand))
+                for operand in operands
+            )
             if integer_literals and type(numerator) is int and type(denominator) is int and denominator:
                 quotient = abs(numerator) // abs(denominator)
                 if (numerator < 0) != (denominator < 0):
@@ -315,7 +370,18 @@ class Checker:
         state.assumptions[ref] = value
         return True
 
-    def value(self, state: State, operand: str) -> Value:
+    def value(self, state: State, operand: InputOperand) -> Value:
+        if isinstance(operand, Operand):
+            if operand.kind == 'ref' and isinstance(operand.value, str):
+                if operand.value not in state.env:
+                    self.unknown('unresolved-ssa-reference')
+                    return Value(poison=True)
+                return state.env[operand.value]
+            if operand.kind == 'constant':
+                if operand.value is None and operand_type(operand).startswith('?'):
+                    return Value(constant=False)
+                return Value(constant=operand.value)
+            return Value(poison=True)
         operand = operand.strip().rstrip('!)')
         found = re.fullmatch(r'%([0-9]+)', operand)
         if found:
@@ -503,7 +569,7 @@ class Checker:
         if pointer.poison or not pointer.tokens:
             self.unknown('unknown-provenance')
 
-    def free(self, state: State, value: Value, handle: Value, extent: str, loc: tuple[int, int]):
+    def free(self, state: State, value: Value, handle: Value, extent: str, loc: Location):
         if value.length == 'zero' and value.initialization == 'definite' and not value.poison:
             return
         if value.poison or value.initialization == 'partial' or not value.tokens:
@@ -515,7 +581,7 @@ class Checker:
         elementwise = value.origin is not None and any(step[0] == 'elem' for step in value.origin[1])
         ambiguous = len(targets) > 1 and not elementwise and not self.teardown_depth
 
-        def invalid(borrow: tuple[int, int], invalidated: tuple[int, int]):
+        def invalid(borrow: Location, invalidated: Location):
             if ambiguous:
                 self.unknown('ambiguous-free')
             else:
@@ -805,17 +871,23 @@ class Checker:
             self.unresolved.add((self.active[-1], state.loc, name or '<indirect>'))
             self.unknown('unresolved-callee')
             return done(Value(poison=True))
-        contract = contract_match(name, sqlite=self.sqlite)
+        callee = self.functions[name][0]
+        if node.operands is None:
+            contract = contract_match(name, sqlite=self.sqlite)
+        else:
+            if node.result_type is None:
+                self.unknown('missing-call-type')
+            contract = match_declaration(callee.declaration, callee.source_digest, node.result_type)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
             self.contract_instances.add(name)
-            if effect in FALLIBLE_EFFECTS and error_union_call(node.text):
+            if effect in FALLIBLE_EFFECTS and error_union_call(node):
                 failure = clone_state(state)
             if effect in ('allocate-one', 'allocate-many'):
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
-                if byte_type(node.text):
+                if byte_type(node.text if node.operands is None else node.result_type or ''):
                     state.byte_regions.add(region)
                 state.owner[region] = handle_regions(args[0]) if args else frozenset()
                 if not state.owner[region]:
@@ -875,7 +947,7 @@ class Checker:
                 return outcomes
             if effect.startswith('list-'):
                 return done(self.list_effect(state, node, frame, effect, args))
-        if not name.startswith(self.root_prefixes):
+        if callee.declaration is None and not name.startswith(self.root_prefixes):
             self.missing.add(name)
             self.unknown('missing-effect')
             return done(Value(poison=True))
@@ -891,14 +963,14 @@ class Checker:
         self.discharged.add(name)
         normal, errors = self.function(self.functions[name][0], state, args, frame_id)
         self.active.pop()
-        is_fallible = error_union_call(node.text)
+        is_fallible = error_union_call(node)
         outcomes = [(self.resume(exit_state, before_loc),
                      dataclasses.replace(result, exit_kind='success') if is_fallible else result)
                     for exit_state, result in normal]
         outcomes.extend((self.resume(error, before_loc), Value(exit_kind='error')) for error in errors)
         return outcomes
 
-    def resume(self, state: State, loc: tuple[int, int]) -> State:
+    def resume(self, state: State, loc: Location) -> State:
         frame = state.callers.pop() if state.callers else Frame({})
         state.env = frame.env
         state.assumptions = frame.assumptions
@@ -910,13 +982,21 @@ class Checker:
     def function(self, fn: Function, state: State, args: list[Value], frame: str) -> tuple[list[tuple[State, Value]], list[State]]:
         source = self.source_for(fn.name)
         baseline = source_line(source, fn.name)
+        if fn.declaration is not None and fn.name not in self.live_after_cache:
+            try:
+                self.live_after_cache[fn.name] = live_after(fn.body, structured_uses, branch_target)
+            except ValueError:
+                self.live_after_cache[fn.name] = None
+        if fn.declaration is not None and self.live_after_cache.get(fn.name) is None:
+            self.unknown('unsupported-structured-cfg')
         arg_index = 0
         for node in fn.body:
             if node.tag != 'arg':
                 continue
-            bound = args[arg_index] if arg_index < len(args) else Value(poison=pointer_type(node.text))
+            argument_type = node.text if node.operands is None else node.result_type or ''
+            bound = args[arg_index] if arg_index < len(args) else Value(poison=pointer_type(argument_type))
             state.env[node.number] = bound
-            if byte_type(node.text):
+            if byte_type(argument_type):
                 for token in bound.tokens:
                     state.byte_regions.add(token.region)
             arg_index += 1
@@ -939,6 +1019,9 @@ class Checker:
         for node in body:
             if node.tag in ('block', 'dbg_inline_block'):
                 current = self.enter_block(current, node, frame, baseline)
+                for output in current:
+                    if node.operands is not None and not output.flow:
+                        self.drop_dead_ssa(output, node)
             else:
                 produced = []
                 for state in current:
@@ -951,15 +1034,26 @@ class Checker:
                         return []
                     outputs = self.instruction(state, node, frame, baseline)
                     for output in outputs:
-                        for ref in re.findall(r'%([0-9]+)!', node.text):
-                            output.env.pop(ref, None)
-                        if node.last_use:
-                            output.env.pop(node.number, None)
+                        if not output.flow or node.tag in ('br', 'repeat') or node.operands is None:
+                            self.drop_dead_ssa(output, node)
                     produced.extend(outputs)
                 current = produced
             if not current:
                 break
         return current
+
+    def drop_dead_ssa(self, state: State, node: Instruction):
+        if node.operands is None:
+            for ref in re.findall(r'%([0-9]+)!', node.text):
+                state.env.pop(ref, None)
+            if node.last_use:
+                state.env.pop(node.number, None)
+            return
+        liveness = self.live_after_cache.get(self.active[-1])
+        if liveness is not None:
+            live = liveness[node.number]
+            state.env = {ref: value for ref, value in state.env.items() if ref in live}
+            state.assumptions = {ref: value for ref, value in state.assumptions.items() if ref in live}
 
     def enter_block(self, states: list[State], node: Instruction, frame: str, baseline: int) -> list[State]:
         outputs = []
@@ -995,8 +1089,13 @@ class Checker:
     def teardown(self, state: State, body: list[Instruction]) -> tuple[str, str] | None:
         nodes: list[Instruction] = []
 
-        def clean(operand: str) -> str:
-            return operand.strip().rstrip('!')
+        def operands(node: Instruction) -> tuple[InputOperand, ...]:
+            return tuple(parts(node.text)) if node.operands is None else node.operands
+
+        def references(node: Instruction) -> list[str]:
+            if node.operands is None:
+                return re.findall(r'%([0-9]+)', node.text)
+            return [ref for operand in node.operands if (ref := operand_ref(operand)) is not None]
 
         def collect(instructions: list[Instruction]):
             for node in instructions:
@@ -1029,12 +1128,14 @@ class Checker:
                        'struct_field_ptr', 'slice_elem_ptr', 'ptr_elem_ptr', 'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr',
                        'aggregate_init', 'union_init', 'splat'}
         for node in nodes:
-            refs = re.findall(r'%([0-9]+)', node.text)
+            refs = references(node)
             tag = node.tag
             if tag in ('slice_elem_val', 'ptr_elem_val', 'array_elem_val'):
-                operands = parts(node.text)
-                if len(operands) >= 2:
-                    tainted[node.number] = (clean(operands[1]), clean(operands[0]))
+                values = operands(node)
+                if len(values) >= 2:
+                    sequence, index = operand_ref(values[0]), operand_ref(values[1])
+                    if sequence is not None and index is not None:
+                        tainted[node.number] = (index, sequence)
             elif tag == 'load':
                 if refs and refs[-1] in tainted:
                     tainted[node.number] = tainted[refs[-1]]
@@ -1045,8 +1146,13 @@ class Checker:
                 if len(refs) >= 2 and refs[1] in tainted:
                     tainted[refs[0]] = tainted[refs[1]]
             elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
-                functions = re.findall(r"\(function '([^']+)'\)", node.text)
-                contract = contract_match(functions[-1]) if functions else None
+                if node.operands is None:
+                    functions = re.findall(r"\(function '([^']+)'\)", node.text)
+                    contract = contract_match(functions[-1]) if functions else None
+                else:
+                    callee = node.operands[0] if node.operands else None
+                    entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
+                    contract = match_declaration(entries[0].declaration, entries[0].source_digest, node.result_type) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:
@@ -1056,16 +1162,13 @@ class Checker:
         if destructor is None:
             return None
         destructor_ref, index, sequence = destructor
-        if not re.fullmatch(r'%[0-9]+', index):
-            return None
-        index_ref = index[1:]
-        index_node = definitions.get(index_ref)
+        index_node = definitions.get(index)
         if index_node is None or index_node.tag != 'load':
             return None
-        load_operands = parts(index_node.text)
-        if len(load_operands) < 2 or not re.fullmatch(r'%[0-9]+', clean(load_operands[1])):
+        load_operands = operands(index_node)
+        slot = operand_ref(load_operands[-1]) if load_operands else None
+        if slot is None:
             return None
-        slot = clean(load_operands[1])[1:]
         slot_value = state.env.get(slot)
         if slot_value is None or not slot_value.tokens:
             return None
@@ -1074,51 +1177,56 @@ class Checker:
                 return None
         updates = []
         for node in nodes:
-            refs = re.findall(r'%([0-9]+)', node.text)
+            refs = references(node)
             if node.tag in ('store', 'store_safe') and refs and refs[0] == slot:
                 updates.append(node)
         if len(updates) != 1:
             return None
-        update_refs = re.findall(r'%([0-9]+)', updates[0].text)
+        update_refs = references(updates[0])
         update = definitions.get(update_refs[1]) if len(update_refs) > 1 else None
         if update is None or update.tag not in ('add', 'add_safe', 'add_wrap'):
             return None
-        add_operands = [clean(operand) for operand in parts(update.text)]
-        if index not in add_operands or not any(operand in ('@.one_usize', '@.one_u64', '1') for operand in add_operands):
+        add_operands = operands(update)
+        if not any(operand_ref(operand) == index for operand in add_operands):
+            return None
+        if not any((operand.kind == 'constant' and operand.value == 1) if isinstance(operand, Operand)
+                   else operand.strip().rstrip('!') in ('@.one_usize', '@.one_u64', '1') for operand in add_operands):
             return None
 
-        def resolve(ref: str) -> str:
-            ref = clean(ref)
+        def resolve(operand: InputOperand) -> str | None:
+            ref = operand_ref(operand)
             seen = set()
-            while re.fullmatch(r'%[0-9]+', ref) and ref not in seen:
+            while ref is not None and ref not in seen:
                 seen.add(ref)
-                node = definitions.get(ref[1:])
+                node = definitions.get(ref)
                 if node is None or node.tag not in ('bit_cast', 'ptr_cast', 'addrspace_cast', 'intcast', 'trunc'):
                     break
-                operands = parts(node.text)
-                if not operands or not re.fullmatch(r'%[0-9]+', clean(operands[-1])):
+                values = operands(node)
+                target = operand_ref(values[-1]) if values else None
+                if target is None:
                     break
-                ref = clean(operands[-1])
+                ref = target
             return ref
 
         guard = None
         for node in nodes:
             if node.tag not in ('cond_br', 'switch_br') or len(node.arms) != 2:
                 continue
-            condition = re.search(r'%([0-9]+)', node.text)
-            comparison = definitions.get(condition[1]) if condition else None
+            condition = operands(node)
+            condition_ref = operand_ref(condition[0]) if condition else None
+            comparison = definitions.get(condition_ref) if condition_ref is not None else None
             if comparison is None or comparison.tag not in ('cmp_lt', 'cmp_lte', 'cmp_neq', 'cmp_gt', 'cmp_gte'):
                 continue
-            operands = [resolve(operand) for operand in parts(comparison.text)]
-            if index not in operands:
+            comparison_refs = [resolve(operand) for operand in operands(comparison)]
+            if index not in comparison_refs:
                 continue
-            others = [operand for operand in operands if operand != index]
-            if len(others) != 1 or not re.fullmatch(r'%[0-9]+', others[0]):
+            others = [ref for ref in comparison_refs if ref != index]
+            if len(others) != 1 or others[0] is None:
                 continue
-            bound = definitions.get(others[0][1:])
+            bound = definitions.get(others[0])
             if bound is None or bound.tag not in ('slice_len', 'ptr_slice_len_ptr'):
                 continue
-            bound_operands = parts(bound.text)
+            bound_operands = operands(bound)
             if not bound_operands or resolve(bound_operands[-1]) != sequence:
                 continue
             if contains(node.arms[0], destructor_ref) and not contains(node.arms[1], destructor_ref):
@@ -1140,17 +1248,31 @@ class Checker:
         if any(node.tag in ('ret', 'ret_safe', 'ret_load', 'trap', 'unreach') for node in nodes):
             return None
         for node in nodes:
-            refs = re.findall(r'%([0-9]+)', node.text)
-            if node.tag in ('store', 'store_safe', 'memcpy', 'memmove') and refs and refs[0] == sequence[1:]:
+            refs = references(node)
+            if node.tag in ('store', 'store_safe', 'memcpy', 'memmove') and refs and refs[0] == sequence:
                 return None
-        return index_ref, sequence
+        return index, sequence
 
     def instruction(self, state: State, node: Instruction, frame: str, baseline: int) -> list[State]:
         tag, text = node.tag, node.text
         state.assumptions.pop(node.number, None)
         if tag == 'arg':
             return [state]
-        operands = parts(text)
+        operands: tuple[InputOperand, ...]
+        if node.operands is None:
+            operands = tuple(parts(text))
+        else:
+            operands = node.operands
+            state.loc = instruction_location(node)
+            if node.source is None and tag in SOURCE_TAGS:
+                self.unknown('missing-source')
+            if any(operand.kind == 'unsupported' for operand in node.operands):
+                self.unknown('unsupported-structured-operand')
+            needs_type = tag in TYPE_PREFIX_TAGS or tag.startswith('struct_field_ptr_index_')
+            if needs_type and (not operands or node.operands[0].kind != 'type'):
+                if node.result_type is None:
+                    self.unknown('missing-result-type')
+                operands = (Operand('type', node.result_type), *operands)
         get = lambda i: self.value(state, operands[i]) if i < len(operands) else Value(poison=True)
         out = Value()
         if tag == 'dbg_stmt':
@@ -1186,7 +1308,7 @@ class Checker:
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='normal')
         elif tag in ('intcast', 'trunc'):
             integer = get(len(operands) - 1)
-            target = re.fullmatch(r'([ui])(size|[0-9]{1,4})', operands[0])
+            target = re.fullmatch(r'([ui])(size|[0-9]{1,4})', operand_type(operands[0]))
             if target and type(integer.constant) is int and integer.initialization == 'definite' and not integer.poison:
                 width = 64 if target[2] == 'size' else int(target[2])
                 signed = target[1] == 'i'
@@ -1216,7 +1338,9 @@ class Checker:
                 self.unknown('loop-borrow-reuse')
             base = get(1)
             index = operands[2] if len(operands) > 2 else '?'
-            if index == '@.zero_usize':
+            if isinstance(index, Operand):
+                index = index.value if index.kind == 'constant' and type(index.value) is int else '?'
+            elif index == '@.zero_usize':
                 index = 0
             elif index == '@.one_usize':
                 index = 1
@@ -1228,7 +1352,9 @@ class Checker:
             field = 'field' if tag == 'struct_field_ptr' else 'elem'
             out = Value(frozenset(Token(t.region, t.path + ((field, index),), state.loc, frame + ':' + node.number) for t in base.tokens), poison=base.poison)
         elif tag == 'aggregate_init':
-            if len(operands) != 2 or not operands[1].startswith('[') or not operands[1].endswith(']'):
+            if node.operands is not None:
+                out = aggregate(tuple(self.value(state, item) for item in operands[1:]))
+            elif len(operands) != 2 or not isinstance(operands[1], str) or not operands[1].startswith('[') or not operands[1].endswith(']'):
                 self.unknown('aggregate-operands')
                 out.poison = True
             else:
@@ -1238,34 +1364,43 @@ class Checker:
                 out.fields = values
         elif tag in ('agg_field_val', 'struct_field_val'):
             base = get(0)
-            digits = re.findall(r'\d+', operands[-1])
-            index = int(digits[-1]) if digits else -1
+            field = operands[-1]
+            if isinstance(field, Operand):
+                index = field.value if field.kind == 'constant' and type(field.value) is int else -1
+            else:
+                digits = re.findall(r'\d+', field)
+                index = int(digits[-1]) if digits else -1
             out = base.fields[index] if 0 <= index < len(base.fields) else Value(poison=base.poison)
             if base.initialization == 'partial':
                 out = dataclasses.replace(out, initialization='partial', poison=True, constant=None)
             if not base.fields:
                 self.unknown('aggregate-field')
         elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
-            name = None
-            end = text.rfind("')>, [")
-            if end >= 0:
-                starts = [match.end() for match in re.finditer(r"\(function '", text[:end])]
-                candidates = [text[start:end] for start in starts if text[start:end] in self.functions]
-                if len(candidates) == 1:
-                    name = candidates[0]
-                elif not candidates and starts:
-                    name = text[starts[0]:end]
-            if name is None and re.search(r'<\*const fn ', text):
-                match = re.search(r'&([\w.]+)>', text)
-                name = match[1] if match else None
-            if len(operands) != 2 or not operands[1].startswith('[') or not operands[1].endswith(']'):
-                self.unknown('call-operands')
-                args = [Value(poison=True)]
+            if node.operands is not None:
+                callee = node.operands[0] if node.operands else None
+                name = callee.value if callee and callee.kind == 'function' and isinstance(callee.value, str) else None
+                args = [self.value(state, operand) for operand in node.operands[1:]]
             else:
-                raw = operands[1][1:-1]
-                args = [self.value(state, part) for part in parts(raw)] if raw else []
+                name = None
+                end = text.rfind("')>, [")
+                if end >= 0:
+                    starts = [match.end() for match in re.finditer(r"\(function '", text[:end])]
+                    candidates = [text[start:end] for start in starts if text[start:end] in self.functions]
+                    if len(candidates) == 1:
+                        name = candidates[0]
+                    elif not candidates and starts:
+                        name = text[starts[0]:end]
+                if name is None and re.search(r'<\*const fn ', text):
+                    match = re.search(r'&([\w.]+)>', text)
+                    name = match[1] if match else None
+                if len(operands) != 2 or not isinstance(operands[1], str) or not operands[1].startswith('[') or not operands[1].endswith(']'):
+                    self.unknown('call-operands')
+                    args = [Value(poison=True)]
+                else:
+                    raw = operands[1][1:-1]
+                    args = [self.value(state, part) for part in parts(raw)] if raw else []
             outcomes = self.call(state, node, args, name, frame)
-            if ' noreturn,' in text:
+            if ' noreturn,' in text or node.result_type == 'noreturn':
                 return []
             for outcome, result in outcomes:
                 outcome.env[node.number] = result
@@ -1288,9 +1423,8 @@ class Checker:
             if not node.arms:
                 self.unknown('unsupported:' + tag)
                 return [state]
-            condition = re.search(r'%([0-9]+)', text)
-            ref = condition[1] if condition else None
-            known = self.value(state, parts(text)[0]) if text else Value()
+            ref = operand_ref(operands[0]) if operands else None
+            known = get(0) if operands else Value()
             if isinstance(known.constant, bool):
                 truth = known.constant
             elif ref:
@@ -1316,7 +1450,7 @@ class Checker:
                 return [state]
             shape = self.teardown(state, node.arms[0])
             if shape:
-                sequence = self.value(state, shape[1])
+                sequence = state.env.get(shape[1], Value(poison=True))
                 if sequence.length == 'zero':
                     return [clone_state(state)]
                 head = [clone_state(state)]
@@ -1378,8 +1512,8 @@ class Checker:
                 self.unknown('budget:loop')
             return exits
         elif tag == 'br':
-            m = re.search(r'%([0-9]+)', text)
-            state.flow = 'br:' + m[1] if m else 'br:?'
+            target = branch_target(node)
+            state.flow = 'br:' + target if target else 'br:?'
             state.result = get(1)
             return [state]
         elif tag == 'repeat':
@@ -1403,7 +1537,10 @@ class Checker:
         elif tag in ('unreach', 'trap'):
             return []
         elif tag in ('memset', 'memset_safe', 'memcpy', 'memmove'):
-            zero_length = len(operands) >= 3 and operands[2] in ('@.zero_usize', '0')
+            zero_length = len(operands) >= 3 and (
+                operands[2] in ('@.zero_usize', '0')
+                or (isinstance(operands[2], Operand) and operands[2].kind == 'constant' and operands[2].value == 0)
+            )
             destination = get(0)
             if not zero_length and not destination.tokens:
                 self.unknown('unknown-provenance')
@@ -1526,7 +1663,9 @@ class Checker:
             if node.tag == 'arg':
                 region = 'param:' + name + ':' + node.number
                 state.kind[region] = 'param'
-                args.append(Value(frozenset([Token(region, (), (source_line(self.source_for(name), name), 1))])) if pointer_type(node.text) or 'mem.Allocator' in node.text else Value())
+                arg_type = node.text if node.operands is None else node.result_type or ''
+                loc = (source_line(self.source_for(name), name), 1) if node.operands is None else instruction_location(node)
+                args.append(Value(frozenset([Token(region, (), loc)])) if pointer_type(arg_type) or 'mem.Allocator' in arg_type else Value())
         self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
         return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'contract_instances': sorted(self.contract_instances), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
@@ -1855,8 +1994,8 @@ def opaque_covers(reference: ReferenceSlot, opaque: ReferenceSlot) -> bool:
     return True
 
 
-def join_status(states: list[State]) -> tuple[dict[str, tuple[int, int]], set[str]]:
-    status: dict[str, tuple[int, int]] = {}
+def join_status(states: list[State]) -> tuple[dict[str, Location], set[str]]:
+    status: dict[str, Location] = {}
     uncertain: set[str] = set()
     dead_regions = {region for state in states for region in state.status}
     if not dead_regions:
@@ -1995,9 +2134,19 @@ FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'list-grow', 'lis
                               'sqlite-column', 'sqlite-dupe'))
 
 
-def error_union_call(text: str) -> bool:
-    signature = parts(text)[0].rsplit(", (function ", 1)[0]
+def error_union_call(node: Instruction) -> bool:
+    if node.operands is not None:
+        return node.result_type is not None and '!' in node.result_type
+    signature = parts(node.text)[0].rsplit(", (function ", 1)[0]
     return '!' in signature.rsplit(') ', 1)[-1]
+
+
+TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
+                              'slice_elem_ptr', 'aggregate_init', 'slice', 'ptr_add', 'ptr_sub',
+                              'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr'))
+SOURCE_TAGS = frozenset(('alloc', 'ret_ptr', 'load', 'store', 'store_safe', 'ptr_elem_val', 'slice_elem_val',
+                         'call', 'call_never_tail', 'call_always_tail', 'call_never_inline', 'ret_load',
+                         'memcpy', 'memmove', 'memset', 'memset_safe'))
 
 
 SCALAR_TAGS = frozenset('add add_safe sub sub_safe mul mul_safe div div_floor div_trunc div_exact rem mod cmp_eq cmp_neq cmp_lt cmp_lte cmp_gt cmp_gte cmp_lte_errors_len bool_not not and or xor bit_and bit_or shl shl_exact shr min max add_wrap sub_wrap mul_wrap add_sat sub_sat shl_sat abs clz ctz popcount byte_swap bit_reverse int_cast fpext reduce get_union_tag is_named_enum_value tag_name error_name int_from_error error_from_int error_set_has_value ret_addr is_null is_non_null is_err is_non_err unwrap_errunion_err wrap_errunion_err err_name int_from_bool slice_len breakpoint fence'.split())

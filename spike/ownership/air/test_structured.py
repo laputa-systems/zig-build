@@ -45,6 +45,7 @@ class StructuredTests(unittest.TestCase):
             [], [HEADER], [HEADER, FOOTER],
             [dict(HEADER, version=2), FUNC, FOOTER],
             [HEADER, FUNC, dict(FOOTER, functions=2)],
+            [HEADER, FUNC, dict(FOOTER, sha256='invalid digest')],
             [HEADER, FUNC, FUNC, dict(FOOTER, functions=2)],
             [HEADER, FUNC, FOOTER, FUNC],
             [HEADER, dict(FUNC, body=[NODE, NODE]), FOOTER],
@@ -56,6 +57,8 @@ class StructuredTests(unittest.TestCase):
             [HEADER, dict(FUNC, body=[dict(NODE, tag='call')]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, operands=[{'ref': 0, 'function': 'pkg.main'}])]), FOOTER],
             [HEADER, dict(FUNC, body=[dict(NODE, source={'file': 'x', 'line': 0, 'column': 1})]), FOOTER],
+            [HEADER, dict(FUNC, body=[dict(NODE, source={'file': 'x', 'line': 4, 'column': 1,
+                                                        'end_line': 3, 'end_column': 1})]), FOOTER],
         ]
         for records in invalid:
             with self.subTest(records=records), self.assertRaises(ValueError):

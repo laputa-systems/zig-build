@@ -1,0 +1,86 @@
+import dataclasses
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from checker import Checker
+from contracts import ALLOCATOR_SOURCE
+from parser import Instruction, Operand, SourceLocation
+from structured import read_export
+
+
+class StructuredCheckerTests(unittest.TestCase):
+    def check_allocation(self, *, stale: bool, source_digest: str = ALLOCATOR_SOURCE):
+        void = Operand('constant', None, 'void')
+        zero = Operand('constant', 0, 'u8')
+
+        def instruction(index, tag, operands=(), *, arms=None, result_type=None, source=None):
+            return Instruction(str(index), tag, '', arms or [], operands=tuple(operands),
+                               source=source or SourceLocation('pair.zig', index + 1, 5),
+                               result_type=result_type)
+
+        def ref(index):
+            return Operand('ref', str(index))
+
+        allocation_type = 'error{OutOfMemory}!*u8'
+        load = instruction(6, 'load', (ref(3),), result_type='u8')
+        release = instruction(5, 'call', (Operand('function', 'destroy-id'), ref(0), ref(3)),
+                              result_type='void', source=SourceLocation('release.zig', 9, 14, 'inline release'))
+        body = [
+            instruction(0, 'alloc', result_type='*mem.Allocator'),
+            instruction(1, 'call', (Operand('function', 'create-id'), ref(0)), result_type=allocation_type),
+            instruction(3, 'try', (ref(1),), arms=[[instruction(2, 'ret_safe', (zero,))]], result_type='*u8'),
+            instruction(4, 'store', (ref(3), zero)),
+            *((release, load) if stale else (load, release)),
+            instruction(7, 'ret_safe', (void,)),
+        ]
+
+        def encode(node):
+            operands = []
+            assert node.operands is not None
+            for operand in node.operands:
+                value = int(operand.value) if operand.kind == 'ref' else operand.value
+                record = {operand.kind: value}
+                if operand.type_name is not None:
+                    record['type'] = operand.type_name
+                operands.append(record)
+            source = {key: value for key, value in dataclasses.asdict(node.source).items() if value is not None}
+            return {'index': int(node.number), 'tag': node.tag, 'operands': operands,
+                    'arms': [[encode(child) for child in arm] for arm in node.arms],
+                    'result_type': node.result_type, 'source': source}
+
+        records = [
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 1},
+            {'kind': 'func', 'id': 'root-id', 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
+             'body': [encode(node) for node in body]},
+            {'kind': 'func', 'id': 'create-id', 'decl': 'std:mem/Allocator.zig::create',
+             'file': 'mem/Allocator.zig', 'body': [], 'source_digest': source_digest},
+            {'kind': 'func', 'id': 'destroy-id', 'decl': 'std:mem/Allocator.zig::destroy',
+             'file': 'mem/Allocator.zig', 'body': [], 'source_digest': source_digest},
+        ]
+        data = ''.join(json.dumps(record) + '\n' for record in records).encode()
+        footer = {'kind': 'complete', 'functions': 3, 'sha256': hashlib.sha256(data).hexdigest()}
+        data += (json.dumps(footer) + '\n').encode()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'ownership.jsonl'
+            path.write_bytes(data)
+            functions, digest = read_export(path)
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        return Checker(functions, [], lambda _: '').check('root-id')
+
+    def test_shared_transfers_keep_cross_file_locations_and_trust(self):
+        valid = self.check_allocation(stale=False)
+        self.assertEqual(valid['verdict'], 'accepted')
+        stale = self.check_allocation(stale=True)
+        self.assertEqual(stale['verdict'], 'rejected')
+        self.assertEqual(stale['violations'], [
+            ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
+        ])
+        self.assertEqual(stale['contract_instances'], ['create-id', 'destroy-id'])
+
+    def test_unreviewed_declaration_does_not_get_a_contract(self):
+        result = self.check_allocation(stale=False, source_digest='wrong')
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertFalse(result['contract_instances'])

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -56,10 +57,17 @@ def _source(value: object) -> SourceLocation | None:
     if value is None:
         return None
     value = _object(value, 'source')
-    return SourceLocation(_string(value.get('file'), 'source file'),
-                          _index(value.get('line'), 'source line', 1),
-                          _index(value.get('column'), 'source column', 1),
-                          _optional_string(value.get('context'), 'source context'))
+    file = _string(value.get('file'), 'source file')
+    line = _index(value.get('line'), 'source line', 1)
+    column = _index(value.get('column'), 'source column', 1)
+    end_line = end_column = None
+    if 'end_line' in value or 'end_column' in value:
+        end_line = _index(value.get('end_line'), 'source end line', 1)
+        end_column = _index(value.get('end_column'), 'source end column', 1)
+        if (end_line, end_column) < (line, column):
+            raise ValueError('source span ends before it starts')
+    return SourceLocation(file, line, column, _optional_string(value.get('context'), 'source context'),
+                          end_line, end_column)
 
 
 def _body(value: object, indices: set[str], references: set[str], functions: set[str]) -> list[Instruction]:
@@ -106,14 +114,24 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def parse_export(path: str | Path) -> dict[str, list[Function]]:
+    functions, _ = read_export(path)
+    return functions
+
+
+def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
+    digest = hashlib.sha256()
+    records_digest = hashlib.sha256()
     result = {}
     function_refs = set()
     header = False
     complete = False
-    with open(path, encoding='utf-8') as stream:
+    with open(path, 'rb') as stream:
         for line_number, line in enumerate(stream, 1):
+            digest.update(line)
             try:
-                record = _object(json.loads(line, object_pairs_hook=_unique_object), 'record')
+                if not line.endswith(b'\n'):
+                    raise ValueError('unterminated export record')
+                record = _object(json.loads(line.decode('utf-8'), object_pairs_hook=_unique_object), 'record')
                 kind = record.get('kind')
                 if not header:
                     if (kind != 'header' or record.get('schema') != 'zig-ownership-export'
@@ -139,9 +157,13 @@ def parse_export(path: str | Path) -> dict[str, list[Function]]:
                     count = _index(record.get('functions'), 'function count')
                     if not result or count != len(result):
                         raise ValueError('function count mismatch or empty export')
+                    if 'sha256' in record and record['sha256'] != records_digest.hexdigest():
+                        raise ValueError('export footer digest mismatch')
                     complete = True
                 else:
                     raise ValueError('unexpected record kind')
+                if kind != 'complete':
+                    records_digest.update(line)
             except (ValueError, RecursionError) as exc:
                 raise ValueError(f'{path}:{line_number}: {exc}') from exc
     if not complete:
@@ -149,4 +171,4 @@ def parse_export(path: str | Path) -> dict[str, list[Function]]:
     missing = function_refs - result.keys()
     if missing:
         raise ValueError(f'{path}: unresolved function references: {sorted(missing)}')
-    return result
+    return result, digest.hexdigest()

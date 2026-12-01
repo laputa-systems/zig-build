@@ -1,6 +1,6 @@
 # Ownership-checked Zig: O4 export and checker design
 
-Status: this is the approved O4 design, not a claim that the exporter is complete. The textual AIR prototype implements part of the bounded ownership model below; its current results are in `air/RESULTS.md`. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
+Status: the owner approved the O4 design on 2026-12-01. Implementation and qualification are in progress. The textual AIR prototype implements part of the bounded ownership model below; its current results are in `air/RESULTS.md`. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
 
 ## Owner decisions (2026-11-30)
 
@@ -139,7 +139,7 @@ Each operand has a typed representation for an instruction reference, constant, 
 
 An identity is a versioned deterministic encoding of the module, source declaration and complete function specialization, including function type and coercion discriminator. Module identity and declaration paths must not depend on raw InternPool indices, thread IDs, scheduling, generated counters or unstable printed names. An anonymous declaration may use its source location within the pinned source snapshot.
 
-Specialization values are encoded recursively with explicit type and variant tags, lengths and deterministic field ordering. Encode every semantically relevant value, including aggregate contents, named and anonymous types, generic arguments, pointer base and offset or projection path, pointer type, and slice bounds. Encode referenced declarations and instances using their stable identities. Recursive values use deterministic back-references rather than allocation order. If a value cannot be encoded without unstable state, fail the export explicitly. Diagnose identity collisions or distinct records with the same identity. Informational fully qualified names may appear in records but never enter canonical identity bytes.
+Specialization values are encoded recursively with explicit type and variant tags, lengths and deterministic field ordering. Encode every semantically relevant value, including aggregate contents, named and anonymous types, generic arguments, pointer base and offset or projection path, pointer type, and slice bounds. Encode referenced declarations and instances using their stable identities. Recursive values use deterministic back-references rather than allocation order. If a value cannot be encoded without unstable state, fail the export explicitly. Diagnose identity collisions or distinct records with the same identity. Informational fully qualified names may appear in a separate diagnostic attachment.
 
 ### 3.3 Source diagnostics
 

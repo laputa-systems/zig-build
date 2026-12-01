@@ -18,6 +18,8 @@ class SourceLocation:
     line: int
     column: int
     context: str | None = None
+    end_line: int | None = None
+    end_column: int | None = None
 
 
 @dataclasses.dataclass

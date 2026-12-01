@@ -1,6 +1,6 @@
 # Package and verify the native build
 
-Run `make package BUILD_DIR=<build-directory>` after the [bootstrap](bootstrap.md) completes. Pass the scratch directory printed by the build. The package contains stage 2's `bin/zig`, `lib/zig` resource tree, notices, and `share/zig-build/identity.json`.
+Run `make package BUILD_DIR=<build-directory>` after the [bootstrap](bootstrap.md) completes. Pass the scratch directory printed by the build. The package contains stage 2's `bin/zig`, `lib/zig` resource tree, notices, and `share/zig-build/identity.json`. The ARM NEON resource header selects the LLVM SDK implementation for Clang 23 and the Zig source implementation for the C translator.
 
 On macOS arm64, run the same command after the native two-stage build. The archive target is `aarch64-apple-darwin`.
 

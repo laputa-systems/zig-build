@@ -5,7 +5,7 @@
 +    }
 +    if (comp.ownership_probe) {
 +        @import("../OwnershipInventory.zig").emit(zcu) catch |err| switch (err) {
-+            error.OutOfMemory => |e| return e,
++            error.OutOfMemory, error.Canceled => |e| return e,
 +            else => |e| comp.lockAndSetMiscFailure(.ownership_probe, "unable to write ownership input inventory: {t}", .{e}),
 --- a/src/OwnershipDeclaration.zig
 +++ b/src/OwnershipDeclaration.zig
@@ -14,7 +14,7 @@
 +pub fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
 --- /dev/null
 +++ b/src/OwnershipInventory.zig
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,116 @@
 +const std = @import("std");
 +const Zcu = @import("Zcu.zig");
 +const Type = @import("Type.zig");
@@ -24,8 +24,16 @@
 +const Entry = Inventory.Entry;
 +
 +fn moduleId(a: std.mem.Allocator, zcu: *Zcu, module: anytype) ![]const u8 {
-+    for (zcu.builtin_modules.values(), zcu.builtin_modules.keys()) |builtin_mod, hash| {
-+        if (module == builtin_mod) return std.fmt.allocPrint(a, "builtin/{s}", .{std.fmt.bytesToHex(hash, .lower)});
++    if (zcu.module_roots.get(module)) |maybe_file| {
++        if (maybe_file.unwrap()) |index| {
++            const file = zcu.fileByIndex(index);
++            if (file.is_builtin) {
++                const bytes = file.source orelse return error.MissingSourceBytes;
++                var digest: [32]u8 = undefined;
++                std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
++                return std.fmt.allocPrint(a, "builtin/{s}", .{std.fmt.bytesToHex(digest, .lower)});
++            }
++        }
 +    }
 +    const identity = try Declaration.classifyModule(a, module, zcu.root_mod, zcu.std_mod);
 +    defer switch (identity) { .dependency => |path| a.free(path), else => {} };
@@ -40,10 +48,38 @@
 +}
 +
 +fn append(a: std.mem.Allocator, entries: *std.ArrayList(Entry), kind: []const u8, module: []const u8, path: []const u8, bytes: []const u8) !void {
-+    const normalized = try a.dupe(u8, path);
-+    for (normalized) |*byte| if (byte.* == '\\') { byte.* = '/'; };
++    const normalized = if (std.fs.path.sep == '\\') normalized: {
++        const copy = try a.dupe(u8, path);
++        for (copy) |*byte| {
++            if (byte.* == '\\') byte.* = '/';
++        }
++        break :normalized copy;
++    } else path;
 +    const id = try std.fmt.allocPrint(a, "{s}/{d}:{s}/{d}:{s}", .{ kind, module.len, module, normalized.len, normalized });
 +    try entries.append(a, .{ .id = id, .bytes = bytes });
++}
++
++fn moduleConfigurationDigest(a: std.mem.Allocator, zcu: *Zcu) ![32]u8 {
++    const Compilation = @import("Compilation.zig");
++    var entries: std.ArrayList(Entry) = .empty;
++    const config = try std.json.Stringify.valueAlloc(a, .{
++        .config = zcu.comp.config,
++        .root_name = zcu.comp.root_name,
++        .test_filters = zcu.comp.test_filters,
++        .skip_linker_dependencies = zcu.comp.skip_linker_dependencies,
++    }, .{});
++    try entries.append(a, .{ .id = "compilation", .bytes = config });
++    for (zcu.module_roots.keys()) |module| {
++        const id = try moduleId(a, zcu, module);
++        var hash: std.Build.Cache.HashHelper = .{};
++        Compilation.cache_helpers.addModule(&hash, module);
++        const options = hash.peekBin();
++        try append(a, &entries, "options", id, module.root_src_path, try a.dupe(u8, &options));
++        for (module.deps.keys(), module.deps.values()) |alias, dependency| {
++            try append(a, &entries, "dependency", id, alias, try moduleId(a, zcu, dependency));
++        }
++    }
++    return Inventory.digest(entries.items);
 +}
 +
 +pub fn emit(zcu: *Zcu) !void {
@@ -87,16 +123,17 @@
 +        try append(a, &entries, "embed", best_module orelse return error.MissingModule, best_path, bytes);
 +    }
 +    const result = try Inventory.digest(entries.items);
++    const options = try moduleConfigurationDigest(a, zcu);
 +    var buffer: [1024]u8 = undefined;
 +    const stderr = std.debug.lockStderr(&buffer);
 +    defer std.debug.unlockStderr();
 +    const w = &stderr.file_writer.interface;
-+    try w.print("{{\"kind\":\"ownership-input-inventory\",\"complete\":false,\"scope\":\"content-only\",\"sha256\":\"{s}\"}}\n", .{std.fmt.bytesToHex(result, .lower)});
-+    try w.flush();
++    w.print("{{\"kind\":\"ownership-input-inventory\",\"complete\":false,\"scope\":\"content-only\",\"sha256\":\"{s}\",\"module_configuration_sha256\":\"{s}\"}}\n", .{ std.fmt.bytesToHex(result, .lower), std.fmt.bytesToHex(options, .lower) }) catch return stderr.file_writer.err.?;
++    w.flush() catch return stderr.file_writer.err.?;
 +}
 --- /dev/null
 +++ b/src/OwnershipInventoryDigest.zig
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,41 @@
 +const std = @import("std");
 +
 +pub const Entry = struct { id: []const u8, bytes: []const u8 };
@@ -113,8 +150,7 @@
 +    for (entries) |entry| {
 +        if (previous) |prev| {
 +            if (std.mem.eql(u8, prev.id, entry.id)) {
-+                if (!std.mem.eql(u8, prev.bytes, entry.bytes)) return error.ConflictingIdentity;
-+                continue;
++                return error.DuplicateIdentity;
 +            }
 +        }
 +        for ([_][]const u8{ entry.id, entry.bytes }) |part| {
@@ -135,5 +171,7 @@
 +    var changed = [_]Entry{ .{ .id = "a", .bytes = "b" }, .{ .id = "bc", .bytes = "c" } };
 +    try std.testing.expect(!std.mem.eql(u8, &(try digest(&first)), &(try digest(&changed))));
 +    var conflict = [_]Entry{ .{ .id = "a", .bytes = "x" }, .{ .id = "a", .bytes = "y" } };
-+    try std.testing.expectError(error.ConflictingIdentity, digest(&conflict));
++    try std.testing.expectError(error.DuplicateIdentity, digest(&conflict));
++    conflict[1].bytes = conflict[0].bytes;
++    try std.testing.expectError(error.DuplicateIdentity, digest(&conflict));
 +}

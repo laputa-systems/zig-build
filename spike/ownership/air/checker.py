@@ -2130,7 +2130,7 @@ class Checker:
             if tag == 'bit_cast' and not pointer_type(operands[0]):
                 integer = out
                 out = Value()
-                if (self.active and node.result_type == 'u64' and type(integer.constant) is int
+                if (self.active and node.result_type in ('u64', 'usize') and type(integer.constant) is int
                         and 0 <= integer.constant < 2**64 and not integer.poison
                         and integer.initialization == 'definite' and not integer.tokens and not integer.fields):
                     name = self.active[-1]

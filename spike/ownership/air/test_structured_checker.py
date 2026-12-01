@@ -39,6 +39,9 @@ class StructuredCheckerTests(unittest.TestCase):
         first = write(2)
         checker.memory_store(state, Value(frozenset({Token('buf', (('field', 0),), (1, 1))})), Value(constant=9))
         second = write(5)
+        aliased_stack = clone_state(state)
+        checker.memory_store(aliased_stack, Value(frozenset({Token('buf', (('elem', 0),), (1, 1))})), Value(constant=7))
+        self.assertIsNone(known_bytes(aliased_stack, src))
         self.assertEqual(known_bytes(state, first), bytes((3, 4)))
         self.assertEqual(known_bytes(state, second), bytes((9, 4)))
         copied = clone_state(state)
@@ -87,6 +90,17 @@ class StructuredCheckerTests(unittest.TestCase):
         limited = Checker(functions, [], lambda _: '', visit_budget=2).check(root_a)
         self.assertEqual(limited['interpreted_instances'], [root_a])
         self.assertEqual(limited['contract_instances'], [])
+
+    def test_allocation_size_survives_unsigned_word_bitcasts(self):
+        for source, result_type, expected in (('usize', 'u64', 4096), ('u64', 'usize', 4096), ('i64', 'usize', None)):
+            with self.subTest(source=source, result_type=result_type):
+                arg = Instruction('0', 'arg', '', [], operands=(), result_type=source)
+                cast = Instruction('1', 'bit_cast', '', [], operands=(Operand('ref', '0'),), result_type=result_type)
+                checker = Checker({'size': [Function('size', [], [arg, cast])]}, [], lambda _: '')
+                checker.active = ['size']
+                state = State(env={'0': Value(constant=4096)})
+                checker.instruction(state, cast, 'size', 1)
+                self.assertEqual(state.env['1'].constant, expected)
 
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')

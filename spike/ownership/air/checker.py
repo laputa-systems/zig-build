@@ -737,6 +737,30 @@ class Checker:
             value.origin = (t.region, t.path)
         return value
 
+    def conditional_pointer_return(self, state: State, node: Instruction) -> bool:
+        if state.callers or node.operands is None or len(node.operands) != 1 or not self.active:
+            return False
+        result = node.operands[0]
+        if result.kind != 'ref' or not isinstance(result.value, str) or state.result.origin is None:
+            return False
+        region, path = state.result.origin
+        if state.kind.get(region) != 'param' or not path or any(kind != 'field' or type(index) is not int for kind, index in path):
+            return False
+        if any(cell_region == region and overlap(cell_path, path)
+               for cell_region, cell_path in state.memory):
+            return False
+        pending = list(self.functions[self.active[-1]][0].body)
+        while pending:
+            definition = pending.pop()
+            if definition.number == result.value:
+                if definition.tag != 'load' or not (definition.result_type or '').startswith('*'):
+                    return False
+                self.requirements.add(('pointer-content', region, path, ()))
+                return True
+            for arm in definition.arms:
+                pending.extend(arm)
+        return False
+
     def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
         def embedded_arenas(candidate: Value) -> set[str]:
             markers = {candidate.constant} if isinstance(candidate.constant, str) and candidate.constant in state.arena_slots else set()
@@ -1877,7 +1901,7 @@ class Checker:
                 if slot is not None and (any(token.region == slot[0] for token in state.result.tokens)
                                          or contains_arena(state.result, marker)):
                     state.ambiguous_arenas.add(marker)
-            if state.result.poison:
+            if state.result.poison and not self.conditional_pointer_return(state, node):
                 self.unknown('unknown-provenance')
             for token in state.result.tokens:
                 if token.region.startswith('stack:' + frame + ':'):

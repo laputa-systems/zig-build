@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, State
-from contracts import ALLOCATOR_SOURCE
+from checker import Checker, State, Value
+from contracts import ALLOCATOR_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
 
@@ -97,6 +97,62 @@ class StructuredCheckerTests(unittest.TestCase):
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_sqlite_probe_signatures_select_reviewed_effects(self):
+        cases = (
+            (6554, ('root.OpenOptions',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection', 'sqlite-open'),
+            (8816, ('*root.Connection',), 'error{StatementsOutstanding}!void', 'sqlite-close'),
+            (10563, ('*root.Connection', '[]const u8'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,EmptyStatement,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,MultipleStatements,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,StatementTooLong,TooBig,Unexpected}!root.Statement', 'sqlite-prepare'),
+            (17109, ('*root.OwnedValue', 'mem.Allocator'), 'void', 'sqlite-owned-deinit'),
+            (17928, ('*root.Statement',), 'void', 'sqlite-finalize'),
+            (18320, ('*const root.Statement', 'usize'), '?[]const u8', 'sqlite-parameter-name'),
+            (20081, ('*root.Statement',), 'void', 'sqlite-reset'),
+            (20388, ('*root.Statement',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!?root.Row', 'sqlite-step'),
+            (21559, ('root.Row', 'usize'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.Value', 'sqlite-column'),
+            (22272, ('root.Row', 'mem.Allocator', 'usize'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.OwnedValue', 'sqlite-dupe'),
+        )
+        for offset, parameters, result, effect in cases:
+            with self.subTest(effect=effect):
+                declaration = f'dep/sqlite:root.zig::@{offset}'
+                self.assertEqual(match_declaration(declaration, SQLITE_SOURCE, result, parameters, sqlite=True)[1], effect)
+
+    def test_sqlite_declarations_require_exact_identity_and_opt_in(self):
+        declaration = 'dep/sqlite:root.zig::@18320'
+        parameters = ('*const root.Statement', 'usize')
+        result = '?[]const u8'
+        self.assertEqual(match_declaration(declaration, SQLITE_SOURCE, result, parameters, sqlite=True)[1],
+                         'sqlite-parameter-name')
+        for decl, digest, return_type, args, enabled in (
+            (declaration, SQLITE_SOURCE, result, parameters, False),
+            ('dep/other:root.zig::@18320', SQLITE_SOURCE, result, parameters, True),
+            ('dep/sqlite:other.zig::@18320', SQLITE_SOURCE, result, parameters, True),
+            ('dep/sqlite:root.zig::@18321', SQLITE_SOURCE, result, parameters, True),
+            (declaration, 'f' * 64, result, parameters, True),
+            (declaration, SQLITE_SOURCE, '[]const u8', parameters, True),
+            (declaration, SQLITE_SOURCE, result, ('*root.Statement', 'usize'), True),
+        ):
+            self.assertIsNone(match_declaration(decl, digest, return_type, args, sqlite=enabled))
+
+    def test_sqlite_open_requires_null_diagnostic_in_structured_options(self):
+        checker = Checker({}, [], lambda _: '', sqlite=True)
+        node = Instruction('1', 'call', '', [], operands=(), result_type='void')
+        options = lambda diagnostic: Operand('aggregate', (
+            Operand('constant', 2, 'root.Mode'), Operand('constant', 0, 'u31'),
+            Operand('constant', 0, 'root.Journal'), Operand('aggregate', (), 'root.Limits'),
+            diagnostic), 'root.OpenOptions')
+        for diagnostic, supported in (
+            (Operand('constant', None, '?*root.Diagnostic'), True),
+            (Operand('static_address', 'root:pair.zig::@42', '*root.Diagnostic'), False),
+            (Operand('undefined', None, '?*root.Diagnostic'), False),
+            (Operand('ref', '0'), False),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                state = State(env={'0': Value()})
+                checker.unproven.clear()
+                result = checker.sqlite_effect(state, node, 'main', 'sqlite-open',
+                                               [checker.value(state, options(diagnostic))])
+                self.assertEqual('sqlite-open-options' not in checker.unproven, supported)
+                self.assertEqual(result[0][1].poison, not supported)
 
     def test_aggregate_store_preserves_initialized_and_undefined_fields(self):
         source = SourceLocation('pair.zig', 1, 1)

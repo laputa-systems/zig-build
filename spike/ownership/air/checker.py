@@ -23,6 +23,11 @@ type InputOperand = str | Operand
 type Count = int | Literal['many']
 
 
+@dataclasses.dataclass(frozen=True)
+class SQLiteCapability:
+    export_digest: str
+
+
 class CheckResult(TypedDict):
     function: str
     verdict: str
@@ -226,9 +231,9 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
-def structured_contract(function: Function, result_type: str | None) -> tuple[str, str, str] | None:
+def structured_contract(function: Function, result_type: str | None, *, sqlite: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
-    return match_declaration(function.declaration, function.source_digest, result_type, parameters)
+    return match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite)
 
 
 def instruction_location(node: Instruction) -> Location:
@@ -264,9 +269,12 @@ def source_line(source: str, function: str) -> int:
 
 
 class Checker:
-    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False):
+    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, structured_sqlite: SQLiteCapability | None = None):
         self.functions = functions
         self.sqlite = sqlite
+        if structured_sqlite is not None and not isinstance(structured_sqlite, SQLiteCapability):
+            raise ValueError('invalid structured SQLite capability')
+        self.structured_sqlite = structured_sqlite
         self.root_prefixes = tuple(root_prefixes)
         self.source_for = source_for
         self.strict = strict
@@ -792,7 +800,9 @@ class Checker:
         if not args or (state.merges and effect != 'sqlite-close'):
             return unsupported('contract-scope')
         if effect == 'sqlite-open':
-            if args[0].poison or args[0].tokens:
+            if (args[0].poison or args[0].tokens or len(args[0].fields) != 5
+                    or args[0].fields[4].constant is not False
+                    or args[0].fields[4].initialization != 'definite'):
                 return unsupported('open-options')
             return [(state, aggregate((fresh_value('sqlite-connection'), Value(constant=False))))]
 
@@ -900,7 +910,7 @@ class Checker:
         else:
             if node.result_type is None:
                 self.unknown('missing-call-type')
-            contract = structured_contract(callee, node.result_type)
+            contract = structured_contract(callee, node.result_type, sqlite=self.structured_sqlite is not None)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
@@ -1175,7 +1185,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, sqlite=self.structured_sqlite is not None) if len(entries) == 1 else None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:

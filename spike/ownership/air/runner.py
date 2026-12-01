@@ -327,6 +327,7 @@ def structured(export: Path, roots: list[str], *, strict: bool, alternatives: in
         implementation.update(filename.encode() + b'\0' + hashlib.sha256(source).digest())
     print(json.dumps({
         'export_sha256': export_digest,
+        'exported_instance_count': len(functions),
         'checker_sha256': implementation.hexdigest(),
         'contracts_sha256': contract_set_digest(),
         'mode': 'strict' if strict else 'default',

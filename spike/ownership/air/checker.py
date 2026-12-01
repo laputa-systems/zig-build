@@ -1,7 +1,7 @@
 import dataclasses
 import re
 from collections.abc import Callable, Iterable
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
@@ -40,6 +40,11 @@ class CheckResult(TypedDict):
     unproven: list[str]
     contracts: list[str]
     contract_instances: list[str]
+    interpreted_instances: NotRequired[list[str]]
+    interpreted_instance_count: NotRequired[int]
+    trusted_instance_count: NotRequired[int]
+    trusted_only_instances: NotRequired[list[str]]
+    trusted_only_instance_count: NotRequired[int]
     missing: list[str]
     unresolved: list[tuple[str, Location, str]]
     requirements: list[Requirement]
@@ -380,6 +385,7 @@ class Checker:
         self.violations: set[tuple[str, Location, Location, Location]] = set()
         self.contracts: set[str] = set()
         self.contract_instances: set[str] = set()
+        self.interpreted_instances: set[str] = set()
         self.missing: set[str] = set()
         self.unresolved: set[tuple[str, Location, str]] = set()
         self.requirements: set[Requirement] = set()
@@ -1649,6 +1655,8 @@ class Checker:
                     if self.visits > self.visit_budget:
                         self.unknown('budget:visits')
                         return []
+                    if self.active:
+                        self.interpreted_instances.add(self.active[-1])
                     outputs = self.instruction(state, node, frame, baseline)
                     for output in outputs:
                         if not output.flow or node.tag in ('br', 'repeat') or node.operands is None:
@@ -1681,6 +1689,8 @@ class Checker:
                 entering.append(state)
             else:
                 outputs.append(state)
+        if entering and self.active:
+            self.interpreted_instances.add(self.active[-1])
         for state in entering:
             if not node.arms:
                 state.env[node.number] = Value()
@@ -2358,6 +2368,7 @@ class Checker:
         self.violations.clear()
         self.contracts.clear()
         self.contract_instances.clear()
+        self.interpreted_instances.clear()
         self.missing.clear()
         self.unresolved.clear()
         self.requirements.clear()
@@ -2379,7 +2390,15 @@ class Checker:
                 args.append(Value(frozenset([Token(region, (), loc)])) if pointer_type(arg_type) or 'mem.Allocator' in arg_type else Value())
         self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
-        return {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'contract_instances': sorted(self.contract_instances), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
+        result: CheckResult = {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'contract_instances': sorted(self.contract_instances), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
+        if fn.declaration is not None:
+            trusted_only = self.contract_instances - self.interpreted_instances
+            result.update(interpreted_instances=sorted(self.interpreted_instances),
+                          interpreted_instance_count=len(self.interpreted_instances),
+                          trusted_instance_count=len(self.contract_instances),
+                          trusted_only_instances=sorted(trusted_only),
+                          trusted_only_instance_count=len(trusted_only))
+        return result
 
 
 PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')

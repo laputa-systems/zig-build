@@ -130,7 +130,7 @@ def check_export(export: Path, compiler_digest: str, source: Path, client: bool,
         modes['strict' if strict else 'default'] = {
             'verdict': verdict(results), 'records': results, 'check_seconds': time.monotonic() - start,
         }
-    return digest, roots, modes
+    return digest, roots, modes, len(functions)
 
 
 
@@ -233,7 +233,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                     checker_args = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', str(export), compiler_digest, str(path),
                                     str(int(kind == 'clients')), str(int(strip))]
                     checker_seconds, checker_rss = measured_process(checker_args, result_file, Path(directory) / 'checker.stderr')
-                digest, roots, modes = json.loads(result_file.read_text())
+                digest, roots, modes, exported_instance_count = json.loads(result_file.read_text())
                 export_bytes = export.stat().st_size
             for mode, result in modes.items():
                 expected = None if kind == 'clients' and mode == 'strict' else header(path)['expect']
@@ -245,7 +245,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                 result['reason'], result['contracts'] = describe(result['records'])
             print(json.dumps({'case': label, 'strip': strip, 'compiler_sha256': compiler_digest,
                               'bpoz_revision': BPOZ_REVISION if kind == 'clients' else None,
-                              'export_sha256': digest, 'export_bytes': export_bytes,
+                              'export_sha256': digest, 'exported_instance_count': exported_instance_count, 'export_bytes': export_bytes,
                               'checker_sha256': checker_digest, 'contracts_sha256': contracts_digest,
                               'target': TARGET, 'optimize': 'debug',
                               'export_seconds': export_seconds, 'export_peak_rss_bytes': export_rss,

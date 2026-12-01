@@ -57,19 +57,13 @@ jobs:
     outputs:
       producer: ${{ steps.pin.outputs.producer }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
       - name: Read LLVM producer revision
         id: pin
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          producer=$(gh api "repos/$GITHUB_REPOSITORY/contents/qualified.lock.json?ref=$GITHUB_SHA" --jq '.content | @base64d | fromjson | .producer_revision // ""')
-          if [[ -z "$producer" ]]; then
-            echo '::notice::qualified.lock.json pins no LLVM producer release yet; native builds are skipped'
-          elif [[ ! "$producer" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "qualified.lock.json producer_revision is not a full commit ID: $producer" >&2
-            exit 1
-          fi
-          echo "producer=$producer" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/producer_pin.py
   build:
     name: Build (${{ matrix.target }})
     needs: pin
@@ -86,8 +80,6 @@ jobs:
             target: x86_64-unknown-linux-musl
           - runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
-          - runner: xcode-27
-            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

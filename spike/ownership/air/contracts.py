@@ -180,8 +180,8 @@ def match_declaration(declaration: str | None, source_digest: str | None,
                 and result_type == 'void'):
             return declaration, 'free-one', 'reviewed allocator vtable destruction for u8'
     if (reviewed_fixtures and source_digest == MEM_SOURCE and declaration == 'std:mem.zig::@182998'
-            and parameters == ('*heap.ArenaAllocator',) and result_type == 'void'):
-        return declaration, 'observe', 'reviewed x86_64 arena pointer compiler barrier'
+            and parameters in (('*heap.ArenaAllocator',), ('**u8',)) and result_type == 'void'):
+        return declaration, 'observe', 'reviewed x86_64 pointer compiler barrier'
     if source_digest == ARENA_SOURCE:
         bindings = {
             1050: (('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),

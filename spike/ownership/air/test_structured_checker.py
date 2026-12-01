@@ -275,6 +275,8 @@ class StructuredCheckerTests(unittest.TestCase):
         declaration = 'std:mem.zig::@182998'
         parameters = ('*heap.ArenaAllocator',)
         self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', parameters, reviewed_fixtures=True)[1], 'observe')
+        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', ('**u8',), reviewed_fixtures=True)[1], 'observe')
+        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('**u8',)))
         self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', parameters))
         self.assertIsNone(match_declaration(declaration, 'a' * 64, 'void', parameters, reviewed_fixtures=True))
         self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('*u8',), reviewed_fixtures=True))

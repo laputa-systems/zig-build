@@ -10,6 +10,44 @@ ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
 
 
 class ContainerBindingsTests(unittest.TestCase):
+    def test_empty_mutable_slice_has_length_but_no_address(self):
+        checker = Checker({}, [], lambda _: '')
+        literal = Operand('empty_mutable_slice', None, '[]u8')
+        state = State()
+        value = checker.value(state, literal)
+        self.assertEqual(value.length, 'zero')
+        self.assertFalse(value.tokens)
+        self.assertFalse(value.poison)
+        wide = checker.value(state, Operand('empty_mutable_slice', None, '[]u32'))
+        self.assertEqual(wide.length, 'zero')
+        self.assertFalse(wide.tokens)
+        node = Instruction('0', 'slice_len', '', [], operands=(literal,), result_type='usize')
+        checker.instruction(state, node, 'root', 1)
+        self.assertEqual(state.env['0'].constant, 0)
+        self.assertFalse(checker.unproven)
+        for tag, operands in (
+            ('slice_ptr', (literal,)),
+            ('slice_elem_ptr', (Operand('type', '*u8'), literal, Operand('constant', 0, 'usize'))),
+            ('slice_elem_val', (literal, Operand('constant', 0, 'usize'))),
+        ):
+            with self.subTest(tag=tag):
+                checker.unproven.clear()
+                checker.instruction(state, Instruction('1', tag, '', [], operands=operands, result_type='*u8'), 'root', 1)
+                self.assertIn('unknown-provenance', checker.unproven)
+                self.assertTrue(state.env['1'].poison)
+        checker.unproven.clear()
+        state.kind['stack:slice'] = 'stack'
+        state.env['2'] = Value(frozenset({Token('stack:slice', (), (1, 1))}))
+        checker.memory_store(state, state.env['2'], value)
+        pointer = Instruction('3', 'ptr_slice_ptr_ptr', '', [],
+                              operands=(Operand('type', '*[*]u8'), Operand('ref', '2')), result_type='*[*]u8')
+        checker.instruction(state, pointer, 'root', 1)
+        load = Instruction('4', 'load', '', [], operands=(Operand('type', '[*]u8'), Operand('ref', '3')), result_type='[*]u8')
+        checker.instruction(state, load, 'root', 1)
+        self.assertTrue(state.env['4'].poison)
+        checker.use(state, state.env['4'])
+        self.assertIn('unknown-provenance', checker.unproven)
+
     def test_byte_list_capacity_and_unknown_remap(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})

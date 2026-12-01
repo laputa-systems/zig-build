@@ -438,6 +438,8 @@ class Checker:
                 state.byte_regions.add(region)
                 return Value(frozenset([Token(region, (), state.loc)]),
                              length='zero' if operand.value == 0 else operand.value)
+            if operand.kind == 'empty_mutable_slice':
+                return Value(length='zero')
             if operand.kind == 'static_address' and isinstance(operand.value, str):
                 region = 'global:decl:' + operand.value
                 state.kind[region] = 'global'
@@ -1535,6 +1537,13 @@ class Checker:
         elif tag == 'bit_cast':
             if pointer_type(operands[0]):
                 out = get(len(operands) - 1)
+        elif tag == 'slice_ptr' and node.operands is not None:
+            base = get(len(operands) - 1)
+            if base.length == 'zero' and not base.tokens:
+                self.unknown('unknown-provenance')
+                out = Value(poison=True)
+            else:
+                out = base
         elif tag in ('ptr_cast', 'addrspace_cast', 'wrap_optional', 'optional_payload', 'optional_payload_ptr', 'error_cast', 'array_to_slice', 'slice_ptr', 'errunion_payload_ptr_set', 'optional_payload_ptr_set', 'union_init', 'splat'):
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
@@ -1561,6 +1570,9 @@ class Checker:
                 index = int(constant[1]) if constant else '?'
             field = 'field' if tag == 'struct_field_ptr' else 'elem'
             out = Value(frozenset(Token(t.region, t.path + ((field, index),), state.loc, frame + ':' + node.number) for t in base.tokens), poison=base.poison)
+            if tag == 'slice_elem_ptr' and node.operands is not None and base.length == 'zero' and not base.tokens:
+                self.unknown('unknown-provenance')
+                out.poison = True
         elif tag == 'aggregate_init':
             if node.operands is not None:
                 out = aggregate(tuple(self.value(state, item) for item in operands[1:]))
@@ -1793,7 +1805,10 @@ class Checker:
             out = Value(frozenset(Token(t.region, t.path + (step,), t.borrow, t.identity) for t in base.tokens), poison=base.poison)
         elif tag in ('ptr_elem_val', 'slice_elem_val', 'atomic_load'):
             base = get(0)
-            if tag != 'atomic_load' and base.length == 'zero':
+            if tag == 'slice_elem_val' and node.operands is not None and base.length == 'zero' and not base.tokens:
+                self.unknown('unknown-provenance')
+                out = Value(poison=True)
+            elif tag != 'atomic_load' and base.length == 'zero':
                 out = Value()
             else:
                 pointer = base if tag == 'atomic_load' else Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
@@ -1819,7 +1834,8 @@ class Checker:
             value = get(len(operands) - 1)
             if value.poison:
                 self.unknown('unknown-provenance')
-            out = Value()
+            out = Value(constant=0 if node.operands is not None and value.length == 'zero'
+                        and value.initialization == 'definite' and not value.poison else None)
         elif tag in SCALAR_TAGS:
             out = self.scalar(state, tag, operands)
         else:

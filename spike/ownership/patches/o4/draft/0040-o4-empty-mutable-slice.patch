@@ -1,0 +1,25 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -103,12 +103,20 @@
+         .ptr_type => |ty| ty,
+         else => return out.writeAll("{\"unsupported\":\"byte slice type\"}"),
+     };
+-    if (slice_type.flags.size != .slice or !slice_type.flags.is_const or
++    if (slice_type.flags.size != .slice or
+         slice_type.flags.is_volatile or slice_type.flags.is_allowzero or
+         slice_type.flags.address_space != .generic or slice_type.flags.vector_index != .none or
+         slice_type.packed_offset.host_size != 0 or slice_type.packed_offset.bit_offset != 0 or
+-        slice_type.child != .u8_type or slice_type.sentinel != .none)
++        slice_type.sentinel != .none)
+         return out.writeAll("{\"unsupported\":\"byte slice type\"}");
++    if (!slice_type.flags.is_const) {
++        if (slice_type.flags.alignment != .none or slice.len != .zero_usize)
++            return out.writeAll("{\"unsupported\":\"byte slice type\"}");
++        try out.writeAll("{\"empty_mutable_slice\":true,\"type\":");
++        try writeType(out, zcu, .fromInterned(slice.ty));
++        return out.writeByte('}');
++    }
++    if (slice_type.child != .u8_type) return out.writeAll("{\"unsupported\":\"byte slice type\"}");
+     const pointer = switch (ip.indexToKey(slice.ptr)) {
+         .ptr => |ptr| ptr,
+         else => return out.writeAll("{\"unsupported\":\"byte slice pointer\"}"),

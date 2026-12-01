@@ -66,6 +66,23 @@ class StructuredTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
 
+    def test_empty_mutable_slice_literal_requires_exact_marker_and_type(self):
+        literal = {'empty_mutable_slice': True, 'type': '[]u8'}
+        wide = {'empty_mutable_slice': True, 'type': '[]u32'}
+        node = dict(NODE, operands=[literal, {'aggregate': [literal, wide], 'type': 'struct { []u8, []u32 }'}])
+        operands = self.parse([HEADER, dict(FUNC, body=[node]), FOOTER])[FUNCTION_ID][0].body[0].operands
+        self.assertEqual((operands[0].kind, operands[0].value, operands[0].type_name), ('empty_mutable_slice', None, '[]u8'))
+        self.assertEqual(operands[1].value[0], operands[0])
+        self.assertEqual((operands[1].value[1].kind, operands[1].value[1].type_name), ('empty_mutable_slice', '[]u32'))
+        for bad in ({'empty_mutable_slice': False, 'type': '[]u8'},
+                    {'empty_mutable_slice': 0, 'type': '[]u8'},
+                    {'empty_mutable_slice': True, 'type': '[]const u8'},
+                    {'empty_mutable_slice': True, 'type': '[]align(4) u8'},
+                    {'empty_mutable_slice': True, 'type': '[]'},
+                    {'empty_mutable_slice': True, 'type': '[]u8', 'offset': 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
+
     def test_typed_error_and_error_union_literals(self):
         literals = [
             {'error': 'Shared', 'type': 'error{Shared}'},

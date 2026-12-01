@@ -83,7 +83,7 @@ def _operand(value: object, depth: int = 0) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
-    literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union', 'byte_slice'}
+    literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union', 'byte_slice', 'empty_mutable_slice'}
     kinds = set(value) & ({'ref', 'type', 'constant', 'function', 'unsupported'} | literal_kinds)
     if kinds & (literal_kinds | {'constant'}):
         kinds.discard('type')
@@ -103,6 +103,12 @@ def _operand(value: object, depth: int = 0) -> Operand:
             if length > (1 << 64) - 1:
                 raise ValueError('byte slice length exceeds u64')
             return Operand(kind, length, type_name)
+        if kind == 'empty_mutable_slice':
+            if (not type_name.startswith('[]') or len(type_name) == 2 or type_name[2].isspace()
+                    or re.match(r'\[\](?:const|volatile|allowzero|align|addrspace)\b', type_name)
+                    or value[kind] is not True):
+                raise ValueError('empty mutable slice requires an ordinary mutable slice and true')
+            return Operand(kind, None, type_name)
         if kind == 'error':
             if not _error_set_type(type_name):
                 raise ValueError('error literal requires an error set type')

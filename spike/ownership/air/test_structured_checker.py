@@ -203,6 +203,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 Instruction('3', 'array_to_slice', '', [], operands=(ref(0),), origin=origin),
                 Instruction('4', 'store', '', [], operands=(ref(2), ref(3)), origin=origin),
                 Instruction('5', 'set_err_return_trace', '', [], operands=(ref(1),), origin=origin),
+                Instruction('7', 'err_return_trace', '', [], operands=(), result_type='*lang.StackTrace', origin=origin),
                 Instruction('6', 'ret', '', [], operands=(Operand('constant', None, 'void'),)),
             ]
             fn = Function('trace', [], nodes)
@@ -217,6 +218,7 @@ class StructuredCheckerTests(unittest.TestCase):
             return checker
         self.assertEqual(run(True)['verdict'], 'accepted')
         self.assertIn('missing-source', run(False)['unproven'])
+        self.assertIn('unsupported:err_return_trace', run(False)['unproven'])
         self.assertTrue(run(True, dangling=True).violations)
 
     def test_shared_transfers_keep_cross_file_locations_and_trust(self):

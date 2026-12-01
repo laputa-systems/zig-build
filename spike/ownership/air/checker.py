@@ -1320,7 +1320,7 @@ class Checker:
             elif node.operands is not None:
                 self.unknown('unsupported:set_err_return_trace')
         elif tag == 'err_return_trace':
-            if node.operands is not None:
+            if node.operands is not None and node.origin != 'error_trace_bookkeeping':
                 self.unknown('unsupported:err_return_trace')
             state.kind['internal:trace'] = 'internal'
             out = Value(frozenset([Token('internal:trace', (), state.loc)]))

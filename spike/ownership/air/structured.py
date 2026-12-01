@@ -12,7 +12,7 @@ else:
 TRACE_BOOKKEEPING_TAGS = frozenset({
     'alloc', 'struct_field_ptr_index_0', 'struct_field_ptr_index_1',
     'struct_field_ptr_index_2', 'struct_field_ptr_index_3', 'array_to_slice',
-    'store', 'store_safe', 'set_err_return_trace',
+    'store', 'store_safe', 'set_err_return_trace', 'err_return_trace',
 })
 
 
@@ -173,6 +173,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         if origin is not None:
             if origin != 'error_trace_bookkeeping' or tag not in TRACE_BOOKKEEPING_TAGS:
                 raise ValueError('invalid instruction origin')
+            if tag == 'err_return_trace' and (raw['operands'] or raw['arms'] or raw['result_type'] != '*lang.StackTrace'):
+                raise ValueError('invalid compiler trace restore')
             origin = 'error_trace_bookkeeping'
         operands = raw.get('operands')
         arms = raw.get('arms')

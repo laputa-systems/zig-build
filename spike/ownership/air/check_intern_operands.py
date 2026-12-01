@@ -19,13 +19,12 @@ def function(functions: dict[str, list[Function]], source: Path, name: str) -> F
 
 
 def instruction(body: Function, tag: str, result_type: str, operands: tuple[Operand, ...]) -> Instruction:
-    matches = [node for node in body.body if node.tag == tag]
+    matches = [node for node in body.body
+               if node.tag == tag and node.result_type == result_type and node.operands == operands]
     if len(matches) != 1:
-        raise ValueError(f'{body.declaration}: expected one {tag}, got {len(matches)}')
-    node = matches[0]
-    if node.result_type != result_type or node.operands != operands:
-        raise ValueError(f'{body.declaration}: incorrect {tag}: {node}')
-    return node
+        observed = [node for node in body.body if node.tag == tag]
+        raise ValueError(f'{body.declaration}: expected one {tag} with {result_type} {operands}; got {observed}')
+    return matches[0]
 
 
 def check_return(body: Function, value: Instruction) -> None:
@@ -36,9 +35,8 @@ def check_return(body: Function, value: Instruction) -> None:
 
 def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
     for name, tag, types, result in (
-        ('widen', 'int_cast', ('u8',), 'u64'),
+        ('widen', 'int_cast_safe', ('u8',), 'u64'),
         ('narrow', 'int_cast_safe', ('u16',), 'u8'),
-        ('maximum', 'max', ('usize', 'usize'), 'usize'),
         ('either', 'bit_or', ('u8', 'u8'), 'u8'),
         ('invert', 'not', ('bool',), 'bool'),
     ):
@@ -52,12 +50,48 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
             line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if text.strip() == 'return !value;')
             if op.source is None or op.source.file != f'root:{source.name}' or op.source.line != line:
                 raise ValueError(f'{name}: incorrect not source: {op.source}')
+    body = function(functions, source, 'maximum')
+    args = [node for node in body.body if node.tag == 'arg']
+    if tuple(arg.result_type for arg in args) != ('usize', 'usize'):
+        raise ValueError('maximum: incorrect argument types')
+    left, right = (instruction(body, 'bit_cast', 'u64', (Operand('ref', arg.number),)) for arg in args)
+    maximum = instruction(body, 'max', 'u64', (Operand('ref', left.number), Operand('ref', right.number)))
+    converted = instruction(body, 'bit_cast', 'usize', (Operand('ref', maximum.number),))
+    check_return(body, converted)
+
+    narrow = function(functions, source, 'narrow')
+    narrow_id = next(identity for identity, entries in functions.items() if entries[0] is narrow)
+    offset = source.read_bytes().index(b'export fn operands(')
+    declaration = f'root:{source.name}::@{offset}'
+    roots = [entries[0] for entries in functions.values() if entries[0].declaration == declaration]
+    if len(roots) != 1:
+        raise ValueError('operands: expected one exported function')
+    root = roots[0]
+    args = [node for node in root.body if node.tag == 'arg']
+    if len(args) != 7 or args[5].result_type != 'u16':
+        raise ValueError('operands: incorrect argument types')
+    call = instruction(root, 'call', 'u8', (Operand('function', narrow_id), Operand('ref', args[5].number)))
+    widened = instruction(root, 'int_cast', 'usize', (Operand('ref', call.number),))
+    if not any(node.tag == 'add_wrap' and node.operands is not None
+               and Operand('ref', widened.number) in node.operands for node in root.body):
+        raise ValueError('operands: widened result is not used by addition')
+
     body = function(functions, source, 'view')
     args = [node for node in body.body if node.tag == 'arg']
     if tuple(arg.result_type for arg in args) != ('[*]u8', 'usize', 'usize'):
         raise ValueError('view: incorrect argument types')
     pointer = instruction(body, 'ptr_add', '[*]u8', tuple(Operand('ref', arg.number) for arg in args[:2]))
-    view = instruction(body, 'slice', '[]u8', (Operand('ref', pointer.number), Operand('ref', args[2].number)))
+    stores = [node for node in body.body if node.tag in ('store', 'store_safe') and node.operands is not None
+              and len(node.operands) == 2 and node.operands[1] == Operand('ref', pointer.number)]
+    if len(stores) != 1 or stores[0].operands[0].kind != 'ref':
+        raise ValueError('view: pointer is not stored into one temporary')
+    temporary = stores[0].operands[0]
+    const_ptr = instruction(body, 'ptr_cast', '*const [*]u8', (temporary,))
+    loaded = instruction(body, 'load', '[*]u8', (Operand('ref', const_ptr.number),))
+    zero = Operand('constant', 0, 'usize')
+    base = instruction(body, 'ptr_add', '[*]u8', (Operand('ref', loaded.number), zero))
+    length = instruction(body, 'sub', 'usize', (Operand('ref', args[2].number), zero))
+    view = instruction(body, 'slice', '[]u8', (Operand('ref', base.number), Operand('ref', length.number)))
     check_return(body, view)
     body = function(functions, source, 'sumSlice')
     line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if text.strip() == 'for (values) |value| {')

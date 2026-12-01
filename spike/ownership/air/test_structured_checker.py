@@ -851,6 +851,63 @@ class StructuredCheckerTests(unittest.TestCase):
         effect('deinit', allocator)
         self.assertIn('intern-table-initialization', checker.unproven)
 
+    def test_intern_table_compares_current_checked_bytes_and_preserves_ids(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(loc=(1, 1), kind={'stack:pool': 'stack', 'stack:gpa': 'stack',
+                                       'heap:key': 'heap', 'stack:query': 'stack'})
+        table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        key = Value(frozenset({Token('heap:key', (), (2, 1))}), length=3)
+        query = Value(frozenset({Token('stack:query', (), (2, 1))}), length=3)
+        checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
+                                                      Value(constant=0), Value(constant=0), aggregate(()))))
+        state.byte_regions.add('heap:key')
+        state.allocation_lengths['heap:key'] = 3
+        state.byte_contents[('heap:key', 0)] = b'cat'
+        query = dataclasses.replace(query, array=(3, 'u8', 'slice'))
+        def write_query(data):
+            fields = tuple(Value(constant=byte) for byte in data) if data is not None else (Value(poison=True),) * 3
+            checker.memory_store(state, query, aggregate(fields))
+        write_query(b'cat')
+        node = Instruction('1', 'call', '', [], operands=())
+        def apply(effect, *args):
+            return checker.intern_table_effect(state, node, 'root', 'swiss-' + effect, [table, *args])
+        apply('put', allocator, key, Value(constant=0))
+        self.assertEqual(apply('get', query).constant, 0)
+        write_query(b'dog')
+        self.assertIs(apply('get', query).constant, False)
+        state.byte_contents[('heap:key', 0)] = b'dog'
+        self.assertIsNone(apply('get', query).constant)
+        self.assertIsNone(apply('get', key).constant)
+        state.byte_contents[('heap:key', 0)] = b'cat'
+        write_query(b'cat')
+        apply('put', allocator, query, Value(constant=42))
+        self.assertEqual(apply('get', key).constant, 42)
+        write_query(None)
+        self.assertIsNone(apply('get', query).constant)
+        short = dataclasses.replace(query, length=2)
+        self.assertIs(apply('get', short).constant, False)
+        state.status['heap:key'] = (3, 1)
+        self.assertIsNone(apply('get', query).constant)
+        self.assertTrue(checker.violations)
+
+    def test_intern_table_facts_survive_clone_and_fail_closed_on_merge(self):
+        from checker import InternEntry, MapSummary, state_signature
+        token = Token('heap:key', (), (1, 1))
+        key = frozenset({('stack:pool', (('field', 3),))})
+        entry = InternEntry(token, 3, 5, b'cat')
+        state = State(kind={'heap:key': 'heap', 'stack:pool': 'stack'},
+                      maps={key: MapSummary(frozenset({token}), frozenset({'heap:table'}), False, (entry,))})
+        copied = clone_state(state)
+        self.assertEqual(state_signature(state), state_signature(copied))
+        rename_state(copied, 'heap:key', 'heap:renamed')
+        self.assertEqual(copied.maps[key].entries[0].token.region, 'heap:renamed')
+        altered = clone_state(state)
+        altered.maps[key].entries = (dataclasses.replace(entry, value=6),)
+        self.assertNotEqual(state_signature(state), state_signature(altered))
+        merged = merge_states([state, altered], 'test')
+        self.assertIsNone(merged.maps[key].entries)
+
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (
             (6554, ('root.OpenOptions',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection', 'sqlite-open'),

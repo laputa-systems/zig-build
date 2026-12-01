@@ -1,0 +1,17 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -1950,0 +1951,6 @@
++                const source = sema.ownership_source;
++                const was_in_cleanup = if (source) |facts| facts.in_cleanup else false;
++                if (source) |facts| facts.in_cleanup = true;
++                defer if (source) |facts| {
++                    facts.in_cleanup = was_in_cleanup;
++                };
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -20,0 +21 @@
++    cleanup: bool,
+@@ -27,0 +29 @@
++in_cleanup: bool = false,
+@@ -48,0 +51 @@
++        .cleanup = source.in_cleanup,

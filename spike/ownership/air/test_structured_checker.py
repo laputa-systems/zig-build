@@ -114,6 +114,81 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertEqual({value.constant for _, value in normal}, {limit - 1 if start < limit else 71})
                 self.assertFalse(checker.unproven)
 
+    def test_counted_chunk_teardown_frees_each_exact_slice(self):
+        loc = SourceLocation('intern.zig', 1, 1)
+        ref = lambda number: Operand('ref', str(number))
+        integer = lambda value: Operand('constant', value, 'usize')
+        def node(number, tag, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands),
+                               result_type=result_type, source=loc)
+        free_id = 'f' * 64
+        free = Function(free_id, [], [node(0, 'arg', result_type='mem.Allocator'),
+                                     node(1, 'arg', result_type='[]u8')],
+                        declaration='std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR_SOURCE)
+        loop = node(16, 'loop', arms=([node(17, 'load', (ref(8),), 'usize'),
+            node(18, 'block', arms=([node(19, 'bit_cast', (ref(17),), 'u64'),
+                node(20, 'bit_cast', (ref(14),), 'u64'),
+                node(21, 'cmp_lt', (ref(19), ref(20)), 'bool'),
+                node(34, 'cond_br', (ref(21),), arms=([
+                    node(22, 'slice_elem_val', (ref(13), ref(17)), 'intern.Pool.Chunk'),
+                    node(23, 'alloc', result_type='*intern.Pool.Chunk'),
+                    node(24, 'store_safe', (ref(23), ref(22))),
+                    node(28, 'struct_field_ptr_index_0', (ref(23),), '*[]u8'),
+                    node(29, 'load', (ref(28),), '[]u8'),
+                    node(31, 'call', (Operand('function', free_id), ref(26), ref(29))),
+                    node(32, 'br', (ref(18),))], [node(33, 'br', (ref(15),))]))],)),
+            node(35, 'add', (ref(17), integer(1)), 'usize'),
+            node(36, 'store_safe', (ref(8), ref(35))), node(37, 'repeat', (ref(16),))],))
+        body = [node(13, 'arg', result_type='[]intern.Pool.Chunk'), node(26, 'arg', result_type='mem.Allocator'),
+                node(8, 'alloc', result_type='*usize'), node(9, 'store_safe', (ref(8), integer(0))),
+                node(14, 'slice_len', (ref(13),), 'usize'), node(15, 'block', arms=([loop],)),
+                node(38, 'ret_safe', (Operand('constant', None, 'void'),))]
+        function = Function('pool', [], body, declaration='dep/stdx:intern.zig::@3667')
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                checker = Checker({'pool': [function], free_id: [free]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+                checker.active = ['pool']
+                state = State(kind={'heap:chunks': 'heap', 'heap:first': 'heap', 'heap:second': 'heap', 'stack:allocator': 'stack'},
+                              owner={'heap:first': frozenset({'stack:allocator'}), 'heap:second': frozenset({'stack:allocator'})},
+                              extent={'heap:chunks': 'many', 'heap:first': 'many', 'heap:second': 'many'},
+                              allocation_lengths={'heap:chunks': 48, 'heap:first': 4, 'heap:second': 8})
+                for index, (region, length) in enumerate((('heap:first', 4), ('heap:first', 4) if duplicate else ('heap:second', 8))):
+                    slot = Value(frozenset({Token('heap:chunks', (('elem', index),), (1, 1))}))
+                    payload = Value(frozenset({Token(region, (), (1, 1))}), length=length)
+                    checker.memory_store(state, slot, aggregate((payload, Value(constant=0))))
+                chunks = Value(frozenset({Token('heap:chunks', (), (1, 1))}), length=2)
+                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                normal, errors = checker.function(function, state, [chunks, allocator], 'pool')
+                self.assertFalse(errors)
+                self.assertEqual(len(normal), 1)
+                final = normal[0][0]
+                self.assertIn('heap:first', final.status)
+                self.assertEqual('heap:second' in final.status, not duplicate)
+                self.assertEqual(any(rule == 'R2' for rule, *_ in checker.violations), duplicate)
+                self.assertFalse(checker.unproven)
+
+    def test_chunk_element_value_requires_exact_bounds_and_unambiguous_base(self):
+        checker = Checker({}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        loc = SourceLocation('intern.zig', 1, 1)
+        node = Instruction('2', 'slice_elem_val', '', [], operands=(Operand('ref', '0'), Operand('ref', '1')),
+                           result_type='intern.Pool.Chunk', source=loc)
+        for mode in ('out-of-bounds', 'unknown-index', 'multiple-bases', 'wildcard'):
+            with self.subTest(mode=mode):
+                tokens = {Token('heap:chunks', (), (1, 1))}
+                if mode == 'multiple-bases':
+                    tokens.add(Token('heap:other', (), (1, 1)))
+                state = State(env={'0': Value(frozenset(tokens), length=1),
+                                   '1': Value(constant=1 if mode == 'out-of-bounds' else None if mode == 'unknown-index' else 0)},
+                              kind={'heap:chunks': 'heap', 'heap:other': 'heap'},
+                              extent={'heap:chunks': 'many'}, allocation_lengths={'heap:chunks': 24})
+                checker.memory_store(state, Value(frozenset({Token('heap:chunks', (('elem', 0),), (1, 1))})), aggregate((Value(),)))
+                if mode == 'wildcard':
+                    checker.memory_store(state, Value(frozenset({Token('heap:chunks', (('elem', '?'),), (1, 1))})), aggregate((Value(),)))
+                checker.unproven.clear()
+                checker.instruction(state, node, 'root', 1)
+                self.assertIn('slice-element-bounds', checker.unproven)
+                self.assertTrue(state.env['2'].poison)
+
     def test_pointer_field_getter_requires_contents_and_checks_callers(self):
         source = SourceLocation('getter.zig', 1, 1)
         ref = lambda index: Operand('ref', str(index))

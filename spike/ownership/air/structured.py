@@ -1,0 +1,152 @@
+import json
+from pathlib import Path
+
+try:
+    from .parser import Function, Instruction, Operand, SourceLocation
+except ImportError:
+    from parser import Function, Instruction, Operand, SourceLocation
+
+
+def _object(value: object, label: str) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ValueError(f'{label} must be an object')
+    return value
+
+
+def _string(value: object, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f'{label} must be a nonempty string')
+    return value
+
+
+def _index(value: object, label: str, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f'{label} must be an integer >= {minimum}')
+    return value
+
+
+def _optional_string(value: object, label: str) -> str | None:
+    return None if value is None else _string(value, label)
+
+
+def _operand(value: object) -> Operand:
+    value = _object(value, 'operand')
+    kinds = set(value) & {'ref', 'type', 'constant', 'function', 'unsupported'}
+    if 'constant' in kinds:
+        kinds.discard('type')
+    if len(kinds) != 1:
+        raise ValueError('operand must have exactly one kind')
+    kind = next(iter(kinds))
+    allowed = {kind, 'type'} if kind == 'constant' else {kind}
+    if set(value) != allowed and not (kind == 'constant' and set(value) == {kind}):
+        raise ValueError('unexpected operand fields')
+    item = value[kind]
+    if kind == 'ref':
+        item = str(_index(item, 'reference'))
+    elif kind == 'constant':
+        if item is not None and type(item) not in (bool, int, str):
+            raise ValueError('invalid constant')
+    else:
+        item = _string(item, kind)
+    type_name = _string(value['type'], 'constant type') if 'type' in value and kind == 'constant' else None
+    return Operand(kind, item, type_name)
+
+
+def _source(value: object) -> SourceLocation | None:
+    if value is None:
+        return None
+    value = _object(value, 'source')
+    return SourceLocation(_string(value.get('file'), 'source file'),
+                          _index(value.get('line'), 'source line', 1),
+                          _index(value.get('column'), 'source column', 1),
+                          _optional_string(value.get('context'), 'source context'))
+
+
+def _body(value: object, indices: set[str], references: set[str], functions: set[str]) -> list[Instruction]:
+    if not isinstance(value, list):
+        raise ValueError('body must be an array')
+    body = []
+    for raw in value:
+        raw = _object(raw, 'instruction')
+        index = str(_index(raw.get('index'), 'instruction index'))
+        if index in indices:
+            raise ValueError(f'duplicate instruction index: {index}')
+        indices.add(index)
+        tag = _string(raw.get('tag'), 'instruction tag')
+        operands = raw.get('operands')
+        arms = raw.get('arms')
+        if not isinstance(operands, list) or not isinstance(arms, list):
+            raise ValueError('instruction operands and arms must be arrays')
+        operands = tuple(_operand(item) for item in operands)
+        if tag in {'br', 'repeat', 'try'} and (not operands or operands[0].kind != 'ref'):
+            raise ValueError(f'{tag} requires a reference as its first operand')
+        if tag.startswith('call') and not operands:
+            raise ValueError('call requires a callee operand')
+        for operand in operands:
+            if operand.kind == 'ref':
+                references.add(operand.value)
+            elif operand.kind == 'function':
+                functions.add(operand.value)
+        if 'source' not in raw or 'result_type' not in raw:
+            raise ValueError('instruction source and result_type are required')
+        body.append(Instruction(index, tag, '',
+                                [_body(arm, indices, references, functions) for arm in arms],
+                                operands=operands, source=_source(raw['source']),
+                                result_type=_optional_string(raw['result_type'], 'result type')))
+    return body
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate JSON field: {key}')
+        result[key] = value
+    return result
+
+
+def parse_export(path: str | Path) -> dict[str, list[Function]]:
+    result = {}
+    function_refs = set()
+    header = False
+    complete = False
+    with open(path, encoding='utf-8') as stream:
+        for line_number, line in enumerate(stream, 1):
+            try:
+                record = _object(json.loads(line, object_pairs_hook=_unique_object), 'record')
+                kind = record.get('kind')
+                if not header:
+                    if (kind != 'header' or record.get('schema') != 'zig-ownership-export'
+                            or type(record.get('version')) is not int or record['version'] != 1):
+                        raise ValueError('invalid or unsupported export header')
+                    header = True
+                elif complete:
+                    raise ValueError('record after complete footer')
+                elif kind == 'func':
+                    name = _string(record.get('id'), 'function id')
+                    if name in result:
+                        raise ValueError(f'duplicate function: {name}')
+                    indices, references = set(), set()
+                    body = _body(record.get('body'), indices, references, function_refs)
+                    missing = references - indices
+                    if missing:
+                        raise ValueError(f'unresolved instruction references: {sorted(missing)}')
+                    result[name] = [Function(name, [], body,
+                                             _string(record.get('decl'), 'function declaration'),
+                                             _string(record.get('file'), 'function file'),
+                                             _optional_string(record.get('source_digest'), 'source digest'))]
+                elif kind == 'complete':
+                    count = _index(record.get('functions'), 'function count')
+                    if not result or count != len(result):
+                        raise ValueError('function count mismatch or empty export')
+                    complete = True
+                else:
+                    raise ValueError('unexpected record kind')
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f'{path}:{line_number}: {exc}') from exc
+    if not complete:
+        raise ValueError(f'{path}: incomplete export')
+    missing = function_refs - result.keys()
+    if missing:
+        raise ValueError(f'{path}: unresolved function references: {sorted(missing)}')
+    return result

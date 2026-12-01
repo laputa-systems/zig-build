@@ -5,6 +5,21 @@ import re
 from pathlib import Path
 
 
+@dataclasses.dataclass(frozen=True)
+class Operand:
+    kind: str
+    value: str | int | bool | None
+    type_name: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceLocation:
+    file: str
+    line: int
+    column: int
+    context: str | None = None
+
+
 @dataclasses.dataclass
 class Instruction:
     number: str
@@ -12,6 +27,9 @@ class Instruction:
     text: str
     arms: list[list[Instruction]]
     last_use: bool = False
+    operands: tuple[Operand, ...] | None = None
+    source: SourceLocation | None = None
+    result_type: str | None = None
 
 
 @dataclasses.dataclass
@@ -19,6 +37,9 @@ class Function:
     name: str
     lines: list[str]
     _body: list[Instruction] | None = None
+    declaration: str | None = None
+    source_file: str | None = None
+    source_digest: str | None = None
 
     @property
     def body(self) -> list[Instruction]:

@@ -1,0 +1,47 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -43,0 +44,7 @@
++            },
++            .func => {
++                if (callee) {
++                    try out.writeAll("{\"unsupported\":\"callee instance identity\",\"declaration\":");
++                    try writeDeclaration(out, zcu, interned);
++                    try out.writeByte('}');
++                } else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+@@ -133 +140 @@
+-            try writeLocation(out, zcu, resolved, if (fact.inline_call) |call| try OwnershipSource.resolveLocation(zcu, call) else null);
++            try writeLocation(out, zcu, resolved, if (fact.inline_call) |call| try OwnershipSource.resolveLocation(zcu, call) else null, fact.cleanup);
+@@ -144 +151 @@
+-fn writeLocation(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved, inline_call: ?OwnershipSource.Resolved) anyerror!void {
++fn writeLocation(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved, inline_call: ?OwnershipSource.Resolved, cleanup: bool) anyerror!void {
+@@ -156,3 +163,10 @@
+-    if (inline_call) |call| {
+-        try out.writeAll(",\"context\":{\"inline_call\":");
+-        try writeLocation(out, zcu, call, null);
++    if (inline_call != null or cleanup) {
++        try out.writeAll(",\"context\":{");
++        if (inline_call) |call| {
++            try out.writeAll("\"inline_call\":");
++            try writeLocation(out, zcu, call, null, false);
++        }
++        if (cleanup) {
++            if (inline_call != null) try out.writeByte(',');
++            try out.writeAll("\"cleanup\":true");
++        }
+@@ -165 +179 @@
+-    const decl = OwnershipDeclaration.resolve(zcu, func_index) catch |err| switch (err) {
++    const decl = OwnershipDeclaration.resolve(zcu.gpa, zcu, func_index) catch |err| switch (err) {
+@@ -169 +183,12 @@
+-    try out.print("{{\"module\":\"{s}\",\"file\":", .{@tagName(decl.module)});
++    defer decl.deinit(zcu.gpa);
++    try out.writeAll("{\"module\":");
++    switch (decl.module) {
++        .root => try out.writeAll("\"root\""),
++        .std => try out.writeAll("\"std\""),
++        .dependency => |path| {
++            try out.writeAll("{\"dependency\":");
++            try std.json.Stringify.value(path, .{}, out);
++            try out.writeByte('}');
++        },
++    }
++    try out.writeAll(",\"file\":");

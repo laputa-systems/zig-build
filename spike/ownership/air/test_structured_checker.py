@@ -17,6 +17,20 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_writes_check_the_full_borrowed_byte_range(self):
+        for offset, length, expected in ((5, 2, True), (6, 2, False), (1, 3, True), (0, 2, False)):
+            with self.subTest(offset=offset, length=length):
+                checker = Checker({}, [], lambda _: '', strict=True)
+                state = State(kind={'chunk': 'heap'}, byte_regions={'chunk'}, allocation_lengths={'chunk': 12}, loc=(2, 1))
+                borrowed = Value(frozenset({Token('chunk', (('elem', 2),), (1, 1))}), length=4)
+                state.env['borrow'] = borrowed
+                target = Value(frozenset({Token('chunk', (('elem', offset),), (2, 1))}), length=length)
+                checker.use(state, target, write=True)
+                state.loc = (3, 1)
+                checker.use(state, borrowed)
+                self.assertEqual(bool(checker.violations), expected)
+                self.assertFalse(checker.unproven)
+
     def test_byte_copies_preserve_only_live_proven_content(self):
         from checker import known_bytes
         checker = Checker({}, [], lambda _: '')

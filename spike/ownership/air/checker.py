@@ -528,12 +528,27 @@ class Checker:
                 else:
                     self.unknown('possible-overlap')
             if write and self.strict:
-                for candidate in set(t for val in list(state.env.values()) + list(state.memory.values()) for t in val.tokens):
+                values = [*state.env.values(), *state.memory.values()]
+                write_span = live_byte_span(state, value)
+                lengths = {}
+                if write_span is not None:
+                    for other in values:
+                        if len(other.tokens) == 1 and (borrowed := next(iter(other.tokens))).region == token.region:
+                            span = live_byte_span(state, other)
+                            if span is not None:
+                                lengths[borrowed] = max(lengths.get(borrowed, 0), span[2])
+                for candidate in {t for val in values for t in val.tokens}:
                     if candidate == token or candidate.region != token.region:
                         continue
                     if len(candidate.path) < len(token.path) and candidate.path == token.path[:len(candidate.path)]:
                         continue
                     certainty = overlap(candidate.path, token.path)
+                    if write_span is not None and candidate in lengths:
+                        start = byte_offset(candidate)
+                        assert start is not None
+                        _, offset, size = write_span
+                        certainty = ('definite' if size and lengths[candidate] and start < offset + size
+                                     and offset < start + lengths[candidate] else '')
                     if certainty:
                         state.suspended[candidate] = (certainty, state.loc)
 

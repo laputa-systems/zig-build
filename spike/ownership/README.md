@@ -137,6 +137,18 @@ jaq -c 'select(.name == "export_pair.stale") | .body[] | recurse(.arms[][]?) |
     select(.tag == "call" or .tag == "load") | {tag, result_type, source}' "$O4_DIR/air-fstrip.jsonl"
 ```
 
+The dependency probe uses an actual noinline call across two Zig modules. The resulting callee declaration names dependency alias `dep`, file `dep.zig` and byte offset zero.
+
+```sh
+module_case=spike/ownership/air/regressions/export_module
+"$O4_DIR/out/bin/zig" build-obj --dep dep "-Mroot=$module_case/root.zig" \
+    "-Mdep=$module_case/dep.zig" -fno-emit-bin -fno-incremental -fstrip --ownership-probe \
+    --cache-dir "$O4_DIR/module-local" --global-cache-dir "$O4_DIR/module-global" \
+    2>"$O4_DIR/module.jsonl"
+```
+
+The separately stored [instance adapter patches](patches/o4/identity) have isolated encoder tests. Their compiler integration requires an input snapshot tied to the exact bytes used by AstGen and Sema. The build above leaves those adapters unwired.
+
 The qualified build identity includes the downstream commit and dirty state. For the unpatched byte-reproduction check, run the normal release build from a clean checkout of [the qualified source revision](../../docs/evidence.md), `9572e4f`, with the same producer inputs. Turning off a flag in a spike-patched binary cannot reproduce those bytes.
 
 ## BorrIR comparison

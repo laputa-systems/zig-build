@@ -569,7 +569,7 @@ The 42/48 textual reference has three causes across its six remaining disagreeme
 
 ### Compiled source probe
 
-The versioned experimental compiler built from the patch series through `0014` on macOS arm64. Its source recipe digest was `a8ee1cf211754a3004973ae7ddf0408b3b3edf753103b146b679ffe65039d544` and executable SHA-256 was `e30d9ee259b02c29b49765f3506dcd0e27038440e6c14848a149d11efa176844`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
+The versioned experimental compiler built from the patch series through `0015` on macOS arm64. Its source recipe digest was `8dd2a0dd90d62c6f3ab4133ce963e7fbf72d0a60387262ed6f4c6e55f37a7f37` and executable SHA-256 was `6e0769ef7f0bdbac7193e38043205bc618ea034cb7199ad878a6539fe500ec79`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
 
 | Stale path operation | Source in both modes |
 | --- | --- |
@@ -578,3 +578,5 @@ The versioned experimental compiler built from the patch series through `0014` o
 | Load through the stale pointer | `export_pair.zig:22:5` |
 
 Both modes identify the stale root as a declaration in `root/export_pair.zig` at byte 377, emit five source spans, and retain the inline release call site at `export_pair.zig:21`. The preceding `0008` build also exited with status 1 when stderr was opened read-only. The typed probe carries declaration provenance for some known callees and explicitly marks their instance identities unsupported. Every probe stream omits canonical completion, and the structured checker rejected it. The standalone identity and stream modules passed three and two Zig tests respectively. A separate Zig driver produced bytes that the structured reader validated.
+
+Fresh debug and stripped runs also locate deferred use at `defer_invalid.zig:14` and error-only destruction at `errdefer_invalid.zig:11` with cleanup markers. Both forms use the same ZIR expansion tag. The emitted CFG determines which exits execute each cleanup. The direct noinline module call provides the dependency path and declaration offset and marks the instance identity unsupported. Reproduce the probes with the [compiler recipe](../README.md#compiler-producer-bring-up).

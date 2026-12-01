@@ -1,0 +1,60 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -66,0 +67,55 @@
++    }
++}
++
++fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, depth: usize) anyerror!void {
++    if (depth > 64) {
++        try out.writeAll("{\"unsupported\":\"aggregate nesting limit\"}");
++        return;
++    }
++    const ip = &zcu.intern_pool;
++    switch (ip.indexToKey(index)) {
++        .aggregate => |value| {
++            const elements = switch (value.storage) {
++                .elems => |items| items,
++                else => {
++                    try out.writeAll("{\"unsupported\":\"aggregate storage\"}");
++                    return;
++                },
++            };
++            try out.writeAll("{\"aggregate\":[");
++            for (elements, 0..) |element, i| {
++                if (i != 0) try out.writeByte(',');
++                try writeAggregateValue(out, zcu, element, depth + 1);
++            }
++            try out.writeAll("],\"type\":");
++            try writeType(out, zcu, .fromInterned(value.ty));
++            try out.writeByte('}');
++        },
++        .undef => |ty| {
++            try out.writeAll("{\"undefined\":true,\"type\":");
++            try writeType(out, zcu, .fromInterned(ty));
++            try out.writeByte('}');
++        },
++        .int => |number| switch (number.storage) {
++            inline .u64, .i64 => |value| {
++                try out.print("{{\"constant\":{d},\"type\":", .{value});
++                try writeType(out, zcu, .fromInterned(number.ty));
++                try out.writeByte('}');
++            },
++            .big_int => try out.writeAll("{\"unsupported\":\"large integer\"}"),
++        },
++        .simple_value => |simple| switch (simple) {
++            .true, .false => try out.print("{{\"constant\":{s},\"type\":\"bool\"}}", .{if (simple == .true) "true" else "false"}),
++            .void => try out.writeAll("{\"constant\":null,\"type\":\"void\"}"),
++            else => try out.writeAll("{\"unsupported\":\"aggregate simple value\"}"),
++        },
++        .opt => |optional| {
++            if (optional.val != .none) {
++                try out.writeAll("{\"unsupported\":\"aggregate optional payload\"}");
++                return;
++            }
++            try out.writeAll("{\"constant\":null,\"type\":");
++            try writeType(out, zcu, .fromInterned(optional.ty));
++            try out.writeByte('}');
++        },
++        else => try out.writeAll("{\"unsupported\":\"aggregate element\"}"),
+@@ -81,0 +137 @@
++            .aggregate, .undef => try writeAggregateValue(out, zcu, interned, 0),

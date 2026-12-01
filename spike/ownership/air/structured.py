@@ -73,17 +73,35 @@ def _header(record: dict[str, object]) -> None:
         raise ValueError('strip must be a boolean')
 
 
-def _operand(value: object) -> Operand:
+def _operand(value: object, depth: int = 0) -> Operand:
+    if depth > 64:
+        raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
-    kinds = set(value) & {'ref', 'type', 'constant', 'function', 'unsupported'}
-    if 'constant' in kinds:
+    kinds = set(value) & {'ref', 'type', 'constant', 'function', 'unsupported', 'aggregate', 'undefined'}
+    if kinds & {'constant', 'aggregate', 'undefined'}:
         kinds.discard('type')
     if len(kinds) != 1:
         raise ValueError('operand must have exactly one kind')
     kind = next(iter(kinds))
+    if depth and kind not in {'constant', 'aggregate', 'undefined', 'unsupported'}:
+        raise ValueError('invalid aggregate element')
+    if kind in {'aggregate', 'undefined'}:
+        if set(value) != {kind, 'type'}:
+            raise ValueError('aggregate and undefined operands require a type')
+        type_name = _string(value['type'], 'operand type')
+        if kind == 'undefined':
+            if value[kind] is not True:
+                raise ValueError('undefined marker must be true')
+            return Operand(kind, None, type_name)
+        items = value[kind]
+        if not isinstance(items, list):
+            raise ValueError('aggregate elements must be an array')
+        return Operand(kind, tuple(_operand(item, depth + 1) for item in items), type_name)
     allowed = {kind, 'type'} if kind == 'constant' else {kind}
     if set(value) != allowed and not (kind == 'constant' and set(value) == {kind}):
         raise ValueError('unexpected operand fields')
+    if depth and kind == 'constant' and 'type' not in value:
+        raise ValueError('aggregate constants require a type')
     item = value[kind]
     if kind == 'ref':
         item = str(_index(item, 'reference'))

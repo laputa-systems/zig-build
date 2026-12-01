@@ -98,6 +98,31 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
 
+    def test_aggregate_store_preserves_initialized_and_undefined_fields(self):
+        source = SourceLocation('pair.zig', 1, 1)
+        literal = Operand('aggregate', (Operand('constant', 7, 'u8'),
+                                       Operand('aggregate', (Operand('undefined', None, '*u8'),), 'Inner')), 'Outer')
+        nodes = [Instruction('0', 'alloc', '', [], operands=(), source=source, result_type='*Outer'),
+                 Instruction('1', 'store_safe', '', [], operands=(Operand('ref', '0'), literal), source=source)]
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        for node in nodes:
+            checker.instruction(state, node, 'main', 1)
+        loaded = checker.memory_load(state, state.env['0'])
+        self.assertEqual(loaded.fields[0].constant, 7)
+        self.assertEqual(loaded.fields[1].fields[0].initialization, 'partial')
+        checker.use(state, loaded.fields[1].fields[0])
+        self.assertIn('unknown-provenance', checker.unproven)
+
+    def test_unsupported_aggregate_leaf_is_unproven(self):
+        source = SourceLocation('pair.zig', 1, 1)
+        literal = Operand('aggregate', (Operand('unsupported', 'pointer'),), 'Outer')
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        checker.instruction(state, Instruction('0', 'alloc', '', [], operands=(), source=source, result_type='*Outer'), 'main', 1)
+        checker.instruction(state, Instruction('1', 'store_safe', '', [], operands=(Operand('ref', '0'), literal), source=source), 'main', 1)
+        self.assertIn('unsupported-structured-operand', checker.unproven)
+
     def test_generated_trace_bookkeeping_keeps_ordinary_memory_analysis(self):
         marker = 'error_trace_bookkeeping'
         ref = lambda index: Operand('ref', str(index))

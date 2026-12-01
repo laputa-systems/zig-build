@@ -196,7 +196,7 @@
   "inputs": {
     "bootstrap/python.lock": "6cd240e467b68eacb875ff35f466f44a8cb9d68d1f2204a42039dea8f1fbced3",
     "sources.lock.json": "004cde316f4a56c6119e0bdba4b2450dbe44bd81f9f6bc5736d663dde397c8ba",
-    "spike/ownership/air/checker.py": "493c438c9f2b2eb06806241a0ac1c3bb72337701fe794488d32b177a5051a1b2",
+    "spike/ownership/air/checker.py": "835e6620083a38b735c5bfa0467769d23cebffa36fe489803ec358c8f6e78854",
     "spike/ownership/air/contracts.py": "3dede15409f5123e601c0140d852025249b10710f44d38e2301404bca654c4bc",
     "spike/ownership/air/liveness.py": "3563f01992968de1572b049991c682a7cc011829d905db9d705e95a193806f10",
     "spike/ownership/air/parser.py": "978276cf7da7df3c17556cfa51eae733ba68dedb0072934a0dc24156b01d2ab8",

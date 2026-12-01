@@ -1,7 +1,8 @@
 import unittest
 
 from container_bindings import match_container_binding
-from checker import Checker, State, Token, Value, aggregate, clone_state, merge_states, state_signature
+from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, state_signature
+from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
 from parser import Function, Instruction, Operand
 
 
@@ -37,6 +38,81 @@ class ContainerBindingsTests(unittest.TestCase):
         checker.byte_list_effect(preinitialized, 'list-byte-append', [receiver, allocator, Value(constant=7)])
         self.assertIn('list-state', checker.unproven)
         self.assertFalse(preinitialized.lists)
+
+    def test_debug_allocator_growth_moves_only_on_success(self):
+        debug_id, append_id = 'c' * 64, 'd' * 64
+        def function(identity, declaration, digest, types):
+            args = [Instruction(str(i), 'arg', '', [], result_type=ty) for i, ty in enumerate(types)]
+            return Function(identity, [], args, declaration=declaration, source_digest=digest)
+        functions = {
+            debug_id: [function(debug_id, 'std:heap/debug_allocator.zig::@14227', DEBUG_ALLOCATOR_SOURCE,
+                                (DEBUG_ALLOCATOR_RECEIVER,))],
+            append_id: [function(append_id, 'std:array_list.zig::@47740', ARRAY_LIST,
+                                 ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8'))],
+        }
+        checker = Checker(functions, [], lambda _: '', corpus=CorpusCapability('test', reviewed_fixtures=True))
+        checker.active = ['root']
+        state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+        receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+        debug = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        handle_call = Instruction('1', 'call', '', [], operands=(Operand('function', debug_id),), result_type='mem.Allocator')
+        allocator = checker.call(state, handle_call, [debug], debug_id, 'root')[0][1]
+        self.assertEqual(allocator.constant, 'debug-allocator')
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+        for _ in range(128):
+            checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+        key = frozenset({('stack:list', ())})
+        old = state.list_storage[key]
+        append = Instruction('2', 'call', '', [], operands=(Operand('function', append_id),), result_type='error{OutOfMemory}!void')
+        outcomes = checker.call(state, append, [receiver, allocator, Value(constant=7)], append_id, 'root')
+        self.assertEqual(len(outcomes), 1)
+        state, result = outcomes[0]
+        self.assertEqual(result.exit_kind, 'success')
+        self.assertEqual(state.lists[key], (129, 129))
+        self.assertEqual(state.list_storage[key], old)
+        self.assertEqual({region for region, kind in state.kind.items() if kind == 'heap'}, {old})
+        self.assertNotIn(old, state.status)
+        old_cells = {path: value for (region, path), value in state.memory.items() if region == old}
+        before = state_signature(state)
+        state.loc = (5, 3)
+        outcomes = checker.call(state, append, [receiver, allocator, Value(constant=7)], append_id, 'root')
+        self.assertEqual(len(outcomes), 2)
+        success, failure = outcomes
+        grown, result = success
+        failed, error = failure
+        self.assertEqual(result.exit_kind, 'success')
+        self.assertEqual(error.exit_kind, 'error')
+        self.assertEqual(state_signature(failed), before)
+        self.assertNotIn(old, failed.status)
+        self.assertEqual(failed.lists[key], (129, 129))
+        new = grown.list_storage[key]
+        self.assertNotEqual(new, old)
+        self.assertEqual(grown.status[old], (5, 3))
+        self.assertNotIn(new, grown.status)
+        self.assertEqual(grown.lists[key], (130, 323))
+        self.assertEqual(grown.allocation_lengths[new], 323)
+        for path, value in old_cells.items():
+            self.assertEqual(grown.memory[(new, path)], value)
+        self.assertFalse(checker.unproven)
+        checker.use(grown, Value(frozenset({Token(old, (), (2, 3))})))
+        self.assertIn(('R1', (2, 3), (5, 3), (5, 3)), checker.violations)
+
+    def test_debug_allocator_provenance_requires_reviewed_live_receiver(self):
+        identity = 'e' * 64
+        def call(digest, state, receiver):
+            arg = Instruction('0', 'arg', '', [], result_type=DEBUG_ALLOCATOR_RECEIVER)
+            function = Function(identity, [], [arg], declaration='std:heap/debug_allocator.zig::@14227', source_digest=digest)
+            checker = Checker({identity: [function]}, [], lambda _: '', corpus=CorpusCapability('test', reviewed_fixtures=True))
+            checker.active = ['root']
+            node = Instruction('1', 'call', '', [], operands=(Operand('function', identity),), result_type='mem.Allocator')
+            return checker.call(state, node, [receiver], identity, 'root')[0][1]
+        pointer = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        for state in (State(kind={'stack:allocator': 'stack'}, status={'stack:allocator': (2, 1)}),
+                      State(kind={'stack:allocator': 'param'})):
+            self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, state, pointer).constant, 'debug-allocator')
+        interior = Value(frozenset({Token('stack:allocator', (('field', 0),), (1, 1))}))
+        self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, State(kind={'stack:allocator': 'stack'}), interior).constant,
+                            'debug-allocator')
 
     def test_byte_list_deinit_frees_only_known_allocation(self):
         checker = Checker({}, [], lambda _: '')

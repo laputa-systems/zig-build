@@ -53,7 +53,7 @@ def _declaration(value: object, file: str) -> str:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] != 2):
+            or type(record.get('version')) is not int or record['version'] != 3):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -129,13 +129,19 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
     body = []
     for raw in value:
         raw = _object(raw, 'instruction')
-        if raw.keys() != {'index', 'tag', 'operands', 'arms', 'source', 'result_type'}:
+        if raw.keys() != {'index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'}:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
         if index in indices:
             raise ValueError(f'duplicate instruction index: {index}')
         indices.add(index)
         tag = _string(raw.get('tag'), 'instruction tag')
+        origin = raw['origin']
+        trace_tags = {'alloc', 'struct_field_ptr_index_0', 'struct_field_ptr_index_1',
+                      'struct_field_ptr_index_2', 'struct_field_ptr_index_3',
+                      'array_to_slice', 'store', 'store_safe', 'set_err_return_trace'}
+        if origin is not None and (origin != 'error_trace_bookkeeping' or tag not in trace_tags):
+            raise ValueError('invalid instruction origin')
         operands = raw.get('operands')
         arms = raw.get('arms')
         if not isinstance(operands, list) or not isinstance(arms, list):
@@ -153,7 +159,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         body.append(Instruction(index, tag, '',
                                 [_body(arm, indices, references, functions) for arm in arms],
                                 operands=operands, source=_source(raw['source']),
-                                result_type=_optional_string(raw['result_type'], 'result type')))
+                                result_type=_optional_string(raw['result_type'], 'result type'), origin=origin))
     return body
 
 

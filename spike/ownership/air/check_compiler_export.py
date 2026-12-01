@@ -12,7 +12,7 @@ from structured import read_export
 def command(zig: Path, source: Path, cache: Path, strip: bool) -> list[str]:
     return [
         str(zig), 'build-obj', '-target', 'x86_64-linux', '-O', 'Debug', '-fno-llvm',
-        '-fno-emit-bin', '-fno-incremental', '-fno-error-tracing', '--ownership-export',
+        '-fno-emit-bin', '-fno-incremental', '--ownership-export',
         '-fstrip' if strip else '-fno-strip',
         '--cache-dir', str(cache / 'local'), '--global-cache-dir', str(cache / 'global'),
         str(source),
@@ -29,6 +29,11 @@ def check_stream(work: Path, compiler: Path, source: Path, strip: bool) -> None:
     stream = work / 'facts.jsonl'
     stream.write_bytes(outputs[0])
     functions, _ = read_export(stream)
+    def has_trace(nodes):
+        return any(node.origin == 'error_trace_bookkeeping' or any(has_trace(arm) for arm in node.arms)
+                   for node in nodes)
+    if not any(has_trace(function.body) for bodies in functions.values() for function in bodies):
+        raise ValueError('default Debug export omitted error-trace bookkeeping origin')
     metadata = json.loads(outputs[0].split(b'\n', 1)[0])
     with compiler.open('rb') as binary:
         compiler_digest = hashlib.file_digest(binary, 'sha256').hexdigest()

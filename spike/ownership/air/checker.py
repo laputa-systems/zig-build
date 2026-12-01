@@ -1276,7 +1276,7 @@ class Checker:
         else:
             operands = node.operands
             state.loc = instruction_location(node)
-            if node.source is None and tag in SOURCE_TAGS:
+            if node.source is None and tag in SOURCE_TAGS and node.origin != 'error_trace_bookkeeping':
                 self.unknown('missing-source')
             if any(operand.kind == 'unsupported' for operand in node.operands):
                 self.unknown('unsupported-structured-operand')
@@ -1291,9 +1291,15 @@ class Checker:
             m = re.search(r'(\d+):(\d+)', text)
             if m:
                 state.loc = (baseline + int(m[1]) - 1, int(m[2]))
-        elif tag in ('dbg_var_ptr', 'dbg_var_val', 'dbg_arg_inline', 'save_err_return_trace_index', 'set_err_return_trace', 'dbg_empty_stmt', 'dbg_block_begin', 'dbg_block_end'):
+        elif tag in ('dbg_var_ptr', 'dbg_var_val', 'dbg_arg_inline', 'save_err_return_trace_index', 'dbg_empty_stmt', 'dbg_block_begin', 'dbg_block_end'):
             pass
+        elif tag == 'set_err_return_trace':
+            if node.origin == 'error_trace_bookkeeping':
+                self.use(state, get(0))
+            else:
+                self.unknown('unsupported:set_err_return_trace')
         elif tag == 'err_return_trace':
+            self.unknown('unsupported:err_return_trace')
             state.kind['internal:trace'] = 'internal'
             out = Value(frozenset([Token('internal:trace', (), state.loc)]))
         elif tag in ('alloc', 'ret_ptr'):

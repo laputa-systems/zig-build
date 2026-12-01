@@ -41,7 +41,7 @@ class Token:
     identity: str = ''
 
 
-type SliceLength = Literal['zero', 'unknown']
+type SliceLength = int | Literal['zero', 'unknown']
 
 
 @dataclasses.dataclass
@@ -53,19 +53,28 @@ class Value:
     exit_kind: str = 'normal'
     length: SliceLength = 'unknown'
     constant: bool | int | None = None
+    initialization: str = 'definite'
+
+
+def empty(value: Value) -> bool:
+    return (not value.tokens and not value.fields and not value.poison and value.origin is None
+            and value.exit_kind == 'normal' and value.length == 'unknown' and value.constant is None
+            and value.initialization == 'definite')
 
 
 type Path = tuple[tuple[str, int | str], ...]
 type TokenKey = tuple[str, tuple[tuple[str, str], ...], tuple[int, int], str]
 type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
-type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, bool | int | None]
+type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, bool | int | None, str]
 type CanonicalCache = dict[int, tuple[Value, Canonical]]
 
 
 def union(values: Iterable[Value]) -> Value:
-    values = list(values)
+    input_values = list(values)
+    values = [value for value in input_values if not empty(value)]
     if not values:
         return Value()
+    absent = len(values) != len(input_values)
     lengths = {len(v.fields) for v in values}
     fields = ()
     if len(lengths) == 1:
@@ -75,9 +84,11 @@ def union(values: Iterable[Value]) -> Value:
     kinds = {v.exit_kind for v in values}
     slice_lengths = {v.length for v in values}
     constants = {v.constant for v in values}
+    initializations = {v.initialization for v in values}
     return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None,
-                 any(v.poison for v in values) or len(lengths) > 1, kinds.pop() if len(kinds) == 1 else 'normal',
-                 slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop() if len(constants) == 1 else None)
+                 any(v.poison for v in values) or len(lengths) > 1 or absent, kinds.pop() if len(kinds) == 1 else 'normal',
+                 slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop() if len(constants) == 1 else None,
+                 'partial' if absent or 'partial' in initializations else 'definite')
 
 
 @dataclasses.dataclass
@@ -383,6 +394,7 @@ class Checker:
             state.extent[region] = 'many'
             state.status.pop(region, None)
             state.uncertain.discard(region)
+            content.initialization = 'definite'
             if content.tokens or content.poison or content.fields:
                 write_cell(state.memory, region, (('elem', '?'),), content)
             self.free(state, old, handle, 'many', state.loc, trusted=True)
@@ -465,17 +477,16 @@ class Checker:
             cell = (token.region, token.path)
             occupied = cell in state.memory or any(region == token.region and len(path) > len(token.path) and path[:len(token.path)] == token.path
                                                   for region, path in state.memory)
-            if not strong and not occupied and definite:
+            if not strong and not occupied:
                 strong = True
+            stored = value
+            if unknown_index and not definite:
+                stored = Value(value.tokens, value.fields, value.origin, value.poison, value.exit_kind, value.length, value.constant, 'partial')
             if strong:
-                write_cell(state.memory, token.region, token.path, value)
+                write_cell(state.memory, token.region, token.path, stored)
             else:
-                merged = union([read_cell(state.memory, token.region, token.path), value])
-                if not occupied and not definite:
-                    merged = Value(merged.tokens, merged.fields, merged.origin, True, merged.exit_kind, merged.length, merged.constant)
-                write_cell(state.memory, token.region, token.path, merged)
-            if not unknown_index or definite:
-                state.initialized.add((token.region, token.path))
+                write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), stored]))
+            state.initialized.add((token.region, token.path))
         if pointer.poison or not pointer.tokens:
             self.unknown('unknown-provenance')
 
@@ -1226,12 +1237,18 @@ class Checker:
                 content = copied_content(state, source)
                 if content.poison and not all(token.region in state.byte_regions for token in destination.tokens):
                     self.unknown('memory-copy')
+                covered = (destination.length + POINTER_BYTES - 1) // POINTER_BYTES if isinstance(destination.length, int) else None
                 for token in destination.tokens:
-                    copy_into(state.memory, token, content, deep=len(operands) < 3)
+                    copy_into(state.memory, token, content, covered)
                     state.initialized.add((token.region, token.path))
         elif tag == 'slice':
             out = get(1)
-            out = Value(out.tokens, poison=out.poison)
+            length = self.value(state, operands[2]).constant if len(operands) > 2 else None
+            if isinstance(length, int):
+                length = 'zero' if length == 0 else length
+            else:
+                length = out.length
+            out = Value(out.tokens, poison=out.poison, length=length)
             if byte_type(operands[0]):
                 for token in out.tokens:
                     state.byte_regions.add(token.region)
@@ -1366,6 +1383,7 @@ type Memory = dict[tuple[str, Path], Value]
 SUMMARY = '#0'
 MANY: Literal['many'] = 'many'
 CURRENT = 2
+POINTER_BYTES = 8
 
 
 def widen_max(left: Count, right: Count) -> Count:
@@ -1427,7 +1445,7 @@ def rename_value(value: Value, old: str, new: str) -> Value:
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)
     origin = (new, value.origin[1]) if value.origin and value.origin[0] == old else value.origin
-    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant)
+    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization)
 
 
 def rename_region(state: State, old: str, new: str):
@@ -1504,7 +1522,7 @@ def copied_content(state: State, source: Value) -> Value:
         else:
             return Value(poison=True)
     content = union(values)
-    return Value(content.tokens, poison=content.poison)
+    return content
 
 
 def content_at(memory: Memory, region: str, path: Path) -> Value | None:
@@ -1522,23 +1540,26 @@ def content_at(memory: Memory, region: str, path: Path) -> Value | None:
 
 def with_content(value: Value, content: Value) -> Value:
     return Value(content.tokens, tuple(with_content(field, content) for field in value.fields),
-                 value.origin, value.poison or content.poison, value.exit_kind, content.length)
+                 value.origin, value.poison or content.poison, value.exit_kind, content.length, None, value.initialization)
 
 
-def copy_into(memory: Memory, token: Token, content: Value, *, deep: bool = True):
-    if not deep:
-        for key in [key for key in memory if key[0] == token.region and key[1][:len(token.path)] == token.path and len(key[1]) > len(token.path)]:
-            old = memory[key]
-            memory[key] = union([old, with_content(old, content)])
-        target = token.path[:-1] if token.path and token.path[-1][0] == 'elem' else token.path
-        key = (token.region, target + (('elem', '?'),))
-        old = memory.get(key, Value())
-        memory[key] = union([old, with_content(old, content)])
-        key = (token.region, token.path)
-        memory[key] = with_content(memory.get(key, Value()), content)
+def copy_into(memory: Memory, token: Token, content: Value, covered: int | None = None):
+    if covered == 0:
         return
-    for key in [key for key in memory if key[0] == token.region and key[1][:len(token.path)] == token.path]:
-        memory[key] = with_content(memory[key], content)
+    if content.fields and covered is not None and covered < len(content.fields):
+        for index in range(covered):
+            write_cell(memory, token.region, token.path + (('field', index),), content.fields[index])
+    elif content.fields:
+        for key in [key for key in memory if key[0] == token.region and len(key[1]) > len(token.path) and key[1][:len(token.path)] == token.path]:
+            del memory[key]
+        store_tree(memory, token.region, token.path, content)
+    else:
+        existing = memory.get((token.region, token.path))
+        if existing is not None and existing.fields:
+            memory[(token.region, token.path)] = Value(existing.tokens, existing.fields, existing.origin, True, existing.exit_kind,
+                                                       existing.length, existing.constant, existing.initialization)
+        else:
+            memory[(token.region, token.path)] = content
     target = token.path[:-1] if token.path and token.path[-1][0] == 'elem' else token.path
     key = (token.region, target + (('elem', '?'),))
     memory[key] = with_content(memory.get(key, Value()), content)
@@ -1557,9 +1578,13 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
         index = path[-1][1]
         cells = [value for (cell_region, cell_path), value in memory.items()
                  if cell_region == region and len(cell_path) == len(path) and cell_path[:-1] == path[:-1]
-                 and cell_path[-1][0] == 'elem' and (index == '?' or cell_path[-1][1] in (index, '?'))]
+                 and cell_path[-1][0] == 'elem' and (index == '?' or cell_path[-1][1] in (index, '?'))
+                 and (cell_path[-1][1] != '?' or index == '?' or value.initialization == 'definite')]
         if cells:
-            return union(cells)
+            found = union(cells)
+            if index == '?' and any(value.initialization == 'partial' for value in cells):
+                found.poison = True
+            return found
     return read_cell(memory, region, path)
 
 
@@ -1746,7 +1771,7 @@ def canonical(value: Value, cache: CanonicalCache | None = None) -> Canonical:
         return cached[1]
     key = (tuple(sorted(token_key(token) for token in value.tokens)),
            tuple(canonical(field, cache) for field in value.fields),
-           value.origin, value.poison, value.exit_kind, value.length, value.constant)
+           value.origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization)
     cache[id(value)] = (value, key)
     return key
 

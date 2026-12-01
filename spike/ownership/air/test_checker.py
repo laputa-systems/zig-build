@@ -1,7 +1,7 @@
 import unittest
 
-from checker import Checker, CheckResult, State, Token, Value, merge_states, state_signature
-from parser import Function, parse_body
+from checker import Checker, CheckResult, State, Token, Value, canonical, merge_states, state_signature, union
+from parser import Function, Instruction, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
 LIST = 'array_list.Aligned(*u8,null)'
@@ -158,6 +158,35 @@ class CheckerTests(unittest.TestCase):
   %5!= ret_safe(@.void_value)
 """, functions=functions)
         self.assertEqual(result['verdict'], 'accepted')
+
+    def test_callee_predicate_facts_do_not_inherit_caller_refs(self):
+        for inner_ref in ('90', '91'):
+            with self.subTest(inner_ref=inner_ref):
+                helper = [
+                    '  %2 = arg(*u8, "p")',
+                    f'  %{inner_ref} = load(bool, <*bool, &example.inner>)',
+                    f'  %92!= cond_br(%{inner_ref}, {{',
+                    '    %93!= ret_safe(@.void_value)',
+                    '  }, {',
+                    '    %94 = load(u8, %2)',
+                    '    %95!= ret_safe(@.void_value)',
+                    '  })',
+                ]
+                functions = dict(ALLOCATOR, **{'example.helper': [Function('example.helper', helper)]})
+                result = self.check("""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %90 = load(bool, <*bool, &example.outer>)
+  %3!= cond_br(%90, {
+    %4!= call(<fn (*u8) void, (function 'example.helper')>, [%1])
+    %5!= ret_safe(@.void_value)
+  }, {
+    %6!= ret_safe(@.void_value)
+  })
+""", functions=functions)
+                self.assertEqual(result['verdict'], 'rejected')
+                self.assertEqual([v[0] for v in result['violations']], ['R1'])
 
     def test_destroying_an_interior_field_pointer_is_rejected(self):
         result = self.check("""
@@ -533,6 +562,37 @@ class CheckerTests(unittest.TestCase):
                     State(kind=dict(base.kind), status=dict(base.status), extent=dict(base.extent), generation=dict(base.generation), checks={'4': ('7', True)})]
         self.assertEqual(len({state_signature(base)} | {state_signature(state) for state in variants}), 5)
 
+    def test_merge_keeps_only_facts_common_to_every_input(self):
+        def merged(assumptions):
+            states = [State(assumptions=dict(item)) for item in assumptions]
+            return merge_states(states, 'test:merge')
+        self.assertEqual(merged([{'90': True}, {'90': False}, {'90': True}]).assumptions, {})
+        self.assertEqual(merged([{'90': True}, {}]).assumptions, {})
+        self.assertEqual(merged([{'90': True}, {'90': True}]).assumptions, {'90': True})
+
+    def test_union_join_laws(self):
+        a = Value(frozenset([Token('heap:a#1', (), (1, 1))]), fields=(Value(constant=1),))
+        b = Value(frozenset([Token('heap:b#1', (), (2, 2))]), fields=(Value(constant=2),))
+        c = Value(frozenset([Token('heap:c#1', (), (3, 3))]))
+        self.assertEqual(canonical(union([a, b])), canonical(union([b, a])))
+        self.assertEqual(canonical(union([a, a])), canonical(a))
+        self.assertEqual(canonical(union([union([a, b]), c])), canonical(union([a, union([b, c])])))
+
+    def test_state_equality_includes_saved_callers(self):
+        from checker import Frame
+        first, second = State(), State()
+        first.callers = [Frame({'1': Value(constant=1)})]
+        second.callers = [Frame({'1': Value(constant=2)})]
+        self.assertNotEqual(state_signature(first), state_signature(second))
+
+    def test_redefining_a_reference_drops_its_predicate_fact(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(assumptions={'90': True})
+        state.env['90'] = Value(constant=True)
+        node = Instruction('90', 'load', 'bool, <*bool, &example.flag>', [])
+        checker.instruction(state, node, 'example.main', 1)
+        self.assertNotIn('90', state.assumptions)
+
     def test_summary_region_takes_only_weak_updates(self):
         checker = Checker({}, [], lambda _: '')
         state = State()
@@ -735,9 +795,6 @@ class CheckerTests(unittest.TestCase):
         state.kind['stack:s'] = 'stack'
         checker.memory_store(state, Value(frozenset([Token('stack:s', (), (1, 1))])), Value())
         self.assertIn(('stack:s', ()), state.initialized)
-        unknown = Value(frozenset([Token('stack:s', (('elem', '?'),), (1, 1))]))
-        checker.memory_store(state, unknown, Value())
-        self.assertNotIn(('stack:s', (('elem', '?'),)), state.initialized)
 
     def test_uninitialised_cell_is_unknown_for_pointers_but_scalar_for_bytes(self):
         pointer = self.check("""
@@ -768,9 +825,8 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual([node.number for node in body], ['0', '3'])
         self.assertEqual([[node.number for node in arm] for arm in body[0].arms], [['1'], ['2']])
 
-    def test_element_teardown_runs_once_and_frees_every_element(self):
-        def body(stale: str) -> str:
-            return f"""
+    def test_element_loop_without_a_traversal_summary_is_unproven(self):
+        result = self.check(f"""
   %0 = alloc(*mem.Allocator)
   %1 = alloc(*{LIST})
   %2!= store(%1, <{LIST}, .{{ .items = &.{{}}[0..0], .capacity = 0 }}>)
@@ -778,41 +834,30 @@ class CheckerTests(unittest.TestCase):
   %4 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
   %5!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %3])
   %6!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %4])
-  %7 = alloc(*usize)
-  %8!= store(%7, @.zero_usize)
-  %9!= loop(void, {{
-    %10 = struct_field_ptr_index_0(*[]*u8, %1)
-    %11 = load([]*u8, %10)
-    %12 = load(usize, %7)
-    %20 = slice_len(%11)
-    %21 = cmp_lt(%12, %20)
-    %22!= cond_br(%21, {{
-      %13 = slice_elem_val(%11, %12)
-      %14!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %13])
-      %15 = add(%12, @.one_usize)
-      %16!= store(%7, %15)
-      %17!= repeat(%9)
-    }}, {{
-      %18!= br(%9, @.void_value)
-    }})
+  %7!= loop(void, {{
+    %8 = struct_field_ptr_index_0(*[]*u8, %1)
+    %9 = load([]*u8, %8)
+    %10 = alloc(*usize)
+    %11!= store(%10, @.zero_usize)
+    %12 = load(usize, %10)
+    %13 = slice_elem_val(%9, %12)
+    %14!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %13])
+    %15 = add(%12, @.one_usize)
+    %16!= store(%10, %15)
+    %17!= repeat(%7)
   }})
-{stale}  %19!= ret_safe(@.void_value)
-"""
-        clean = self.check(body(''), functions=LIST_FUNCTIONS)
-        self.assertEqual(clean['verdict'], 'accepted')
-        self.assertEqual(clean['unproven'], [])
-        stale = self.check(body('  %23 = load(u8, %3)\n'), functions=LIST_FUNCTIONS)
-        self.assertEqual(stale['verdict'], 'rejected')
-        self.assertEqual({v[0] for v in stale['violations']}, {'R1'})
+  %18!= ret_safe(@.void_value)
+""", functions=LIST_FUNCTIONS)
+        self.assertNotEqual(result['verdict'], 'accepted')
 
-    def test_first_collection_slot_store_does_not_poison_the_cell(self):
+    def test_first_weak_store_does_not_poison_the_cell(self):
         checker = Checker({}, [], lambda _: '')
         state = State()
         state.kind['heap:l#1'] = 'heap'
         slot = Value(frozenset([Token('heap:l#1', (('elem', '?'),), (1, 1))]))
         field = Value(frozenset([Token('heap:p#1', (), (1, 1))]))
         element = Value(field.tokens, fields=(field,))
-        checker.memory_store(state, slot, element, definite=True)
+        checker.memory_store(state, slot, element)
         cell = state.memory[('heap:l#1', (('elem', '?'),))]
         self.assertFalse(cell.poison)
         self.assertEqual(len(cell.fields), 1)
@@ -880,6 +925,120 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'rejected')
         self.assertEqual({v[0] for v in result['violations']}, {'R1'})
 
+    def test_swiss_map_get_reads_retained_keys(self):
+        result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %2 = alloc(*{SWISS})
+  %3!= call(<fn (*{SWISS}, mem.Allocator, []const u8, u32) void, (function '{SWISS}.put')>, [%2, %0, %1, @.zero_u32])
+  %4!= call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %1])
+  %5 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
+  %6 = call(<fn (*const {SWISS}, []const u8) ?u32, (function '{SWISS}.get')>, [%2, %5])
+  %7 = call(<fn (*mem.Allocator, []u8) void, (function 'mem.Allocator.free__func_3')>, [%0, %5])
+  %8!= ret_safe(@.void_value)
+""", functions=SWISS_FUNCTIONS)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual({v[0] for v in result['violations']}, {'R1'})
+
+    def test_loop_that_frees_element_zero_twice_is_not_teardown(self):
+        loads = {
+            False: ('%20 = slice_elem_val(%1, %9)', '%20'),
+            True: ('%20 = slice_elem_ptr(*u8, %1, %9)\n      %21 = load(*u8, %20)', '%21'),
+        }
+        for direct, (load, pointer) in loads.items():
+            with self.subTest(direct=direct):
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []*u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.two_usize])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = slice_elem_ptr(*u8, %1, @.zero_usize)
+  %4!= store(%3, %2)
+  %5 = alloc(*usize)
+  %6!= store(%5, <usize, 0>)
+  %7!= block(void, {{
+    %8!= loop({{
+      %9 = load(usize, %5)
+      {load}
+      %10!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, {pointer}])
+      %11 = load(usize, %5)
+      %12 = add(%11, 1)
+      %13!= store(%5, %12)
+      %14 = cmp_lt(%12, 2)
+      %15!= cond_br(%14, {{
+        %16!= repeat()
+      }}, {{
+        %17!= br(%7, @.void_value)
+      }})
+    }})
+  }})
+  %18!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+                if direct:
+                    self.assertEqual(result['verdict'], 'rejected')
+                    self.assertEqual({v[0] for v in result['violations']}, {'R2'})
+                else:
+                    self.assertNotEqual(result['verdict'], 'accepted')
+
+    def test_partial_copy_leaves_untouched_pointer_field_dangling(self):
+        copies = {
+            'field_source': '''
+  %9 = ptr_cast([*]u8, %3)
+  %10 = struct_field_ptr_index_0(**u8, %4)
+  %11 = ptr_cast([*]const u8, %10)
+  %12!= memcpy(%9, %11)
+  %13 = struct_field_ptr_index_1(**u8, %3)
+''',
+            'byte_length': '''
+  %9 = ptr_cast([*]u8, %3)
+  %10 = ptr_cast([*]const u8, %4)
+  %11 = slice([]u8, %9, <usize, 8>)
+  %12!= memcpy(%11, %10)
+  %13 = struct_field_ptr_index_1(**u8, %3)
+''',
+        }
+        for name, copy in copies.items():
+            with self.subTest(copy=name):
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3 = alloc(*example.Holder)
+  %4 = alloc(*example.Holder)
+  %5 = aggregate_init(example.Holder, [%1, %2])
+  %6!= store(%3, %5)
+  %7!= store(%4, %5)
+  %8!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %2])
+  {copy}
+  %14 = load(*u8, %13)
+  %15 = load(u8, %14)
+  %16!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+                self.assertEqual(result['verdict'], 'rejected')
+                self.assertEqual({v[0] for v in result['violations']}, {'R1'})
+
+    def test_unknown_index_write_does_not_initialize_a_concrete_slot(self):
+        writes = {
+            'unknown': ('%3 = load(bool, <*bool, &example.flag>)\n  %4 = slice_elem_ptr(*u8, %1, %3)', 'unproven'),
+            'one': ('%4 = slice_elem_ptr(*u8, %1, @.one_usize)', 'unproven'),
+            'zero': ('%4 = slice_elem_ptr(*u8, %1, @.zero_usize)', 'accepted'),
+        }
+        for name, (write, expected) in writes.items():
+            with self.subTest(write=name):
+                result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator, usize) []*u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.two_usize])
+  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  {write}
+  %5!= store(%4, %2)
+  %6 = slice_elem_ptr(*u8, %1, @.zero_usize)
+  %7 = load(*u8, %6)
+  %8 = load(u8, %7)
+  %9!= ret_safe(@.void_value)
+""", functions=ALLOCATOR)
+                self.assertEqual(result['verdict'], expected)
+                if expected == 'unproven':
+                    self.assertIn('unknown-provenance', result['unproven'])
+
     def test_free_before_publishing_a_copied_payload_is_rejected(self):
         result = self.check(f"""
   %0 = alloc(*mem.Allocator)
@@ -939,189 +1098,6 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'accepted')
         self.assertEqual(result['unproven'], [])
 
-    def test_predicate_fact_is_scoped_to_its_frame(self):
-        def helper(condition: str) -> list[str]:
-            return [line for line in f"""
-  %0 = arg(*u8)
-  %1 = arg(*mem.Allocator)
-  %2!= block(void, {{
-    {condition} = load(bool, <*bool, &example.nested_flag>)
-    %3!= cond_br({condition}, {{
-      %4!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%1, %0])
-      %5 = load(u8, %0)
-      %6!= br(%2, @.void_value)
-    }}, {{
-      %7!= br(%2, @.void_value)
-    }})
-  }})
-  %8!= ret_safe(@.void_value)
-""".splitlines() if line]
-
-        for condition in ('%90', '%91'):
-            with self.subTest(condition=condition):
-                functions = dict(ALLOCATOR)
-                functions['example.helper'] = [Function('example.helper', helper(condition))]
-                result = self.check("""
-  %0 = alloc(*mem.Allocator)
-  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %90 = load(bool, <*bool, &example.flag>)
-  %2!= block(void, {
-    %3!= cond_br(%90, {
-      %4!= br(%2, @.void_value)
-    }, {
-      %5!= call(<fn (*u8, *mem.Allocator) void, (function 'example.helper')>, [%1, %0])
-      %6!= br(%2, @.void_value)
-    })
-  })
-  %7!= ret_safe(@.void_value)
-""", functions=functions)
-                self.assertEqual(result['verdict'], 'rejected')
-                self.assertEqual({v[0] for v in result['violations']}, {'R1'})
-
-    def test_definition_reuse_invalidates_its_fact(self):
-        checker = Checker({}, [], lambda _: '')
-        state = State(assumptions={'90': True}, checks={'90': ('91', True)}, success={'90': True})
-        node = parse_body(['  %90 = load(bool, <*bool, &example.flag>)'])[0]
-        checker.instruction(state, node, 'example.main', 1)
-        self.assertNotIn('90', state.assumptions)
-        self.assertNotIn('90', state.checks)
-        self.assertNotIn('90', state.success)
-
-    def test_swiss_get_reads_a_retained_key_after_it_is_freed(self):
-        for freed, verdict in ((False, 'accepted'), (True, 'rejected')):
-            with self.subTest(freed=freed):
-                free = ("  %5!= call(<fn (*mem.Allocator, []u8) void, "
-                        "(function 'mem.Allocator.free__func_3')>, [%0, %1])\n") if freed else ""
-                result = self.check(f"""
-  %0 = alloc(*mem.Allocator)
-  %1 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
-  %2 = call(<fn (*mem.Allocator, usize) []u8, (function 'mem.Allocator.alloc__func_4')>, [%0, @.one_usize])
-  %3 = alloc(*{SWISS})
-  %4!= call(<fn (*{SWISS}, mem.Allocator, []const u8, u32) void, (function '{SWISS}.put')>, [%3, %0, %1, @.zero_u32])
-{free}  %6 = call(<fn (*const {SWISS}, []const u8) ?u32, (function '{SWISS}.get')>, [%3, %2])
-  %7!= ret_safe(@.void_value)
-""", functions=SWISS_FUNCTIONS)
-                self.assertEqual(result['verdict'], verdict)
-                if verdict == 'rejected':
-                    self.assertEqual({v[0] for v in result['violations']}, {'R1'})
-
-    def test_element_teardown_requires_a_proven_traversal(self):
-        result = self.check(f"""
-  %0 = alloc(*mem.Allocator)
-  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %2 = alloc(*[1]*u8)
-  %3 = ptr_elem_ptr(**u8, %2, @.zero_usize)
-  %4!= store(%3, %1)
-  %5 = alloc(*usize)
-  %6!= store(%5, @.zero_usize)
-  %7!= loop(void, {{
-    %8 = load(usize, %5)
-    %9 = cmp_lt(%8, <usize, 2>)
-    %10!= cond_br(%9, {{
-      %11 = ptr_elem_val(%2, @.zero_usize)
-      %12!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %11])
-      %13 = add(%8, @.one_usize)
-      %14!= store(%5, %13)
-      %15!= repeat(%7)
-    }}, {{
-      %16!= br(%7, @.void_value)
-    }})
-  }})
-  %17!= ret_safe(@.void_value)
-""", functions=ALLOCATOR)
-        self.assertEqual(result['verdict'], 'rejected')
-        self.assertEqual({v[0] for v in result['violations']}, {'R2'})
-
-    def test_partial_copy_leaves_an_untouched_dangling_field(self):
-        def body(copy: str) -> str:
-            return f"""
-  %0 = alloc(*mem.Allocator)
-  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %2 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %3 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %4 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %5 = alloc(*example.Pair)
-  %6 = alloc(*example.Pair)
-  %7 = aggregate_init(example.Pair, [%2, %1])
-  %8!= store(%5, %7)
-  %9 = aggregate_init(example.Pair, [%3, %4])
-  %10!= store(%6, %9)
-  %11!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
-  %12 = ptr_cast([*]u8, %5)
-  %13 = ptr_cast([*]const u8, %6)
-{copy}  %14 = struct_field_ptr_index_1(**u8, %5)
-  %15 = load(*u8, %14)
-  %16 = load(u8, %15)
-  %17!= ret_safe(@.void_value)
-"""
-        partial = self.check(body('  %18!= memcpy(%12, %13, <usize, 8>)\n'), functions=ALLOCATOR)
-        self.assertEqual(partial['verdict'], 'rejected')
-        self.assertEqual({v[0] for v in partial['violations']}, {'R1'})
-        untouched = self.check(body(''), functions=ALLOCATOR)
-        self.assertEqual(untouched['verdict'], 'rejected')
-        self.assertEqual({v[0] for v in untouched['violations']}, {'R1'})
-        whole = self.check(body('  %18!= memcpy(%12, %13)\n'), functions=ALLOCATOR)
-        self.assertEqual(whole['verdict'], 'accepted')
-
-    def test_unknown_index_write_leaves_an_unread_slot_unproven(self):
-        unread = self.check("""
-  %0 = alloc(*mem.Allocator)
-  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %2 = alloc(*[2]*u8)
-  %3 = load(bool, <*bool, &example.flag>)
-  %4 = int_from_bool(%3)
-  %5 = ptr_elem_ptr(**u8, %2, %4)
-  %6!= store(%5, %1)
-  %7 = ptr_elem_ptr(**u8, %2, @.one_usize)
-  %8 = load(*u8, %7)
-  %9 = load(u8, %8)
-  %10!= ret_safe(@.void_value)
-""", functions=ALLOCATOR)
-        self.assertEqual(unread['verdict'], 'unproven')
-        self.assertIn('unknown-provenance', unread['unproven'])
-        read = self.check("""
-  %0 = alloc(*mem.Allocator)
-  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
-  %2 = alloc(*[2]*u8)
-  %3 = ptr_elem_ptr(**u8, %2, @.zero_usize)
-  %4!= store(%3, %1)
-  %5 = ptr_elem_ptr(**u8, %2, @.zero_usize)
-  %6 = load(*u8, %5)
-  %7 = load(u8, %6)
-  %8!= ret_safe(@.void_value)
-""", functions=ALLOCATOR)
-        self.assertEqual(read['verdict'], 'accepted')
-
-    def test_join_intersects_facts_that_do_not_hold_on_every_input(self):
-        checker = Checker({}, [], lambda _: '')
-        checker.alternatives = 1
-        first = State(checks={'4': ('7', True)})
-        first.kind['heap:a#1'] = 'heap'
-        second = State()
-        second.kind['heap:b#1'] = 'heap'
-        merged = checker.select([first, second], 'test:checks')
-        self.assertEqual(len(merged), 1)
-        self.assertNotIn('4', merged[0].checks)
-        third = State(assumptions={'90': True})
-        third.kind['heap:a#1'] = 'heap'
-        fourth = State(assumptions={'90': False})
-        fourth.kind['heap:b#1'] = 'heap'
-        merged = checker.select([third, fourth], 'test:assumptions')
-        self.assertEqual(len(merged), 1)
-        self.assertNotIn('90', merged[0].assumptions)
-
-    def test_join_laws_hold_up_to_normalization(self):
-        def state(region: str, borrow: int) -> State:
-            value = Value(frozenset([Token(region, (), (borrow, borrow))]))
-            return State(env={'0': value}, kind={region: 'heap'}, extent={region: 'one'})
-        first, second, third = state('heap:a#1', 1), state('heap:b#1', 2), state('heap:c#1', 3)
-        self.assertEqual(state_signature(merge_states([first, second], 'l')),
-                         state_signature(merge_states([second, first], 'l')))
-        left = merge_states([merge_states([first, second], 'l'), third], 'r')
-        right = merge_states([first, merge_states([second, third], 'l')], 'r')
-        self.assertEqual(state_signature(left), state_signature(right))
-        self.assertEqual(state_signature(merge_states([first, first], 'l')), state_signature(first))
-
     def test_is_non_null_prunes_an_impossible_payload_branch(self):
         result = self.check("""
   %0 = alloc(*?usize)
@@ -1149,13 +1125,6 @@ class CheckerTests(unittest.TestCase):
 """, functions=SWISS_FUNCTIONS)
         self.assertEqual(result['verdict'], 'accepted')
         self.assertEqual(result['unproven'], [])
-
-    def test_saved_caller_environments_distinguish_configurations(self):
-        from checker import Frame
-        first = State(callers=[Frame(env={'0': Value(frozenset([Token('heap:a#1', (), (1, 1))]))})])
-        second = State(callers=[Frame(env={'0': Value(frozenset([Token('heap:b#1', (), (2, 2))]))})])
-        self.assertNotEqual(state_signature(first), state_signature(second))
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -626,3 +626,16 @@ The diagnostic probe represents the real allocator initializer's bucket array, n
 The compiler with SHA-256 `3485a695d6d0c185f3b0ad0ea7ca40650d8c485f51a58759202a9d7ef6a17efc` passed the real DebugAllocator pair with and without stripping. Each root calls the reviewed deallocator once. The checker accepted `live` and rejected `stale` with exactly R1 and no unproven reasons. The borrow spans `export_pair.zig:19:34–38`, the release spans `inline_release.zig:4:22–28` inside the call at `export_pair.zig:21:12–29`, and the use spans `export_pair.zig:22:16–18`. Both roots retained their deferred cleanup. Run the [allocator gate](../README.md#canonical-export-smoke-test) against the explicit compiler binary.
 
 The earlier compiler `c1fbe196` emitted a byte-identical 26,350,958-byte unstripped allocator stream across two fresh caches and produced stripped exports for all 48 standalone fixtures. Its unstripped checker run could not distinguish a compiler trace restore from a program reading its trace. Neither corpus verdict agreement nor release-byte reproduction follows from these exports.
+
+### Structured fixtures and six clients
+
+At checker revision `b87d663b2`, 54 independent compile-only runs produced 108 exports, one stripped and one unstripped per case. The development compiler SHA-256 was `dfb28812d0dd5eed85496d08170f8bf47072e1a6df836d48fb51a597c2d01ec7`. The runner used Debug for `x86_64-linux`, a budget of 2,000,000 visits per root and an alternative bound of four. Each row below gives case counts for either strip configuration.
+
+| Corpus | Mode | Accepted | Rejected | Unproven |
+| --- | --- | ---: | ---: | ---: |
+| 48 fixtures | Default | 25 | 20 | 3 |
+| 48 fixtures | Strict | 24 | 21 | 3 |
+| Six B-tree and SQLite clients | Default | 3 | 3 | 0 |
+| Six B-tree and SQLite clients | Strict | 3 | 3 | 0 |
+
+All fixture verdicts matched their declared expectations, including the strict-only rejection of `disjoint/overlap_invalid`. The six clients used BPOZ revision `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. All three client rejections carried R1 in both modes. The two intern clients still require qualification from a compiled structured export. Reproduce with `structured_corpus.py fixtures --compiler <zig> --check` and `structured_corpus.py clients --compiler <zig> --bpoz <checkout> --case <client> --check` through `sh bootstrap/buildlib-run -- -B` with the script under `spike/ownership/air/`.

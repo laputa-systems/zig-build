@@ -1,0 +1,158 @@
+diff --git a/src/Sema.zig b/src/Sema.zig
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -36,6 +36,7 @@
+ const LowerZon = @import("Sema/LowerZon.zig");
+ const arith = @import("Sema/arith.zig");
+ const Module = @import("Module.zig");
++const OwnershipSource = @import("OwnershipSource.zig");
+ 
+ pt: Zcu.PerThread,
+ /// Alias to `zcu.gpa`.
+@@ -45,6 +46,7 @@
+ arena: Allocator,
+ code: Zir,
+ air_instructions: std.MultiArrayList(Air.Inst) = .{},
++ownership_source: ?*OwnershipSource = null,
+ air_extra: std.ArrayList(u32) = .empty,
+ /// Maps ZIR to AIR.
+ inst_map: InstMap = .{},
+@@ -809,6 +811,7 @@
+         try block.instructions.ensureUnusedCapacity(gpa, 1);
+ 
+         const result_index: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
++        if (sema.ownership_source) |source| try source.record(gpa, result_index, block.src_baseline, sema.func_index);
+         sema.air_instructions.appendAssumeCapacity(inst);
+         block.instructions.appendAssumeCapacity(result_index);
+         return result_index;
+@@ -827,6 +830,7 @@
+         try sema.air_instructions.ensureUnusedCapacity(gpa, 1);
+ 
+         const result_index: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
++        if (sema.ownership_source) |source| try source.record(gpa, result_index, block.src_baseline, sema.func_index);
+         sema.air_instructions.appendAssumeCapacity(inst);
+ 
+         try block.instructions.insert(gpa, @backingInt(index), result_index);
+@@ -1116,6 +1120,13 @@
+     const comp = zcu.comp;
+     const gpa = comp.gpa;
+ 
++    const saved_zir = if (sema.ownership_source) |source| source.current_zir else null;
++    const saved_statement = if (sema.ownership_source) |source| source.statement else null;
++    defer if (sema.ownership_source) |source| {
++        source.current_zir = saved_zir;
++        source.statement = saved_statement;
++    };
++
+     const map = &sema.inst_map;
+     const tags = sema.code.instructions.items(.tag);
+     const datas = sema.code.instructions.items(.data);
+@@ -1133,6 +1144,7 @@
+     while (true) {
+         crash_info.setBodyIndex(i);
+         const inst = body[i];
++        if (sema.ownership_source) |source| source.current_zir = inst;
+ 
+         // This log is a bit expensive, and LLVM fails to optimize it away.
+         if (build_options.enable_logging) {
+@@ -5844,9 +5856,13 @@
+ }
+ 
+ fn zirDbgStmt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
++    const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].dbg_stmt;
++    if (sema.ownership_source) |source| source.statement = .{
++        .baseline = block.src_baseline,
++        .line = inst_data.line,
++        .column = inst_data.column,
++    };
+     if (block.isComptime() or block.ownerModule().strip) return;
+-
+-    const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].dbg_stmt;
+ 
+     if (block.instructions.items.len != 0) {
+         const idx = block.instructions.items[block.instructions.items.len - 1];
+@@ -7095,6 +7111,11 @@
+             } },
+         });
+         sema.appendRefsAssumeCapacity(runtime_args);
++        if (sema.ownership_source) |source| {
++            if (source.entries.items[@backingInt(call_ref.toIndex().?)]) |*fact| {
++                if (call_src.offset != .unneeded) fact.location = call_src;
++            }
++        }
+ 
+         const actual_ret_ty = sema.typeOf(call_ref);
+ 
+@@ -7253,6 +7274,17 @@
+     }
+ 
+     var new_ies: InferredErrorSet = .{ .func = .none };
++
++    const old_inline_call = if (sema.ownership_source) |source| source.inline_call else null;
++    const old_statement = if (sema.ownership_source) |source| source.statement else null;
++    if (sema.ownership_source) |source| {
++        source.inline_call = call_src;
++        source.statement = null;
++    }
++    defer if (sema.ownership_source) |source| {
++        source.inline_call = old_inline_call;
++        source.statement = old_statement;
++    };
+ 
+     const old_inst_map = sema.inst_map;
+     const old_code = sema.code;
+diff --git a/src/OwnershipSource.zig b/src/OwnershipSource.zig
+new file mode 100644
+--- /dev/null
++++ b/src/OwnershipSource.zig
+@@ -0,0 +1,50 @@
++const std = @import("std");
++const Air = @import("Air.zig");
++const InternPool = @import("InternPool.zig");
++const Zir = std.zig.Zir;
++const Zcu = @import("Zcu.zig");
++
++const OwnershipSource = @This();
++
++pub const Statement = struct {
++    baseline: Zcu.LazySrcLoc.Baseline,
++    line: u32,
++    column: u32,
++};
++
++pub const Fact = struct {
++    zir_inst: ?Zir.Inst.Index,
++    baseline: Zcu.LazySrcLoc.Baseline,
++    func: InternPool.Index,
++    statement: ?Statement,
++    inline_call: ?Zcu.LazySrcLoc,
++    location: ?Zcu.LazySrcLoc = null,
++};
++
++entries: std.ArrayList(?Fact) = .empty,
++current_zir: ?Zir.Inst.Index = null,
++statement: ?Statement = null,
++inline_call: ?Zcu.LazySrcLoc = null,
++
++pub fn deinit(source: *OwnershipSource, gpa: std.mem.Allocator) void {
++    source.entries.deinit(gpa);
++}
++
++pub fn finish(source: *OwnershipSource, gpa: std.mem.Allocator, len: usize) !void {
++    const old_len = source.entries.items.len;
++    if (len <= old_len) return;
++    try source.entries.resize(gpa, len);
++    @memset(source.entries.items[old_len..], null);
++}
++
++pub fn record(source: *OwnershipSource, gpa: std.mem.Allocator, index: Air.Inst.Index, baseline: Zcu.LazySrcLoc.Baseline, func: InternPool.Index) !void {
++    const slot: usize = @intCast(@backingInt(index));
++    try source.finish(gpa, slot + 1);
++    source.entries.items[slot] = .{
++        .zir_inst = source.current_zir,
++        .baseline = baseline,
++        .func = func,
++        .statement = source.statement,
++        .inline_call = source.inline_call,
++    };
++}

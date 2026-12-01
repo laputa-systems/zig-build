@@ -1,0 +1,209 @@
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -943,0 +944 @@
++    var ownership_capture = false;
+@@ -1818,0 +1820,2 @@
++                    } else if (mem.eql(u8, arg, "--ownership-capture")) {
++                        ownership_capture = true;
+@@ -3622,0 +3626,4 @@
++    if (ownership_capture) {
++        if (arg_mode != .build or emit_bin != .no or incremental or listen != .none or ownership_probe)
++            fatal("--ownership-capture requires a non-incremental Zig build with -fno-emit-bin and no compiler server or probe", .{});
++    }
+@@ -3630 +3637 @@
+-        if (ownership_probe) break :b .none;
++        if (ownership_probe or ownership_capture) break :b .none;
+@@ -3741,0 +3749 @@
++        .ownership_capture = ownership_capture,
+@@ -4891,0 +4900,14 @@
++        return error.CompileErrorsReported;
++    }
++    if (comp.ownership_capture) {
++        comp.ownership_bodies.seal(comp.io) catch |err| {
++            comp.lockAndSetMiscFailure(.ownership_capture, "unable to finish ownership capture: {t}", .{err});
++            var capture_errors = try comp.getAllErrorsAlloc();
++            defer capture_errors.deinit(comp.gpa);
++            capture_errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
++            return error.CompileErrorsReported;
++        };
++        comp.lockAndSetMiscFailure(.ownership_capture, "ownership export is incomplete", .{});
++        var capture_errors = try comp.getAllErrorsAlloc();
++        defer capture_errors.deinit(comp.gpa);
++        capture_errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -166,0 +167,2 @@
++ownership_capture: bool,
++ownership_bodies: @import("OwnershipCapture.zig") = .{},
+@@ -1200,0 +1203 @@
++    ownership_capture,
+@@ -1558,0 +1562 @@
++    ownership_capture: bool = false,
+@@ -2126,0 +2131 @@
++            .ownership_capture = options.ownership_capture,
+@@ -2602,0 +2608 @@
++    comp.ownership_bodies.deinit(gpa);
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -523 +523 @@
+-            if (unchanged_metadata and !comp.ownership_probe) {
++            if (unchanged_metadata and !comp.ownership_probe and !comp.ownership_capture) {
+@@ -559 +559 @@
+-    const cache_file = if (comp.ownership_probe) null else while (true) {
++    const cache_file = if (comp.ownership_probe or comp.ownership_capture) null else while (true) {
+@@ -3335 +3335 @@
+-        .ownership_source = if (comp.ownership_probe) &ownership_source else null,
++        .ownership_source = if (comp.ownership_probe or comp.ownership_capture) &ownership_source else null,
+@@ -3553,0 +3554,12 @@
++
++    if (comp.ownership_capture) {
++        try ownership_source.finish(gpa, sema.air_instructions.len);
++        const air: Air = .{ .instructions = sema.air_instructions.slice(), .extra = sema.air_extra };
++        comp.ownership_bodies.add(gpa, io, func_index, air, &ownership_source) catch |err| switch (err) {
++            error.OutOfMemory => |e| return e,
++            else => |e| {
++                comp.lockAndSetMiscFailure(.ownership_capture, "unable to capture ownership facts: {t}", .{e});
++                return error.AlreadyReported;
++            },
++        };
++    }
+--- /dev/null
++++ b/src/OwnershipCapture.zig
+@@ -0,0 +1,137 @@
++const std = @import("std");
++const Air = @import("Air.zig");
++const InternPool = @import("InternPool.zig");
++const OwnershipSource = @import("OwnershipSource.zig");
++
++const Capture = @This();
++
++pub const Body = struct {
++    air: Air,
++    source: OwnershipSource,
++
++    fn deinit(body: *Body, allocator: std.mem.Allocator) void {
++        body.air.deinit(allocator);
++        body.source.deinit(allocator);
++    }
++};
++
++mutex: std.Io.Mutex = .init,
++bodies: std.AutoHashMapUnmanaged(InternPool.Index, Body) = .empty,
++sealed: bool = false,
++
++pub fn deinit(capture: *Capture, allocator: std.mem.Allocator) void {
++    var values = capture.bodies.valueIterator();
++    while (values.next()) |body| body.deinit(allocator);
++    capture.bodies.deinit(allocator);
++}
++
++pub fn add(capture: *Capture, allocator: std.mem.Allocator, io: std.Io, func: InternPool.Index, air: Air, source: *const OwnershipSource) !void {
++    if (func == .none or source.entries.items.len != air.instructions.len or source.inline_frame != null or source.in_cleanup) return error.InvalidCapture;
++    for (source.inline_frames.items, 0..) |frame, index| {
++        if (frame.parent) |parent| if (parent >= index) return error.InvalidCapture;
++    }
++    for (source.entries.items) |maybe_fact| if (maybe_fact) |fact| {
++        if (fact.inline_frame) |frame| if (frame >= source.inline_frames.items.len) return error.InvalidCapture;
++    };
++    var instructions = try air.instructions.toMultiArrayList().clone(allocator);
++    errdefer instructions.deinit(allocator);
++    var extra = try air.extra.clone(allocator);
++    errdefer extra.deinit(allocator);
++    var entries = try source.entries.clone(allocator);
++    errdefer entries.deinit(allocator);
++    var inline_frames = try source.inline_frames.clone(allocator);
++    errdefer inline_frames.deinit(allocator);
++
++    capture.mutex.lockUncancelable(io);
++    defer capture.mutex.unlock(io);
++    if (capture.sealed) return error.CaptureSealed;
++    const slot = try capture.bodies.getOrPut(allocator, func);
++    if (slot.found_existing) return error.DuplicateFunction;
++    slot.value_ptr.* = .{
++        .air = .{ .instructions = instructions.slice(), .extra = extra },
++        .source = .{ .entries = entries, .inline_frames = inline_frames },
++    };
++}
++
++pub fn seal(capture: *Capture, io: std.Io) !void {
++    capture.mutex.lockUncancelable(io);
++    defer capture.mutex.unlock(io);
++    if (capture.sealed) return error.CaptureSealed;
++    if (capture.bodies.count() == 0) return error.EmptyCapture;
++    capture.sealed = true;
++}
++
++pub fn sealedBodies(capture: *Capture, io: std.Io) !*const std.AutoHashMapUnmanaged(InternPool.Index, Body) {
++    capture.mutex.lockUncancelable(io);
++    defer capture.mutex.unlock(io);
++    if (!capture.sealed) return error.CaptureNotSealed;
++    return &capture.bodies;
++}
++
++test "captured body outlives and is independent of the sema buffers" {
++    const a = std.testing.allocator;
++    var capture: Capture = .{};
++    defer capture.deinit(a);
++    var instructions: std.MultiArrayList(Air.Inst) = .empty;
++    try instructions.append(a, .{ .tag = .unreach, .data = .{ .no_op = {} } });
++    var air: Air = .{ .instructions = instructions.slice(), .extra = .empty };
++    try air.extra.append(a, 42);
++    var source: OwnershipSource = .{};
++    try source.entries.append(a, null);
++    try capture.add(a, std.testing.io, .void_type, air, &source);
++    air.instructions.set(0, .{ .tag = .trap, .data = .{ .no_op = {} } });
++    air.extra.items[0] = 9;
++    air.deinit(a);
++    source.deinit(a);
++    try std.testing.expectError(error.CaptureNotSealed, capture.sealedBodies(std.testing.io));
++    try capture.seal(std.testing.io);
++    const body = (try capture.sealedBodies(std.testing.io)).get(.void_type).?;
++    try std.testing.expectEqual(Air.Inst.Tag.unreach, body.air.instructions.items(.tag)[0]);
++    try std.testing.expectEqual(@as(u32, 42), body.air.extra.items[0]);
++    try std.testing.expectEqual(@as(usize, 1), body.source.entries.items.len);
++}
++
++test "capture fails closed on duplicates, missing facts, and post-seal writes" {
++    const a = std.testing.allocator;
++    var capture: Capture = .{};
++    defer capture.deinit(a);
++    var instructions: std.MultiArrayList(Air.Inst) = .empty;
++    try instructions.append(a, .{ .tag = .unreach, .data = .{ .no_op = {} } });
++    var air: Air = .{ .instructions = instructions.slice(), .extra = .empty };
++    defer air.deinit(a);
++    var source: OwnershipSource = .{};
++    defer source.deinit(a);
++    try std.testing.expectError(error.EmptyCapture, capture.seal(std.testing.io));
++    try std.testing.expectError(error.InvalidCapture, capture.add(a, std.testing.io, .void_type, air, &source));
++    try source.entries.append(a, null);
++    try capture.add(a, std.testing.io, .void_type, air, &source);
++    try std.testing.expectError(error.DuplicateFunction, capture.add(a, std.testing.io, .void_type, air, &source));
++    try capture.seal(std.testing.io);
++    try std.testing.expectError(error.CaptureSealed, capture.add(a, std.testing.io, .bool_type, air, &source));
++}
++
++test "concurrent capture retains each body once" {
++    const a = std.testing.allocator;
++    const io = std.testing.io;
++    var capture: Capture = .{};
++    defer capture.deinit(a);
++    var instructions: std.MultiArrayList(Air.Inst) = .empty;
++    try instructions.append(a, .{ .tag = .unreach, .data = .{ .no_op = {} } });
++    var air: Air = .{ .instructions = instructions.slice(), .extra = .empty };
++    defer air.deinit(a);
++    var source: OwnershipSource = .{};
++    defer source.deinit(a);
++    try source.entries.append(a, null);
++    const Worker = struct {
++        fn run(target: *Capture, allocator: std.mem.Allocator, test_io: std.Io, value: Air, facts: *const OwnershipSource, index: u32, failed: *std.atomic.Value(bool)) void {
++            target.add(allocator, test_io, @fromBackingInt(index), value, facts) catch failed.store(true, .monotonic);
++        }
++    };
++    var failed = std.atomic.Value(bool).init(false);
++    var threads: [8]std.Thread = undefined;
++    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &capture, a, io, air, &source, @as(u32, @intCast(index + 1)), &failed });
++    for (threads) |thread| thread.join();
++    try std.testing.expect(!failed.load(.monotonic));
++    try capture.seal(io);
++    try std.testing.expectEqual(@as(usize, threads.len), (try capture.sealedBodies(io)).count());
++}

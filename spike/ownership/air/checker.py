@@ -247,6 +247,47 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
 
 
+def counted_iterations(node: Instruction, state: State) -> int | None:
+    if node.tag != 'loop' or node.operands != () or len(node.arms) != 1:
+        return None
+    body = node.arms[0]
+    if len(body) != 5:
+        return None
+    load, block, add, store, repeat = body
+    if ([load.tag, block.tag, add.tag, repeat.tag] != ['load', 'block', 'add', 'repeat']
+            or store.tag not in ('store', 'store_safe') or load.result_type != 'usize'
+            or not load.operands or len(load.operands) != 1 or load.operands[0].kind != 'ref'
+            or block.operands != () or len(block.arms) != 1 or len(block.arms[0]) != 3
+            or add.result_type != 'usize'
+            or add.operands != (Operand('ref', load.number), Operand('constant', 1, 'usize'))
+            or store.operands != (load.operands[0], Operand('ref', add.number))
+            or repeat.operands != (Operand('ref', node.number),)):
+        return None
+    cast, compare, branch = block.arms[0]
+    if (cast.tag != 'bit_cast' or cast.result_type != 'u64' or cast.operands != (Operand('ref', load.number),)
+            or compare.tag != 'cmp_lt' or not compare.operands or len(compare.operands) != 2
+            or compare.operands[0] != Operand('ref', cast.number) or branch.tag != 'cond_br'
+            or branch.operands != (Operand('ref', compare.number),) or len(branch.arms) != 2
+            or len(branch.arms[1]) != 1 or branch.arms[1][0].tag != 'br'
+            or branch_target(branch.arms[1][0]) in (None, block.number, node.number)):
+        return None
+    bound = compare.operands[1]
+    slot_ref = operand_ref(load.operands[0])
+    slot = state.env.get(slot_ref) if slot_ref is not None else None
+    if (bound.kind != 'constant' or bound.type_name != 'u64' or type(bound.value) is not int
+            or not 0 <= bound.value < 2**64 or slot is None or slot.poison
+            or slot.initialization != 'definite' or len(slot.tokens) != 1):
+        return None
+    token = next(iter(slot.tokens))
+    initial = state.memory.get((token.region, ()))
+    if (token.path or state.kind.get(token.region) != 'stack' or token.region in state.status
+            or token.region in state.uncertain or initial is None or initial.poison
+            or initial.initialization != 'definite' or type(initial.constant) is not int
+            or not 0 <= initial.constant < 2**64):
+        return None
+    return max(0, bound.value - initial.constant) + 1
+
+
 def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
     if (default_panic and function.declaration is not None and function.declaration in PANIC_MESSAGE_LENGTHS
@@ -350,6 +391,7 @@ class Checker:
         self.merges: set[str] = set()
         self.iterations = 0
         self.teardown_depth = 0
+        self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
 
     def unknown(self, reason: str):
@@ -1775,7 +1817,25 @@ class Checker:
         elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
             out = get(len(operands) - 1)
             if tag == 'bit_cast' and not pointer_type(operands[0]):
+                integer = out
                 out = Value()
+                if (self.active and node.result_type == 'u64' and type(integer.constant) is int
+                        and 0 <= integer.constant < 2**64 and not integer.poison
+                        and integer.initialization == 'definite' and not integer.tokens and not integer.fields):
+                    name = self.active[-1]
+                    if name not in self.result_types:
+                        pending = list(self.functions[name][0].body)
+                        types = {}
+                        while pending:
+                            definition = pending.pop()
+                            types[definition.number] = definition.result_type
+                            for arm in definition.arms:
+                                pending.extend(arm)
+                        self.result_types[name] = types
+                    ref = operand_ref(operands[-1])
+                    source_type = self.result_types[name].get(ref) if ref is not None else operand_type(operands[-1])
+                    if source_type in ('usize', 'u64'):
+                        out = Value(constant=integer.constant)
             array = re.fullmatch(r'\*(?:const )?\[([0-9]+)\](.+)', node.result_type or '')
             if out.array is not None and (array is None or out.array != (int(array[1]), array[2], 'pointer')):
                 out = dataclasses.replace(out, array=None)
@@ -1965,7 +2025,9 @@ class Checker:
             previous = None
             exits = []
             site = 'loop:' + frame + ':' + node.number
-            for _ in range(32):
+            limit = counted_iterations(node, state)
+            returns_at_entry = len(self.exit_stack[-1]) if self.exit_stack else 0
+            for _ in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
                 for head_state in head:
@@ -1985,6 +2047,12 @@ class Checker:
                 exits = self.join(exits, site + ':exit')
                 if not backedges:
                     break
+                if limit is not None:
+                    if len(backedges) != 1 or (self.exit_stack and len(self.exit_stack[-1]) - returns_at_entry > 32):
+                        self.unknown('budget:loop')
+                        break
+                    head = backedges
+                    continue
                 widen_loop(head + backedges)
                 self.normalize_alternatives(backedges)
                 head = self.select(backedges, site)
@@ -2119,6 +2187,9 @@ class Checker:
         return [state]
 
     def select(self, states: list[State], site: str) -> list[State]:
+        if len(states) <= 1:
+            self.peak_alternatives = max(self.peak_alternatives, len(states))
+            return states
         unique = {}
         cache: CanonicalCache = {}
         for state in states:

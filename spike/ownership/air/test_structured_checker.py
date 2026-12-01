@@ -17,6 +17,35 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_counted_loop_preserves_the_exit_counter_and_executes_its_body(self):
+        loc = SourceLocation('count.zig', 1, 1)
+        ref = lambda number: Operand('ref', str(number))
+        integer = lambda value: Operand('constant', value, 'usize')
+        def node(number, tag, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands),
+                               result_type=result_type, source=loc)
+        for start, limit in ((0, 49), (3, 2)):
+            with self.subTest(start=start, limit=limit):
+                loop = node(5, 'loop', arms=([node(6, 'load', (ref(0),), 'usize'),
+                    node(7, 'block', arms=([node(8, 'bit_cast', (ref(6),), 'u64'),
+                        node(9, 'cmp_lt', (ref(8), Operand('constant', limit, 'u64')), 'bool'),
+                        node(10, 'cond_br', (ref(9),), arms=(
+                            [node(11, 'store_safe', (ref(1), ref(6))), node(12, 'br', (ref(7),))],
+                            [node(13, 'br', (ref(4),))]))],)),
+                    node(14, 'add', (ref(6), integer(1)), 'usize'),
+                    node(15, 'store_safe', (ref(0), ref(14))), node(16, 'repeat', (ref(5),))],))
+                body = [node(0, 'alloc', result_type='*usize'), node(1, 'alloc', result_type='*usize'),
+                        node(2, 'store_safe', (ref(0), integer(start))), node(3, 'store_safe', (ref(1), integer(71))),
+                        node(4, 'block', arms=([loop],)), node(17, 'load', (ref(1),), 'usize'),
+                        node(18, 'ret_safe', (ref(17),))]
+                function = Function('count', [], body, 'root:count.zig::count')
+                checker = Checker({'count': [function]}, [], lambda _: '', corpus=CorpusCapability('x'))
+                checker.active = ['count']
+                normal, errors = checker.function(function, State(), [], 'count')
+                self.assertFalse(errors)
+                self.assertEqual({value.constant for _, value in normal}, {limit - 1 if start < limit else 71})
+                self.assertFalse(checker.unproven)
+
     def test_pointer_field_getter_requires_contents_and_checks_callers(self):
         source = SourceLocation('getter.zig', 1, 1)
         ref = lambda index: Operand('ref', str(index))

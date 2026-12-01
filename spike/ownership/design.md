@@ -16,7 +16,7 @@ The source disagrees with the current plan in six places. The rest of this desig
 2. **`src/Air/Liveness.zig` output cannot be reused.** Liveness runs only inside the codegen job, after legalization (`PerThread.zig:4531-4541`), which is after the export point. It also tracks only SSA operand deaths (`Liveness.zig:24-45`), not values stored in memory. The checker needs its own reachability over abstract memory. The checker computes SSA liveness from exported control flow and uses. Memory reachability is independent of SSA liveness.
 3. **ZIR lives at `lib/std/zig/Zir.zig`.** There is no `src/Zir.zig`.
 4. **The "indirect call" fixtures do not make runtime-indirect calls in AIR.** `const f: *const fn ... = &take` is comptime-known. `analyzeCall` dereferences comptime-known function pointers (`Sema.zig:6687-6703`), and the AIR `call` operand is an interned pointer to `take`'s `Nav`. The callee is therefore known statically. The same holds for both `escape/callback_context_*` fixtures. The later `calls/runtime_pointer_*` fixtures exercise truly runtime-indirect calls as well.
-5. **"Disabling the export leaves the compiler byte-identical" can only mean "spike patches not applied".** Patch 0008 embeds `build_id` in the binary (`src/owned.zig`, `owned.build_id`). `docs/provenance.md` defines that ID over the ordered patch digests, so any spike-patched build has a different ID and different bytes. The spike build entry point with export disabled must build the qualified compiler unchanged. A patched compiler must also carry a distinct build ID, so its caches and `identity.json` never claim to be the qualified compiler.
+5. **"Disabling the export leaves the compiler byte-identical" can only mean "spike patches not applied".** The release provenance patch in the repository’s top-level `patches/` embeds `build_id` in the binary (`src/owned.zig`, `owned.build_id`). `docs/provenance.md` defines that ID over the ordered patch digests, so any spike-patched build has a different ID and different bytes. The spike build entry point with export disabled must build the qualified compiler unchanged. A patched compiler must also carry a distinct build ID, so its caches and `identity.json` never claim to be the qualified compiler.
 6. **Some fixture categories are trivial at the AIR level.** `const alias = p` produces no AIR instruction: `p` and `alias` are the same SSA ref, with only a `dbg_var_val` when not stripped. BorrIR's reloaded-slot failure appears only in LLVM after Debug spills. Memory provenance is exercised by `copies/slice_*` (where `&items` creates an alloc through `analyzeRef`, `Sema.zig:31149-31160`), `constness/*`, `escape/callback_context_*`, `container/*`, and `arena/*`. §6 recommends adding fixtures for these gaps.
 
 ## 1. Model
@@ -90,7 +90,7 @@ Its summary is `returns contents(*arg0 .value)`, or for the btree, `returns chil
 
 `l = &value.left` and `r = &value.right` are sibling tokens on paths `[.field(0)]` and `[.field(1)]` of the same stack region. A write through `l` suspends only overlapping tokens, and the paths diverge at different field indices, so `r` is never suspended (and vice versa).
 
-In `dynamic_index_unproven`, `&values[i]` and `&values[j]` have paths `[.elem(?)]` and `[.elem(?)]`. Each may overlap the other, so the write through `l` *possibly* suspends `r`, and the use of `r` is `unproven(possible-overlap)`. The reason must be possible overlap, not a missing contract (§6).
+In `dynamic_index_unproven`, both addresses have `[.elem(?)]` paths. Under R4 the write through `l` can overlap and suspend `r`, so strict checking reports `possible-overlap`. Both modes report `unknown-provenance` for the independent uncertainty in the indexed load.
 
 ## 2. Where the facts come from
 
@@ -348,7 +348,7 @@ The existing textual AIR prototype writes one JSON record per checked function w
 | copies/return_valid | accepted | same | B cr ds | accepted | |
 | copies/slice_invalid | rejected | Rh Rs M P(`elem(0)`) I | B cr ds | rejected | `&items` creates an alloc+store (Sema.zig:31149-31160); load returns the stored token |
 | copies/slice_valid | accepted | same | B cr ds | accepted | |
-| disjoint/dynamic_index_unproven | unproven | Rh P(`elem(?)`) T A memset | B al fr dn | unproven | Reason must be `possible-overlap` at `r.* += 1` (20:5); `dn` must exist, or the reason becomes `missing-effect` |
+| disjoint/dynamic_index_unproven | unproven | Rh P(`elem(?)`) T A memset | B al fr dn | unproven | Strict mode adds `possible-overlap` at `r.* += 1` (20:5). Both modes retain `unknown-provenance`. The `dn` contract discharges its own call effect. |
 | disjoint/fields_valid | accepted | Rs P(field 0/1) T A | B | accepted | Disjoint field paths |
 | escape/callback_context_invalid | rejected | Rs M C(set: `(*arg0).p := stack`) Esc | B | rejected | Rejected in `set` (R3); main's `consume(ctx.p)` also sees `Dead`. Callback is comptime-known |
 | escape/callback_context_valid | accepted | Rh Rs M C(set: `(*arg0).p := arg1`) A | B cr ds | accepted | |
@@ -367,8 +367,8 @@ The table describes intended strict-mode verdicts, not completed O4 results. O4 
 
 - **The original 40 depend on trusted contracts.** Without trusted `print` and `DebugAllocator.deinit` contracts, every fixture would be `unproven(missing-effect)`. Their bodies contain stderr locking, atomics, and asm. Every `accepted` is "accepted under trusted B".
 - **The allocator and container contracts require trust** where their bodies cannot be verified (§4.2). The `container/*` and `arena/*` pairs test the contract mechanism, not inference.
-- **`disjoint/dynamic_index_unproven` depends on R4**, which goes beyond Zig semantics. O4 should assert the reason code, not just the verdict.
-- **`cleanup/errdefer_valid` depends on exit-kind refinement.** It is the one place where the design is deliberately path-sensitive.
+- **`disjoint/dynamic_index_unproven` exercises both provenance and R4.** Require the independent uncertainty in both modes and the overlap reason in strict mode.
+- **`cleanup/errdefer_valid` depends on exit-kind refinement.** The checker carries separate normal and error states into the cleanup body.
 - **Gaps closed in the corpus.** Four pairs were added after this design: `copies/var_reload_*` (a `var` alias with a reload), `calls/runtime_pointer_*` (a truly runtime function pointer, `unproven` without a callback contract), `disjoint/overlap_*` (definite overlap, `rejected` under R4), and `arena/copy_deinit_*` (deinit through a by-value copy, `unproven`). O4 must reach these verdicts too.
 
 ## 7. Risks and open questions
@@ -379,5 +379,5 @@ The table describes intended strict-mode verdicts, not completed O4 results. O4 
 - **Threads.** Out of scope. The model assumes one thread. Atomics on pointer cells are unproven. Thread-spawn APIs have no contract and are therefore unproven.
 - **Side-table cost.** Measure export and analysis costs separately, including time, peak memory, record size and analyzed instance count. No side-table size or disabled-path cost is established yet. Byte identity is preserved only by not applying the patches (§0.5).
 - **R4 strictness.** It will reject legitimate Zig aliasing, for example intrusive lists or two cursors writing one buffer. Measure the rejection rate on BPOZ (O5) before treating R4 as default. Default mode drops R4; the fixture expectation for each mode must still account for other independent uncertainty.
-- **Identity canonicalization.** Anonymous types rendered by byte offset change when unrelated edits shift the file. Within one source snapshot this is acceptable, but cross-revision diffs of results will churn. Open: use the ZIR source hash of the container instead.
+- **Identity canonicalization.** Anonymous types rendered by byte offset change when unrelated edits shift the file. A pinned snapshot is the reproducibility boundary. Cross-revision identity stability is deferred.
 - **Incremental compilation.** Excluded for the spike. Re-analysis would need record replacement keyed by `AnalUnit`, plus deletion handling.

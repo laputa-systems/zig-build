@@ -75,6 +75,8 @@ def _source(value: object) -> SourceLocation | None:
     if value is None:
         return None
     value = _object(value, 'source')
+    if value.keys() - {'file', 'line', 'column', 'end_line', 'end_column', 'context'}:
+        raise ValueError('unexpected source fields')
     file = _string(value.get('file'), 'source file')
     line = _index(value.get('line'), 'source line', 1)
     column = _index(value.get('column'), 'source column', 1)
@@ -94,6 +96,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
     body = []
     for raw in value:
         raw = _object(raw, 'instruction')
+        if raw.keys() != {'index', 'tag', 'operands', 'arms', 'source', 'result_type'}:
+            raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
         if index in indices:
             raise ValueError(f'duplicate instruction index: {index}')
@@ -113,8 +117,6 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                 references.add(operand.value)
             elif operand.kind == 'function':
                 functions.add(operand.value)
-        if 'source' not in raw or 'result_type' not in raw:
-            raise ValueError('instruction source and result_type are required')
         body.append(Instruction(index, tag, '',
                                 [_body(arm, indices, references, functions) for arm in arms],
                                 operands=operands, source=_source(raw['source']),
@@ -157,6 +159,8 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 elif complete:
                     raise ValueError('record after complete footer')
                 elif kind == 'func':
+                    if record.keys() - {'kind', 'id', 'decl', 'file', 'body', 'source_digest'}:
+                        raise ValueError('unexpected function fields')
                     name = _string(record.get('id'), 'function id')
                     if name in result:
                         raise ValueError(f'duplicate function: {name}')
@@ -175,6 +179,8 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                         raise ValueError('function count mismatch or empty export')
                     if record.get('sha256') != records_digest.hexdigest():
                         raise ValueError('export footer digest mismatch')
+                    if record.keys() != {'kind', 'functions', 'sha256'}:
+                        raise ValueError('unexpected completion fields')
                     complete = True
                 else:
                     raise ValueError('unexpected record kind')

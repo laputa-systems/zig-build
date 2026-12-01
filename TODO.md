@@ -1,7 +1,16 @@
 Prefix: ZIG
-Next: 4
+Next: 5
 
 # Open work
+### ZIG-4 · P1 · Owned Zig rejects ARM NEON bfloat16 loads
+
+- **Area:** Clang resource headers
+- **Where:** scripts/build.py, tests/qual/extracted/smoke.sh, and joshuarli/ghostty pkg/highway
+- **Problem:** Ghostty at d67649370f fails make lint with zig-build release-9572e4f3f4438a9abb2a97fb33c78e8488ad1e25. Compile a C file containing #include <arm_neon.h> and bfloat16x8_t load(const bfloat16_t *p) { return vld1q_bf16(p); } with zig cc -target aarch64-macos.13.0 -mcpu=apple_m1+bf16 -c fixture.c -o fixture.o. Upstream Zig 0.17.1 succeeds. The owned compiler fails on __builtin_neon_vld1q_bf16 in its bundled arm_neon.h. Using the linked LLVM 23.1.5 SDK's arm_neon.h, arm_bf16.h and arm_vector_types.h with -I makes the pinned compiler pass.
+- **Recommendation:** Stage matching NEON resource headers from the verified LLVM SDK, add an extracted compiler fixture, qualify all supported release targets, then rerun Ghostty make lint before changing its compiler pin.
+- **Fix with:** root-cause
+- **Effort:** M
+
 ### ZIG-1 · P3 · Define numeric build-time and binary-size gates for the distributed Zig
 
 - **Area:** Performance

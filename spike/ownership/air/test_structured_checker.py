@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from checker import Checker, State, Token, Value, aggregate, structured_contract
-from contracts import ALLOCATOR_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
 
@@ -97,6 +97,22 @@ class StructuredCheckerTests(unittest.TestCase):
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_arena_contracts_require_exact_source_and_signature(self):
+        bindings = (
+            (1050, ('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),
+            (1294, ('mem.Allocator',), 'heap.ArenaAllocator', 'arena-init'),
+            (1422, ('heap.ArenaAllocator',), 'void', 'arena-deinit'),
+            (3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'), 'bool', 'arena-reset'),
+        )
+        for offset, parameters, result, effect in bindings:
+            declaration = f'std:heap/ArenaAllocator.zig::@{offset}'
+            with self.subTest(effect=effect):
+                self.assertEqual(match_declaration(declaration, ARENA_SOURCE, result, parameters)[1], effect)
+                self.assertIsNone(match_declaration(declaration, 'a' * 64, result, parameters))
+                self.assertIsNone(match_declaration(declaration.replace('std:', 'root:'), ARENA_SOURCE, result, parameters))
+                self.assertIsNone(match_declaration(declaration, ARENA_SOURCE, result, parameters + ('u32',)))
+                self.assertIsNone(match_declaration(declaration, ARENA_SOURCE, 'u32', parameters))
 
     def test_btree_contracts_require_pinned_declaration_and_exact_specialization(self):
         tree = BTREE_RECEIVER

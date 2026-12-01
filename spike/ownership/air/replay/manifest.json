@@ -197,7 +197,7 @@
     "bootstrap/python.lock": "6cd240e467b68eacb875ff35f466f44a8cb9d68d1f2204a42039dea8f1fbced3",
     "sources.lock.json": "004cde316f4a56c6119e0bdba4b2450dbe44bd81f9f6bc5736d663dde397c8ba",
     "spike/ownership/air/checker.py": "4c7006563e52323729b7186b79927373065ec83e4d5b3b32d99fc707a833093a",
-    "spike/ownership/air/contracts.py": "54cd1d9066c093012e3a6438e2c2a2654dbd180fa2b34651aeb01811ddc9ecf6",
+    "spike/ownership/air/contracts.py": "d9ad0ded232b45516a5e0b81d77c6a9984ea200aa84d497291387883446606a3",
     "spike/ownership/air/liveness.py": "3563f01992968de1572b049991c682a7cc011829d905db9d705e95a193806f10",
     "spike/ownership/air/parser.py": "978276cf7da7df3c17556cfa51eae733ba68dedb0072934a0dc24156b01d2ab8",
     "spike/ownership/air/replay/intern_destroy_invalid.air.gz": "0975159e4e1b111c619bb7e4aa5ce4a5685d3f2d85f6df39e0c77c6292594031",

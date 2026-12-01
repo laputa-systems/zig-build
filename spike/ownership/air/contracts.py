@@ -61,6 +61,7 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
 
 
 ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+ARENA_SOURCE = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
 DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 BTREE_SOURCE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
 BTREE_RECEIVER = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
@@ -136,6 +137,17 @@ def match_declaration(declaration: str | None, source_digest: str | None,
         if (declaration == 'std:mem/Allocator.zig::@7141' and parameters == ('mem.Allocator', '*u8')
                 and result_type == 'void'):
             return declaration, 'free-one', 'reviewed allocator vtable destruction for u8'
+    if source_digest == ARENA_SOURCE:
+        bindings = {
+            1050: (('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),
+            1294: (('mem.Allocator',), 'heap.ArenaAllocator', 'arena-init'),
+            1422: (('heap.ArenaAllocator',), 'void', 'arena-deinit'),
+            3876: (('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'), 'bool', 'arena-reset'),
+        }
+        for offset, (expected_parameters, expected_result, effect) in bindings.items():
+            if (declaration == f'std:heap/ArenaAllocator.zig::@{offset}' and parameters == expected_parameters
+                    and result_type == expected_result):
+                return declaration, effect, 'reviewed arena allocator lifetime effect'
     if source_digest == DEBUG_ALLOCATOR_SOURCE and parameters == (DEBUG_ALLOCATOR_RECEIVER,):
         if declaration == 'std:heap/debug_allocator.zig::@14227' and result_type == 'mem.Allocator':
             return declaration, 'allocator-handle', 'reviewed allocator handle construction'

@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, State, Token, Value, aggregate, structured_contract
-from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from checker import Checker, State, Token, Value, aggregate, clone_state, merge_states, rename_state, structured_contract
+from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
 
@@ -97,6 +97,104 @@ class StructuredCheckerTests(unittest.TestCase):
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_arena_origins_prove_only_uncopied_receivers(self):
+        def fn(offset, parameters):
+            args = [Instruction(str(i), 'arg', '', [], result_type=parameter, operands=()) for i, parameter in enumerate(parameters)]
+            return [Function(str(offset), [], args, f'std:heap/ArenaAllocator.zig::@{offset}', 'heap/ArenaAllocator.zig', ARENA_SOURCE)]
+        functions = {'init': fn(1294, ('mem.Allocator',)),
+                     'handle': fn(1050, ('*heap.ArenaAllocator',)),
+                     'deinit': fn(1422, ('heap.ArenaAllocator',)),
+                     'reset': fn(3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'))}
+        def node(number, result):
+            return Instruction(str(number), 'call', '', [], operands=(), result_type=result)
+        def setup():
+            checker = Checker(functions, [], lambda _: '')
+            state = State()
+            original = Value(frozenset({Token('stack:original', (), (1, 1))}))
+            copy = Value(frozenset({Token('stack:copy', (), (1, 1))}))
+            state.kind.update({'stack:original': 'stack', 'stack:copy': 'stack', 'heap:original': 'heap'})
+            state.owner['heap:original'] = frozenset({'stack:original'})
+            arena = checker.call(state, node(1, 'heap.ArenaAllocator'), [Value()], 'init', 'frame')[0][1]
+            checker.memory_store(state, original, arena)
+            return checker, state, original, copy
+        for effect in ('deinit', 'reset'):
+            for copied in (False, True):
+                with self.subTest(effect=effect, copied=copied):
+                    checker, state, original, copy = setup()
+                    if copied:
+                        checker.memory_store(state, copy, checker.memory_load(state, original))
+                        state.kind['heap:copy'] = 'heap'
+                        state.owner['heap:copy'] = frozenset({'stack:copy'})
+                    receiver = checker.memory_load(state, original) if effect == 'deinit' else original
+                    checker.call(state, node(2, 'void' if effect == 'deinit' else 'bool'), [receiver], effect, 'frame')
+                    self.assertEqual('arena-origin' in checker.unproven, copied)
+                    self.assertIn('heap:original', state.status)
+                    self.assertEqual('heap:original' in state.uncertain, copied)
+        checker, state, original, copy = setup()
+        checker.memory_store(state, copy, checker.memory_load(state, original))
+        state.kind['heap:copy'] = 'heap'
+        state.owner['heap:copy'] = frozenset({'stack:copy'})
+        copied_receiver = checker.memory_load(state, copy)
+        checker.call(state, node(2, 'void'), [copied_receiver], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        self.assertIn('heap:copy', state.uncertain)
+        checker, state, original, _ = setup()
+        checker.active.append('root')
+        checker.call(state, node(3, 'void'), [original], None, 'frame')
+        checker.active.pop()
+        checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        checker, state, original, copy = setup()
+        checker.memory_store(state, copy, checker.memory_load(state, original))
+        allocator = checker.call(state, node(3, 'mem.Allocator'), [copy], 'handle', 'frame')[0][1]
+        allocator_args = [Instruction('0', 'arg', '', [], result_type='mem.Allocator', operands=())]
+        checker.functions['create'] = [Function('create', [], allocator_args, 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR_SOURCE)]
+        allocated_state, allocated = checker.call(state, node(4, 'error{OutOfMemory}!*u8'), [allocator], 'create', 'frame')[0]
+        allocated_region = next(iter(allocated.tokens)).region
+        self.assertEqual(allocated_state.owner[allocated_region], frozenset({'stack:copy'}))
+        checker.call(allocated_state, node(5, 'void'), [checker.memory_load(allocated_state, copy)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        self.assertIn(allocated_region, allocated_state.uncertain)
+        checker, state, original, copy = setup()
+        checker.memory_store(state, copy, original)
+        checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        checker, state, original, copy = setup()
+        state.env.update({'0': copy, '1': original})
+        copier = Instruction('9', 'memcpy', '', [], operands=(Operand('ref', '0'), Operand('ref', '1')))
+        checker.instruction(state, copier, 'frame', 1)
+        checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        checker, state, original, _ = setup()
+        state.owner['heap:original'] = frozenset({'stack:original', 'stack:other'})
+        checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
+        self.assertIn('heap:original', state.uncertain)
+        self.assertIn('arena-origin', checker.unproven)
+        checker, state, original, copy = setup()
+        branch = clone_state(state)
+        checker.memory_store(branch, copy, checker.memory_load(branch, original))
+        joined = merge_states([state, branch], 'join')
+        checker.call(joined, node(2, 'void'), [checker.memory_load(joined, original)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        checker, state, original, copy = setup()
+        state.arena_slots['arena:other'] = ('stack:copy', ())
+        rename_state(state, 'stack:copy', 'stack:original')
+        checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+        checker, state, original, _ = setup()
+        checker.call(state, node(1, 'heap.ArenaAllocator'), [Value()], 'init', 'frame')
+        checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
+        self.assertIn('arena-origin', checker.unproven)
+
+    def test_arena_observe_requires_authorized_target_and_exact_source(self):
+        declaration = 'std:mem.zig::@182998'
+        parameters = ('*heap.ArenaAllocator',)
+        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', parameters, arena_observe=True)[1], 'observe')
+        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', parameters))
+        self.assertIsNone(match_declaration(declaration, 'a' * 64, 'void', parameters, arena_observe=True))
+        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('*u8',), arena_observe=True))
+        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'u8', parameters, arena_observe=True))
 
     def test_arena_contracts_require_exact_source_and_signature(self):
         bindings = (

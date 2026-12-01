@@ -61,6 +61,7 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
 
 
 ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+MEM_SOURCE = 'db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e'
 ARENA_SOURCE = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
 DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 BTREE_SOURCE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
@@ -78,7 +79,7 @@ DEBUG_ALLOCATOR_RECEIVER = (
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, arena_observe: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
     if source_digest == BTREE_SOURCE:
@@ -133,6 +134,9 @@ def match_declaration(declaration: str | None, source_digest: str | None,
         if (declaration == 'std:mem/Allocator.zig::@7141' and parameters == ('mem.Allocator', '*u8')
                 and result_type == 'void'):
             return declaration, 'free-one', 'reviewed allocator vtable destruction for u8'
+    if (arena_observe and source_digest == MEM_SOURCE and declaration == 'std:mem.zig::@182998'
+            and parameters == ('*heap.ArenaAllocator',) and result_type == 'void'):
+        return declaration, 'observe', 'reviewed x86_64 arena pointer compiler barrier'
     if source_digest == ARENA_SOURCE:
         bindings = {
             1050: (('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),

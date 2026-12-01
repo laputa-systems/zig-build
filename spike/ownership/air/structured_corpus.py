@@ -217,7 +217,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                               and fixture_inventory(fixture_paths, SPIKE / 'fixtures') == inventory)
                 if sqlite or print_safe:
                     with export.open('rb') as stream:
-                        capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite, print_safe)
+                        capability = CorpusCapability(hashlib.file_digest(stream, 'sha256').hexdigest(), sqlite, print_safe, arena_observe=print_safe)
                     checker_seconds, checker_rss = measured_corpus_check(
                         export, compiler_digest, path, kind == 'clients', strip, capability, result_file, Path(directory) / 'checker.stderr')
                 else:

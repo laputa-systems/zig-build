@@ -1,0 +1,45 @@
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -1199,0 +1200 @@
++    ownership_probe,
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -3552,10 +3552,7 @@
+-        var buffer: [4096]u8 = undefined;
+-        const stderr = std.debug.lockStderr(&buffer);
+-        defer std.debug.unlockStderr();
+-        const w = &stderr.file_writer.interface;
+-        w.writeAll("{\"kind\":\"ownership-probe\",\"complete\":false,\"name\":") catch @panic("ownership probe write failed");
+-        std.json.Stringify.value(ip.getNav(func.owner_nav).fqn.toSlice(ip), .{}, w) catch @panic("ownership probe write failed");
+-        w.writeAll(",\"body\":") catch @panic("ownership probe write failed");
+-        @import("../Ownership.zig").writeBody(air, w, air.getMainBody(), zcu, &ownership_source) catch @panic("ownership probe write failed");
+-        w.writeAll("}\n") catch @panic("ownership probe write failed");
+-        w.flush() catch @panic("ownership probe write failed");
++        writeOwnershipProbe(air, zcu, &ownership_source, ip.getNav(func.owner_nav).fqn.toSlice(ip)) catch |err| switch (err) {
++            error.OutOfMemory, error.Canceled => |e| return e,
++            else => |e| {
++                comp.lockAndSetMiscFailure(.ownership_probe, "unable to write ownership probe: {t}", .{e});
++                return error.AlreadyReported;
++            },
++        };
+@@ -3571,0 +3569,20 @@
++}
++
++fn writeOwnershipProbe(air: Air, zcu: *Zcu, source: *const @import("../OwnershipSource.zig"), name: []const u8) !void {
++    var buffer: [4096]u8 = undefined;
++    const stderr = std.debug.lockStderr(&buffer);
++    defer std.debug.unlockStderr();
++    const w = &stderr.file_writer.interface;
++    emitOwnershipProbe(air, zcu, source, name, w) catch |err| switch (err) {
++        error.WriteFailed => return stderr.file_writer.err orelse error.OutOfMemory,
++        else => return err,
++    };
++}
++
++fn emitOwnershipProbe(air: Air, zcu: *Zcu, source: *const @import("../OwnershipSource.zig"), name: []const u8, w: *std.Io.Writer) !void {
++    try w.writeAll("{\"kind\":\"ownership-probe\",\"complete\":false,\"name\":");
++    try std.json.Stringify.value(name, .{}, w);
++    try w.writeAll(",\"body\":");
++    try @import("../Ownership.zig").writeBody(air, w, air.getMainBody(), zcu, source);
++    try w.writeAll("}\n");
++    try w.flush();

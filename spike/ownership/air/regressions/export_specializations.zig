@@ -34,3 +34,11 @@ fn Factory(comptime n: u8) type {
 export fn scoped() u8 {
     return Factory(1).value() +% Factory(2).value();
 }
+
+noinline fn fromSignature(comptime T: type, value: u8) u8 {
+    return if (T == fn () callconv(.naked) void) value else value +% 1;
+}
+
+export fn nested(value: u8) u8 {
+    return fromSignature(fn () callconv(.naked) void, value) +% fromSignature(fn () void, value);
+}

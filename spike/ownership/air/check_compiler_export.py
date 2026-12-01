@@ -53,6 +53,7 @@ def check_stream(work: Path, compiler: Path, source: Path, *, strip: bool,
         ('escape', 'rejected', None),
         ('wide', 'accepted', b'noinline fn fromSized('),
         ('scoped', 'accepted', b'noinline fn value('),
+        ('nested', 'accepted', b'noinline fn fromSignature('),
     )
     for name, verdict, generic_declaration in cases:
         offset = source_bytes.index(f'export fn {name}('.encode())

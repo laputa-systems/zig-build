@@ -58,3 +58,32 @@
 +        else => try out.writeAll("{\"unsupported\":\"aggregate element\"}"),
 @@ -81,0 +137 @@
 +            .aggregate, .undef => try writeAggregateValue(out, zcu, interned, 0),
+@@ -290,0 +347,28 @@
++
++test "canonical aggregate operands serialize interned booleans and undefined" {
++    const allocator = std.testing.allocator;
++    const io = std.testing.io;
++    var zcu: Zcu = undefined;
++    zcu.gpa = allocator;
++    zcu.intern_pool = .empty;
++    const ip = &zcu.intern_pool;
++    try ip.init(allocator, io, 1);
++    defer ip.deinit(allocator, io);
++    const array = try ip.get(allocator, io, .main, .{ .array_type = .{
++        .len = 3,
++        .child = .bool_type,
++        .sentinel = .none,
++    } });
++    const absent = try ip.get(allocator, io, .main, .{ .undef = .bool_type });
++    const item = try ip.get(allocator, io, .main, .{ .aggregate = .{
++        .ty = array,
++        .storage = .{ .elems = &.{.bool_true, .bool_false, absent} },
++    } });
++    var out: std.Io.Writer.Allocating = .init(allocator);
++    defer out.deinit();
++    try writeAggregateValue(&out.writer, &zcu, item, 0);
++    try std.testing.expectEqualStrings(
++        "{\"aggregate\":[{\"constant\":true,\"type\":\"bool\"},{\"constant\":false,\"type\":\"bool\"},{\"undefined\":true,\"type\":\"bool\"}],\"type\":\"[3]bool\"}",
++        out.written(),
++    );
++}

@@ -566,3 +566,15 @@ The 42/48 textual reference has three causes across its six remaining disagreeme
 | `arena/{copy_deinit,deinit,reset}_valid` | `arena-origin` | By-value `ArenaAllocator.deinit` is unconditionally marked uncertain. The checker sees the load's source place in these controls, but needs to distinguish the original arena state from an aliasing or copied state before that place can discharge the teardown requirement. |
 | `copies/slice_{valid,invalid}` | `unknown-provenance` | The one-element array initializer stores its pointer as a field path. The slice projection loads an element path and misses the stored pointer. Typed aggregate and projection facts must preserve the same array element identity through both operations. |
 | `constness/mutable_value_valid` | `unknown-provenance` | The program's `main` binds the map argument when it calls `getPtr`. The standalone `getPtr` root returns a pointer loaded from a field of an otherwise opaque parameter. The checker must describe that returned alias and its parameter precondition. |
+
+### Compiled source probe
+
+The versioned experimental compiler built from the patch series through `0007` on macOS arm64. Its source recipe digest was `86b1950409a3692008df8ee2fa230340f33efc61ee7008b2eefab2ffbb8dbeaa` and executable SHA-256 was `18054f8105d6e96aa014051b8d261fde87f5e470f17c0167d6d00081c3f617e0`. Fresh `build-obj -target x86_64-linux -O Debug -fno-llvm -fno-emit-bin -fno-incremental --ownership-probe` runs with independent caches gave both roots and consistent source points in the debug and stripped modes.
+
+| Stale path operation | Source in both modes |
+| --- | --- |
+| Fallible allocation, result `error{OutOfMemory}!*u8` | `export_pair.zig:19:34` |
+| Void call inside the inline release | `inline_release.zig:4:22` |
+| Load through the stale pointer | `export_pair.zig:22:5` |
+
+The typed probe remains incomplete. In particular, the void call's callee is an explicitly unsupported interned operand and the stream has no canonical header or completion. The structured checker rejected it. The standalone identity and stream modules passed three and two Zig tests respectively. A separate Zig driver produced bytes that the structured reader validated.

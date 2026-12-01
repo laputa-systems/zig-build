@@ -100,6 +100,44 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
 
 Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. The structured contract registry covers the small allocation/free bring-up pair. The compiler exporter remains in progress.
 
+### Compiler producer bring-up
+
+The experimental compiler patches live in [patches/o4](patches/o4). The textual AIR recipe above applies only the top-level patch. For a compiler producer build, start from the pinned Zig 0.17.1 source archive and apply both directories in numbered order. The traversal switch `--ownership-probe` writes explicitly incomplete diagnostic JSON to stderr. The structured reader rejects that stream. The probe and the canonical encoder have separate output paths.
+
+The bring-up currently includes the source-fact capture and resolution hooks, the bounded identity encoder, and the canonical transport. The encoder rejects unsupported compiler shapes until they have a deterministic representation. The producer must connect real declaration and specialization facts to that encoder and provide the complete export inventory to the transport.
+
+With the pinned source and Zig 0.17.1 bootstrap from the textual recipe, the experimental macOS arm64 build uses the bootstrap compiler's LLVM backend and separate caches.
+
+```sh
+mkdir -p "$PWD/.work/tmp"
+O4_DIR=$(mktemp -d "$PWD/.work/tmp/ownership-o4.XXXXXXXX")
+mkdir -p "$O4_DIR/source" "$O4_DIR/tmp"
+cp -R "$PINNED_SOURCE/." "$O4_DIR/source"
+for patch_file in spike/ownership/patches/*.patch spike/ownership/patches/o4/*.patch; do
+    patch --batch --forward --fuzz=0 -d "$O4_DIR/source" -p1 < "$patch_file" || exit 1
+done
+export TMPDIR="$O4_DIR/tmp"
+export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
+(
+    cd "$O4_DIR/source" || exit 1
+    digest=$(cat src/main.zig src/Compilation.zig src/Zcu/PerThread.zig \
+        src/Ownership.zig src/Sema.zig src/OwnershipSource.zig | shasum -a 256)
+    "$OFFICIAL_ZIG" build -Doptimize=ReleaseFast -Ddebug-extensions=true \
+        -Denable-llvm=false -Duse-llvm=true -Dno-langref=true \
+        "-Dversion-string=0.17.1+ownership.${digest%% *}" --prefix "$O4_DIR/out" -j2
+) || exit 1
+for strip_flag in -fno-strip -fstrip; do
+    "$O4_DIR/out/bin/zig" build-obj -target x86_64-linux -O Debug -fno-llvm \
+        -fno-emit-bin -fno-incremental --ownership-probe "$strip_flag" \
+        --cache-dir "$O4_DIR/local$strip_flag" --global-cache-dir "$O4_DIR/global$strip_flag" \
+        spike/ownership/air/regressions/export_pair.zig 2>"$O4_DIR/air$strip_flag.jsonl" || exit 1
+done
+jaq -c 'select(.name == "export_pair.stale") | .body[] | recurse(.arms[][]?) |
+    select(.tag == "call" or .tag == "load") | {tag, result_type, source}' "$O4_DIR/air-fstrip.jsonl"
+```
+
+The qualified build identity includes the downstream commit and dirty state. For the unpatched byte-reproduction check, run the normal release build from a clean checkout of [the qualified source revision](../../docs/evidence.md), `9572e4f`, with the same producer inputs. Turning off a flag in a spike-patched binary cannot reproduce those bytes.
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

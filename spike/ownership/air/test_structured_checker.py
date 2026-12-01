@@ -50,6 +50,44 @@ class StructuredCheckerTests(unittest.TestCase):
         copied.status['allocation'] = (4, 2)
         self.assertIsNone(known_bytes(copied, second))
 
+    def test_coverage_counts_distinct_interpreted_and_trusted_instances_per_root(self):
+        root_a, root_b, helper, trusted = ('a' * 64, 'b' * 64, 'c' * 64, 'd' * 64)
+        location = SourceLocation('root:coverage.zig', 1, 1)
+        def inst(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=location, result_type=result_type)
+        def call(index, callee, result, *args):
+            return inst(index, 'call', (Operand('function', callee), *args), result)
+        void = Operand('constant', None, 'void')
+        allocator = Operand('ref', '0')
+        body_a = [inst(0, 'alloc', result_type='*mem.Allocator'),
+                  call(1, helper, 'void'), call(2, helper, 'void'),
+                  call(3, trusted, 'error{OutOfMemory}!*u8', allocator), inst(4, 'ret', (void,))]
+        body_b = [inst(0, 'alloc', result_type='*mem.Allocator'),
+                  call(1, trusted, 'error{OutOfMemory}!*u8', allocator), inst(2, 'ret', (void,))]
+        functions = {
+            root_a: [Function(root_a, [], body_a, 'root:coverage.zig::@0', 'coverage.zig')],
+            root_b: [Function(root_b, [], body_b, 'root:coverage.zig::@1', 'coverage.zig')],
+            helper: [Function(helper, [], [inst(0, 'ret', (void,))], 'root:coverage.zig::@2', 'coverage.zig')],
+            trusted: [Function(trusted, [], [inst(0, 'arg', result_type='mem.Allocator'), inst(1, 'ret', (void,))],
+                               'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR_SOURCE)],
+        }
+        checker = Checker(functions, [], lambda _: '')
+        for root, interpreted in ((root_a, [root_a, helper]), (root_b, [root_b])):
+            result = checker.check(root)
+            self.assertEqual(result['interpreted_instances'], sorted(interpreted))
+            self.assertEqual(result['interpreted_instance_count'], len(interpreted))
+            self.assertEqual(result['contract_instances'], [trusted])
+            self.assertEqual(result['trusted_instance_count'], 1)
+            self.assertEqual(result['trusted_only_instances'], [trusted])
+            self.assertEqual(result['trusted_only_instance_count'], 1)
+        direct = checker.check(trusted)
+        self.assertEqual(direct['interpreted_instances'], [trusted])
+        self.assertEqual(direct['contract_instances'], [])
+        self.assertEqual(direct['trusted_only_instances'], [])
+        limited = Checker(functions, [], lambda _: '', visit_budget=2).check(root_a)
+        self.assertEqual(limited['interpreted_instances'], [root_a])
+        self.assertEqual(limited['contract_instances'], [])
+
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')

@@ -63,7 +63,7 @@ class StructuredCorpusTests(unittest.TestCase):
                 return output, 1.0, 42
             record = {'verdict': 'accepted', 'violations': [], 'unproven': [], 'contracts': []}
             def check_fake(_argv, output, _errors):
-                output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}]))
+                output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}, 3]))
                 return 0.2, 55
             with patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_corpus_check', side_effect=lambda export, compiler_digest, source, client, strip, capability, output, errors: check_fake(None, output, errors)), redirect_stdout(io.StringIO()) as output:
                 run(compiler, 'fixtures', None, 'escape/stack_valid', False)
@@ -71,7 +71,7 @@ class StructuredCorpusTests(unittest.TestCase):
             self.assertEqual(len(set(directories)), 4)
             self.assertTrue(all(not path.exists() for path in directories))
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
-            self.assertTrue(all(row['export_peak_rss_bytes'] == 42 and row['checker_peak_rss_bytes'] == 55 and row['checker_sha256'] and row['contracts_sha256'] for row in rows))
+            self.assertTrue(all(row['exported_instance_count'] == 3 and row['export_peak_rss_bytes'] == 42 and row['checker_peak_rss_bytes'] == 55 and row['checker_sha256'] and row['contracts_sha256'] for row in rows))
 
     def test_fixture_capability_uses_reviewed_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -91,7 +91,7 @@ class StructuredCorpusTests(unittest.TestCase):
                 self.assertTrue(capability.print_safe)
                 self.assertTrue(capability.reviewed_fixtures)
                 self.assertFalse(capability.sqlite)
-                output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}]))
+                output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}, 3]))
                 return 0.2, 55
             with patch('structured_corpus.SPIKE', root), patch('pathlib.Path.glob', return_value=[source] * 48), patch('structured_corpus.PRINT_FIXTURE_INVENTORY', digest), patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_corpus_check', side_effect=check_fake), redirect_stdout(io.StringIO()):
                 run(compiler, 'fixtures', None, None, False)
@@ -141,7 +141,7 @@ class StructuredCorpusTests(unittest.TestCase):
                 self.assertTrue(client and capability.print_safe)
                 def record(verdict):
                     return {'verdict': verdict, 'records': [{'verdict': verdict, 'violations': [], 'unproven': [], 'contracts': []}], 'check_seconds': 0.1}
-                output.write_text(json.dumps(['digest', ['identity'], {'strict': record('rejected'), 'default': record('accepted')}]))
+                output.write_text(json.dumps(['digest', ['identity'], {'strict': record('rejected'), 'default': record('accepted')}, 3]))
                 return 0.2, 55
             with patch('structured_corpus.validate_bpoz_checkout'), patch('structured_corpus.client_modules', return_value={}), patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_corpus_check', side_effect=check_fake), redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(run(compiler, 'clients', root, 'sqlite_dupe_valid', True), 0)
@@ -161,8 +161,9 @@ class StructuredCorpusTests(unittest.TestCase):
             function = Function('id', [], [], 'root:main.zig::@0', 'main.zig', hashlib.sha256(source.read_bytes()).hexdigest())
             with patch('structured_corpus.read_export', return_value=({'id': [function]}, 'digest')), patch('structured_corpus.Checker') as checker:
                 checker.return_value.check.return_value = {'verdict': 'accepted'}
-                _, _, modes = check_export(export, 'a' * 64, source, True, False)
+                _, _, modes, exported = check_export(export, 'a' * 64, source, True, False)
                 self.assertEqual(list(modes), ['strict', 'default'])
+                self.assertEqual(exported, 1)
                 self.assertIsNone(checker.call_args.kwargs['corpus'])
                 with self.assertRaisesRegex(ValueError, 'capability'):
                     check_export(export, 'a' * 64, source, True, False, True)

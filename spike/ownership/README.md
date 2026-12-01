@@ -98,7 +98,7 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
     /path/to/ownership.jsonl 'root:export_specializations.zig::@77'
 ```
 
-Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records.
+Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. It counts all exported instances separately from the distinct instance IDs whose bodies were interpreted for each root. The records also list trusted instance IDs and distinguish trusted-only instances; a body interpreted directly can also be trusted at another call site.
 
 The structured corpus runner checks the fixture or client sources before binding default debug output. Printing a byte slice reads the underlying storage. A nonempty slice needs live backing. The corrupt-switch panic contract requires a direct call to the pinned default handler. Structured switches export the selector and each prong body. The checker visits all prongs because the stream does not encode case labels.
 

@@ -1,0 +1,88 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+index 818fe8c6..cecbbcdb 100644
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -16,2 +16,3 @@ pub const Type = union(enum) {
+     vector: struct { child: *const Type, len: u32 },
++    tuple: []const TupleField,
+     optional: *const Type,
+@@ -42,2 +43,4 @@ pub const Type = union(enum) {
+
++pub const TupleField = struct { ty: Type, comptime_value: ?*const Value };
++
+ pub const FunctionType = struct {
+@@ -165,2 +168,13 @@ const Encoder = struct {
+             },
++            .tuple => |fields| {
++                try self.byte(15);
++                try self.number(fields.len);
++                for (fields) |field| {
++                    try self.ty(field.ty, depth + 1);
++                    if (field.comptime_value) |item| {
++                        try self.byte(1);
++                        try self.value(item.*, depth + 1);
++                    } else try self.byte(0);
++                }
++            },
+             .optional => |child| {
+@@ -660 +674,37 @@ test "enum optional and vector identities preserve their discriminators" {
+ }
++
++test "tuple types retain ordered types and comptime fields" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    var v: Value = .{ .boolean = true };
++    var fields = [_]TupleField{
++        .{ .ty = .bool, .comptime_value = null },
++        .{ .ty = .bool, .comptime_value = &v },
++    };
++    var parameter: Type = .{ .tuple = &fields };
++    const f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&parameter)), .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    fields[0].comptime_value = &v;
++    fields[1].comptime_value = null;
++    const swapped = try encode(a, instance);
++    defer a.free(swapped);
++    try std.testing.expect(!std.mem.eql(u8, first, swapped));
++    fields[0].comptime_value = null;
++    fields[1].comptime_value = &v;
++    v.boolean = false;
++    const changed = try encode(a, instance);
++    defer a.free(changed);
++    try std.testing.expect(!std.mem.eql(u8, first, changed));
++    v.boolean = true;
++    fields[0].ty = .{ .int = .{ .signed = false, .bits = 8 } };
++    const other_type = try encode(a, instance);
++    defer a.free(other_type);
++    try std.testing.expect(!std.mem.eql(u8, first, other_type));
++    fields[0].ty = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++    fields[0].ty = .bool;
++    v = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+index f1cbd06d..5a23fc8d 100644
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -115,2 +115,18 @@ fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snaps
+         },
++        .tuple_type => |tuple| tuple_type: {
++            const types = tuple.types.get(ip);
++            const values = tuple.values.get(ip);
++            if (types.len != values.len) return error.Unsupported;
++            const fields = try a.alloc(Identity.TupleField, types.len);
++            for (types, values, fields) |field_type, field_value, *result| {
++                if (field_type == .none) return error.Unsupported;
++                const comptime_value = if (field_value == .none) null else translated: {
++                    const item = try a.create(Identity.Value);
++                    item.* = try value(a, zcu, field_value, snapshot, depth + 1);
++                    break :translated item;
++                };
++                result.* = .{ .ty = try ty(a, zcu, field_type, depth + 1, snapshot), .comptime_value = comptime_value };
++            }
++            break :tuple_type .{ .tuple = fields };
++        },
+         .vector_type => |vector| vector_type: {

@@ -1,0 +1,16 @@
+noinline fn tagged(comptime n: u8, value: u8) u8 {
+    return n +% value;
+}
+
+export fn live(value: u8) u8 {
+    return tagged(1, value) +% tagged(2, value);
+}
+
+noinline fn identity(p: *u8) *u8 {
+    return p;
+}
+
+export fn escape(value: u8) *u8 {
+    var local = value;
+    return identity(&local);
+}

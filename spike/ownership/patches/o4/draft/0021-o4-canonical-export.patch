@@ -1,0 +1,365 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -9 +9,27 @@
+-pub fn writeBody(air: Air, out: *std.Io.Writer, body: []const Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource) anyerror!void {
++pub const FunctionIds = std.AutoHashMapUnmanaged(InternPool.Index, [64]u8);
++
++pub const References = struct {
++    functions: *const FunctionIds,
++    defined: std.DynamicBitSetUnmanaged,
++    used: std.DynamicBitSetUnmanaged,
++
++    pub fn init(a: std.mem.Allocator, count: usize, functions: *const FunctionIds) !References {
++        var defined = try std.DynamicBitSetUnmanaged.initEmpty(a, count);
++        errdefer defined.deinit(a);
++        return .{ .functions = functions, .defined = defined, .used = try .initEmpty(a, count) };
++    }
++
++    pub fn deinit(refs: *References, a: std.mem.Allocator) void {
++        refs.defined.deinit(a);
++        refs.used.deinit(a);
++    }
++
++    pub fn validate(refs: References) !void {
++        var it = refs.used.iterator(.{});
++        while (it.next()) |index| {
++            if (!refs.defined.isSet(index)) return error.MissingInstruction;
++        }
++    }
++};
++
++pub fn writeBody(air: Air, out: *std.Io.Writer, body: []const Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource, refs: ?*References) anyerror!void {
+@@ -13 +39 @@
+-        try writeInst(air, out, index, zcu, source);
++        try writeInst(air, out, index, zcu, source, refs);
+@@ -25 +51,20 @@
+-fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool) !void {
++fn writeIndex(out: *std.Io.Writer, index: Air.Inst.Index, refs: ?*References) !void {
++    if (refs) |r| {
++        if (@backingInt(index) >= r.used.capacity()) return error.InvalidInstructionIndex;
++        r.used.set(@backingInt(index));
++    }
++    try out.print("{{\"ref\":{d}}}", .{@backingInt(index)});
++}
++
++fn writeCallee(out: *std.Io.Writer, zcu: *Zcu, function: InternPool.Index, refs: ?*References) !void {
++    if (refs) |r| {
++        const id = r.functions.get(function) orelse return error.MissingCalleeBody;
++        try out.print("{{\"function\":\"{s}\"}}", .{id});
++    } else {
++        try out.writeAll("{\"unsupported\":\"callee instance identity\",\"declaration\":");
++        try writeDeclaration(out, zcu, function);
++        try out.writeByte('}');
++    }
++}
++
++fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, refs: ?*References) !void {
+@@ -33 +78 @@
+-        try out.print("{{\"ref\":{d}}}", .{@backingInt(index)});
++        try writeIndex(out, index, refs);
+@@ -46,5 +91,2 @@
+-                if (callee) {
+-                    try out.writeAll("{\"unsupported\":\"callee instance identity\",\"declaration\":");
+-                    try writeDeclaration(out, zcu, interned);
+-                    try out.writeByte('}');
+-                } else try out.writeAll("{\"unsupported\":\"interned operand\"}");
++                if (callee) try writeCallee(out, zcu, interned, refs)
++                else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+@@ -60,3 +102 @@
+-                                        try out.writeAll("{\"unsupported\":\"callee instance identity\",\"declaration\":");
+-                                        try writeDeclaration(out, zcu, resolved.value);
+-                                        try out.writeByte('}');
++                                        try writeCallee(out, zcu, resolved.value, refs);
+@@ -81 +121,6 @@
+-fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource) !void {
++fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource, refs: ?*References) !void {
++    if (@backingInt(index) >= air.instructions.len) return error.InvalidInstructionIndex;
++    if (refs) |r| {
++        if (r.defined.isSet(@backingInt(index))) return error.DuplicateInstruction;
++        r.defined.set(@backingInt(index));
++    }
+@@ -87 +132,3 @@
+-        .trap, .unreach, .dbg_stmt, .dbg_empty_stmt => {},
++        .trap, .unreach, .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val,
++        .dbg_arg_inline, .save_err_return_trace_index,
++        .set_err_return_trace => {},
+@@ -94 +141 @@
+-        .struct_field_ptr_index_2, .struct_field_ptr_index_3 => try writeRef(out, data.ty_op.operand, zcu, false),
++        .struct_field_ptr_index_2, .struct_field_ptr_index_3 => try writeRef(out, data.ty_op.operand, zcu, false, refs),
+@@ -96 +143 @@
+-        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => try writeRef(out, data.un_op, zcu, false),
++        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => try writeRef(out, data.un_op, zcu, false, refs),
+@@ -101 +148 @@
+-            try writeRef(out, data.bin_op.lhs, zcu, false);
++            try writeRef(out, data.bin_op.lhs, zcu, false, refs);
+@@ -103 +150 @@
+-            try writeRef(out, data.bin_op.rhs, zcu, false);
++            try writeRef(out, data.bin_op.rhs, zcu, false, refs);
+@@ -106,2 +153,3 @@
+-            try out.print("{{\"ref\":{d}}},", .{@backingInt(data.br.block_inst)});
+-            try writeRef(out, data.br.operand, zcu, false);
++            try writeIndex(out, data.br.block_inst, refs);
++            try out.writeByte(',');
++            try writeRef(out, data.br.operand, zcu, false, refs);
+@@ -109,4 +157,4 @@
+-        .repeat => try out.print("{{\"ref\":{d}}}", .{@backingInt(data.repeat.loop_inst)}),
+-        .cond_br => try writeRef(out, air.unwrapCondBr(index).condition, zcu, false),
+-        .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union, zcu, false),
+-        .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr, zcu, false),
++        .repeat => try writeIndex(out, data.repeat.loop_inst, refs),
++        .cond_br => try writeRef(out, air.unwrapCondBr(index).condition, zcu, false, refs),
++        .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union, zcu, false, refs),
++        .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr, zcu, false, refs),
+@@ -115 +163 @@
+-            try writeRef(out, call.callee, zcu, true);
++            try writeRef(out, call.callee, zcu, true, refs);
+@@ -118 +166 @@
+-                try writeRef(out, arg, zcu, false);
++                try writeRef(out, arg, zcu, false, refs);
+@@ -125,2 +173,2 @@
+-        .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body, zcu, source),
+-        .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body, zcu, source),
++        .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body, zcu, source, refs),
++        .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body, zcu, source, refs),
+@@ -129 +177 @@
+-            try writeBody(air, out, branch.then_body, zcu, source);
++            try writeBody(air, out, branch.then_body, zcu, source, refs);
+@@ -131 +179 @@
+-            try writeBody(air, out, branch.else_body, zcu, source);
++            try writeBody(air, out, branch.else_body, zcu, source, refs);
+@@ -133,2 +181,2 @@
+-        .@"try", .try_cold => try writeBody(air, out, air.unwrapTry(index).else_body, zcu, source),
+-        .try_ptr, .try_ptr_cold => try writeBody(air, out, air.unwrapTryPtr(index).else_body, zcu, source),
++        .@"try", .try_cold => try writeBody(air, out, air.unwrapTry(index).else_body, zcu, source, refs),
++        .try_ptr, .try_ptr_cold => try writeBody(air, out, air.unwrapTryPtr(index).else_body, zcu, source, refs),
+@@ -140 +188 @@
+-            try writeSource(out, zcu, source, fact, resolved);
++            try writeSource(out, zcu, source, fact, resolved, refs != null);
+@@ -151 +199 @@
+-fn writeSource(out: *std.Io.Writer, zcu: *Zcu, source: *const OwnershipSource, fact: OwnershipSource.Fact, resolved: OwnershipSource.Resolved) !void {
++fn writeSource(out: *std.Io.Writer, zcu: *Zcu, source: *const OwnershipSource, fact: OwnershipSource.Fact, resolved: OwnershipSource.Resolved, canonical: bool) !void {
+@@ -161 +209 @@
+-    try writeSpanFields(out, zcu, resolved);
++    try writeSpanFields(out, zcu, resolved, canonical);
+@@ -168 +216 @@
+-                try writeSpanFields(out, zcu, call);
++                try writeSpanFields(out, zcu, call, canonical);
+@@ -182 +230 @@
+-fn writeSpanFields(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved) !void {
++fn writeSpanFields(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved, canonical: bool) !void {
+@@ -185 +233,8 @@
+-    try path.writer.print("{f}", .{resolved.file.path.fmt(zcu.comp)});
++    if (canonical) {
++        const module = resolved.file.mod orelse return error.MissingSourceModule;
++        const identity = try OwnershipDeclaration.classifyModule(zcu.gpa, module, zcu.root_mod, zcu.std_mod);
++        defer if (identity == .dependency) zcu.gpa.free(identity.dependency);
++        try writeModuleKey(&path.writer, identity);
++        try path.writer.writeByte(':');
++        try path.writer.writeAll(resolved.file.sub_file_path);
++    } else try path.writer.print("{f}", .{resolved.file.path.fmt(zcu.comp)});
+@@ -195,0 +251,18 @@
++pub fn writeModuleKey(out: *std.Io.Writer, module: OwnershipDeclaration.Declaration.Module) !void {
++    switch (module) {
++        .root => try out.writeAll("root"),
++        .std => try out.writeAll("std"),
++        .dependency => |path| {
++            try out.writeAll("dep");
++            for (path) |segment| {
++                if (segment.len == 0) return error.InvalidModuleAlias;
++                for (segment) |c| {
++                    if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidModuleAlias;
++                }
++                try out.writeByte('/');
++                try out.writeAll(segment);
++            }
++        },
++    }
++}
++
+--- a/src/OwnershipInventory.zig
++++ b/src/OwnershipInventory.zig
+@@ -68 +68,3 @@
+-pub fn emit(zcu: *Zcu) !void {
++pub const Digests = struct { content: [32]u8, configuration: [32]u8 };
++
++pub fn collect(zcu: *Zcu, canonical: bool) !?Digests {
+@@ -71 +73 @@
+-        zcu.multi_module_err != null) return;
++        zcu.multi_module_err != null) return null;
+@@ -79 +81,7 @@
+-        try append(a, &entries, "source", try moduleId(a, zcu, file.mod orelse return error.MissingModule), file.sub_file_path, bytes);
++        const id = try moduleId(a, zcu, file.mod orelse return error.MissingModule);
++        try append(a, &entries, "source", id, file.sub_file_path, bytes);
++        if (canonical and !file.is_builtin) {
++            // File paths are observable through @src even when diagnostics use module-relative names.
++            const full_path = try file.path.toAbsolute(&zcu.comp.dirs, a);
++            try append(a, &entries, "source-path", id, file.sub_file_path, full_path);
++        }
+@@ -108,2 +116,8 @@
+-    const result = try Inventory.digest(entries.items);
+-    const options = try moduleConfigurationDigest(a, zcu);
++    return .{
++        .content = try Inventory.digest(entries.items),
++        .configuration = try moduleConfigurationDigest(a, zcu),
++    };
++}
++
++pub fn emit(zcu: *Zcu) !void {
++    const digests = try collect(zcu, false) orelse return;
+@@ -114 +128 @@
+-    w.print("{{\"kind\":\"ownership-input-inventory\",\"complete\":false,\"scope\":\"content-only\",\"sha256\":\"{s}\",\"module_configuration_sha256\":\"{s}\"}}\n", .{ std.fmt.bytesToHex(result, .lower), std.fmt.bytesToHex(options, .lower) }) catch return stderr.file_writer.err orelse error.OutOfMemory;
++    w.print("{{\"kind\":\"ownership-input-inventory\",\"complete\":false,\"scope\":\"content-only\",\"sha256\":\"{s}\",\"module_configuration_sha256\":\"{s}\"}}\n", .{ std.fmt.bytesToHex(digests.content, .lower), std.fmt.bytesToHex(digests.configuration, .lower) }) catch return stderr.file_writer.err orelse error.OutOfMemory;
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -8,0 +9 @@
++    file_index: Zcu.File.Index,
+@@ -52,0 +54 @@
++        .file_index = file_index,
+@@ -79,0 +82 @@
++        .file_index = tracked.file,
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -797,0 +798 @@
++    \\  --ownership-export           Write ownership facts to stdout after a successful no-binary Zig build
+@@ -1820 +1821 @@
+-                    } else if (mem.eql(u8, arg, "--ownership-capture")) {
++                    } else if (mem.eql(u8, arg, "--ownership-export")) {
+@@ -3628 +3629 @@
+-            fatal("--ownership-capture requires a non-incremental Zig build with -fno-emit-bin and no compiler server or probe", .{});
++            fatal("--ownership-export requires a non-incremental Zig build with -fno-emit-bin and no compiler server or probe", .{});
+@@ -4903,12 +4904,10 @@
+-        comp.ownership_bodies.seal(comp.io) catch |err| {
+-            comp.lockAndSetMiscFailure(.ownership_capture, "unable to finish ownership capture: {t}", .{err});
+-            var capture_errors = try comp.getAllErrorsAlloc();
+-            defer capture_errors.deinit(comp.gpa);
+-            capture_errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
+-            return error.CompileErrorsReported;
+-        };
+-        comp.lockAndSetMiscFailure(.ownership_capture, "ownership export is incomplete", .{});
+-        var capture_errors = try comp.getAllErrorsAlloc();
+-        defer capture_errors.deinit(comp.gpa);
+-        capture_errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
+-        return error.CompileErrorsReported;
++        @import("OwnershipExport.zig").emit(comp) catch |err| switch (err) {
++            error.OutOfMemory, error.Canceled => |e| return e,
++            else => {
++                comp.lockAndSetMiscFailure(.ownership_capture, "unable to export ownership facts: {t}", .{err});
++                var capture_errors = try comp.getAllErrorsAlloc();
++                defer capture_errors.deinit(comp.gpa);
++                capture_errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
++                return error.CompileErrorsReported;
++            },
++        };
+@@ -4915,0 +4915 @@
++
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -3606 +3606 @@
+-    try @import("../Ownership.zig").writeBody(air, w, air.getMainBody(), zcu, source);
++    try @import("../Ownership.zig").writeBody(air, w, air.getMainBody(), zcu, source, null);
+--- /dev/null
++++ b/src/OwnershipExport.zig
+@@ -0,0 +1,103 @@
++const std = @import("std");
++const Compilation = @import("Compilation.zig");
++const Declaration = @import("OwnershipDeclaration.zig");
++const Instance = @import("OwnershipInstance.zig");
++const Inventory = @import("OwnershipInventory.zig");
++const Ownership = @import("Ownership.zig");
++const Stream = @import("OwnershipStream.zig");
++const Sha256 = std.crypto.hash.sha2.Sha256;
++
++fn compilerDigest(io: std.Io) ![32]u8 {
++    const file = try std.process.openExecutable(io, .{});
++    defer file.close(io);
++    var reader = file.reader(io, &.{});
++    var buffer: [8192]u8 = undefined;
++    var hash = Sha256.init(.{});
++    while (true) {
++        const n = reader.interface.readSliceShort(&buffer) catch |err| return reader.err orelse err;
++        hash.update(buffer[0..n]);
++        if (n < buffer.len) break;
++    }
++    return hash.finalResult();
++}
++
++fn validSourceFile(file: []const u8) bool {
++    if (!std.unicode.utf8ValidateSlice(file) or std.mem.indexOfAny(u8, file, "\\:") != null) return false;
++    var components = std.mem.splitScalar(u8, file, '/');
++    while (components.next()) |part| {
++        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
++    }
++    return true;
++}
++
++pub fn emit(comp: *Compilation) !void {
++    const zcu = comp.zcu orelse return error.MissingZigCompilation;
++    if (comp.config.any_c_source_files) return error.UnsupportedCInputs;
++    try comp.ownership_bodies.seal(comp.io);
++    const bodies = try comp.ownership_bodies.sealedBodies(comp.io);
++    const snapshot = try Inventory.collect(zcu, true) orelse return error.IncompleteInputInventory;
++    var input_hash = Sha256.init(.{});
++    input_hash.update("zig-ownership-v2-inputs");
++    input_hash.update(&snapshot.content);
++    input_hash.update(&snapshot.configuration);
++    input_hash.update(&comp.cache_parent.hash.peekBin());
++    const inputs = input_hash.finalResult();
++
++    var arena = std.heap.ArenaAllocator.init(comp.gpa);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var ids: Ownership.FunctionIds = .empty;
++    try ids.ensureUnusedCapacity(a, bodies.count());
++    var keys = bodies.keyIterator();
++    while (keys.next()) |key| {
++        const index = key.*;
++        const encoded = try Instance.encode(a, zcu, index, inputs);
++        var digest: [32]u8 = undefined;
++        Sha256.hash(encoded, &digest, .{});
++        ids.putAssumeCapacityNoClobber(index, std.fmt.bytesToHex(digest, .lower));
++    }
++    const records = try a.alloc(Stream.Record, bodies.count());
++    var it = bodies.iterator();
++    for (records) |*record| {
++        const entry = it.next().?;
++        const index = entry.key_ptr.*;
++        const body = entry.value_ptr;
++        const id = ids.getPtr(index).?;
++        const declaration = try Declaration.resolve(a, zcu, index);
++        defer declaration.deinit(a);
++        if (!validSourceFile(declaration.file)) return error.InvalidDeclarationFile;
++        const file = zcu.fileByIndex(declaration.file_index);
++        const source = file.source orelse return error.MissingSourceBytes;
++        var source_digest: [32]u8 = undefined;
++        Sha256.hash(source, &source_digest, .{});
++
++        var key = std.Io.Writer.Allocating.init(a);
++        defer key.deinit();
++        try Ownership.writeModuleKey(&key.writer, declaration.module);
++        try key.writer.print(":{s}::@{d}", .{ declaration.file, declaration.byte_offset });
++
++        var out = std.Io.Writer.Allocating.init(a);
++        defer out.deinit();
++        try out.writer.print("{{\"kind\":\"func\",\"id\":\"{s}\",\"decl\":", .{id});
++        try std.json.Stringify.value(key.written(), .{}, &out.writer);
++        try out.writer.writeAll(",\"file\":");
++        try std.json.Stringify.value(declaration.file, .{}, &out.writer);
++        try out.writer.print(",\"source_digest\":\"{s}\",\"body\":", .{std.fmt.bytesToHex(source_digest, .lower)});
++        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids);
++        defer refs.deinit(a);
++        try Ownership.writeBody(body.air, &out.writer, body.air.getMainBody(), zcu, &body.source, &refs);
++        try refs.validate();
++        try out.writer.writeByte('}');
++        record.* = .{ .id = id, .json = try out.toOwnedSlice() };
++    }
++
++    const target = try comp.root_mod.resolved_target.result.zigTriple(a);
++    const bytes = try Stream.encode(a, .{
++        .compiler_build_id = &std.fmt.bytesToHex(try compilerDigest(comp.io), .lower),
++        .inputs_sha256 = &std.fmt.bytesToHex(inputs, .lower),
++        .target = target,
++        .optimize = @tagName(comp.root_mod.optimize_mode),
++        .strip = comp.root_mod.strip,
++    }, records);
++    try std.Io.File.stdout().writeStreamingAll(comp.io, bytes);
++}

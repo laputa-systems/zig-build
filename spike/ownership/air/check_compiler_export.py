@@ -1,0 +1,95 @@
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from checker import Checker
+from structured import read_export
+
+
+def command(zig: Path, source: Path, cache: Path, strip: bool) -> list[str]:
+    return [
+        str(zig), 'build-obj', '-target', 'x86_64-linux', '-O', 'Debug', '-fno-llvm',
+        '-fno-emit-bin', '-fno-incremental', '-fno-error-tracing', '--ownership-export',
+        '-fstrip' if strip else '-fno-strip',
+        '--cache-dir', str(cache / 'local'), '--global-cache-dir', str(cache / 'global'),
+        str(source),
+    ]
+
+
+def check_stream(work: Path, compiler: Path, source: Path, strip: bool) -> None:
+    outputs = []
+    for cache in ('first', 'second'):
+        outputs.append(subprocess.run(command(compiler, source, work / cache, strip),
+                                      cwd=work, capture_output=True, check=True).stdout)
+    if outputs[0] != outputs[1]:
+        raise ValueError('ownership export changed across fresh caches')
+    stream = work / 'facts.jsonl'
+    stream.write_bytes(outputs[0])
+    functions, _ = read_export(stream)
+    metadata = json.loads(outputs[0].split(b'\n', 1)[0])
+    with compiler.open('rb') as binary:
+        compiler_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+    if metadata['compiler_build_id'] != compiler_digest:
+        raise ValueError('ownership header does not identify the invoked compiler')
+    if metadata['strip'] != strip:
+        raise ValueError('ownership header does not identify the strip option')
+
+    declaration_prefix = f'root:{source.name}::@'
+    specializations = {
+        identity for identity, body in functions.items()
+        if body[0].declaration == declaration_prefix + '0'
+    }
+    if len(specializations) != 2:
+        raise ValueError('two specializations of one declaration must have distinct IDs')
+
+    source_bytes = source.read_bytes()
+    for name, verdict in (('live', 'accepted'), ('escape', 'rejected')):
+        offset = source_bytes.index(f'export fn {name}('.encode())
+        (identity,) = [key for key, body in functions.items()
+                       if body[0].declaration == f'{declaration_prefix}{offset}']
+        result = Checker(functions, [], lambda _: '', False, alternatives=4).check(identity)
+        if result['verdict'] != verdict or result['unproven']:
+            raise ValueError(f'{name}, strip={strip}: {result}')
+        if name == 'live':
+            calls = [
+                node.operands[0].value for node in functions[identity][0].body
+                if node.tag == 'call' and node.operands
+            ]
+            if len(calls) != 2 or set(calls) != specializations:
+                raise ValueError('direct calls do not identify the two specializations')
+        elif result['violations'] != [
+            ('R3', (14, 5, f'root:{source.name}'), (15, 5, f'root:{source.name}'),
+             (15, 5, f'root:{source.name}')),
+        ]:
+            raise ValueError(f'escape source locations changed: {result["violations"]}')
+        print(f'strip={strip} {name}: {verdict}')
+
+    if (work / f'{source.stem}.o').exists():
+        raise ValueError('-fno-emit-bin produced an object')
+
+
+def main() -> None:
+    compiler = Path(sys.argv[1]).resolve(strict=True)
+    source = Path(__file__).with_name('regressions') / 'export_specializations.zig'
+    source = source.resolve(strict=True)
+    scratch = Path('.work/tmp').resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=scratch, prefix='ownership-export-') as case:
+        work = Path(case)
+        for strip in (False, True):
+            run = work / str(strip)
+            run.mkdir()
+            check_stream(run, compiler, source, strip)
+        failed = work / 'fail.zig'
+        failed.write_text('comptime { @compileError("expected failure"); }\n')
+        result = subprocess.run(command(compiler, failed, work / 'fail', False),
+                                cwd=work, capture_output=True)
+        if result.returncode == 0 or result.stdout or b'expected failure' not in result.stderr:
+            raise ValueError('failed compilation produced output or did not report its error')
+
+
+if __name__ == '__main__':
+    main()

@@ -98,13 +98,13 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
     /path/to/ownership.jsonl 'root:pair.zig::live'
 ```
 
-Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. The structured contract registry covers the small allocation/free bring-up pair. The compiler exporter remains in progress.
+Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. The structured contract registry has draft bindings for the allocation/free bring-up pair. The compiled canonical path currently covers the specialization and stack-escape smoke test below.
 
 ### Compiler producer bring-up
 
 The experimental compiler patches live in [patches/o4](patches/o4). The textual AIR recipe above applies only the top-level patch. For a compiler producer build, start from the pinned Zig 0.17.1 source archive and apply both directories in numbered order. The traversal switch `--ownership-probe` writes explicitly incomplete diagnostic JSON to stderr. The structured reader rejects that stream. The probe and the canonical encoder have separate output paths.
 
-The bring-up currently includes the source-fact capture and resolution hooks, the bounded identity encoder, and the canonical transport. The encoder rejects unsupported compiler shapes until they have a deterministic representation. The producer must connect real declaration and specialization facts to that encoder and provide the complete export inventory to the transport.
+The canonical producer retains pre-codegen bodies, collects the retained compiler inputs, resolves captured function instances and direct call operands, and publishes one stream after successful compilation. Unsupported function identities and unresolved direct calls fail the export. Unsupported instruction operands produce explicit unknowns in the checker.
 
 With the pinned source and Zig 0.17.1 bootstrap from the textual recipe, the experimental macOS arm64 build uses the bootstrap compiler's LLVM backend and separate caches.
 
@@ -154,7 +154,30 @@ module_case=spike/ownership/air/regressions/export_module
     2>"$O4_DIR/module.jsonl"
 ```
 
-The separately stored [instance adapter patches](patches/o4/identity) have isolated encoder tests. Their compiler integration requires an input snapshot tied to the exact bytes used by AstGen and Sema. The build above leaves those adapters unwired.
+### Canonical export smoke test
+
+To build the canonical draft, first apply the top-level and O4 patches as above. Before building, also apply the identity and draft patches in this order. Use the complete pinned archive, including its `test/` tree.
+
+```sh
+for patch_file in spike/ownership/patches/o4/identity/*.patch \
+    spike/ownership/patches/o4/draft/0020-o4-owned-capture.patch \
+    spike/ownership/patches/o4/draft/0021-o4-canonical-export.patch; do
+    patch --batch --forward --fuzz=0 -d "$O4_DIR/source" -p1 < "$patch_file" || exit 1
+done
+export TMPDIR="$O4_DIR/tmp"
+export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
+(
+    cd "$O4_DIR/source" || exit 1
+    digest=$(shasum -a 256 src/Ownership*.zig src/main.zig src/Zcu/PerThread.zig \
+        src/Compilation.zig | shasum -a 256)
+    "$OFFICIAL_ZIG" build -Doptimize=ReleaseFast -Ddebug-extensions=true \
+        -Denable-llvm=false -Duse-llvm=true -Dno-langref=true \
+        "-Dversion-string=0.17.1+ownership.${digest%% *}" --prefix "$O4_DIR/out" -j2
+) || exit 1
+sh bootstrap/buildlib-run -- -B spike/ownership/air/check_compiler_export.py "$O4_DIR/out/bin/zig"
+```
+
+The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` in debug and stripped mode and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It uses `-fno-error-tracing` because the current transfer and source model does not cover compiler-generated error-tracing bookkeeping. The DebugAllocator pair still fails export in both strip modes on an unsupported compiler fact before any stream is written.
 
 The qualified build identity includes the downstream commit and dirty state. For the unpatched byte-reproduction check, run the normal release build from a clean checkout of [the qualified source revision](../../docs/evidence.md), `9572e4f`, with the same producer inputs. Turning off a flag in a spike-patched binary cannot reproduce those bytes.
 

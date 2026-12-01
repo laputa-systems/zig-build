@@ -61,6 +61,7 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
 
 
 ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+SQLITE_SOURCE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
 DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
 
 
@@ -73,9 +74,37 @@ DEBUG_ALLOCATOR_RECEIVER = (
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None, parameters: tuple[str | None, ...]) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
+    if sqlite and source_digest == SQLITE_SOURCE:
+        error = ('error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,'
+                 'Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,'
+                 'OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}')
+        open_error = ('error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,'
+                      'Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,'
+                      'NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,'
+                      'Sql,TooBig,Unexpected,UnsupportedMode}')
+        prepare_error = ('error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,EmptyStatement,'
+                         'Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,MultipleStatements,'
+                         'NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,'
+                         'Sql,StatementTooLong,TooBig,Unexpected}')
+        bindings = {
+            6554: (('root.OpenOptions',), open_error + '!root.Connection', 'sqlite-open'),
+            8816: (('*root.Connection',), 'error{StatementsOutstanding}!void', 'sqlite-close'),
+            10563: (('*root.Connection', '[]const u8'), prepare_error + '!root.Statement', 'sqlite-prepare'),
+            17109: (('*root.OwnedValue', 'mem.Allocator'), 'void', 'sqlite-owned-deinit'),
+            17928: (('*root.Statement',), 'void', 'sqlite-finalize'),
+            18320: (('*const root.Statement', 'usize'), '?[]const u8', 'sqlite-parameter-name'),
+            20081: (('*root.Statement',), 'void', 'sqlite-reset'),
+            20388: (('*root.Statement',), error + '!?root.Row', 'sqlite-step'),
+            21559: (('root.Row', 'usize'), error + '!root.Value', 'sqlite-column'),
+            22272: (('root.Row', 'mem.Allocator', 'usize'), error + '!root.OwnedValue', 'sqlite-dupe'),
+        }
+        for offset, (expected_parameters, expected_result, effect) in bindings.items():
+            if (declaration == f'dep/sqlite:root.zig::@{offset}' and parameters == expected_parameters
+                    and result_type == expected_result):
+                return declaration, effect, 'reviewed SQLite lifetime effect'
     if source_digest == ALLOCATOR_SOURCE:
         if (declaration == 'std:mem/Allocator.zig::@6009' and parameters == ('mem.Allocator',)
                 and result_type == 'error{OutOfMemory}!*u8'):

@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from checker import Checker
+from checker import Checker, SQLiteCapability
 from runner import BPOZ_REVISION, ROOT, SPIKE, client_modules, describe, header, validate_bpoz_checkout, verdict
 from structured import read_export
 
@@ -99,8 +99,10 @@ def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work:
     return output, elapsed, rss_bytes
 
 
-def check_export(export: Path, compiler_digest: str, source: Path, client: bool, strip: bool, sqlite: bool):
+def check_export(export: Path, compiler_digest: str, source: Path, client: bool, strip: bool, sqlite: SQLiteCapability | None = None):
     functions, digest = read_export(export)
+    if sqlite is not None and (not isinstance(sqlite, SQLiteCapability) or sqlite.export_digest != digest):
+        raise ValueError('SQLite capability does not match export')
     with export.open('rb') as stream:
         metadata = json.loads(stream.readline())
     if (metadata['compiler_build_id'] != compiler_digest or metadata['strip'] != strip
@@ -111,11 +113,42 @@ def check_export(export: Path, compiler_digest: str, source: Path, client: bool,
     for strict in (True, False):
         start = time.monotonic()
         results = [Checker(functions, [], lambda _: '', strict, BUDGET, ALTERNATIVES,
-                           sqlite=sqlite).check(root) for root in roots]
+                           structured_sqlite=sqlite).check(root) for root in roots]
         modes['strict' if strict else 'default'] = {
             'verdict': verdict(results), 'records': results, 'check_seconds': time.monotonic() - start,
         }
     return digest, roots, modes
+
+
+
+def measured_sqlite_check(export: Path, compiler_digest: str, source: Path, strip: bool,
+                          capability: SQLiteCapability, output: Path, errors: Path) -> tuple[float, int]:
+    start = time.monotonic()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            with output.open('w') as out, errors.open('w') as err:
+                try:
+                    json.dump(check_export(export, compiler_digest, source, True, strip, capability), out)
+                except BaseException as error:
+                    print(f'structured corpus: {error}', file=err, flush=True)
+                    os._exit(1)
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    try:
+        _, status, usage = os.wait4(pid, 0)
+    except BaseException:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            os.waitpid(pid, 0)
+        except ProcessLookupError:
+            pass
+        raise
+    if os.waitstatus_to_exitcode(status):
+        raise RuntimeError(f'checker failed; stderr:\n{errors.read_text(errors="replace")}')
+    rss_bytes = usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
+    return time.monotonic() - start, rss_bytes
 
 
 def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: bool) -> int:
@@ -156,9 +189,18 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
             with tempfile.TemporaryDirectory(prefix='structured-corpus-', dir=scratch) as directory:
                 export, export_seconds, export_rss = compile_export(compiler, path, modules, Path(directory), strip, client=kind == 'clients')
                 result_file = Path(directory) / 'checker.json'
-                checker_args = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', str(export), compiler_digest, str(path),
-                                str(int(kind == 'clients')), str(int(strip)), str(int('sqlite' in modules))]
-                checker_seconds, checker_rss = measured_process(checker_args, result_file, Path(directory) / 'checker.stderr')
+                if 'sqlite' in modules:
+                    assert bpoz is not None
+                    if modules['sqlite'].resolve() != (bpoz / 'libs/sqlite/src/root.zig').resolve():
+                        raise ValueError('SQLite module is outside the pinned checkout')
+                    validate_bpoz_checkout(bpoz)
+                    capability = SQLiteCapability(hashlib.sha256(export.read_bytes()).hexdigest())
+                    checker_seconds, checker_rss = measured_sqlite_check(
+                        export, compiler_digest, path, strip, capability, result_file, Path(directory) / 'checker.stderr')
+                else:
+                    checker_args = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', str(export), compiler_digest, str(path),
+                                    str(int(kind == 'clients')), str(int(strip))]
+                    checker_seconds, checker_rss = measured_process(checker_args, result_file, Path(directory) / 'checker.stderr')
                 digest, roots, modes = json.loads(result_file.read_text())
                 export_bytes = export.stat().st_size
             for mode, result in modes.items():
@@ -200,8 +242,8 @@ if __name__ == '__main__':
         signal.signal(signum, interrupt)
     try:
         if sys.argv[1:2] == ['--worker']:
-            export, compiler_digest, source, client, strip, sqlite = sys.argv[2:]
-            print(json.dumps(check_export(Path(export), compiler_digest, Path(source), bool(int(client)), bool(int(strip)), bool(int(sqlite)))))
+            export, compiler_digest, source, client, strip = sys.argv[2:]
+            print(json.dumps(check_export(Path(export), compiler_digest, Path(source), bool(int(client)), bool(int(strip)))))
         else:
             raise SystemExit(main())
     except Interrupted as error:

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from parser import Function
-from structured_corpus import Interrupted, TARGET, TARGET_ARGUMENT, check_export, compile_export, measured_process, run, select_roots
+from structured_corpus import Interrupted, TARGET, TARGET_ARGUMENT, SQLiteCapability, check_export, compile_export, measured_process, run, select_roots
 
 
 class StructuredCorpusTests(unittest.TestCase):
@@ -115,16 +115,20 @@ class StructuredCorpusTests(unittest.TestCase):
             function = Function('id', [], [], 'root:main.zig::@0', 'main.zig', hashlib.sha256(source.read_bytes()).hexdigest())
             with patch('structured_corpus.read_export', return_value=({'id': [function]}, 'digest')), patch('structured_corpus.Checker') as checker:
                 checker.return_value.check.return_value = {'verdict': 'accepted'}
-                _, _, modes = check_export(export, 'a' * 64, source, True, False, False)
+                _, _, modes = check_export(export, 'a' * 64, source, True, False)
                 self.assertEqual(list(modes), ['strict', 'default'])
-                self.assertFalse(checker.call_args.kwargs['sqlite'])
-                check_export(export, 'a' * 64, source, True, False, True)
-                self.assertTrue(checker.call_args.kwargs['sqlite'])
+                self.assertFalse(checker.call_args.kwargs['structured_sqlite'])
+                with self.assertRaisesRegex(ValueError, 'capability'):
+                    check_export(export, 'a' * 64, source, True, False, True)
+                with self.assertRaisesRegex(ValueError, 'capability'):
+                    check_export(export, 'a' * 64, source, True, False, SQLiteCapability('other'))
+                check_export(export, 'a' * 64, source, True, False, SQLiteCapability('digest'))
+                self.assertTrue(checker.call_args.kwargs['structured_sqlite'])
                 for field, value in (('target', 'x86_64-linux'), ('optimize', 'release_fast')):
                     bad = dict(metadata, **{field: value})
                     export.write_text(json.dumps(bad) + '\n')
                     with self.assertRaisesRegex(ValueError, 'identity mismatch'):
-                        check_export(export, 'a' * 64, source, True, False, False)
+                        check_export(export, 'a' * 64, source, True, False)
 
 
 if __name__ == '__main__':

@@ -85,7 +85,7 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
     sh bootstrap/buildlib-run -- -B spike/ownership/air/runner.py replay-intern /path/to/big-pile-of-zig
 ```
 
-Replay checks the manifest's inputs and compares the complete records. A match reproduces the recorded verdicts, including the growth client's current `unproven(maybe-dead)`. The compressed dumps retain the checked function bodies and the headers for trusted contract instances. For fresh compiler output, run the `clients` command above.
+Replay checks the manifest's inputs and compares the complete records. A match reproduces both recorded verdicts. Growth is accepted and destruction reports R1 at the pool teardown. The compressed dumps retain the checked function bodies and the headers for trusted contract instances. For fresh compiler output, run the `clients` command above.
 
 
 ## BorrIR comparison

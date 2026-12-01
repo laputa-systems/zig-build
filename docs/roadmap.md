@@ -5,12 +5,12 @@ This is the single plan for this repository: all current and future work, and th
 ## Status
 
 - **State:** `active 2026-12-01`. The zxsh campaign is paused at Z2 in `big-pile-of-zig`; this campaign is the work in progress.
-- **Campaign:** `zig` — ownership-checked Zig spike on `spike/ownership`. The `O3d` correctness gate is open again after the review at `863c84f`. The release is published and installed (`R2` `release-9572e4f…`, producer `L5` `release-79a87118…`), `zig` is in `usr`'s default tool set on the three supported targets (`U2`, `usr@a13c8dae`), and `sentry` runs the owned compiler through PATH (E-051).
+- **Campaign:** `zig` — ownership-checked Zig spike on `spike/ownership`. The reopened `O3d` correctness gate is closed at `k = 4`. The release is published and installed (`R2` `release-9572e4f…`, producer `L5` `release-79a87118…`), `zig` is in `usr`'s default tool set on the three supported targets (`U2`, `usr@a13c8dae`), and `sentry` runs the owned compiler through PATH (E-051).
 - **Integration:** `master` is clean and green; the last accepted code revision is the release `9572e4f`, and every commit since is documentation plus the ownership spike.
 - **Landed:** `O3d` at `dc3fb5b`: the review's five incorrect acceptances are fixed with the reviewed 61-test suite (predicate frame and definition scope, retained Swiss keys, proven traversal for teardown, copy footprint, partial unknown-index writes), and the replay fixes fold optionals, give string literals static provenance, name container storage by the container, and widen loop-carried lists and scalars.
 - **Landed on the spike:** `O3c` adds the SQLite row and statement contracts, the single-leaf B-tree contract, and paired clients of the pinned BPOZ APIs.
-- **Next:** Keep `k = 4` and preserve the lifetime correlations through the merged `Pool.intern` error exits in `O3d`. Replay the intern pair before accepting `O3c` again. `O4` depends on the reopened gate and owner design review.
-- **Evidence:** `spike/ownership/air/RESULTS.md` records 83 unit tests, two compiler-produced R1 regressions, and 42/48 fixture agreements in each mode. The current client replay gives 7/8 at `k = 4`. Intern growth is `unproven(maybe-dead)` on error cleanup. The SQLite and B-tree verdicts carry over.
+- **Next:** Review the Sema exporter design in `spike/ownership/design.md` before starting the opt-in `O4` patch. The intern, SQLite, and B-tree client verdicts are requalified.
+- **Evidence:** `spike/ownership/air/RESULTS.md` records 89 unit tests, two compiler-produced R1 regressions, 42/48 fixture agreements in each mode, and 8/8 client verdicts at `k = 4`. The compiler-free intern replay uses the compact dumps and identity manifest.
 - **Owner queue:** clean `m1-max` disk space (matrix scratch, build directories, `zigbuild-arm64` volume, retired OrbStack VM and images).
 - **Checkout:** Use the existing `.work/wt/ownership` worktree, or create it with `git worktree add .work/wt/ownership spike/ownership`. Rebuild the AIR compiler and dumps with `spike/ownership/README.md`.
 - **Resume prompt:** "resume the roadmap".

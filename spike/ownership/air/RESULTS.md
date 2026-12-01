@@ -488,7 +488,7 @@ The cached AIR replay agrees on 42 of 48 standalone fixtures in each mode, with 
 | `path_preservation.loopExit` | 7:28 | 11:24 | 15:5 |
 | `path_preservation.allocationError` | 22:28 | 24:16 | 29:9 |
 
-The intern pair retains its teardown rejection at `k = 4`. Growth becomes unproven on cleanup. The first relevant forced join combines eight error states at `intern.Pool.intern`. The old backing region has no concrete alias on the paths that freed it, but opaque pointer provenance remains in the joined state. The checker carries `MaybeDead` into cleanup and reports it at use. The SQLite and B-tree verdicts from the previous qualification still hold on cached AIR at `k = 4`.
+At `3cc004d`, the intern pair retains its teardown rejection at `k = 4`. Growth becomes unproven on cleanup. The first relevant forced join combines eight error states at `intern.Pool.intern`. The old backing region has no concrete alias on the paths that freed it, but opaque pointer provenance remains in the joined state. The checker carries `MaybeDead` into cleanup and reports it at use. The SQLite and B-tree verdicts from the previous qualification still hold on cached AIR at `k = 4`.
 
 | k | Intern growth | Intern destruction |
 | --- | --- | --- |
@@ -497,7 +497,7 @@ The intern pair retains its teardown rejection at `k = 4`. Growth becomes unprov
 | 4 | unproven, possible deadness | R1 at the recorded pool teardown |
 | 8 | accepted | R1 at the recorded pool teardown |
 
-The default bound stays at four. Restoring growth acceptance at that bound remains an open prerequisite for further client coverage and Sema export.
+The default bound stays at four. The subsequent locality fix and its replay are recorded below.
 
 Run the unit suite and the compact replay from the spike checkout. The replay manifest records compiler and patch identities, full dump digests, compressed inputs, contract digests, roots, budgets, and complete records.
 
@@ -533,3 +533,18 @@ fixture_tables([(path, SCRATCH / f'{path.parent.name}-{path.stem}' / 'dump.txt')
                 for path in fixtures])
 PY
 ```
+
+## Intern cleanup correlation at the default bound
+
+The forced join now associates opaque provenance with the value projection that contains it. A concrete dead alias, an opaque ancestor, or an overlapping opaque wildcard preserves the uncertainty. An opaque sibling still reports unknown provenance if read. The new consecutive-join regression verifies that a missing aggregate remains partially initialized through both joins.
+
+The client command in the README produced fresh AIR using the unchanged patched compiler. The default-bound gate matched all eight clients. Replaying those dumps with the reviewed checker gave the same eight verdicts. The intern destruction diagnostic remains R1 with borrow at `intern.zig:115:38`, invalidation at `intern.zig:101:49`, and client use at `7:49`.
+
+| k | Intern growth | Intern destruction |
+| --- | --- | --- |
+| 1 | unproven, unknown provenance | unproven, unknown provenance |
+| 2 | unproven, unknown provenance | unproven, unknown provenance |
+| 4 | accepted | rejected, R1 |
+| 8 | accepted | rejected, R1 |
+
+The locally retained standalone AIR replay stays at 42 of 48 agreements in each mode. The two compiler-produced control-flow probes still report R1. All 89 unit tests pass with `make ownership-test`. The compact intern bundle matches the complete records at `k = 4` with Python hash seeds 1 and 17 and with the compiler path set to a nonexistent file. Run the [replay command](../README.md#run-the-fast-tests-and-replay-the-intern-clients) to reproduce the accepted growth and rejected destruction verdicts.

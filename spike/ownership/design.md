@@ -1,6 +1,6 @@
 # Ownership-checked Zig: fact export, contracts, and checker design (O3)
 
-Status: draft for owner review before `O4`. Nothing here is implemented. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
+Status: the Sema export design is a draft for owner review before `O4`. The textual AIR prototype implements the bounded ownership model described below. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
 
 ## Owner decisions (2026-11-30)
 
@@ -436,7 +436,9 @@ The checker is out of process for the spike. Python under buildlib is the defaul
 
 **Function exits.** The AIR checker propagates normal and error configurations, including their memory effects and error tags, into the caller. `try`, `catch`, and error-union branches select outcomes using those tags. An unknown tag keeps both possibilities. Allocator failure preserves the preallocation state. The supported list growth and Swiss insertion contracts preserve the pre-call container state on allocation failure. SQLite step invalidates the prior row on both outcomes. Frame-local memory leaves scope before a return join.
 
-A forced join retains the dead status when every alternative says dead. When only some alternatives say dead and can still reach the region, the joined status is `MaybeDead`. A concrete alias or unknown provenance may make the dead region reachable. `MaybeDead` remains unproven when used. The retained intern string currently reaches this limit when `Pool.intern` error exits merge and feed cleanup.
+A forced join preserves dead status when every alternative says dead. When only some alternatives say dead and can still reach the region, the joined status is `MaybeDead`. A concrete alias on a dead path keeps that region reachable. An opaque value on a dead path keeps it reachable when it covers a projection with a known alias in another alternative. Coverage includes an opaque containing aggregate and an overlapping wildcard element. An opaque sibling remains unknown when read independently.
+
+Aggregate reconstruction combines simultaneous fields. A field with unknown contents keeps its opacity without making the entire aggregate partially initialized. Partial initialization from a missing aggregate persists through reconstruction and later joins. A use of `MaybeDead` remains unproven.
 
 **Branch and loop joins** use the same reachability rule as function exits, with the current frame's live SSA values as an extra route.
 

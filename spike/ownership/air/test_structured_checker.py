@@ -17,6 +17,39 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_byte_copies_preserve_only_live_proven_content(self):
+        from checker import known_bytes
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'buf': 'stack', 'allocation': 'heap'}, extent={'allocation': 'many'},
+                      byte_regions={'allocation'}, allocation_lengths={'allocation': 12})
+        src = Value(frozenset({Token('buf', (), (1, 1))}), length=2, array=(2, 'u8', 'slice'))
+        dst = Value(frozenset({Token('allocation', (), (2, 1))}), length=12)
+        checker.memory_store(state, src, aggregate((Value(constant=3), Value(constant=4))))
+        self.assertEqual(known_bytes(state, src), bytes((3, 4)))
+        state.env.update({'0': src, '1': dst})
+        def execute(index, tag, result_type, *operands):
+            node = Instruction(index, tag, '', [], operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('copy.zig', 1, 1))
+            checker.instruction(state, node, 'root', 1)
+        def write(offset):
+            execute('2', 'ptr_add', '[*]u8', Operand('ref', '1'), Operand('constant', offset, 'usize'))
+            execute('3', 'slice', '[]u8', Operand('ref', '2'), Operand('constant', 2, 'usize'))
+            execute('4', 'memcpy', 'void', Operand('ref', '3'), Operand('ref', '0'))
+            return state.env['3']
+        first = write(2)
+        checker.memory_store(state, Value(frozenset({Token('buf', (('field', 0),), (1, 1))})), Value(constant=9))
+        second = write(5)
+        self.assertEqual(known_bytes(state, first), bytes((3, 4)))
+        self.assertEqual(known_bytes(state, second), bytes((9, 4)))
+        copied = clone_state(state)
+        self.assertIsNone(known_bytes(state, dataclasses.replace(first, length=12)))
+        checker.memory_store(state, first, Value(constant=0))
+        self.assertIsNone(known_bytes(state, first))
+        self.assertEqual(known_bytes(copied, first), bytes((3, 4)))
+        self.assertIsNone(known_bytes(merge_states([state, copied], 'branch'), first))
+        copied.status['allocation'] = (4, 2)
+        self.assertIsNone(known_bytes(copied, second))
+
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')
@@ -33,7 +66,8 @@ class StructuredCheckerTests(unittest.TestCase):
         cases = [('int_cast', 'u32', [4], 4), ('int_cast_safe', 'u8', [256], None),
                  ('int_cast_safe', 'u32', [0], 0), ('add_safe', 'usize', [4095, 1], 4096),
                  ('add_safe', 'usize', [2**64 - 1, 1], None), ('sub_safe', 'usize', [2, 1], 1),
-                 ('sub_safe', 'usize', [0, 1], None)]
+                 ('sub_safe', 'usize', [0, 1], None), ('shr', 'usize', [258, 8], 1),
+                 ('shr', 'usize', [258, 64], None)]
         for tag, result_type, numbers, expected in cases:
             with self.subTest(tag=tag, numbers=numbers):
                 state = State()

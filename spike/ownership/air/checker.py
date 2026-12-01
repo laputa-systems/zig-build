@@ -76,7 +76,7 @@ class Value:
     length: SliceLength = 'unknown'
     constant: Constant = None
     initialization: Initialization = 'definite'
-    array: tuple[int, str, Literal['pointer', 'slice']] | None = None
+    array: tuple[int, str, Literal['pointer', 'slice', 'literal']] | None = None
 
 
 def aggregate(fields: tuple[Value, ...]) -> Value:
@@ -143,6 +143,7 @@ class State:
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
+    byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, Location]] = dataclasses.field(default_factory=dict)
     assumptions: dict[str, bool] = dataclasses.field(default_factory=dict)
@@ -175,7 +176,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_lengths=dict(state.allocation_lengths), generation=dict(state.generation), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
@@ -245,6 +246,78 @@ def structured_uses(node: Instruction) -> Iterable[str]:
     assert node.operands is not None
     inputs = node.operands[1:] if node.tag in ('br', 'repeat') else node.operands
     return (ref for operand in inputs if (ref := operand_ref(operand)) is not None)
+
+
+def byte_offset(token: Token) -> int | None:
+    if not token.path:
+        return 0
+    if len(token.path) == 1:
+        kind, index = token.path[0]
+        if kind == 'elem' and type(index) is int and index >= 0:
+            return index
+    return None
+
+
+def live_byte_span(state: State, value: Value) -> tuple[str, int, int] | None:
+    if value.poison or value.initialization != 'definite' or len(value.tokens) != 1:
+        return None
+    token = next(iter(value.tokens))
+    if token.region in state.status or token.region in state.uncertain:
+        return None
+    literal = (token.region == 'global:literal-bytes#0' and state.kind.get(token.region) == 'const'
+               and value.array is not None and value.array[1:] == ('u8', 'literal'))
+    if token.region.endswith(SUMMARY) and not literal:
+        return None
+    start = byte_offset(token)
+    length = 0 if value.length == 'zero' else value.length
+    if start is None or type(length) is not int or length < 0:
+        return None
+    if value.array is not None and (literal or (state.kind.get(token.region) == 'stack' and value.array[1] == 'u8')):
+        extent = value.array[0]
+    elif state.kind.get(token.region) == 'heap' and token.region in state.byte_regions:
+        extent = state.allocation_lengths.get(token.region)
+    else:
+        return None
+    if extent is None or start + length > extent:
+        return None
+    return token.region, start, length
+
+
+def known_bytes(state: State, value: Value) -> bytes | None:
+    span = live_byte_span(state, value)
+    if span is None:
+        return None
+    region, start, length = span
+    if state.kind[region] == 'heap':
+        data = state.byte_contents.get((region, start))
+        return data[:length] if data is not None and len(data) >= length else None
+    if state.kind[region] != 'stack':
+        return None
+    array = state.memory.get((region, ()))
+    if (array is None or array.poison or array.initialization != 'definite' or value.array is None
+            or len(array.fields) != value.array[0] or any(index == '?' for r, path in state.memory
+                                                          if r == region for _, index in path)):
+        return None
+    fields = array.fields[start:start + length]
+    if any(field.poison or field.initialization != 'definite' or type(field.constant) is not int
+           or not 0 <= field.constant <= 255 for field in fields):
+        return None
+    return bytes(field.constant for field in fields)
+
+
+def forget_written_bytes(state: State, destination: Value, span: tuple[str, int, int] | None = None):
+    if not state.byte_contents:
+        return
+    if destination.poison or not destination.tokens:
+        state.byte_contents.clear()
+        return
+    regions = {token.region for token in destination.tokens}
+    if not regions & state.byte_regions:
+        return
+    for (region, start), data in tuple(state.byte_contents.items()):
+        if region in regions and (span is None or region != span[0]
+                                  or (start < span[1] + span[2] and span[1] < start + len(data))):
+            del state.byte_contents[(region, start)]
 
 
 def counted_iterations(node: Instruction, state: State) -> int | None:
@@ -512,7 +585,7 @@ class Checker:
                 state.kind[region] = 'const'
                 state.byte_regions.add(region)
                 return Value(frozenset([Token(region, (), state.loc)]),
-                             length='zero' if operand.value == 0 else operand.value)
+                             length='zero' if operand.value == 0 else operand.value, array=(operand.value, 'u8', 'literal'))
             if operand.kind == 'empty_mutable_slice':
                 return Value(length='zero')
             if operand.kind == 'static_address' and isinstance(operand.value, str):
@@ -963,6 +1036,7 @@ class Checker:
         return False
 
     def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
+        forget_written_bytes(state, pointer)
         def embedded_arenas(candidate: Value) -> set[str]:
             markers = {candidate.constant} if isinstance(candidate.constant, str) and candidate.constant in state.arena_slots else set()
             for field in candidate.fields:
@@ -2237,6 +2311,16 @@ class Checker:
                 or (isinstance(operands[2], Operand) and operands[2].kind == 'constant' and operands[2].value == 0)
             )
             destination = get(0)
+            source_bytes = None
+            destination_span = None
+            if node.operands is not None and not zero_length:
+                destination_span = live_byte_span(state, destination)
+                if tag in ('memcpy', 'memmove') and destination_span is not None:
+                    source = get(1)
+                    available = 0 if source.length == 'zero' else source.length
+                    if available == 'unknown' or (type(available) is int and available >= destination_span[2]):
+                        source_bytes = known_bytes(state, dataclasses.replace(source, length=destination_span[2]))
+                forget_written_bytes(state, destination, destination_span)
             if not zero_length and state.arena_slots:
                 state.ambiguous_arenas.update(state.arena_slots)
             if not zero_length and not destination.tokens:
@@ -2260,13 +2344,18 @@ class Checker:
                 covered = (destination.length + POINTER_BYTES - 1) // POINTER_BYTES if isinstance(destination.length, int) else None
                 for token in destination.tokens:
                     copy_into(state.memory, token, content, covered)
+                if destination_span is not None and source_bytes is not None:
+                    region, start, _ = destination_span
+                    if state.kind[region] == 'heap':
+                        state.byte_contents[(region, start)] = source_bytes
         elif tag == 'slice':
             out = get(1)
-            length = self.value(state, operands[2]).constant if len(operands) > 2 else None
-            if isinstance(length, int):
+            size = get(2)
+            length = size.constant if not size.poison and size.initialization == 'definite' else None
+            if type(length) is int and length >= 0:
                 length = 'zero' if length == 0 else length
             else:
-                length = out.length
+                length = 'unknown' if node.operands is not None else out.length
             out = Value(out.tokens, poison=out.poison, length=length)
             if byte_type(operands[0]):
                 for token in out.tokens:
@@ -2274,6 +2363,17 @@ class Checker:
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+            if (tag == 'ptr_add' and node.operands is not None and node.result_type in ('[*]u8', '[*]const u8')
+                    and len(base.tokens) == 1):
+                index = get(2)
+                token = next(iter(base.tokens))
+                start = byte_offset(token)
+                if (start is not None and not index.poison and index.initialization == 'definite'
+                        and type(index.constant) is int and index.constant >= 0):
+                    offset = start + index.constant
+                    path = (('elem', offset),) if offset else ()
+                    out = dataclasses.replace(base, tokens=frozenset({dataclasses.replace(token, path=path)}),
+                                              length='unknown', array=None)
         elif tag in ('ptr_slice_ptr_ptr', 'ptr_slice_len_ptr'):
             base = get(1)
             step = ('slice', 'ptr' if tag == 'ptr_slice_ptr_ptr' else 'len')
@@ -2311,6 +2411,12 @@ class Checker:
                 self.unknown('unknown-provenance')
             length = 0 if value.length == 'zero' else value.length
             out = Value(constant=length if type(length) is int and not value.poison and value.initialization == 'definite' else None)
+        elif tag == 'shr' and node.operands is not None and node.result_type == 'usize':
+            left, shift = get(0), get(1)
+            if (not left.poison and not shift.poison and left.initialization == shift.initialization == 'definite'
+                    and type(left.constant) is int and type(shift.constant) is int
+                    and 0 <= left.constant < 2**64 and 0 <= shift.constant < 64):
+                out = Value(constant=left.constant >> shift.constant)
         elif tag in ('add_safe', 'sub_safe') and node.operands is not None and node.result_type == 'usize':
             left, right = get(0), get(1)
             if all(type(value.constant) is int and not value.poison and value.initialization == 'definite'
@@ -2520,6 +2626,13 @@ def rename_region(state: State, old: str, new: str):
             state.allocation_lengths[new] = old_length
     elif old_length is None or state.allocation_lengths.get(new) != old_length:
         state.allocation_lengths.pop(new, None)
+    for (region, start), data in tuple(state.byte_contents.items()):
+        if region == old:
+            del state.byte_contents[(old, start)]
+            if not existed:
+                state.byte_contents[(new, start)] = data
+        if existed and region == new:
+            state.byte_contents.pop((region, start), None)
     state.suspended = {Token(new, t.path, t.borrow, t.identity) if t.region == old else t: v for t, v in state.suspended.items()}
     state.byte_regions = {new if region == old else region for region in state.byte_regions}
     state.arena_slots = {marker: (new, slot[1]) if slot is not None and slot[0] == old else slot
@@ -2785,6 +2898,7 @@ def merge_into(target: State, other: State):
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     intersect_facts(target.allocation_lengths, other.allocation_lengths)
+    intersect_facts(target.byte_contents, other.byte_contents)
     intersect_facts(target.list_storage, other.list_storage)
     for site, count in other.generation.items():
         target.generation[site] = max(target.generation.get(site, 0), count)
@@ -2869,7 +2983,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
                          tuple(sorted(summary.tables)), summary.empty) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_lengths.items())),
-            tuple(sorted(state.generation.items())),
+            tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
             tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),
             tuple(sorted(state.ambiguous_arenas)), state.flow, canonical(state.result, cache),

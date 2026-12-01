@@ -346,7 +346,7 @@ The destroy client now has the required rule, locations and trusted dependency l
 
 ## Step D: alternative-bound measurements (O3c)
 
-All runs reuse the checked-in AIR dumps at a 20,000-instruction budget per root, so AIR generation is outside the timing. Wall time and peak resident memory are from `/usr/bin/time -l` around the whole process, including dump parsing; each cell is one run. Fixtures use the cached dumps and both modes.
+All runs reuse the checked-in AIR dumps at a 20,000-instruction budget per root, so AIR generation is outside the timing; the client lane uses its own 2,000,000-visit budget and reports it separately. Wall time and peak resident memory are from `/usr/bin/time -l` around the whole process, including dump parsing; each cell is one run. Fixtures use the cached dumps and both modes.
 
 | k | Fixtures | `intern.zig` accepted/rejected/unproven | `btree.zig` accepted/rejected/unproven |
 | --- | --- | --- | --- |
@@ -382,3 +382,23 @@ The destroy client's rejection needs k ≥ 4: at k = 1 and 2 the deinit teardown
 
 
 
+
+## Step E: semantic foundation (O3d)
+
+A review at `68ec62e` reproduced five incorrect acceptances with controls, and none involved a forced merge or an exhausted budget. The fixes make the primitive rules conservative before the intern pair is used as evidence again. The review script is outside this repository; its 19 gated probes now pass, including the ten controls and the alpha-renaming and common-fact probes. The non-gated aggregate-shape probe now keeps two fields and marks the result unknown instead of dropping the shape.
+
+| Check | Before | Step E |
+| --- | --- | --- |
+| Unit tests | 57 | 66 |
+| Review gated probes | 5 unsafe acceptances, 3 bad joins | 19/19 pass |
+| Fixtures, strict and default | 38/48 | 38/48 |
+| `container/element_invalid` | rejected | `unproven(maybe-dead)` |
+| `disjoint/dynamic_index_unproven`, default | accepted by override | `unproven(unknown-provenance)` |
+| Intern clients at `k = 4`, 2,000,000 visits | growth `unproven`, destroy rejected | growth rejected (R2), destroy `unproven` |
+
+- **Predicates.** A fact is tied to its frame and definition. A call saves and clears the caller's facts, a return restores them, and re-executing the defining instruction drops the old fact. Common facts are the intersection over every input. Saved caller environments participate in configuration equality.
+- **Swiss retained keys.** `put` records the borrowed key descriptor under the map identity, `get` reads every retained key, and `deinit` drops the map state without freeing key payloads. A stored key freed before a query with different live bytes is rejected.
+- **Traversal.** The old element-free shortcut is gone. A loop that frees element-derived values is ordinary interpretation; it is a teardown only when a summary names the sequence, initialized range, index progression, destructor, early exits and distinct bases. The finite two-iteration double free is rejected, and the old teardown test now records the conservative result.
+- **Memory.** Aggregate shape survives an absent alternative as an unknown value rather than disappearing. A value carries an initialization state, so a write through an unknown element index marks the wildcard cell partial and cannot initialize a concrete slot; list contracts write definite wildcard cells. A copy carries a byte footprint: a known slice length updates only the covered pointer slots, a shaped source copies field by field, and an unmodelled partial overwrite poisons the aggregate. `swiss` operations outside the summary stay `unproven`.
+
+The fixture count is unchanged, but one rejection became an `unproven` and one default-mode control now honestly records its initialization uncertainty. No fixture gained a false rejection. The intern replay regressed because the unjustified teardown was the only rule making the pool's `deinit` free definite. The growth client now rejects with R2 at `pool.deinit`: the merged list generations still leave a stale chunk descriptor whose `bytes` base is dead, and the ordinary loop frees it. The destroy client is `unproven(budget:loop, maybe-dead, unknown-provenance)`. This is the correlation problem from design §5.2, not a new model defect: O3c step C needs per-cell merge precision or a traversal summary that can distinguish the live descriptors before it can replay the pair.

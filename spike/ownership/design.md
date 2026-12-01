@@ -1,6 +1,6 @@
 # Ownership-checked Zig: fact export, contracts, and checker design (O3)
 
-Status: draft for owner review before `O4`. Nothing here is implemented. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
+Status: implemented for the textual-AIR prototype; the Sema export is `O4`. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
 
 ## Owner decisions (2026-11-30)
 

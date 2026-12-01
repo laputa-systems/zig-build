@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from checker import Checker, State, Value, structured_contract
-from contracts import ALLOCATOR_SOURCE, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from contracts import ALLOCATOR_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
 
@@ -97,6 +97,26 @@ class StructuredCheckerTests(unittest.TestCase):
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_btree_contracts_require_pinned_declaration_and_exact_specialization(self):
+        tree = BTREE_RECEIVER
+        put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'
+        bindings = (
+            (12844, ('*' + tree,), 'void', 'btree-lock'),
+            (12997, ('*' + tree,), 'void', 'btree-unlock'),
+            (13535, ('*const ' + tree, 'u32'), '?*u32', 'btree-get'),
+            (17098, ('*' + tree, 'mem.Allocator', 'u32', 'u32'), put_result, 'btree-put'),
+            (19603, ('*' + tree, 'mem.Allocator'), 'void', 'btree-clear'),
+        )
+        for offset, parameters, result, effect in bindings:
+            declaration = f'dep/stdx:btree/map.zig::@{offset}'
+            with self.subTest(effect=effect):
+                self.assertEqual(match_declaration(declaration, BTREE_SOURCE, result, parameters)[1], effect)
+                self.assertIsNone(match_declaration(declaration, 'a' * 64, result, parameters))
+                self.assertIsNone(match_declaration(declaration.replace('dep/stdx:', 'root:'), BTREE_SOURCE, result, parameters))
+                self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, result, parameters + ('u32',)))
+                self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, 'u32', parameters))
+                self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, result, tuple(p.replace('u32', 'u64') for p in parameters)))
 
     def test_print_contract_is_scoped_to_reviewed_default_output_and_scalar_abi(self):
         declaration = 'std:debug.zig::@13485'

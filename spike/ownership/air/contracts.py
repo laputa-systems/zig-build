@@ -62,6 +62,8 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
 
 ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
+BTREE_SOURCE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
+BTREE_RECEIVER = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
 SQLITE_SOURCE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
 DEBUG_ALLOCATOR_SOURCE = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
 
@@ -78,6 +80,20 @@ def match_declaration(declaration: str | None, source_digest: str | None,
                       result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
+    if source_digest == BTREE_SOURCE:
+        tree = BTREE_RECEIVER
+        put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'
+        bindings = {
+            12844: (('*' + tree,), 'void', 'btree-lock'),
+            12997: (('*' + tree,), 'void', 'btree-unlock'),
+            13535: (('*const ' + tree, 'u32'), '?*u32', 'btree-get'),
+            17098: (('*' + tree, 'mem.Allocator', 'u32', 'u32'), put_result, 'btree-put'),
+            19603: (('*' + tree, 'mem.Allocator'), 'void', 'btree-clear'),
+        }
+        for offset, (expected_parameters, expected_result, effect) in bindings.items():
+            if (declaration == f'dep/stdx:btree/map.zig::@{offset}' and parameters == expected_parameters
+                    and result_type == expected_result):
+                return declaration, effect, 'reviewed single-leaf B-tree lifetime effect'
     if sqlite and source_digest == SQLITE_SOURCE:
         error = ('error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,'
                  'Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,'

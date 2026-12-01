@@ -1,6 +1,6 @@
 import unittest
 
-from checker import Checker, CheckResult, State, Token, Value, canonical, merge_states, state_signature, union
+from checker import Checker, CheckResult, Frame, State, Token, Value, canonical, merge_states, state_signature, union
 from parser import Function, Instruction, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
@@ -579,7 +579,6 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(canonical(union([union([a, b]), c])), canonical(union([a, union([b, c])])))
 
     def test_state_equality_includes_saved_callers(self):
-        from checker import Frame
         first, second = State(), State()
         first.callers = [Frame({'1': Value(constant=1)})]
         second.callers = [Frame({'1': Value(constant=2)})]

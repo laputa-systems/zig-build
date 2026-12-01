@@ -1,0 +1,247 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -15,6 +15,7 @@
+     array: struct { child: *const Type, len: u64 },
+     vector: struct { child: *const Type, len: u32 },
+     tuple: []const TupleField,
++    function: *const FunctionType,
+     optional: *const Type,
+     named_non_generic: Declaration,
+     declared_container: struct {
+@@ -51,7 +52,7 @@
+     noalias_bits: u32,
+     varargs: bool,
+     is_noinline: bool,
+-    calling_convention: union(enum) { auto, x86_64_sysv: ?u64, unsupported },
++    calling_convention: union(enum) { auto, x86_64_sysv: ?u64, naked, unsupported },
+ };
+
+ pub const Capture = union(enum) {
+@@ -91,8 +92,8 @@
+     errdefer encoder.bytes.deinit(allocator);
+     try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x03");
+     try encoder.declaration(instance.declaration);
+-    try encoder.functionType(instance.function_type);
+-    try encoder.functionType(instance.uncoerced_type);
++    try encoder.functionType(instance.function_type, 0);
++    try encoder.functionType(instance.uncoerced_type, 0);
+     try encoder.byte(@intFromBool(instance.coerced));
+     if (instance.generic_owner) |owner| {
+         try encoder.byte(1);
+@@ -226,6 +227,10 @@
+                     try self.string(name);
+                 }
+             },
++            .function => |function| {
++                try self.byte(14);
++                try self.functionType(function.*, depth + 1);
++            },
+             .inferred_error_set_self => try self.byte(13),
+             .anyerror => try self.byte(6),
+             .error_union => |eu| {
+@@ -241,11 +246,11 @@
+         }
+     }
+
+-    fn functionType(self: *Encoder, f: FunctionType) error{ OutOfMemory, Unsupported }!void {
+-        if (f.params.len > 32) return error.Unsupported;
++    fn functionType(self: *Encoder, f: FunctionType, depth: u8) error{ OutOfMemory, Unsupported }!void {
++        if (depth >= 64 or f.params.len > 32) return error.Unsupported;
+         try self.number(f.params.len);
+-        for (f.params) |param| try self.ty(param, 0);
+-        try self.ty(f.result, 0);
++        for (f.params) |param| try self.ty(param, depth + 1);
++        try self.ty(f.result, depth + 1);
+         try self.number(f.comptime_bits);
+         try self.number(f.noalias_bits);
+         try self.byte(@intFromBool(f.varargs));
+@@ -259,6 +264,7 @@
+                     try self.number(n);
+                 } else try self.byte(0);
+             },
++            .naked => try self.byte(2),
+             .unsupported => return error.Unsupported,
+         }
+     }
+@@ -731,3 +737,40 @@
+     v = .unsupported;
+     try std.testing.expectError(error.Unsupported, encode(a, instance));
+ }
++
++test "nested function types preserve signature flags and calling convention" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    var nested: FunctionType = .{ .params = &.{.bool}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const param: Type = .{ .function = &nested };
++    const f: FunctionType = .{ .params = &.{param}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    const original = try encode(a, instance);
++    defer a.free(original);
++    const variants = [_]FunctionType{
++        .{ .params = &.{.void}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto },
++        .{ .params = &.{.bool}, .result = .bool, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto },
++        .{ .params = &.{.bool}, .result = .void, .comptime_bits = 1, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto },
++        .{ .params = &.{.bool}, .result = .void, .comptime_bits = 0, .noalias_bits = 1, .varargs = false, .is_noinline = false, .calling_convention = .auto },
++        .{ .params = &.{.bool}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = true, .is_noinline = false, .calling_convention = .auto },
++        .{ .params = &.{.bool}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = true, .calling_convention = .auto },
++        .{ .params = &.{.bool}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .naked },
++        .{ .params = &.{.bool}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .{ .x86_64_sysv = 16 } },
++    };
++    for (variants) |variant| {
++        nested = variant;
++        const changed = try encode(a, instance);
++        defer a.free(changed);
++        try std.testing.expect(!std.mem.eql(u8, original, changed));
++    }
++}
++
++test "recursive function types fail at the shared depth limit" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    var nested: FunctionType = undefined;
++    const parameter: Type = .{ .function = &nested };
++    nested = .{ .params = &.{parameter}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = nested, .uncoerced_type = nested, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -30,8 +30,8 @@
+     }
+     return Identity.encode(allocator, .{
+         .declaration = decl,
+-        .function_type = try functionType(a, zcu, func.ty, snapshot, func_index),
+-        .uncoerced_type = try functionType(a, zcu, func.uncoerced_ty, snapshot, func_index),
++        .function_type = try functionType(a, zcu, func.ty, snapshot, func_index, 0),
++        .uncoerced_type = try functionType(a, zcu, func.uncoerced_ty, snapshot, func_index, 0),
+         .coerced = func.ty != func.uncoerced_ty,
+         .generic_owner = if (func.generic_owner == .none) null else decl,
+         .enclosing_container = enclosing,
+@@ -64,20 +64,22 @@
+     return bytes.toOwnedSlice(a);
+ }
+
+-fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, owner: InternPool.Index) !Identity.FunctionType {
++fn functionType(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, owner: ?InternPool.Index, depth: u8) !Identity.FunctionType {
++    if (depth >= 64) return error.Unsupported;
+     const ip = &zcu.intern_pool;
+     const f = ip.indexToFuncType(index) orelse return error.Unsupported;
+     const calling_convention: @FieldType(Identity.FunctionType, "calling_convention") = switch (f.cc) {
+         .auto => .auto,
++        .naked => .naked,
+         .x86_64_sysv => |options| .{ .x86_64_sysv = options.incoming_stack_alignment },
+         else => return error.Unsupported,
+     };
+     const parameters = f.param_types.get(ip);
+     const params = try a.alloc(Identity.Type, parameters.len);
+-    for (parameters, params) |parameter, *result| result.* = try ty(a, zcu, parameter, 0, snapshot);
++    for (parameters, params) |parameter, *result| result.* = try ty(a, zcu, parameter, depth + 1, snapshot);
+     return .{
+         .params = params,
+-        .result = try functionResult(a, zcu, f.return_type, snapshot, owner),
++        .result = try functionResult(a, zcu, f.return_type, snapshot, owner, depth + 1),
+         .comptime_bits = f.comptime_bits,
+         .noalias_bits = f.noalias_bits,
+         .varargs = f.is_var_args,
+@@ -90,22 +92,22 @@
+     if (owner == .none or owner != inferred_owner) return error.Unsupported;
+ }
+
+-fn functionResult(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, owner: InternPool.Index) !Identity.Type {
+-    const ip = &zcu.intern_pool;
+-    if (index == .none) return error.Unsupported;
++fn functionResult(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8, owner: ?InternPool.Index, depth: u8) !Identity.Type {
++    const ip = &zcu.intern_pool;
++    if (index == .none or depth >= 64) return error.Unsupported;
+     const error_union = switch (ip.indexToKey(index)) {
+         .error_union_type => |item| item,
+-        else => return ty(a, zcu, index, 0, snapshot),
++        else => return ty(a, zcu, index, depth, snapshot),
+     };
+     const inferred_owner = switch (ip.indexToKey(error_union.error_set_type)) {
+         .inferred_error_set_type => |item| item,
+-        else => return ty(a, zcu, index, 0, snapshot),
+-    };
+-    try expectInferredOwner(owner, inferred_owner);
++        else => return ty(a, zcu, index, depth, snapshot),
++    };
++    try expectInferredOwner(owner orelse return error.Unsupported, inferred_owner);
+     const errors = try a.create(Identity.Type);
+     const payload = try a.create(Identity.Type);
+     errors.* = .inferred_error_set_self;
+-    payload.* = try ty(a, zcu, error_union.payload_type, 1, snapshot);
++    payload.* = try ty(a, zcu, error_union.payload_type, depth + 1, snapshot);
+     return .{ .error_union = .{ .error_set = errors, .payload = payload } };
+ }
+
+@@ -113,6 +115,11 @@
+     const ip = &zcu.intern_pool;
+     if (index == .none or depth == 64) return error.Unsupported;
+     return switch (ip.indexToKey(index)) {
++        .func_type => function_type: {
++            const function = try a.create(Identity.FunctionType);
++            function.* = try functionType(a, zcu, index, snapshot, null, depth + 1);
++            break :function_type .{ .function = function };
++        },
+         .simple_type => |simple| switch (simple) {
+             .void => .void,
+             .bool => .bool,
+@@ -377,12 +384,55 @@
+     const result = try zcu.intern_pool.get(allocator, io, .main, .{ .error_union_type = .{ .error_set_type = inferred, .payload_type = .void_type } });
+     var arena: std.heap.ArenaAllocator = .init(allocator);
+     defer arena.deinit();
+-    const encoded = try functionResult(arena.allocator(), &zcu, result, @splat(1), .void_type);
++    const encoded = try functionResult(arena.allocator(), &zcu, result, @splat(1), .void_type, 0);
+     try std.testing.expect(encoded == .error_union);
+     try std.testing.expect(encoded.error_union.error_set.* == .inferred_error_set_self);
+     try std.testing.expect(encoded.error_union.payload.* == .void);
+-    try std.testing.expectError(error.Unsupported, functionResult(arena.allocator(), &zcu, result, @splat(1), .bool_type));
++    try std.testing.expectError(error.Unsupported, functionResult(arena.allocator(), &zcu, result, @splat(1), .bool_type, 0));
+     const explicit = try zcu.intern_pool.get(allocator, io, .main, .{ .error_union_type = .{ .error_set_type = .anyerror_type, .payload_type = .void_type } });
+-    const explicit_encoded = try functionResult(arena.allocator(), &zcu, explicit, @splat(1), .void_type);
++    const explicit_encoded = try functionResult(arena.allocator(), &zcu, explicit, @splat(1), .void_type, 0);
+     try std.testing.expect(explicit_encoded.error_union.error_set.* == .anyerror);
+ }
++
++test "nested function types preserve interned convention and reject foreign inferred sets" {
++    const allocator = std.testing.allocator;
++    const io = std.testing.io;
++    var zcu: Zcu = undefined;
++    zcu.intern_pool = .empty;
++    try zcu.intern_pool.init(allocator, io, 1);
++    defer zcu.intern_pool.deinit(allocator, io);
++    const function = try zcu.intern_pool.getFuncType(allocator, io, .main, .{
++        .param_types = &.{.bool_type},
++        .return_type = .void_type,
++        .comptime_bits = 1,
++        .noalias_bits = 1,
++        .cc = .naked,
++        .is_var_args = true,
++        .is_noinline = true,
++    });
++    var arena: std.heap.ArenaAllocator = .init(allocator);
++    defer arena.deinit();
++    const nested = try ty(arena.allocator(), &zcu, function, 0, @splat(1));
++    try std.testing.expect(nested == .function);
++    try std.testing.expect(nested.function.calling_convention == .naked);
++    try std.testing.expect(nested.function.is_noinline);
++    try std.testing.expect(nested.function.varargs);
++    try std.testing.expectEqual(@as(u32, 1), nested.function.comptime_bits);
++    try std.testing.expectEqual(@as(u32, 1), nested.function.noalias_bits);
++    try std.testing.expectEqual(@as(usize, 1), nested.function.params.len);
++    try std.testing.expect(nested.function.params[0] == .bool);
++    try std.testing.expect(nested.function.result == .void);
++    try std.testing.expectError(error.Unsupported, ty(arena.allocator(), &zcu, function, 63, @splat(1)));
++    const inferred = try zcu.intern_pool.get(allocator, io, .main, .{ .inferred_error_set_type = .void_type });
++    const result = try zcu.intern_pool.get(allocator, io, .main, .{ .error_union_type = .{ .error_set_type = inferred, .payload_type = .void_type } });
++    const foreign = try zcu.intern_pool.getFuncType(allocator, io, .main, .{
++        .param_types = &.{},
++        .return_type = result,
++        .comptime_bits = 0,
++        .noalias_bits = 0,
++        .cc = .auto,
++        .is_var_args = false,
++        .is_noinline = false,
++    });
++    try std.testing.expectError(error.Unsupported, ty(arena.allocator(), &zcu, foreign, 0, @splat(1)));
++}

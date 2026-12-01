@@ -97,7 +97,7 @@ def empty(value: Value) -> bool:
 type Path = tuple[tuple[str, int | str], ...]
 type TokenKey = tuple[str, tuple[tuple[str, str], ...], Location, str]
 type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
-type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, Constant, Initialization, tuple[int, str, str] | None]
+type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, tuple[str, Constant], Initialization, tuple[int, str, str] | None]
 type CanonicalCache = dict[int, tuple[Value, Canonical]]
 
 
@@ -115,13 +115,13 @@ def union(values: Iterable[Value]) -> Value:
     origins = {v.origin for v in values}
     kinds = {v.exit_kind for v in values}
     slice_lengths = {v.length for v in values}
-    constants = {v.constant for v in values}
+    constants = {(type(v.constant).__name__, v.constant) for v in values}
     initializations = {v.initialization for v in values}
     arrays = {v.array for v in values}
     exit_kind = kinds.pop() if len(kinds) == 1 and not absent else 'unknown' if kinds - {'normal'} else 'normal'
     return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None,
                  any(v.poison for v in values) or len(lengths) > 1 or absent, exit_kind,
-                 slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop() if len(constants) == 1 else None,
+                 slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop()[1] if len(constants) == 1 else None,
                  'partial' if absent or 'partial' in initializations else 'definite',
                  arrays.pop() if len(arrays) == 1 and not absent else None)
 
@@ -444,7 +444,7 @@ class Checker:
                 return Value()
             if value.constant is False:
                 known = False
-            elif value.tokens or value.constant is True:
+            elif value.tokens or value.constant is True or type(value.constant) is int:
                 known = True
             else:
                 return Value()
@@ -1798,7 +1798,7 @@ class Checker:
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='success')
         elif tag in ('unwrap_errunion_payload', 'unwrap_errunion_payload_ptr'):
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='normal')
-        elif tag in ('intcast', 'trunc'):
+        elif tag in ('intcast', 'int_cast', 'int_cast_safe', 'trunc'):
             integer = get(len(operands) - 1)
             target = re.fullmatch(r'([ui])(size|[0-9]{1,4})', operand_type(operands[0]))
             if target and type(integer.constant) is int and integer.initialization == 'definite' and not integer.poison:
@@ -1871,7 +1871,9 @@ class Checker:
             base = get(1)
             index = operands[2] if len(operands) > 2 else '?'
             if isinstance(index, Operand):
-                index = index.value if index.kind == 'constant' and type(index.value) is int else '?'
+                index_value = self.value(state, index)
+                index = (index_value.constant if type(index_value.constant) is int and not index_value.poison
+                         and index_value.initialization == 'definite' else '?')
             elif index == '@.zero_usize':
                 index = 0
             elif index == '@.one_usize':
@@ -2173,6 +2175,13 @@ class Checker:
                 self.unknown('unknown-provenance')
             length = 0 if value.length == 'zero' else value.length
             out = Value(constant=length if type(length) is int and not value.poison and value.initialization == 'definite' else None)
+        elif tag in ('add_safe', 'sub_safe') and node.operands is not None and node.result_type == 'usize':
+            left, right = get(0), get(1)
+            if all(type(value.constant) is int and not value.poison and value.initialization == 'definite'
+                   and 0 <= value.constant < 2**64 for value in (left, right)):
+                result = left.constant + right.constant if tag == 'add_safe' else left.constant - right.constant
+                if 0 <= result < 2**64:
+                    out = Value(constant=result)
         elif tag in SCALAR_TAGS:
             out = self.scalar(state, tag, operands)
         else:
@@ -2702,7 +2711,7 @@ def canonical(value: Value, cache: CanonicalCache | None = None) -> Canonical:
         return cached[1]
     key = (tuple(sorted(token_key(token) for token in value.tokens)),
            tuple(canonical(field, cache) for field in value.fields),
-           value.origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization, value.array)
+           value.origin, value.poison, value.exit_kind, value.length, (type(value.constant).__name__, value.constant), value.initialization, value.array)
     cache[id(value)] = (value, key)
     return key
 
@@ -2746,7 +2755,7 @@ def error_union_call(node: Instruction) -> bool:
     return '!' in signature.rsplit(') ', 1)[-1]
 
 
-TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
+TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'int_cast', 'int_cast_safe', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
                               'slice_elem_ptr', 'aggregate_init', 'slice', 'ptr_add', 'ptr_sub',
                               'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr'))
 SOURCE_TAGS = frozenset(('alloc', 'ret_ptr', 'load', 'store', 'store_safe', 'ptr_elem_val', 'slice_elem_val',

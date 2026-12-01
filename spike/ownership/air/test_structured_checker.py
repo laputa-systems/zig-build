@@ -17,6 +17,40 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_optional_integer_zero_is_distinct_from_absence(self):
+        checker = Checker({}, [], lambda _: '')
+        ref = Operand('ref', '0')
+        absent = State(env={'0': checker.value(State(), Operand('constant', None, '?usize'))})
+        zero = State(env={'0': Value(constant=0)})
+        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,)).constant, False)
+        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,)).constant, True)
+        self.assertEqual(len(checker.select([absent, zero], 'optional')), 2)
+        merged = merge_states([absent, zero], 'optional')
+        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,)).constant)
+
+    def test_compiler_integer_operations_preserve_only_representable_indices(self):
+        checker = Checker({}, [], lambda _: '')
+        cases = [('int_cast', 'u32', [4], 4), ('int_cast_safe', 'u8', [256], None),
+                 ('int_cast_safe', 'u32', [0], 0), ('add_safe', 'usize', [4095, 1], 4096),
+                 ('add_safe', 'usize', [2**64 - 1, 1], None), ('sub_safe', 'usize', [2, 1], 1),
+                 ('sub_safe', 'usize', [0, 1], None)]
+        for tag, result_type, numbers, expected in cases:
+            with self.subTest(tag=tag, numbers=numbers):
+                state = State()
+                operands = tuple(Operand('constant', number, 'usize') for number in numbers)
+                node = Instruction('1', tag, '', [], operands=operands, result_type=result_type)
+                checker.instruction(state, node, 'root', 1)
+                self.assertEqual(state.env['1'].constant, expected)
+        state = State(env={'0': Value(frozenset({Token('table', (), (1, 1))}), length=2),
+                           '1': Value(constant=1)})
+        node = Instruction('2', 'slice_elem_ptr', '', [], operands=(Operand('ref', '0'), Operand('ref', '1')),
+                           result_type='*usize')
+        checker.instruction(state, node, 'root', 1)
+        self.assertEqual(next(iter(state.env['2'].tokens)).path, (('elem', 1),))
+        state.env['1'] = Value(constant=1, initialization='partial')
+        checker.instruction(state, node, 'root', 1)
+        self.assertEqual(next(iter(state.env['2'].tokens)).path, (('elem', '?'),))
+
     def test_counted_loop_preserves_the_exit_counter_and_executes_its_body(self):
         loc = SourceLocation('count.zig', 1, 1)
         ref = lambda number: Operand('ref', str(number))

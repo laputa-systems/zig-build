@@ -105,7 +105,7 @@ diff --git a/src/OwnershipSource.zig b/src/OwnershipSource.zig
 new file mode 100644
 --- /dev/null
 +++ b/src/OwnershipSource.zig
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,94 @@
 +const std = @import("std");
 +const Air = @import("Air.zig");
 +const InternPool = @import("InternPool.zig");
@@ -155,4 +155,48 @@ new file mode 100644
 +        .statement = source.statement,
 +        .inline_call = source.inline_call,
 +    };
++}
++
++pub const Resolved = struct {
++    file: *Zcu.File,
++    line: u32,
++    column: u32,
++    span: ?std.zig.Ast.Span,
++};
++
++pub fn resolveLocation(zcu: *Zcu, location: Zcu.LazySrcLoc) !?Resolved {
++    if (location.offset == .unneeded) return null;
++    const src = location.upgradeOrLost(zcu) orelse return null;
++    const span = try src.span(zcu);
++    const text = try src.file_scope.getSource(zcu);
++    const position = std.zig.findLineColumn(text, span.main);
++    return .{
++        .file = src.file_scope,
++        .line = std.math.add(u32, @intCast(position.line), 1) catch return null,
++        .column = std.math.add(u32, @intCast(position.column), 1) catch return null,
++        .span = span,
++    };
++}
++
++pub fn resolveStatement(zcu: *Zcu, statement: Statement) ?Resolved {
++    const tracked = statement.baseline.inst.resolveFull(&zcu.intern_pool) orelse return null;
++    const file = zcu.fileByIndex(tracked.file);
++    const zir = file.zir orelse return null;
++    if (zir.instructions.items(.tag)[@backingInt(tracked.inst)] != .declaration) return null;
++    const base_line = zir.getDeclaration(tracked.inst).src_line;
++    const line = std.math.add(u32, base_line, statement.line) catch return null;
++    return .{
++        .file = file,
++        .line = std.math.add(u32, line, 1) catch return null,
++        .column = std.math.add(u32, statement.column, 1) catch return null,
++        .span = null,
++    };
++}
++
++pub fn resolveFact(zcu: *Zcu, fact: Fact) !?Resolved {
++    if (fact.location) |location| {
++        if (try resolveLocation(zcu, location)) |resolved| return resolved;
++    }
++    if (fact.statement) |statement| return resolveStatement(zcu, statement);
++    return null;
 +}

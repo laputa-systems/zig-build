@@ -1,0 +1,123 @@
+--- /dev/null
++++ b/src/OwnershipStream.zig
+@@ -0,0 +1,120 @@
++const std = @import("std");
++const Allocator = std.mem.Allocator;
++
++pub const Header = struct {
++    compiler_build_id: []const u8,
++    inputs_sha256: []const u8,
++    target: []const u8,
++    optimize: []const u8,
++    strip: bool,
++};
++
++pub const Record = struct {
++    id: []const u8,
++    json: []const u8,
++};
++
++fn digestValid(digest: []const u8) bool {
++    if (digest.len != 64) return false;
++    for (digest) |c| {
++        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
++    }
++    return true;
++}
++
++fn lessThan(_: void, a: Record, b: Record) bool {
++    return std.mem.lessThan(u8, a.id, b.id);
++}
++
++pub fn encode(allocator: Allocator, header: Header, records: []const Record) ![]u8 {
++    if (!digestValid(header.compiler_build_id) or !digestValid(header.inputs_sha256) or
++        header.target.len == 0 or header.optimize.len == 0 or
++        !std.unicode.utf8ValidateSlice(header.target) or !std.unicode.utf8ValidateSlice(header.optimize))
++        return error.InvalidHeader;
++    if (records.len == 0) return error.EmptyExport;
++    const sorted = try allocator.dupe(Record, records);
++    defer allocator.free(sorted);
++    std.mem.sort(Record, sorted, {}, lessThan);
++    for (sorted, 0..) |record, i| {
++        if (record.id.len == 0 or !std.unicode.utf8ValidateSlice(record.json) or
++            std.mem.indexOfAny(u8, record.json, "\r\n") != null)
++            return error.InvalidRecord;
++        if (i > 0 and std.mem.eql(u8, sorted[i - 1].id, record.id)) return error.DuplicateFunction;
++        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, record.json, .{});
++        defer parsed.deinit();
++        if (parsed.value != .object) return error.InvalidRecord;
++        const kind = parsed.value.object.get("kind") orelse return error.InvalidRecord;
++        const id = parsed.value.object.get("id") orelse return error.InvalidRecord;
++        if (kind != .string or id != .string or !std.mem.eql(u8, kind.string, "func") or
++            !std.mem.eql(u8, id.string, record.id)) return error.InvalidRecord;
++    }
++    var output: std.ArrayList(u8) = .empty;
++    errdefer output.deinit(allocator);
++    const header_json = try std.json.Stringify.valueAlloc(allocator, .{
++        .kind = "header",
++        .schema = "zig-ownership-export",
++        .version = @as(u8, 1),
++        .compiler_build_id = header.compiler_build_id,
++        .inputs_sha256 = header.inputs_sha256,
++        .target = header.target,
++        .optimize = header.optimize,
++        .strip = header.strip,
++    }, .{});
++    defer allocator.free(header_json);
++    try output.appendSlice(allocator, header_json);
++    try output.append(allocator, '\n');
++    for (sorted) |record| {
++        try output.appendSlice(allocator, record.json);
++        try output.append(allocator, '\n');
++    }
++    var digest: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(output.items, &digest, .{});
++    const hex = std.fmt.bytesToHex(digest, .lower);
++    const footer_json = try std.json.Stringify.valueAlloc(allocator, .{
++        .kind = "complete",
++        .functions = sorted.len,
++        .sha256 = &hex,
++    }, .{});
++    defer allocator.free(footer_json);
++    try output.appendSlice(allocator, footer_json);
++    try output.append(allocator, '\n');
++    return output.toOwnedSlice(allocator);
++}
++
++const testing = std.testing;
++const test_header: Header = .{
++    .compiler_build_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
++    .inputs_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
++    .target = "x86_64-linux",
++    .optimize = "Debug",
++    .strip = false,
++};
++const test_a: Record = .{ .id = "a", .json = "{\"kind\":\"func\",\"id\":\"a\",\"decl\":\"a\",\"file\":\"a.zig\",\"body\":[]}" };
++const test_b: Record = .{ .id = "b", .json = "{\"kind\":\"func\",\"id\":\"b\",\"decl\":\"b\",\"file\":\"b.zig\",\"body\":[]}" };
++
++test "sorts by id and hashes exactly the preceding lines" {
++    const first = try encode(testing.allocator, test_header, &.{ test_b, test_a });
++    defer testing.allocator.free(first);
++    const second = try encode(testing.allocator, test_header, &.{ test_a, test_b });
++    defer testing.allocator.free(second);
++    try testing.expectEqualStrings(first, second);
++    try testing.expect(std.mem.indexOf(u8, first, test_a.json).? < std.mem.indexOf(u8, first, test_b.json).?);
++    const footer_start = std.mem.lastIndexOf(u8, first, "{\"kind\":\"complete\"").?;
++    var hash: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(first[0..footer_start], &hash, .{});
++    const hex = std.fmt.bytesToHex(hash, .lower);
++    const footer = try std.json.parseFromSlice(std.json.Value, testing.allocator, first[footer_start .. first.len - 1], .{});
++    defer footer.deinit();
++    try testing.expectEqualStrings(&hex, footer.value.object.get("sha256").?.string);
++    try testing.expectEqual(@as(i64, 2), footer.value.object.get("functions").?.integer);
++}
++
++test "rejects incomplete and mismatched inputs" {
++    try testing.expectError(error.EmptyExport, encode(testing.allocator, test_header, &.{}));
++    try testing.expectError(error.DuplicateFunction, encode(testing.allocator, test_header, &.{ test_a, test_a }));
++    try testing.expectError(error.InvalidHeader, encode(testing.allocator, .{ .compiler_build_id = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", .inputs_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", .target = "x", .optimize = "Debug", .strip = false }, &.{test_a}));
++    try testing.expectError(error.InvalidRecord, encode(testing.allocator, test_header, &.{.{ .id = "other", .json = test_a.json }}));
++    try testing.expectError(error.InvalidRecord, encode(testing.allocator, test_header, &.{.{ .id = "a", .json = "{}\n{}" }}));
++    try testing.expectError(error.DuplicateField, encode(testing.allocator, test_header, &.{.{ .id = "a", .json = "{\"kind\":\"func\",\"id\":\"a\",\"id\":\"a\"}" }}));
++    try testing.expectError(error.InvalidHeader, encode(testing.allocator, .{ .compiler_build_id = test_header.compiler_build_id, .inputs_sha256 = test_header.inputs_sha256, .target = "\xff", .optimize = "Debug", .strip = false }, &.{test_a}));
++}

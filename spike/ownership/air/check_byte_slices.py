@@ -22,7 +22,10 @@ def main() -> None:
             functions, _ = read_export(stream)
             for name, expected in (('literal', ('byte_slice', 8)), ('emptyLiteral', ('byte_slice', 0)),
                                    ('projectedLiteral', ('unsupported', None)),
-                                   ('mutableLiteral', ('unsupported', None))):
+                                   ('mutableLiteral', ('unsupported', None)),
+                                   ('projectedMutable', ('unsupported', None)),
+                                   ('emptyMutable', ('empty_mutable_slice', None)),
+                                   ('emptyMutableWords', ('empty_mutable_slice', None))):
                 offset = source.read_bytes().index(f'export fn {name}('.encode())
                 (function,) = (bodies[0] for bodies in functions.values()
                                if bodies[0].declaration == f'root:{source.name}::@{offset}')
@@ -31,6 +34,10 @@ def main() -> None:
                 argument = call.operands[1]
                 if argument.kind != expected[0] or (expected[1] is not None and argument.value != expected[1]):
                     raise ValueError(f'{name} strip={strip}: got {argument}, expected {expected}')
+                if name in ('emptyMutable', 'emptyMutableWords'):
+                    expected_type = '[]u8' if name == 'emptyMutable' else '[]u32'
+                    if argument.type_name != expected_type:
+                        raise ValueError(f'{name} strip={strip}: got {argument.type_name}, expected {expected_type}')
                 print(f'{name} strip={strip}: {argument.kind}')
 
 

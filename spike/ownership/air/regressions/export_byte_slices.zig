@@ -6,6 +6,10 @@ noinline fn consumeMutable(bytes: []u8) usize {
     return bytes.len;
 }
 
+noinline fn consumeWords(words: []u32) usize {
+    return words.len;
+}
+
 export fn literal() usize {
     return consume("retained");
 }
@@ -20,4 +24,16 @@ export fn projectedLiteral() usize {
 
 export fn mutableLiteral() usize {
     return consumeMutable(@constCast("retained"));
+}
+
+export fn emptyMutable() usize {
+    return consumeMutable(&.{});
+}
+
+export fn emptyMutableWords() usize {
+    return consumeWords(&.{});
+}
+
+export fn projectedMutable() usize {
+    return consumeMutable(@constCast("retained"[1..]));
 }

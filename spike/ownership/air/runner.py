@@ -20,6 +20,7 @@ SPIKE = ROOT / 'spike/ownership'
 SCRATCH = ROOT / '.work/tmp/airzig/fixture-run'
 ZIG = Path(os.environ.get('OWNERSHIP_ZIG', str(ROOT / '.work/tmp/airzig/out/bin/zig')))
 ALTERNATIVES = int(os.environ.get('OWNERSHIP_ALTERNATIVES', '4'))
+CLIENT_VISIT_BUDGET = 2000000
 
 
 def header(path: Path) -> dict[str, str]:
@@ -153,7 +154,7 @@ def analyze_client(client: Path, dump: Path, stdx: Path) -> CheckResult:
         matches = [key for key in sources if name.startswith(key + '.')]
         return sources[max(matches, key=len)] if matches else ''
 
-    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, alternatives=ALTERNATIVES)
+    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, CLIENT_VISIT_BUDGET, alternatives=ALTERNATIVES)
     return checker.check(client.stem + '.main')
 
 
@@ -165,6 +166,7 @@ def clients(bpoz: Path, check: bool) -> int:
     if not ZIG.is_file():
         raise ValueError(f'prototype compiler is missing: {ZIG}')
     rows = []
+    print(f'instruction visit budget per client root: {CLIENT_VISIT_BUDGET}')
     print('client | expected | checker | agreement | reason | trusted contracts used')
     print('--- | --- | --- | --- | --- | ---')
     for path in paths:

@@ -22,3 +22,15 @@ noinline fn fromSized(comptime n: usize, value: usize) usize {
 export fn wide(value: usize) usize {
     return fromSized(0, value) +% fromSized(@as(usize, 1) << 63, value);
 }
+
+fn Factory(comptime n: u8) type {
+    return struct {
+        noinline fn value() u8 {
+            return n;
+        }
+    };
+}
+
+export fn scoped() u8 {
+    return Factory(1).value() +% Factory(2).value();
+}

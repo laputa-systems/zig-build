@@ -1,0 +1,86 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -77,0 +78 @@
++    enclosing_container: ?Type,
+@@ -84 +85 @@
+-    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x02");
++    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x03");
+@@ -93,0 +95,6 @@
++        try encoder.byte(0);
++    }
++    if (instance.enclosing_container) |container| {
++        try encoder.byte(1);
++        try encoder.ty(container, 0);
++    } else {
+@@ -301 +308 @@
+-    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .arguments = &.{.{ .boolean = true }} };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .enclosing_container = null, .arguments = &.{.{ .boolean = true }} };
+@@ -324 +331 @@
+-    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
+@@ -355 +362 @@
+-    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
+@@ -391 +398 @@
+-    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .arguments = &args };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .enclosing_container = null, .arguments = &args };
+@@ -416 +423 @@
+-    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    var instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
+@@ -438 +445 @@
+-    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
+@@ -471 +478 @@
+-    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .enclosing_container = null, .arguments = &.{} };
+@@ -491,0 +499 @@
++        .enclosing_container = null,
+@@ -522,0 +531 @@
++        .enclosing_container = null,
+@@ -542,0 +552,31 @@
++}
++
++test "same method declaration and signature retains enclosing specialization" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "f.zig", .path = &.{"f"} };
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = true, .calling_convention = .auto };
++    const first_container: Type = .{ .declared_container = .{
++        .kind = .structure,
++        .declaration = d,
++        .captures = &.{.{ .comptime_value = &.{ .boolean = false } }},
++    } };
++    const second_container: Type = .{ .declared_container = .{
++        .kind = .structure,
++        .declaration = d,
++        .captures = &.{.{ .comptime_value = &.{ .boolean = true } }},
++    } };
++    var instance: Instance = .{
++        .declaration = d,
++        .function_type = f,
++        .uncoerced_type = f,
++        .coerced = false,
++        .generic_owner = null,
++        .enclosing_container = first_container,
++        .arguments = &.{},
++    };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    instance.enclosing_container = second_container;
++    const second = try encode(a, instance);
++    defer a.free(second);
++    try std.testing.expect(!std.mem.eql(u8, first, second));
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -17,0 +18,8 @@
++    const owner = if (func.generic_owner == .none) func else switch (ip.indexToKey(func.generic_owner)) {
++        .func => |function| function,
++        else => return error.Unsupported,
++    };
++    const analysis = ip.getNav(owner.owner_nav).analysis orelse return error.Unsupported;
++    const namespace = zcu.namespacePtr(analysis.namespace);
++    const enclosing = if (namespace.parent.unwrap() == null) null else
++        try ty(a, zcu, namespace.owner_type, 0, snapshot);
+@@ -28,0 +37 @@
++        .enclosing_container = enclosing,

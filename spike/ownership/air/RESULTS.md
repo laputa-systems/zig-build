@@ -382,3 +382,37 @@ The destroy client's rejection needs k ≥ 4: at k = 1 and 2 the deinit teardown
 
 
 
+## Step E: semantic foundation (O3d)
+
+Step E fixes the five incorrect acceptances the review found at `68ec62e`, then replays the intern pair. Every fix has a regression or invariant test; the suite has 71 tests and passes.
+
+- **Predicate facts are per frame and per definition.** Assumptions, check bindings and success facts are saved with the caller frame and cleared on entry, so a callee's `%90` cannot inherit the caller's `%90`. A fact whose defining instruction can run again is invalidated before it is reused. Common facts are intersected at a join, so `join(true, false, *)` is unknown. Saved caller environments take part in configuration equality.
+- **Swiss summaries retain key descriptors.** A map records its retained borrowed keys, its table storage and emptiness. `deinit` and growth free table storage without reading or freeing key bytes; `get` reads every retained descriptor, so a key freed before a query with different live equal bytes is rejected.
+- **Collection teardown needs a proven traversal.** The one-pass teardown applies only when a static taint names the sequence, the index progression, the destructor, the exit arm and a single `repeat`; otherwise the loop is ordinary interpretation. A finite two-iteration loop that frees element zero twice is rejected or unproven, never accepted.
+- **Copies have a footprint.** A copy replaces only the cells it covers. A partial copy of the first pointer field leaves the untouched dangling second field rejected.
+- **Unknown-index writes stay weak.** A write through an unknown Boolean index does not initialize the unread slot; a later read of that slot is unproven.
+
+The replay exposed four modelling defects, all fixed:
+
+- `is_null`/`is_non_null` were shadowed by a `slice_len` branch that always returned unknown, so every optional arm was explored. They now fold a known optional, which removed the false `copy` branch that poisoned the first intern call.
+- A `[]const u8` string literal was poisoned because its type is a slice. It is now a global byte region, so `swiss.get` and `memcpy` accept a literal key or source.
+- List and map storage was named by the allocating call context, so the pre-loop `intern` call and the loop call produced two generations of one logical list and a merged state saw one as possibly dead. Storage is now named by the container, and renaming a container renames its derived regions and generation sites. List length/capacity summaries are tracked per container; the first append gives an empty list its element shape.
+- A loop head kept the entry state and never widened the induction variable, so a 10,000-iteration `append` loop hit `budget:loop`. Widening now drops the entry head from later heads, sets differing list length/capacity to `⊤`, and sets differing scalar-only cells to unknown. The container pair and the intern loop converge.
+
+Measured with the checked-in dumps, analysis only (AIR generation excluded), at `k = 4` unless noted:
+
+| Run | Result |
+| --- | --- |
+| Fixtures, strict and default | 42/48 in both modes; every disagreement is `unproven` (`arena-origin` or `unknown-provenance`) |
+| BPOZ `intern_growth_valid` | accepted, no unproven reason, no violation |
+| BPOZ `intern_destroy_invalid` | rejected R1 borrow at `intern.zig:115:38`, invalidated at `101:49`, use at `7:49` |
+| BPOZ clients | 2/2 agreement |
+
+| k | growth | destroy | growth visits / alts / merges | destroy visits / alts / merges | client wall s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | unproven | unproven | 3,528 / 5 / 12 | 3,111 / 5 / 10 | 0.95 |
+| 2 | unproven | unproven | 43,053 / 11 / 8 | 31,170 / 11 / 7 | 11.2 |
+| 4 | accepted | rejected | 20,844 / 17 / 4 | 13,581 / 10 / 4 | 8.2 |
+| 8 | accepted | rejected | 118,564 / 123 / 3 | 36,991 / 63 / 3 | 22.8 |
+
+The destroy rejection still needs `k ≥ 4`; the growth acceptance does not need more than `k = 4`, and `k = 8` costs four times the visits for the same verdicts. The 20,000-visit module lane over `intern.zig` reports 7 accepted, 0 rejected and 15 unproven at every bound: `k = 2` takes 11.8 s and 142,389 visits, `k = 4` 28.3 s and 142,644 visits, `k = 8` 19.0 s and 142,615 visits, with 8–10 forced merges and peak alternatives 11–30. At `k = 1` the same verdicts complete in 1.0 s at a 2,000-visit budget; at the 20,000-visit budget merged configurations grow enough that one function does not finish within ten minutes, so the `k = 1` module row is recorded at the smaller budget. Client and module budgets are measured separately because the module lane checks every function root, including the Swiss map bodies, while the client lane checks one root per client.

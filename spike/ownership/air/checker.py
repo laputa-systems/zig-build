@@ -76,6 +76,7 @@ class Value:
     length: SliceLength = 'unknown'
     constant: Constant = None
     initialization: Initialization = 'definite'
+    array: tuple[int, str, Literal['pointer', 'slice']] | None = None
 
 
 def aggregate(fields: tuple[Value, ...]) -> Value:
@@ -90,13 +91,13 @@ def contains_arena(value: Value, marker: str) -> bool:
 def empty(value: Value) -> bool:
     return (not value.tokens and not value.fields and not value.poison and value.origin is None
             and value.exit_kind == 'normal' and value.length == 'unknown' and value.constant is None
-            and value.initialization == 'definite')
+            and value.initialization == 'definite' and value.array is None)
 
 
 type Path = tuple[tuple[str, int | str], ...]
 type TokenKey = tuple[str, tuple[tuple[str, str], ...], Location, str]
 type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
-type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, Constant, Initialization]
+type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, Constant, Initialization, tuple[int, str, str] | None]
 type CanonicalCache = dict[int, tuple[Value, Canonical]]
 
 
@@ -116,11 +117,13 @@ def union(values: Iterable[Value]) -> Value:
     slice_lengths = {v.length for v in values}
     constants = {v.constant for v in values}
     initializations = {v.initialization for v in values}
+    arrays = {v.array for v in values}
     exit_kind = kinds.pop() if len(kinds) == 1 and not absent else 'unknown' if kinds - {'normal'} else 'normal'
     return Value(frozenset(t for v in values for t in v.tokens), fields, origins.pop() if len(origins) == 1 else None,
                  any(v.poison for v in values) or len(lengths) > 1 or absent, exit_kind,
                  slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop() if len(constants) == 1 else None,
-                 'partial' if absent or 'partial' in initializations else 'definite')
+                 'partial' if absent or 'partial' in initializations else 'definite',
+                 arrays.pop() if len(arrays) == 1 and not absent else None)
 
 
 @dataclasses.dataclass
@@ -777,7 +780,7 @@ class Checker:
                 strong = True
             stored = value
             if (unknown_index and not definite) or len(pointer.tokens) != 1 or token.region.endswith(SUMMARY):
-                stored = Value(value.tokens, value.fields, value.origin, value.poison, value.exit_kind, value.length, value.constant, 'partial')
+                stored = dataclasses.replace(value, initialization='partial')
             if strong:
                 write_cell(state.memory, token.region, token.path, stored)
             else:
@@ -1609,7 +1612,9 @@ class Checker:
         elif tag in ('alloc', 'ret_ptr'):
             region = fresh(state, 'stack:' + frame + ':' + node.number)
             state.kind[region] = 'stack'
-            out = Value(frozenset([Token(region, (), state.loc)]))
+            array = re.fullmatch(r'\*(?:const )?\[([0-9]+)\](.+)', node.result_type or '') if tag == 'alloc' else None
+            array_type = (int(array[1]), array[2], 'pointer') if array else None
+            out = Value(frozenset([Token(region, (), state.loc)]), array=array_type)
         elif tag in ('store', 'store_safe'):
             self.memory_store(state, get(0), get(1))
         elif tag == 'load':
@@ -1644,9 +1649,24 @@ class Checker:
                             number -= 1 << width
                     if minimum <= number <= maximum:
                         out = Value(constant=number)
+        elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
+            out = get(len(operands) - 1)
+            if tag == 'bit_cast' and not pointer_type(operands[0]):
+                out = Value()
+            array = re.fullmatch(r'\*(?:const )?\[([0-9]+)\](.+)', node.result_type or '')
+            if out.array is not None and (array is None or out.array != (int(array[1]), array[2], 'pointer')):
+                out = dataclasses.replace(out, array=None)
         elif tag == 'bit_cast':
             if pointer_type(operands[0]):
                 out = get(len(operands) - 1)
+        elif tag == 'array_to_slice' and node.operands is not None:
+            base = get(len(operands) - 1)
+            supported = (base.array is not None and base.array[2] == 'pointer' and len(base.tokens) == 1
+                         and all(t.region.startswith('stack:') and not t.path for t in base.tokens))
+            length = base.array[0] if supported and base.array is not None else None
+            out = dataclasses.replace(base, poison=base.poison or not supported,
+                                      length='zero' if length == 0 else length if length is not None else 'unknown',
+                                      array=(base.array[0], base.array[1], 'slice') if supported and base.array is not None else None)
         elif tag in ('ptr_cast', 'addrspace_cast', 'wrap_optional', 'optional_payload', 'optional_payload_ptr', 'error_cast', 'array_to_slice', 'slice_ptr', 'errunion_payload_ptr_set', 'optional_payload_ptr_set', 'union_init', 'splat'):
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
@@ -1672,6 +1692,16 @@ class Checker:
                 constant = re.fullmatch(r'<\w+, (\d+)>', index)
                 index = int(constant[1]) if constant else '?'
             field = 'field' if tag == 'struct_field_ptr' else 'elem'
+            array_slice = tag == 'slice_elem_ptr' and base.array is not None and base.array[2] == 'slice'
+            array_pointer = tag == 'ptr_elem_ptr' and base.array is not None and base.array[2] == 'pointer'
+            if array_slice or array_pointer:
+                length = base.array[0] if base.array is not None else None
+                valid = (type(length) is int and type(index) is int and 0 <= index < length
+                         and len(base.tokens) == 1 and all(t.region.startswith('stack:') and not t.path for t in base.tokens))
+                if not valid:
+                    self.unknown('array-slice-bounds')
+                field = 'field'
+                base = dataclasses.replace(base, poison=base.poison or not valid)
             out = Value(frozenset(Token(t.region, t.path + ((field, index),), state.loc, frame + ':' + node.number) for t in base.tokens), poison=base.poison)
         elif tag == 'aggregate_init':
             if node.operands is not None:
@@ -1937,7 +1967,8 @@ class Checker:
             value = get(len(operands) - 1)
             if value.poison:
                 self.unknown('unknown-provenance')
-            out = Value()
+            length = 0 if value.length == 'zero' else value.length
+            out = Value(constant=length if type(length) is int and not value.poison and value.initialization == 'definite' else None)
         elif tag in SCALAR_TAGS:
             out = self.scalar(state, tag, operands)
         else:
@@ -2081,7 +2112,7 @@ def rename_value(value: Value, old: str, new: str) -> Value:
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)
     origin = (new, value.origin[1]) if value.origin and value.origin[0] == old else value.origin
-    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization)
+    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization, value.array)
 
 
 def rename_region(state: State, old: str, new: str):
@@ -2463,7 +2494,7 @@ def canonical(value: Value, cache: CanonicalCache | None = None) -> Canonical:
         return cached[1]
     key = (tuple(sorted(token_key(token) for token in value.tokens)),
            tuple(canonical(field, cache) for field in value.fields),
-           value.origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization)
+           value.origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization, value.array)
     cache[id(value)] = (value, key)
     return key
 

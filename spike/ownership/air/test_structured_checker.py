@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, rename_state, structured_contract
+from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, rename_state, structured_contract, union
 from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
@@ -17,6 +17,80 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_fixed_array_slice_tracks_live_backing_and_bounds(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'old': 'heap', 'new': 'heap'})
+        ref = lambda index: Operand('ref', str(index))
+        def run(index, tag, operands=(), result_type=None):
+            node = Instruction(str(index), tag, '', [], operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('slice.zig', index + 1, 1))
+            checker.instruction(state, node, 'slice', 1)
+            return state.env[str(index)]
+
+        state.env['90'] = Value(frozenset({Token('old', (), (1, 1))}))
+        state.env['91'] = Value(frozenset({Token('new', (), (2, 1))}))
+        run(0, 'aggregate_init', (ref(90),), '[1]*u8')
+        run(1, 'alloc', result_type='*[1]*u8')
+        run(2, 'store', (ref(1), ref(0)))
+        run(3, 'ptr_cast', (ref(1),), '*const [1]*u8')
+        run(4, 'array_to_slice', (ref(3),), '[]const *u8')
+        run(5, 'alloc', result_type='*[]const *u8')
+        run(6, 'store', (ref(5), ref(4)))
+        run(7, 'load', (ref(5),), '[]const *u8')
+        self.assertEqual(run(8, 'slice_len', (ref(7),), 'usize').constant, 1)
+        zero = Operand('constant', 0, 'usize')
+        run(9, 'slice_elem_ptr', (ref(7), zero), '*const *u8')
+        self.assertEqual(run(10, 'load', (ref(9),), '*u8').tokens, state.env['90'].tokens)
+        state.status['old'] = (20, 1)
+        checker.use(state, state.env['10'])
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
+        checker.violations.clear()
+        run(11, 'ptr_elem_ptr', (ref(1), zero), '**u8')
+        run(12, 'store', (ref(11), ref(91)))
+        updated = run(13, 'load', (ref(9),), '*u8')
+        checker.use(state, updated)
+        self.assertEqual(updated.tokens, state.env['91'].tokens)
+        self.assertFalse(checker.violations)
+        self.assertFalse(checker.unproven)
+        for index in (Operand('constant', 1, 'usize'), ref(92)):
+            with self.subTest(index=index):
+                checker.unproven.clear()
+                run(14, 'slice_elem_ptr', (ref(7), index), '*const *u8')
+                self.assertIn('array-slice-bounds', checker.unproven)
+
+    def test_projected_array_slice_fails_closed(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(env={'0': Value(frozenset({Token('stack:main:0', (('field', 0),), (1, 1))}), array=(1, '*u8', 'pointer'))})
+        node = Instruction('1', 'array_to_slice', '', [], operands=(Operand('ref', '0'),), result_type='[]const *u8')
+        checker.instruction(state, node, 'main', 1)
+        checker.use(state, state.env['1'])
+        self.assertIn('unknown-provenance', checker.unproven)
+
+    def test_array_pointer_casts_and_origins_fail_closed(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State()
+        def run(index, tag, operands=(), result_type=None):
+            checker.instruction(state, Instruction(str(index), tag, '', [], operands=tuple(operands),
+                result_type=result_type, source=SourceLocation('slice.zig', index + 1, 1)), 'main', 1)
+            return state.env[str(index)]
+        ref = lambda index: Operand('ref', str(index))
+        pointer = run(0, 'alloc', result_type='*[0]u8')
+        cast = run(1, 'ptr_cast', (ref(0),), '*u8')
+        checker.free(state, cast, Value(), 'one', (3, 1))
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R2'})
+        self.assertEqual(pointer.length, 'unknown')
+        run(2, 'ptr_cast', (ref(1),), '*const [0]u8')
+        checker.use(state, run(3, 'array_to_slice', (ref(2),), '[]const u8'))
+        self.assertIn('unknown-provenance', checker.unproven)
+        checker.unproven.clear()
+        state.env['4'] = Value(frozenset({Token('global:other', (), (1, 1))}), array=(0, 'u8', 'pointer'))
+        checker.use(state, run(5, 'array_to_slice', (ref(4),), '[]const u8'))
+        self.assertIn('unknown-provenance', checker.unproven)
+        checker.unproven.clear()
+        state.env['6'] = union([pointer, state.env['4']])
+        checker.use(state, run(7, 'array_to_slice', (ref(6),), '[]const u8'))
+        self.assertIn('unknown-provenance', checker.unproven)
+
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
                          inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE, destroy_type: str = '*u8'):
         void = Operand('constant', None, 'void')

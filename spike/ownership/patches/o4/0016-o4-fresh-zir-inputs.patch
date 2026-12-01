@@ -1,0 +1,39 @@
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -517 +517 @@
+-            if (unchanged_metadata) {
++            if (unchanged_metadata and !comp.ownership_probe) {
+@@ -553 +553 @@
+-    const cache_file = while (true) {
++    const cache_file = if (comp.ownership_probe) null else while (true) {
+@@ -599 +599 @@
+-    defer cache_file.close(io);
++    defer if (cache_file) |cached| cached.close(io);
+@@ -604 +604 @@
+-    const need_update = while (true) {
++    const need_update = if (cache_file) |cached| (while (true) {
+@@ -606 +606 @@
+-            inline else => |mode| try loadZirZoirCache(zcu, cache_file, stat, file, mode),
++            inline else => |mode| try loadZirZoirCache(zcu, cached, stat, file, mode),
+@@ -622 +622 @@
+-        cache_file.unlock(io);
++        cached.unlock(io);
+@@ -624,2 +624,2 @@
+-        try cache_file.lock(io, lock);
+-    };
++        try cached.lock(io, lock);
++    }) else true;
+@@ -628 +628 @@
+-        var cache_file_writer: Io.File.Writer = .init(cache_file, io, &.{});
++        var cache_file_writer: ?Io.File.Writer = if (cache_file) |cached| .init(cached, io, &.{}) else null;
+@@ -657 +657 @@
+-                Zcu.saveZirCache(gpa, &cache_file_writer, stat, &file.zir.?) catch |err| switch (err) {
++                if (cache_file_writer) |*writer| Zcu.saveZirCache(gpa, writer, stat, &file.zir.?) catch |err| switch (err) {
+@@ -666 +666 @@
+-                Zcu.saveZoirCache(&cache_file_writer, stat, &file.zoir.?) catch |err| {
++                if (cache_file_writer) |*writer| Zcu.saveZoirCache(writer, stat, &file.zoir.?) catch |err| {
+@@ -674,2 +674,2 @@
+-        cache_file_writer.end() catch |err| switch (err) {
+-            error.WriteFailed => return cache_file_writer.err.?,
++        if (cache_file_writer) |*writer| writer.end() catch |err| switch (err) {
++            error.WriteFailed => return writer.err.?,

@@ -137,6 +137,12 @@ jaq -c 'select(.name == "export_pair.stale") | .body[] | recurse(.arms[][]?) |
     select(.tag == "call" or .tag == "load") | {tag, result_type, source}' "$O4_DIR/air-fstrip.jsonl"
 ```
 
+The ownership probe bypasses the ZIR and ZOIR caches so its source facts use the bytes AstGen analyzed. This check primes the ordinary ZIR cache, changes a source literal while preserving the file metadata used by that cache, and checks the exported return literal.
+
+```sh
+sh bootstrap/buildlib-run -- -B spike/ownership/air/regressions/check_probe_inputs.py "$O4_DIR/out/bin/zig"
+```
+
 The dependency probe uses an actual noinline call across two Zig modules. The resulting callee declaration names dependency alias `dep`, file `dep.zig` and byte offset zero.
 
 ```sh

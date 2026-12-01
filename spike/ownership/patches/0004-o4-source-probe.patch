@@ -1,0 +1,148 @@
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -2305,12 +2304,0 @@
+-    if (zcu.comp.ownership_probe) {
+-        var buffer: [4096]u8 = undefined;
+-        const stderr = std.debug.lockStderr(&buffer);
+-        defer std.debug.unlockStderr();
+-        const w = &stderr.file_writer.interface;
+-        w.writeAll("{\"kind\":\"ownership-probe\",\"complete\":false,\"name\":") catch @panic("ownership probe write failed");
+-        std.json.Stringify.value(ip.getNav(func.owner_nav).fqn.toSlice(ip), .{}, w) catch @panic("ownership probe write failed");
+-        w.writeAll(",\"body\":") catch @panic("ownership probe write failed");
+-        @import("../Ownership.zig").writeBody(air, w, air.getMainBody()) catch @panic("ownership probe write failed");
+-        w.writeAll("}\n") catch @panic("ownership probe write failed");
+-        w.flush() catch @panic("ownership probe write failed");
+-    }
+@@ -3334,0 +3323,3 @@
++    var ownership_source: @import("../OwnershipSource.zig") = .{};
++    defer ownership_source.deinit(gpa);
++
+@@ -3337,0 +3329 @@
++        .ownership_source = if (comp.ownership_probe) &ownership_source else null,
+@@ -3555,0 +3548,15 @@
++
++    if (comp.ownership_probe) {
++        try ownership_source.finish(gpa, sema.air_instructions.len);
++        const air: Air = .{ .instructions = sema.air_instructions.slice(), .extra = sema.air_extra };
++        var buffer: [4096]u8 = undefined;
++        const stderr = std.debug.lockStderr(&buffer);
++        defer std.debug.unlockStderr();
++        const w = &stderr.file_writer.interface;
++        w.writeAll("{\"kind\":\"ownership-probe\",\"complete\":false,\"name\":") catch @panic("ownership probe write failed");
++        std.json.Stringify.value(ip.getNav(func.owner_nav).fqn.toSlice(ip), .{}, w) catch @panic("ownership probe write failed");
++        w.writeAll(",\"body\":") catch @panic("ownership probe write failed");
++        @import("../Ownership.zig").writeBody(air, w, air.getMainBody(), zcu, &ownership_source) catch @panic("ownership probe write failed");
++        w.writeAll("}\n") catch @panic("ownership probe write failed");
++        w.flush() catch @panic("ownership probe write failed");
++    }
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -3,0 +4,2 @@
++const OwnershipSource = @import("OwnershipSource.zig");
++const Type = @import("Type.zig");
+@@ -5 +7 @@
+-pub fn writeBody(air: Air, out: *std.Io.Writer, body: []const Air.Inst.Index) std.Io.Writer.Error!void {
++pub fn writeBody(air: Air, out: *std.Io.Writer, body: []const Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource) anyerror!void {
+@@ -9 +11 @@
+-        try writeInst(air, out, index);
++        try writeInst(air, out, index, zcu, source);
+@@ -14,2 +16,11 @@
+-fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref) std.Io.Writer.Error!void {
+-    if (ref == .void_value) {
++fn writeType(out: *std.Io.Writer, zcu: *Zcu, ty: Type) !void {
++    var text = std.Io.Writer.Allocating.init(zcu.gpa);
++    defer text.deinit();
++    try text.writer.print("{f}", .{ty.fmt(zcu)});
++    try std.json.Stringify.value(text.written(), .{}, out);
++}
++
++fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu) !void {
++    if (ref == .none) {
++        try out.writeAll("{\"unsupported\":\"absent operand\"}");
++    } else if (ref == .void_value) {
+@@ -16,0 +28,2 @@
++    } else if (ref == .bool_true or ref == .bool_false) {
++        try out.print("{{\"constant\":{s},\"type\":\"bool\"}}", .{if (ref == .bool_true) "true" else "false"});
+@@ -18,0 +32,13 @@
++    } else if (ref.toInterned()) |interned| {
++        const ip = &zcu.intern_pool;
++        switch (ip.indexToKey(interned)) {
++            .int => |number| switch (number.storage) {
++                inline .u64, .i64 => |value| {
++                    try out.print("{{\"constant\":{d},\"type\":", .{value});
++                    try writeType(out, zcu, .fromInterned(number.ty));
++                    try out.writeByte('}');
++                },
++                .big_int => try out.writeAll("{\"unsupported\":\"large integer\"}"),
++            },
++            else => try out.writeAll("{\"unsupported\":\"interned operand\"}"),
++        }
+@@ -20 +46 @@
+-        try out.writeAll("{\"unsupported\":\"interned operand\"}");
++        try out.writeAll("{\"unsupported\":\"absent operand\"}");
+@@ -24 +50 @@
+-fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index) std.Io.Writer.Error!void {
++fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource) !void {
+@@ -37 +63 @@
+-        .struct_field_ptr_index_2, .struct_field_ptr_index_3 => try writeRef(out, data.ty_op.operand),
++        .struct_field_ptr_index_2, .struct_field_ptr_index_3 => try writeRef(out, data.ty_op.operand, zcu),
+@@ -39 +65 @@
+-        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => try writeRef(out, data.un_op),
++        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => try writeRef(out, data.un_op, zcu),
+@@ -44 +70 @@
+-            try writeRef(out, data.bin_op.lhs);
++            try writeRef(out, data.bin_op.lhs, zcu);
+@@ -46 +72 @@
+-            try writeRef(out, data.bin_op.rhs);
++            try writeRef(out, data.bin_op.rhs, zcu);
+@@ -50 +76 @@
+-            try writeRef(out, data.br.operand);
++            try writeRef(out, data.br.operand, zcu);
+@@ -53,3 +79,3 @@
+-        .cond_br => try writeRef(out, air.unwrapCondBr(index).condition),
+-        .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union),
+-        .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr),
++        .cond_br => try writeRef(out, air.unwrapCondBr(index).condition, zcu),
++        .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union, zcu),
++        .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr, zcu),
+@@ -58 +84 @@
+-            try writeRef(out, call.callee);
++            try writeRef(out, call.callee, zcu);
+@@ -61 +87 @@
+-                try writeRef(out, arg);
++                try writeRef(out, arg, zcu);
+@@ -68,2 +94,2 @@
+-        .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body),
+-        .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body),
++        .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body, zcu, source),
++        .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body, zcu, source),
+@@ -72 +98 @@
+-            try writeBody(air, out, branch.then_body);
++            try writeBody(air, out, branch.then_body, zcu, source);
+@@ -74 +100 @@
+-            try writeBody(air, out, branch.else_body);
++            try writeBody(air, out, branch.else_body, zcu, source);
+@@ -76,2 +102,2 @@
+-        .@"try", .try_cold => try writeBody(air, out, air.unwrapTry(index).else_body),
+-        .try_ptr, .try_ptr_cold => try writeBody(air, out, air.unwrapTryPtr(index).else_body),
++        .@"try", .try_cold => try writeBody(air, out, air.unwrapTry(index).else_body, zcu, source),
++        .try_ptr, .try_ptr_cold => try writeBody(air, out, air.unwrapTryPtr(index).else_body, zcu, source),
+@@ -80 +106,17 @@
+-    try out.writeAll("],\"source\":null,\"result_type\":null}");
++    try out.writeAll("],\"source\":");
++    if (source.entries.items[@backingInt(index)]) |fact| {
++        if (try OwnershipSource.resolveFact(zcu, fact)) |resolved| {
++            var path = std.Io.Writer.Allocating.init(zcu.gpa);
++            defer path.deinit();
++            try path.writer.print("{f}", .{resolved.file.path.fmt(zcu.comp)});
++            try out.writeAll("{\"file\":");
++            try std.json.Stringify.value(path.written(), .{}, out);
++            try out.print(",\"line\":{d},\"column\":{d}}}", .{ resolved.line, resolved.column });
++        } else try out.writeAll("null");
++    } else try out.writeAll("null");
++    try out.writeAll(",\"result_type\":");
++    switch (tag) {
++        .inferred_alloc, .inferred_alloc_comptime => try out.writeAll("null"),
++        else => try writeType(out, zcu, air.typeOfIndex(index, &zcu.intern_pool)),
++    }
++    try out.writeByte('}');

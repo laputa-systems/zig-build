@@ -600,39 +600,52 @@ class Checker:
             self.unknown('missing-effect')
             return Value(poison=True), False
         receiver = next(iter(args[0].tokens))
-        no_allocation = (count < capacity and state.kind.get(receiver.region) in ('stack', 'heap', 'global')
+        debug_allocator = (args[1].constant == 'debug-allocator' and len(owners) == 1
+                           and len(args[1].tokens) == 1 and not args[1].fields
+                           and not next(iter(args[1].tokens)).path
+                           and state.kind.get(next(iter(owners))) == 'stack'
+                           and next(iter(owners)) not in state.status
+                           and next(iter(owners)) not in state.uncertain)
+        receiver_live = (state.kind.get(receiver.region) in ('stack', 'heap', 'global')
                          and receiver.region not in state.status and receiver.region not in state.uncertain)
+        no_allocation = count < capacity and receiver_live
         if count >= capacity:
+            new_capacity = count + 1 + (count + 1) // 2 + 128
             if capacity:
-                if (count != 129 or capacity != 129 or args[1].constant != 'debug-allocator'
-                        or len(owners) != 1 or len(args[1].tokens) != 1 or args[1].fields
-                        or next(iter(args[1].tokens)).path or state.kind.get(next(iter(owners))) != 'stack'
-                        or next(iter(owners)) in state.status
-                        or next(iter(owners)) in state.uncertain):
+                if (count != capacity or capacity > 32768 or new_capacity > 32768
+                        or not debug_allocator or not receiver_live
+                        or not state.list_storage[key].startswith('heap:debug-list:')):
                     self.unknown('list-remap')
                     state.lists[key] = (MANY, MANY)
                     return Value(poison=True), False
                 old_storage = state.list_storage[key]
-                self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
+                if (capacity - 1).bit_length() == (new_capacity - 1).bit_length():
+                    state.allocation_lengths[old_storage] = new_capacity
+                    capacity = new_capacity
+                    no_allocation = True
+                    old_storage = None
+                else:
+                    self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
             else:
                 old_storage = None
-            if len(owners) != 1:
-                self.unknown('allocator-handle')
-                return Value(poison=True), False
-            capacity = count + 1 + (count + 1) // 2 + 128
-            region = fresh(state, heap_site('list', key))
-            state.kind[region] = 'heap'
-            state.owner[region] = owners
-            state.extent[region] = 'many'
-            state.allocation_lengths[region] = capacity
-            state.list_storage[key] = region
-            state.byte_regions.add(region)
-            if old_storage is not None:
-                for (stored_region, path), value in list(state.memory.items()):
-                    if stored_region == old_storage:
-                        state.memory[(region, path)] = value
-            self.memory_store(state, pointer, Value(frozenset({Token(region, (), state.loc)}),
-                                                    length='zero' if count == 0 else count))
+            if not no_allocation:
+                if len(owners) != 1:
+                    self.unknown('allocator-handle')
+                    return Value(poison=True), False
+                capacity = new_capacity
+                region = fresh(state, heap_site('debug-list' if debug_allocator else 'list', key))
+                state.kind[region] = 'heap'
+                state.owner[region] = owners
+                state.extent[region] = 'many'
+                state.allocation_lengths[region] = capacity
+                state.list_storage[key] = region
+                state.byte_regions.add(region)
+                if old_storage is not None:
+                    for (stored_region, path), value in list(state.memory.items()):
+                        if stored_region == old_storage:
+                            state.memory[(region, path)] = value
+                self.memory_store(state, pointer, Value(frozenset({Token(region, (), state.loc)}),
+                                                        length='zero' if count == 0 else count))
             capacity_pointer = Value(frozenset(Token(token.region, token.path + (('field', 1),), token.borrow, token.identity)
                                                for token in args[0].tokens))
             self.memory_store(state, capacity_pointer, Value(constant=capacity))

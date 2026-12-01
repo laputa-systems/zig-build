@@ -97,6 +97,79 @@ class ContainerBindingsTests(unittest.TestCase):
         checker.use(grown, Value(frozenset({Token(old, (), (2, 3))})))
         self.assertIn(('R1', (2, 3), (5, 3), (5, 3)), checker.violations)
 
+    def test_debug_allocator_small_size_class_transitions(self):
+        append_id = 'f' * 64
+        args = [Instruction(str(i), 'arg', '', [], result_type=ty) for i, ty in enumerate(
+            ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8'))]
+        function = Function(append_id, [], args, declaration='std:array_list.zig::@47740', source_digest=ARRAY_LIST)
+        append = Instruction('2', 'call', '', [], operands=(Operand('function', append_id),), result_type='error{OutOfMemory}!void')
+        for capacity, new_capacity, moves in ((323, 614, True), (1050, 1704, False)):
+            with self.subTest(capacity=capacity):
+                checker = Checker({append_id: [function]}, [], lambda _: '', corpus=CorpusCapability('test', reviewed_fixtures=True))
+                checker.active = ['root']
+                state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+                receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}), constant='debug-allocator')
+                checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+                checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
+                key = frozenset({('stack:list', ())})
+                old = state.list_storage[key]
+                pointer = Value(frozenset({Token('stack:list', (('field', 0),), (1, 1))}))
+                capacity_pointer = Value(frozenset({Token('stack:list', (('field', 1),), (1, 1))}))
+                checker.memory_store(state, pointer, Value(frozenset({Token(old, (), (1, 1))}), length=capacity))
+                checker.memory_store(state, capacity_pointer, Value(constant=capacity))
+                state.lists[key] = (capacity, capacity)
+                state.allocation_lengths[old] = capacity
+                before = state_signature(state)
+                state.loc = (5, 3)
+                outcomes = checker.call(state, append, [receiver, allocator, Value(constant=7)], append_id, 'root')
+                self.assertEqual(len(outcomes), 2 if moves else 1)
+                grown, result = outcomes[0]
+                self.assertEqual(result.exit_kind, 'success')
+                current = grown.list_storage[key]
+                self.assertEqual(grown.lists[key], (capacity + 1, new_capacity))
+                self.assertEqual(grown.allocation_lengths[current], new_capacity)
+                self.assertEqual(current != old, moves)
+                alias = Value(frozenset({Token(old, (('elem', 0),), (2, 1))}))
+                checker.use(grown, alias)
+                if moves:
+                    self.assertEqual(grown.status[old], (5, 3))
+                    self.assertIn(('R1', (2, 1), (5, 3), (5, 3)), checker.violations)
+                    failed, error = outcomes[1]
+                    self.assertEqual(error.exit_kind, 'error')
+                    self.assertEqual(state_signature(failed), before)
+                    self.assertNotIn(old, failed.status)
+                else:
+                    self.assertNotIn(old, grown.status)
+                    self.assertFalse(checker.violations)
+                self.assertFalse(checker.unproven)
+
+    def test_debug_allocator_growth_requires_small_owned_storage(self):
+        for mutation in ('large', 'other-allocation', 'dead-allocator'):
+            with self.subTest(mutation=mutation):
+                checker = Checker({}, [], lambda _: '')
+                state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+                receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+                plain = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                debug = Value(plain.tokens, constant='debug-allocator')
+                checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+                checker.byte_list_effect(state, 'list-byte-append', [receiver, plain if mutation == 'other-allocation' else debug, Value(constant=7)])
+                key = frozenset({('stack:list', ())})
+                old = state.list_storage[key]
+                capacity = 22097 if mutation == 'large' else 129
+                pointer = Value(frozenset({Token('stack:list', (('field', 0),), (1, 1))}))
+                capacity_pointer = Value(frozenset({Token('stack:list', (('field', 1),), (1, 1))}))
+                checker.memory_store(state, pointer, Value(frozenset({Token(old, (), (1, 1))}), length=capacity))
+                checker.memory_store(state, capacity_pointer, Value(constant=capacity))
+                state.lists[key] = (capacity, capacity)
+                state.allocation_lengths[old] = capacity
+                if mutation == 'dead-allocator':
+                    state.status['stack:allocator'] = (3, 1)
+                checker.byte_list_effect(state, 'list-byte-append', [receiver, debug, Value(constant=7)])
+                self.assertIn('list-remap', checker.unproven)
+                self.assertNotIn(old, state.status)
+                self.assertEqual(state.list_storage[key], old)
+
     def test_debug_allocator_provenance_requires_reviewed_live_receiver(self):
         identity = 'e' * 64
         def call(digest, state, receiver):

@@ -70,7 +70,23 @@ The runner checks the pinned revision and compiles each client for `x86_64-linux
 
 The [AIR results](air/RESULTS.md) record the fixture agreement, corpus commands, contract counts, limitations, and judgments. Contracts are listed as qualified-name patterns in [contracts.py](air/contracts.py). They are trusted prototype boundaries; the prototype does not perform the design's contract body refinement check.
 
-The interpreter evaluates visible root callees with the caller’s abstract state and keeps normal and error exits separately. It reports recursive calls as `unproven(recursive-summary)` and repeated allocation or strict-mode borrow sites as unproven. It does not implement the design’s SCC summary fixpoint or loop widening. The default instruction-visit limit is 2,000,000 per checked root including its callees; `module` accepts `--visit-budget=N` for bounded experiments.
+The checker evaluates visible callees with the caller's abstract state. Fallible calls carry separate normal and error configurations into the handler. A loop accumulates exits from every explored iteration while its backedges converge. Widening drops changing scalar and list counts while retaining lifetime and initialization facts. A forced join that cannot distinguish live from dead reports `unproven(maybe-dead)` at use. A partially initialized pointer load carries unknown provenance.
+
+The default instruction-visit budget is 2,000,000 per root including its callees. Use `module --visit-budget=N` to change the budget. Recursive calls report `unproven(recursive-summary)`. The prototype lacks the design's SCC summary fixpoint.
+
+### Run the fast tests and replay the intern clients
+
+Run `make ownership-test` for the synthetic AIR tests through the pinned Python bootstrap. The focused Ownership AIR workflow runs that target.
+
+Check out BPOZ at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. Run the saved pair at the manifest's default mode and bound of four.
+
+```sh
+BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
+    sh bootstrap/buildlib-run -- -B spike/ownership/air/runner.py replay-intern /path/to/big-pile-of-zig
+```
+
+Replay checks the manifest's inputs and compares the complete records. A match reproduces the recorded verdicts, including the growth client's current `unproven(maybe-dead)`. The compressed dumps retain the checked function bodies and the headers for trusted contract instances. For fresh compiler output, run the `clients` command above.
+
 
 ## BorrIR comparison
 

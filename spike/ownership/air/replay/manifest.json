@@ -1,0 +1,214 @@
+{
+  "alternatives": 4,
+  "bpoz_revision": "391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa",
+  "cases": [
+    {
+      "client": "spike/ownership/bpoz/intern_destroy_invalid.zig",
+      "dump": "intern_destroy_invalid.air.gz",
+      "full_dump_sha256": "35cc6164b224bcdca6e1616644bb7b79e566cf20541f88ea274ae5b0ebfa754c",
+      "record": {
+        "alternatives": 17,
+        "contract_instances": [
+          "array_list.Aligned([]const u8,null).appendAssumeCapacity",
+          "array_list.Aligned([]const u8,null).deinit",
+          "array_list.Aligned([]const u8,null).ensureUnusedCapacity",
+          "array_list.Aligned([]const u8,null).pop",
+          "array_list.Aligned(intern.Pool.Chunk,null).append",
+          "array_list.Aligned(intern.Pool.Chunk,null).deinit",
+          "debug.FullPanic((function 'debug.defaultPanic')).copyLenMismatch",
+          "debug.FullPanic((function 'debug.defaultPanic')).integerOutOfBounds",
+          "debug.FullPanic((function 'debug.defaultPanic')).integerOverflow",
+          "debug.FullPanic((function 'debug.defaultPanic')).memcpyAlias",
+          "debug.FullPanic((function 'debug.defaultPanic')).outOfBounds",
+          "debug.FullPanic((function 'debug.defaultPanic')).unwrapNull",
+          "debug.assert",
+          "debug.print__func_790",
+          "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).allocator",
+          "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).deinit",
+          "lang.returnError",
+          "mem.Allocator.alloc__func_110",
+          "mem.Allocator.free__func_793",
+          "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).deinit",
+          "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).get",
+          "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).put"
+        ],
+        "contracts": [
+          "array_list\\.Aligned\\(.*\\)\\.(?:ensureUnusedCapacity|ensureTotalCapacity|ensureTotalCapacityPrecise)",
+          "array_list\\.Aligned\\(.*\\)\\.append",
+          "array_list\\.Aligned\\(.*\\)\\.appendAssumeCapacity",
+          "array_list\\.Aligned\\(.*\\)\\.deinit",
+          "array_list\\.Aligned\\(.*\\)\\.pop",
+          "debug\\.FullPanic\\(\\(function 'debug\\.defaultPanic'\\)\\)\\.\\w+",
+          "debug\\.assert",
+          "debug\\.print(?:__func_\\d+)?",
+          "heap\\.debug_allocator\\.DebugAllocator\\(.*\\)\\.allocator",
+          "heap\\.debug_allocator\\.DebugAllocator\\(.*\\)\\.deinit",
+          "lang\\.returnError",
+          "mem\\.Allocator\\.alloc(?:__func_\\d+)?",
+          "mem\\.Allocator\\.free(?:__func_\\d+)?",
+          "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.deinit",
+          "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.get",
+          "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.put"
+        ],
+        "discharged": [
+          "intern.Pool.appendTo",
+          "intern.Pool.copy",
+          "intern.Pool.deinit",
+          "intern.Pool.get",
+          "intern.Pool.intern",
+          "intern_destroy_invalid.show"
+        ],
+        "function": "intern_destroy_invalid.main",
+        "iterations": 11,
+        "merges": [
+          "error-return:intern.Pool.intern",
+          "error-return:intern_destroy_invalid.main",
+          "loop:intern_destroy_invalid.main:42",
+          "loop:intern_destroy_invalid.main:42:exit:br:41",
+          "return:intern_destroy_invalid.main"
+        ],
+        "missing": [],
+        "requirements": [],
+        "unproven": [],
+        "unresolved": [],
+        "verdict": "rejected",
+        "violations": [
+          [
+            "R1",
+            [
+              115,
+              38
+            ],
+            [
+              101,
+              49
+            ],
+            [
+              7,
+              49
+            ]
+          ]
+        ],
+        "visits": 14193
+      }
+    },
+    {
+      "client": "spike/ownership/bpoz/intern_growth_valid.zig",
+      "dump": "intern_growth_valid.air.gz",
+      "full_dump_sha256": "2cb18138451b06b3db2d30a3f1aecc04740867e12bda3b258230015576f8ec03",
+      "record": {
+        "alternatives": 31,
+        "contract_instances": [
+          "array_list.Aligned([]const u8,null).appendAssumeCapacity",
+          "array_list.Aligned([]const u8,null).deinit",
+          "array_list.Aligned([]const u8,null).ensureUnusedCapacity",
+          "array_list.Aligned([]const u8,null).pop",
+          "array_list.Aligned(intern.Pool.Chunk,null).append",
+          "array_list.Aligned(intern.Pool.Chunk,null).deinit",
+          "debug.FullPanic((function 'debug.defaultPanic')).copyLenMismatch",
+          "debug.FullPanic((function 'debug.defaultPanic')).integerOutOfBounds",
+          "debug.FullPanic((function 'debug.defaultPanic')).integerOverflow",
+          "debug.FullPanic((function 'debug.defaultPanic')).memcpyAlias",
+          "debug.FullPanic((function 'debug.defaultPanic')).outOfBounds",
+          "debug.FullPanic((function 'debug.defaultPanic')).unwrapNull",
+          "debug.assert",
+          "debug.print__func_790",
+          "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).allocator",
+          "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).deinit",
+          "lang.returnError",
+          "mem.Allocator.alloc__func_110",
+          "mem.Allocator.free__func_803",
+          "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).deinit",
+          "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).get",
+          "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).put"
+        ],
+        "contracts": [
+          "array_list\\.Aligned\\(.*\\)\\.(?:ensureUnusedCapacity|ensureTotalCapacity|ensureTotalCapacityPrecise)",
+          "array_list\\.Aligned\\(.*\\)\\.append",
+          "array_list\\.Aligned\\(.*\\)\\.appendAssumeCapacity",
+          "array_list\\.Aligned\\(.*\\)\\.deinit",
+          "array_list\\.Aligned\\(.*\\)\\.pop",
+          "debug\\.FullPanic\\(\\(function 'debug\\.defaultPanic'\\)\\)\\.\\w+",
+          "debug\\.assert",
+          "debug\\.print(?:__func_\\d+)?",
+          "heap\\.debug_allocator\\.DebugAllocator\\(.*\\)\\.allocator",
+          "heap\\.debug_allocator\\.DebugAllocator\\(.*\\)\\.deinit",
+          "lang\\.returnError",
+          "mem\\.Allocator\\.alloc(?:__func_\\d+)?",
+          "mem\\.Allocator\\.free(?:__func_\\d+)?",
+          "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.deinit",
+          "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.get",
+          "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.put"
+        ],
+        "discharged": [
+          "intern.Pool.appendTo",
+          "intern.Pool.copy",
+          "intern.Pool.deinit",
+          "intern.Pool.get",
+          "intern.Pool.intern",
+          "intern_growth_valid.show"
+        ],
+        "function": "intern_growth_valid.main",
+        "iterations": 29,
+        "merges": [
+          "error-return:intern.Pool.intern",
+          "error-return:intern_growth_valid.main",
+          "loop:intern_growth_valid.main:44",
+          "loop:intern_growth_valid.main:44:exit:br:43",
+          "return:intern_growth_valid.main"
+        ],
+        "missing": [],
+        "requirements": [],
+        "unproven": [
+          "maybe-dead"
+        ],
+        "unresolved": [],
+        "verdict": "unproven",
+        "violations": [],
+        "visits": 16236
+      }
+    }
+  ],
+  "compile_options": [
+    "build-exe",
+    "-target",
+    "x86_64-linux",
+    "-O",
+    "Debug",
+    "-fno-llvm",
+    "--verbose-air",
+    "-fno-emit-bin"
+  ],
+  "compiler": {
+    "binary_sha256": "a745992aafe93d1f466bbf786d7ffd53a627124d1806d10e18a48cfd9d1aa158",
+    "build_options": [
+      "-Doptimize=ReleaseFast",
+      "-Ddebug-extensions=true",
+      "-Denable-llvm=false",
+      "-Dversion-string=0.17.1"
+    ],
+    "host": "aarch64-macos",
+    "patches": [
+      "spike/ownership/patches/0001-air-dump-qualified-callee-names.patch"
+    ],
+    "source_revision": "be248cc1fdc3cc654f9ec8ba68514bcb93b204fe",
+    "version": "0.17.1"
+  },
+  "input_origin": "fresh compiler invocations with the existing prototype binary and compiler caches",
+  "inputs": {
+    "bootstrap/python.lock": "6cd240e467b68eacb875ff35f466f44a8cb9d68d1f2204a42039dea8f1fbced3",
+    "sources.lock.json": "004cde316f4a56c6119e0bdba4b2450dbe44bd81f9f6bc5736d663dde397c8ba",
+    "spike/ownership/air/checker.py": "c4f11ccfacf8171a4219ca6dcebd60f28db8550fe13cc68e5086ede3eadb58a0",
+    "spike/ownership/air/contracts.py": "7e3572883c393524aa4be443acfd0ce255791143899eee1f7b525aec6f0fadcb",
+    "spike/ownership/air/parser.py": "ea93ea871c82caf4becae0b502b3cb506057ad2b8f0a472d2b32f63aec5522ba",
+    "spike/ownership/air/replay/intern_destroy_invalid.air.gz": "35b06c600496b84c7b51324e23dd19e5c13f84216b2eaabfb7e4029c0cd14f42",
+    "spike/ownership/air/replay/intern_growth_valid.air.gz": "9e50f4f2304cb0d5415e40689bdef016b84fa8e1bec0964aeea10de3b25da025",
+    "spike/ownership/air/runner.py": "2ced4ed242d6da684e00fdb4c60f71e05a4e699ea8b3f728c12a72f866ef8729",
+    "spike/ownership/bpoz/intern_destroy_invalid.zig": "031bd588a4e33eecc29e033864dbfc675b1081002b8feeceb6347c0bbf537d3b",
+    "spike/ownership/bpoz/intern_growth_valid.zig": "fa973d40a174a4bea20fe9825861f9182f340867889524945cf00f1192c0b74c",
+    "spike/ownership/patches/0001-air-dump-qualified-callee-names.patch": "52c31acd1ddc5059c6345239a6eb4d21a8d6cdc3ec15a4f6f4203d0a6a285d99"
+  },
+  "mode": "default",
+  "schema": 1,
+  "visit_budget": 2000000
+}

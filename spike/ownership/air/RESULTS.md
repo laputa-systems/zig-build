@@ -399,7 +399,7 @@ The replay exposed four modelling defects, all fixed:
 - List and map storage was named by the allocating call context, so the pre-loop `intern` call and the loop call produced two generations of one logical list and a merged state saw one as possibly dead. Storage is now named by the container, and renaming a container renames its derived regions and generation sites. List length/capacity summaries are tracked per container; the first append gives an empty list its element shape.
 - A loop head kept the entry state and never widened the induction variable, so a 10,000-iteration `append` loop hit `budget:loop`. Widening now drops the entry head from later heads, sets differing list length/capacity to `⊤`, and sets differing scalar-only cells to unknown. The container pair and the intern loop converge.
 
-Measured with the checked-in dumps, analysis only (AIR generation excluded), at `k = 4` unless noted:
+Historical measurements used locally retained AIR dumps and excluded AIR generation. The bound is `k = 4` unless noted:
 
 | Run | Result |
 | --- | --- |
@@ -475,4 +475,61 @@ print(json.dumps({'bound': ALTERNATIVES, 'wall_seconds': perf_counter() - start,
                   'peak_mib': peak_mib, 'results': results}))
 PY
 done
+```
+
+## Reopened correctness gate (O3d)
+
+The 83-unit suite includes the five findings from the review of `863c84f`. The unsafe loop and fallible allocation path report R1. A pointer load after a partial join remains unproven. The signed integer cases reach their R1 checks. A repeated list teardown or wrong allocator reports R2. The loop and initialization controls also run at bounds 1, 2, 4, and 8. The five-way join runs in both branch orders.
+
+The cached AIR replay agrees on 42 of 48 standalone fixtures in each mode, with the same six disagreements. Fresh compiler invocations for the pinned intern pair and the two Zig probes reused the existing patched compiler binary. The prior checker at `ed0ead1` accepted both Zig probes on the same output. The current checker reports the following diagnostics.
+
+| Exported root | Borrow | Invalidation | Use |
+| --- | --- | --- | --- |
+| `path_preservation.loopExit` | 7:28 | 11:24 | 15:5 |
+| `path_preservation.allocationError` | 22:28 | 24:16 | 29:9 |
+
+The intern pair retains its teardown rejection at `k = 4`. Growth becomes unproven on cleanup. The first relevant forced join combines eight error states at `intern.Pool.intern`. The old backing region has no concrete alias on the paths that freed it, but opaque pointer provenance remains in the joined state. The checker carries `MaybeDead` into cleanup and reports it at use. The SQLite and B-tree verdicts from the previous qualification still hold on cached AIR at `k = 4`.
+
+| k | Intern growth | Intern destruction |
+| --- | --- | --- |
+| 1 | unproven, possible deadness and unknown provenance | unproven, possible deadness and unknown provenance |
+| 2 | unproven, possible deadness and unknown provenance | unproven, possible deadness and unknown provenance |
+| 4 | unproven, possible deadness | R1 at the recorded pool teardown |
+| 8 | accepted | R1 at the recorded pool teardown |
+
+The default bound stays at four. Restoring growth acceptance at that bound remains an open prerequisite for further client coverage and Sema export.
+
+Run the unit suite and the compact replay from the spike checkout. The replay manifest records compiler and patch identities, full dump digests, compressed inputs, contract digests, roots, budgets, and complete records.
+
+```sh
+BPOZ=/path/to/pinned/big-pile-of-zig
+export TMPDIR="$PWD/.work/tmp"
+export BUILDLIB_CACHE="$TMPDIR/buildlib-cache"
+make ownership-test BUILDLIB_CACHE="$BUILDLIB_CACHE"
+sh bootstrap/buildlib-run -- -B spike/ownership/air/runner.py replay-intern "$BPOZ"
+```
+
+Run the fresh compiler probe through the existing module analyzer.
+
+```sh
+ZIG="$TMPDIR/airzig/out/bin/zig"
+SOURCE=spike/ownership/air/regressions/path_preservation.zig
+ZIG_GLOBAL_CACHE_DIR="$TMPDIR/airzig/regressions-cache" \
+    "$ZIG" build-obj -target x86_64-linux -O Debug -fno-llvm --verbose-air \
+    -fno-emit-bin --cache-dir "$TMPDIR/airzig/regressions-local" "$SOURCE" \
+    > "$TMPDIR/path-preservation.air" 2>&1
+sh bootstrap/buildlib-run -- -B spike/ownership/air/runner.py module \
+    "$TMPDIR/path-preservation.air" "$SOURCE" spike/ownership/air/regressions
+```
+
+To replay the standalone fixture dumps from an earlier `run.py air` invocation, load the saved dumps directly.
+
+```sh
+PYTHONPATH="$PWD/spike/ownership/air" sh bootstrap/buildlib-run -- -B - <<'PY'
+from runner import SPIKE, SCRATCH, fixture_tables
+
+fixtures = sorted((SPIKE / 'fixtures').glob('*/*.zig'))
+fixture_tables([(path, SCRATCH / f'{path.parent.name}-{path.stem}' / 'dump.txt')
+                for path in fixtures])
+PY
 ```

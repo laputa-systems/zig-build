@@ -1,0 +1,123 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+index c1336af..532c38c 100644
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -14,2 +14,18 @@ pub const Type = union(enum) {
+     named_non_generic: Declaration,
++    pointer: struct {
++        child: *const Type,
++        size: enum { one, many, slice, c },
++        alignment: u32,
++        is_const: bool,
++        is_volatile: bool,
++        is_allowzero: bool,
++        address_space: enum { generic, unsupported },
++        vector_index: ?u16,
++        host_size: u16,
++        bit_offset: u16,
++        sentinel: enum { none, unsupported },
++    },
++    error_set: []const []const u8,
++    anyerror,
++    error_union: struct { error_set: *const Type, payload: *const Type },
+     unsupported,
+@@ -96,2 +112,3 @@ const Encoder = struct {
+-    fn ty(self: *Encoder, t: Type) error{ OutOfMemory, Unsupported }!void {
++    fn ty(self: *Encoder, t: Type, depth: u8) error{ OutOfMemory, Unsupported }!void {
++        if (depth == 64) return error.Unsupported;
+         switch (t) {
+@@ -108,2 +125,38 @@ const Encoder = struct {
+             },
++            .pointer => |p| {
++                if (p.address_space != .generic or p.sentinel != .none) return error.Unsupported;
++                try self.byte(4);
++                try self.byte(@intFromEnum(p.size));
++                try self.number(p.alignment);
++                try self.byte(@intFromBool(p.is_const));
++                try self.byte(@intFromBool(p.is_volatile));
++                try self.byte(@intFromBool(p.is_allowzero));
++                try self.byte(0);
++                if (p.vector_index) |index| {
++                    try self.byte(1);
++                    try self.number(index);
++                } else try self.byte(0);
++                try self.number(p.host_size);
++                try self.number(p.bit_offset);
++                try self.byte(0);
++                try self.ty(p.child.*, depth + 1);
++            },
++            .error_set => |names| {
++                try self.byte(5);
++                try self.number(names.len);
++                for (names, 0..) |name, index| {
++                    if (name.len == 0 or (index > 0 and std.mem.order(u8, names[index - 1], name) != .lt)) return error.Unsupported;
++                    try self.string(name);
++                }
++            },
++            .anyerror => try self.byte(6),
++            .error_union => |eu| {
++                switch (eu.error_set.*) {
++                    .error_set, .anyerror => {},
++                    else => return error.Unsupported,
++                }
++                try self.byte(7);
++                try self.ty(eu.error_set.*, depth + 1);
++                try self.ty(eu.payload.*, depth + 1);
++            },
+             .unsupported => return error.Unsupported,
+@@ -115,4 +168,4 @@ const Encoder = struct {
+         try self.number(f.params.len);
+-        for (f.params) |param| try self.ty(param);
+-        try self.ty(f.result);
++        for (f.params) |param| try self.ty(param, 0);
++        try self.ty(f.result, 0);
+         try self.number(f.comptime_bits);
+@@ -137,3 +190,3 @@ const Encoder = struct {
+                 try self.byte(2);
+-                try self.ty(i.ty);
++                try self.ty(i.ty, 0);
+                 try self.number(@bitCast(i.value));
+@@ -142,3 +195,3 @@ const Encoder = struct {
+                 try self.byte(3);
+-                try self.ty(t);
++                try self.ty(t, 0);
+             },
+@@ -196 +249,38 @@ test "declarations, type flags and coercion affect identity" {
+ }
++
++
++test "pointer properties and error unions distinguish types" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    const child: Type = .{ .int = .{ .signed = false, .bits = 8 } };
++    var pointer: Type = .{ .pointer = .{ .child = &child, .size = .one, .alignment = 0, .is_const = false, .is_volatile = false, .is_allowzero = false, .address_space = .generic, .vector_index = null, .host_size = 0, .bit_offset = 0, .sentinel = .none } };
++    const errors: Type = .{ .error_set = &.{ "Bad", "Missing" } };
++    const payload: Type = .void;
++    const result: Type = .{ .error_union = .{ .error_set = &errors, .payload = &payload } };
++    const f: FunctionType = .{ .params = @as(*const [1]Type, @ptrCast(&pointer)), .result = result, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = null, .arguments = &.{} };
++    const initial = try encode(a, instance);
++    defer a.free(initial);
++    pointer.pointer.is_const = true;
++    const changed = try encode(a, instance);
++    defer a.free(changed);
++    try std.testing.expect(!std.mem.eql(u8, initial, changed));
++    pointer.pointer.is_const = false;
++    pointer.pointer.bit_offset = 3;
++    const offset = try encode(a, instance);
++    defer a.free(offset);
++    try std.testing.expect(!std.mem.eql(u8, initial, offset));
++    pointer.pointer.bit_offset = 0;
++    pointer.pointer.size = .slice;
++    const slice = try encode(a, instance);
++    defer a.free(slice);
++    try std.testing.expect(!std.mem.eql(u8, initial, slice));
++    pointer.pointer.size = .one;
++    pointer.pointer.sentinel = .unsupported;
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++    pointer.pointer.sentinel = .none;
++    const unordered: Type = .{ .error_set = &.{ "Missing", "Bad" } };
++    var bad = instance;
++    bad.function_type.result = .{ .error_union = .{ .error_set = &unordered, .payload = &payload } };
++    try std.testing.expectError(error.Unsupported, encode(a, bad));
++}

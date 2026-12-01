@@ -148,6 +148,7 @@ class State:
     ambiguous_arenas: set[str] = dataclasses.field(default_factory=set)
     maps: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], MapSummary] = dataclasses.field(default_factory=dict)
     lists: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], tuple[Count, Count]] = dataclasses.field(default_factory=dict)
+    list_storage: dict[frozenset[tuple[str, tuple[tuple[str, int | str], ...]]], str] = dataclasses.field(default_factory=dict)
     callers: list['Frame'] = dataclasses.field(default_factory=list)
     merges: frozenset[str] = frozenset()
     loc: Location = (0, 0)
@@ -174,7 +175,7 @@ def clone_state(state: State) -> State:
                  kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_lengths=dict(state.allocation_lengths), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
-                 lists=dict(state.lists), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
+                 lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
                  loc=state.loc, flow=state.flow, result=state.result)
 
 
@@ -550,6 +551,7 @@ class Checker:
             if (struct.poison or struct.initialization != 'definite' or len(struct.fields) < 2
                     or struct.fields[0].length not in ('zero', 0) or struct.fields[0].poison
                     or struct.fields[0].initialization != 'definite'
+                    or struct.fields[1].poison or struct.fields[1].initialization != 'definite'
                     or type(struct.fields[1].constant) is not int or struct.fields[1].constant != 0):
                 self.unknown('list-state')
                 return Value(poison=True)
@@ -561,17 +563,35 @@ class Checker:
         struct = self.memory_load(state, args[0])
         if (struct.poison or struct.initialization != 'definite' or len(struct.fields) < 2
                 or struct.fields[0].length != ('zero' if count == 0 else count)
+                or struct.fields[0].initialization != 'definite' or struct.fields[1].poison
+                or struct.fields[1].initialization != 'definite' or type(struct.fields[1].constant) is not int
                 or struct.fields[1].constant != capacity):
             self.unknown('list-state')
             return Value(poison=True)
+        if effect == 'list-byte-deinit' or count >= capacity:
+            if (len(struct.fields) < 3 or struct.fields[2].poison
+                    or struct.fields[2].initialization != 'definite' or len(struct.fields[2].fields) != 1
+                    or struct.fields[2].fields[0].poison or struct.fields[2].fields[0].initialization != 'definite'
+                    or type(struct.fields[2].fields[0].constant) is not int or struct.fields[2].fields[0].constant != 0):
+                self.unknown('list-pointer-stability')
+                return Value(poison=True)
+        owners = handle_regions(args[1]) if not args[1].poison and args[1].initialization == 'definite' else frozenset()
+        if capacity:
+            items = struct.fields[0]
+            storage = state.list_storage.get(key)
+            if (len(owners) != 1 or len(items.tokens) != 1 or items.poison or items.initialization != 'definite'
+                    or storage is None or next(iter(items.tokens)).region != storage or next(iter(items.tokens)).path
+                    or state.kind.get(storage) != 'heap' or storage in state.status or storage in state.uncertain
+                    or state.allocation_lengths.get(storage) != capacity or state.extent.get(storage) != 'many'
+                    or state.owner.get(storage) != owners):
+                self.unknown('list-storage')
+                return Value(poison=True)
         if effect == 'list-byte-deinit':
             if capacity:
-                owners = handle_regions(args[1]) if not args[1].poison and args[1].initialization == 'definite' else frozenset()
-                if len(owners) != 1:
-                    self.unknown('allocator-handle')
-                    return Value(poison=True)
                 self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
             state.lists.pop(key, None)
+            state.list_storage.pop(key, None)
+            self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
             return Value()
         if len(args) < 3:
             self.unknown('missing-effect')
@@ -581,7 +601,6 @@ class Checker:
                 self.unknown('list-remap')
                 state.lists[key] = (MANY, MANY)
                 return Value(poison=True)
-            owners = handle_regions(args[1]) if not args[1].poison and args[1].initialization == 'definite' else frozenset()
             if len(owners) != 1:
                 self.unknown('allocator-handle')
                 return Value(poison=True)
@@ -590,6 +609,8 @@ class Checker:
             state.kind[region] = 'heap'
             state.owner[region] = owners
             state.extent[region] = 'many'
+            state.allocation_lengths[region] = capacity
+            state.list_storage[key] = region
             state.byte_regions.add(region)
             self.memory_store(state, pointer, Value(frozenset({Token(region, (), state.loc)}), length='zero'))
             capacity_pointer = Value(frozenset(Token(token.region, token.path + (('field', 1),), token.borrow, token.identity)
@@ -2081,6 +2102,17 @@ def rename_region(state: State, old: str, new: str):
     state.lists = {(frozenset((new if region == old else region, path) for region, path in key)): value
                    for key, value in state.lists.items()}
     existed = new in state.kind
+    renamed_storage = {}
+    storage_conflicts = set()
+    for key, value in state.list_storage.items():
+        if existed and (value in (old, new) or any(region in (old, new) for region, _ in key)):
+            continue
+        renamed_key = frozenset((new if region == old else region, path) for region, path in key)
+        renamed_value = new if value == old else value
+        if renamed_key in renamed_storage and renamed_storage[renamed_key] != renamed_value:
+            storage_conflicts.add(renamed_key)
+        renamed_storage[renamed_key] = renamed_value
+    state.list_storage = {key: value for key, value in renamed_storage.items() if key not in storage_conflicts}
     if old in state.status:
         if existed and new not in state.status:
             state.uncertain.add(new)
@@ -2352,6 +2384,10 @@ def merge_frames(target: Frame, other: Frame):
 
 
 def merge_into(target: State, other: State):
+    for key, region in list(target.list_storage.items()):
+        if (other.list_storage.get(key) != region or target.owner.get(region) != other.owner.get(region)
+                or target.kind.get(region) != other.kind.get(region) or target.extent.get(region) != other.extent.get(region)):
+            target.list_storage.pop(key)
     for key in target.memory.keys() | other.memory.keys():
         left = target.memory.get(key)
         right = other.memory.get(key)
@@ -2365,6 +2401,7 @@ def merge_into(target: State, other: State):
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     intersect_facts(target.allocation_lengths, other.allocation_lengths)
+    intersect_facts(target.list_storage, other.list_storage)
     for site, count in other.generation.items():
         target.generation[site] = max(target.generation.get(site, 0), count)
     target.status.update(other.status)
@@ -2454,7 +2491,8 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             tuple(sorted(state.ambiguous_arenas)), state.flow, canonical(state.result, cache),
             tuple(sorted((place_key(k), canonical(v, cache)) for k, v in state.memory.items())), tuple(sorted((k, canonical(v, cache)) for k, v in state.env.items())),
             tuple(sorted((token_key(k), v) for k, v in state.suspended.items())), frames, maps,
-            tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())))
+            tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())),
+            tuple(sorted((tuple(sorted(place_key(item) for item in key)), region) for key, region in state.list_storage.items())))
 
 
 FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add',

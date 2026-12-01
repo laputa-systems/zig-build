@@ -1,0 +1,124 @@
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -796,0 +797 @@
++    \\  --ownership-probe            Emit incomplete ownership probe records to stderr
+@@ -941,0 +943 @@
++    var ownership_probe = false;
+@@ -1816,0 +1819,2 @@
++                    } else if (mem.eql(u8, arg, "--ownership-probe")) {
++                        ownership_probe = true;
+@@ -3618,0 +3623,2 @@
++    if (ownership_probe and incremental) fatal("--ownership-probe does not support incremental compilation", .{});
++    if (ownership_probe and listen != .none) fatal("--ownership-probe does not support compiler server mode", .{});
+@@ -3623,0 +3630 @@
++        if (ownership_probe) break :b .none;
+@@ -3733,0 +3741 @@
++        .ownership_probe = ownership_probe,
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -165,0 +166 @@
++ownership_probe: bool,
+@@ -1555,0 +1557 @@
++    ownership_probe: bool = false,
+@@ -2122,0 +2125 @@
++            .ownership_probe = options.ownership_probe,
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -2303,0 +2304,13 @@
++
++    if (zcu.comp.ownership_probe) {
++        var buffer: [4096]u8 = undefined;
++        const stderr = std.debug.lockStderr(&buffer);
++        defer std.debug.unlockStderr();
++        const w = &stderr.file_writer.interface;
++        w.writeAll("{\"kind\":\"ownership-probe\",\"complete\":false,\"name\":") catch @panic("ownership probe write failed");
++        std.json.Stringify.value(ip.getNav(func.owner_nav).fqn.toSlice(ip), .{}, w) catch @panic("ownership probe write failed");
++        w.writeAll(",\"body\":") catch @panic("ownership probe write failed");
++        @import("../Ownership.zig").writeBody(air, w, air.getMainBody()) catch @panic("ownership probe write failed");
++        w.writeAll("}\n") catch @panic("ownership probe write failed");
++        w.flush() catch @panic("ownership probe write failed");
++    }
+--- /dev/null
++++ b/src/Ownership.zig
+@@ -0,0 +1,81 @@
++const std = @import("std");
++const Air = @import("Air.zig");
++const Zcu = @import("Zcu.zig");
++
++pub fn writeBody(air: Air, out: *std.Io.Writer, body: []const Air.Inst.Index) std.Io.Writer.Error!void {
++    try out.writeByte('[');
++    for (body, 0..) |index, i| {
++        if (i != 0) try out.writeByte(',');
++        try writeInst(air, out, index);
++    }
++    try out.writeByte(']');
++}
++
++fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref) std.Io.Writer.Error!void {
++    if (ref == .void_value) {
++        try out.writeAll("{\"constant\":null,\"type\":\"void\"}");
++    } else if (ref.toIndex()) |index| {
++        try out.print("{{\"ref\":{d}}}", .{@backingInt(index)});
++    } else {
++        try out.writeAll("{\"unsupported\":\"interned operand\"}");
++    }
++}
++
++fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index) std.Io.Writer.Error!void {
++    const tag = air.instructions.items(.tag)[@backingInt(index)];
++    const data = air.instructions.items(.data)[@backingInt(index)];
++    try out.print("{{\"index\":{d},\"tag\":\"{s}\",\"operands\":[", .{ @backingInt(index), @tagName(tag) });
++    switch (tag) {
++        .arg, .alloc, .ret_ptr, .block, .dbg_inline_block, .loop,
++        .trap, .unreach, .dbg_stmt, .dbg_empty_stmt => {},
++        .load, .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int,
++        .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
++        .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
++        .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,
++        .wrap_errunion_payload, .wrap_errunion_err, .slice_ptr, .slice_len,
++        .struct_field_ptr_index_0, .struct_field_ptr_index_1,
++        .struct_field_ptr_index_2, .struct_field_ptr_index_3 => try writeRef(out, data.ty_op.operand),
++        .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr,
++        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => try writeRef(out, data.un_op),
++        .store, .store_safe, .add, .add_safe, .add_wrap, .sub, .sub_safe,
++        .sub_wrap, .mul, .mul_safe, .mul_wrap, .cmp_eq, .cmp_neq, .cmp_lt,
++        .cmp_lte, .cmp_gt, .cmp_gte, .array_elem_val, .slice_elem_val,
++        .ptr_elem_val, .memcpy, .memmove, .memset, .memset_safe => {
++            try writeRef(out, data.bin_op.lhs);
++            try out.writeByte(',');
++            try writeRef(out, data.bin_op.rhs);
++        },
++        .br => {
++            try out.print("{{\"ref\":{d}}},", .{@backingInt(data.br.block_inst)});
++            try writeRef(out, data.br.operand);
++        },
++        .repeat => try out.print("{{\"ref\":{d}}}", .{@backingInt(data.repeat.loop_inst)}),
++        .cond_br => try writeRef(out, air.unwrapCondBr(index).condition),
++        .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union),
++        .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr),
++        .call, .call_always_tail, .call_never_tail, .call_never_inline => {
++            const call = air.unwrapCall(index);
++            try writeRef(out, call.callee);
++            for (call.args) |arg| {
++                try out.writeByte(',');
++                try writeRef(out, arg);
++            }
++        },
++        else => try out.writeAll("{\"unsupported\":\"instruction\"}"),
++    }
++    try out.writeAll("],\"arms\":[");
++    switch (tag) {
++        .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body),
++        .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body),
++        .cond_br => {
++            const branch = air.unwrapCondBr(index);
++            try writeBody(air, out, branch.then_body);
++            try out.writeByte(',');
++            try writeBody(air, out, branch.else_body);
++        },
++        .@"try", .try_cold => try writeBody(air, out, air.unwrapTry(index).else_body),
++        .try_ptr, .try_ptr_cold => try writeBody(air, out, air.unwrapTryPtr(index).else_body),
++        else => {},
++    }
++    try out.writeAll("],\"source\":null,\"result_type\":null}");
++}

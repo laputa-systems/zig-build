@@ -130,14 +130,18 @@ class StructuredCheckerTests(unittest.TestCase):
         def node(number, tag, operands=(), result_type='void', arms=()):
             return Instruction(str(number), tag, '', list(arms), operands=tuple(operands),
                                result_type=result_type, source=loc)
-        for start, limit in ((0, 49), (3, 2)):
-            with self.subTest(start=start, limit=limit):
+        for start, limit, fallible in ((0, 49, False), (3, 2, False), (0, 49, True)):
+            with self.subTest(start=start, limit=limit, fallible=fallible):
+                effects = [node(11, 'store_safe', (ref(1), ref(6))), node(12, 'br', (ref(7),))]
+                if fallible:
+                    failure = [node(21, 'wrap_errunion_err', (Operand('error', 'OutOfMemory'),)),
+                               node(22, 'ret_safe', (ref(21),))]
+                    effects = [node(20, 'cond_br', (Operand('constant', None, 'bool'),), arms=(failure, effects))]
                 loop = node(5, 'loop', arms=([node(6, 'load', (ref(0),), 'usize'),
                     node(7, 'block', arms=([node(8, 'bit_cast', (ref(6),), 'u64'),
                         node(9, 'cmp_lt', (ref(8), Operand('constant', limit, 'u64')), 'bool'),
                         node(10, 'cond_br', (ref(9),), arms=(
-                            [node(11, 'store_safe', (ref(1), ref(6))), node(12, 'br', (ref(7),))],
-                            [node(13, 'br', (ref(4),))]))],)),
+                            effects, [node(13, 'br', (ref(4),))]))],)),
                     node(14, 'add', (ref(6), integer(1)), 'usize'),
                     node(15, 'store_safe', (ref(0), ref(14))), node(16, 'repeat', (ref(5),))],))
                 body = [node(0, 'alloc', result_type='*usize'), node(1, 'alloc', result_type='*usize'),
@@ -148,7 +152,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 checker = Checker({'count': [function]}, [], lambda _: '', corpus=CorpusCapability('x'))
                 checker.active = ['count']
                 normal, errors = checker.function(function, State(), [], 'count')
-                self.assertFalse(errors)
+                self.assertEqual(bool(errors), fallible)
                 self.assertEqual({value.constant for _, value in normal}, {limit - 1 if start < limit else 71})
                 self.assertFalse(checker.unproven)
 

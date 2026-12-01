@@ -2339,7 +2339,6 @@ class Checker:
             previous = None
             exits = []
             site = 'loop:' + frame + ':' + node.number
-            returns_at_entry = len(self.exit_stack[-1]) if self.exit_stack else 0
             for _ in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
@@ -2361,9 +2360,11 @@ class Checker:
                 if not backedges:
                     break
                 if limit is not None:
-                    if len(backedges) != 1 or (self.exit_stack and len(self.exit_stack[-1]) - returns_at_entry > 32):
+                    if len(backedges) != 1:
                         self.unknown('budget:loop')
                         break
+                    if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
+                        self.bound_returns(frame)
                     head = backedges
                     continue
                 widen_loop(head + backedges)
@@ -2559,6 +2560,16 @@ class Checker:
             out = Value(poison=True)
         state.env[node.number] = out
         return [state]
+
+    def bound_returns(self, frame: str):
+        by_exit = {}
+        for state, value in self.exit_stack[-1]:
+            discard_frame(state.memory, frame)
+            state.env.clear()
+            state.assumptions.clear()
+            by_exit.setdefault(value.exit_kind, []).append(state)
+        self.exit_stack[-1] = [(state, state.result) for kind, states in by_exit.items()
+                               for state in self.select(states, kind + '-return:' + self.active[-1])]
 
     def select(self, states: list[State], site: str) -> list[State]:
         if len(states) <= 1:

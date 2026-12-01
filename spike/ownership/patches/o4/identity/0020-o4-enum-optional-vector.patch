@@ -1,0 +1,130 @@
+diff --git a/src/OwnershipIdentity.zig b/src/OwnershipIdentity.zig
+index 972fcc7a..0f0c51f7 100644
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -15,2 +15,3 @@ pub const Type = union(enum) {
+     array: struct { child: *const Type, len: u64 },
++    vector: struct { child: *const Type, len: u32 },
+     optional: *const Type,
+@@ -66,2 +67,4 @@ pub const Value = union(enum) {
+     aggregate: struct { ty: Type, elements: []const Value },
++    enum_tag: struct { ty: Type, integer: *const Value },
++    optional: struct { ty: Type, payload: ?*const Value },
+     pointer: PointerValue,
+@@ -150,2 +153,7 @@ const Encoder = struct {
+             },
++            .vector => |vector| {
++                try self.byte(12);
++                try self.number(vector.len);
++                try self.ty(vector.child.*, depth + 1);
++            },
+             .optional => |child| {
+@@ -261,2 +269,21 @@ const Encoder = struct {
+             },
++            .enum_tag => |tag| {
++                switch (tag.ty) {
++                    .declared_container => |container| if (container.kind != .enumeration) return error.Unsupported,
++                    else => return error.Unsupported,
++                }
++                if (tag.integer.* != .integer) return error.Unsupported;
++                try self.byte(7);
++                try self.ty(tag.ty, depth + 1);
++                try self.value(tag.integer.*, depth + 1);
++            },
++            .optional => |optional| {
++                if (optional.ty != .optional) return error.Unsupported;
++                try self.byte(8);
++                try self.ty(optional.ty, depth + 1);
++                if (optional.payload) |payload| {
++                    try self.byte(1);
++                    try self.value(payload.*, depth + 1);
++                } else try self.byte(0);
++            },
+             .aggregate => |aggregate| {
+@@ -543 +570,51 @@ test "arrays and optionals retain element type and array length" {
+ }
++
++test "enum optional and vector identities preserve their discriminators" {
++    const a = std.testing.allocator;
++    const d: Declaration = .{ .snapshot = @splat(1), .module = "root", .file = "main.zig", .path = &.{"f"} };
++    const e: Type = .{ .declared_container = .{ .kind = .enumeration, .declaration = d, .captures = &.{} } };
++    var tag: Value = .{ .integer = .{ .ty = .{ .int = .{ .signed = false, .bits = 8 } }, .value = 1 } };
++    var args = [_]Value{.{ .enum_tag = .{ .ty = e, .integer = &tag } }};
++    const f: FunctionType = .{ .params = &.{}, .result = .void, .comptime_bits = 0, .noalias_bits = 0, .varargs = false, .is_noinline = false, .calling_convention = .auto };
++    const instance: Instance = .{ .declaration = d, .function_type = f, .uncoerced_type = f, .coerced = false, .generic_owner = d, .arguments = &args };
++    const first = try encode(a, instance);
++    defer a.free(first);
++    tag.integer.value = 2;
++    const other_tag = try encode(a, instance);
++    defer a.free(other_tag);
++    try std.testing.expect(!std.mem.eql(u8, first, other_tag));
++    tag.integer.value = 1;
++    args[0].enum_tag.ty.declared_container.declaration.file = "other.zig";
++    const other_enum = try encode(a, instance);
++    defer a.free(other_enum);
++    try std.testing.expect(!std.mem.eql(u8, first, other_enum));
++    const boolean: Type = .bool;
++    const integer: Type = .{ .int = .{ .signed = false, .bits = 8 } };
++    var payload: Value = .{ .boolean = false };
++    args[0] = .{ .optional = .{ .ty = .{ .optional = &boolean }, .payload = null } };
++    const absent = try encode(a, instance);
++    defer a.free(absent);
++    args[0].optional.payload = &payload;
++    const present = try encode(a, instance);
++    defer a.free(present);
++    try std.testing.expect(!std.mem.eql(u8, absent, present));
++    args[0].optional.ty = .{ .optional = &integer };
++    const other_optional_type = try encode(a, instance);
++    defer a.free(other_optional_type);
++    try std.testing.expect(!std.mem.eql(u8, present, other_optional_type));
++    args[0] = .{ .type_value = .{ .vector = .{ .child = &integer, .len = 4 } } };
++    const vector = try encode(a, instance);
++    defer a.free(vector);
++    args[0].type_value.vector.len = 8;
++    const longer_vector = try encode(a, instance);
++    defer a.free(longer_vector);
++    try std.testing.expect(!std.mem.eql(u8, vector, longer_vector));
++    args[0].type_value.vector.child = &boolean;
++    const other_element = try encode(a, instance);
++    defer a.free(other_element);
++    try std.testing.expect(!std.mem.eql(u8, longer_vector, other_element));
++    args[0] = .{ .optional = .{ .ty = .bool, .payload = null } };
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++    args[0] = .{ .enum_tag = .{ .ty = e, .integer = &payload } };
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
+diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
+index f725ceab..bae9a788 100644
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -106,2 +106,7 @@ fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snaps
+         },
++        .vector_type => |vector| vector_type: {
++            const child = try a.create(Identity.Type);
++            child.* = try ty(a, zcu, vector.child, depth + 1, snapshot);
++            break :vector_type .{ .vector = .{ .child = child, .len = vector.len } };
++        },
+         .opt_type => |optional| optional_type: {
+@@ -250,2 +255,22 @@ fn value(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32
+         },
++        .enum_tag => |tag| enum_value: {
++            const integer = try a.create(Identity.Value);
++            integer.* = try value(a, zcu, tag.int, snapshot, depth + 1);
++            if (integer.* != .integer) return error.Unsupported;
++            break :enum_value .{ .enum_tag = .{
++                .ty = try ty(a, zcu, tag.ty, depth + 1, snapshot),
++                .integer = integer,
++            } };
++        },
++        .opt => |optional| optional_value: {
++            const payload = if (optional.val == .none) null else payload: {
++                const item = try a.create(Identity.Value);
++                item.* = try value(a, zcu, optional.val, snapshot, depth + 1);
++                break :payload item;
++            };
++            break :optional_value .{ .optional = .{
++                .ty = try ty(a, zcu, optional.ty, depth + 1, snapshot),
++                .payload = payload,
++            } };
++        },
+         .aggregate => |aggregate| aggregate_value: {

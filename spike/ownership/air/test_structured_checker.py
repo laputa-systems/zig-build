@@ -235,13 +235,17 @@ class StructuredCheckerTests(unittest.TestCase):
             with self.subTest(duplicate=duplicate):
                 checker = Checker({'pool': [function], free_id: [free]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
                 checker.active = ['pool']
-                state = State(kind={'heap:chunks': 'heap', 'heap:first': 'heap', 'heap:second': 'heap', 'stack:allocator': 'stack'},
-                              owner={'heap:first': frozenset({'stack:allocator'}), 'heap:second': frozenset({'stack:allocator'})},
-                              extent={'heap:chunks': 'many', 'heap:first': 'many', 'heap:second': 'many'},
-                              allocation_lengths={'heap:chunks': 48, 'heap:first': 4, 'heap:second': 8})
-                for index, (region, length) in enumerate((('heap:first', 4), ('heap:first', 4) if duplicate else ('heap:second', 8))):
+                allocations = {f'heap:payload#{i}': 4 if i <= 2 else 8 for i in range(1, 5)}
+                state = State(kind={'heap:chunks': 'heap', 'stack:allocator': 'stack', **dict.fromkeys(allocations, 'heap')},
+                              owner=dict.fromkeys(allocations, frozenset({'stack:allocator'})),
+                              extent={'heap:chunks': 'many', **dict.fromkeys(allocations, 'many')},
+                              allocation_lengths={'heap:chunks': 48, **allocations}, generation={'heap:payload': 4})
+                for label, region in (('survivor', 'heap:payload#1'), ('released', 'heap:payload#2')):
+                    state.memory[('global:' + label, ())] = Value(frozenset({Token(region, (), (1, 1))}))
+                second = 'heap:payload#2' if duplicate else 'heap:payload#3'
+                for index, region in enumerate(('heap:payload#2', second)):
                     slot = Value(frozenset({Token('heap:chunks', (('elem', index),), (1, 1))}))
-                    payload = Value(frozenset({Token(region, (), (1, 1))}), length=length)
+                    payload = Value(frozenset({Token(region, (), (1, 1))}), length=allocations[region])
                     checker.memory_store(state, slot, aggregate((payload, Value(constant=0))))
                 chunks = Value(frozenset({Token('heap:chunks', (), (1, 1))}), length=2)
                 allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
@@ -249,9 +253,12 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertFalse(errors)
                 self.assertEqual(len(normal), 1)
                 final = normal[0][0]
-                self.assertIn('heap:first', final.status)
-                self.assertEqual('heap:second' in final.status, not duplicate)
                 self.assertEqual(any(rule == 'R2' for rule, *_ in checker.violations), duplicate)
+                checker.use(final, final.memory[('global:survivor', ())])
+                self.assertFalse(any(rule == 'R1' for rule, *_ in checker.violations))
+                checker.use(final, final.memory[('global:released', ())])
+                self.assertTrue(any(rule == 'R1' for rule, *_ in checker.violations))
+                self.assertEqual('heap:payload#3' in final.status, not duplicate)
                 self.assertFalse(checker.unproven)
 
     def test_chunk_element_value_requires_exact_bounds_and_unambiguous_base(self):

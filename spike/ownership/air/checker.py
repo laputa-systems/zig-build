@@ -2369,7 +2369,8 @@ class Checker:
                     else:
                         if output.flow == 'br:' + node.number:
                             output.flow = ''
-                        self.normalize(output)
+                        if limit is None:
+                            self.normalize(output)
                         exits.append(output)
                 exits = self.join(exits, site + ':exit')
                 if not backedges:

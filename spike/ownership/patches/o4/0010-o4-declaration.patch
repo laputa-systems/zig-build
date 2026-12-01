@@ -1,0 +1,58 @@
+diff --git a/src/OwnershipDeclaration.zig b/src/OwnershipDeclaration.zig
+new file mode 100644
+--- /dev/null
++++ b/src/OwnershipDeclaration.zig
+@@ -0,0 +1,53 @@
++const std = @import("std");
++const Zcu = @import("Zcu.zig");
++const InternPool = @import("InternPool.zig");
++
++pub const Declaration = struct {
++    module: Module,
++    file: []const u8,
++    byte_offset: u32,
++
++    pub const Module = enum { root, std };
++};
++
++pub fn resolve(zcu: *Zcu, func_index: InternPool.Index) !Declaration {
++    const ip = &zcu.intern_pool;
++    if (func_index == .none) return error.Unsupported;
++    const func = switch (ip.indexToKey(func_index)) {
++        .func => |value| value,
++        else => return error.Unsupported,
++    };
++    const owner = if (func.generic_owner == .none) func else switch (ip.indexToKey(func.generic_owner)) {
++        .func => |value| value,
++        else => return error.Unsupported,
++    };
++    const nav = ip.getNav(owner.owner_nav);
++    const analysis = nav.analysis orelse return error.Unsupported;
++    const baseline: Zcu.LazySrcLoc.Baseline = .{ .inst = analysis.zir_index, .node = .main };
++    const file_index, const node = baseline.resolve(zcu) orelse return error.Unsupported;
++    const file = zcu.fileByIndex(file_index);
++    const module = file.mod orelse return error.Unsupported;
++    const module_kind = try classifyModule(module, zcu.root_mod, zcu.std_mod);
++    const tree = try file.getTree(zcu);
++    return .{
++        .module = module_kind,
++        .file = file.sub_file_path,
++        .byte_offset = tree.tokenStart(tree.firstToken(node)),
++    };
++}
++
++fn classifyModule(module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) error{Unsupported}!Declaration.Module {
++    if (module == root) return .root;
++    if (module == standard) return .std;
++    return error.Unsupported;
++}
++
++test "module provenance uses compiler module identity" {
++    var root: u8 = 0;
++    var standard: u8 = 0;
++    var other: u8 = 0;
++    try std.testing.expectEqual(Declaration.Module.root, try classifyModule(&root, &root, &standard));
++    try std.testing.expectEqual(Declaration.Module.std, try classifyModule(&standard, &root, &standard));
++    try std.testing.expectError(error.Unsupported, classifyModule(&other, &root, &standard));
++}
++

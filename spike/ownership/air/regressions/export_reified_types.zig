@@ -9,3 +9,19 @@ noinline fn useType(comptime T: type, value: u8) u8 {
 export fn reifiedEnums(value: u8) u8 {
     return useType(Enum(false), value) +% useType(Enum(true), value);
 }
+
+fn Struct(comptime variant: bool) type {
+    return @Struct(.auto, null, &.{"item"}, if (variant) &.{u16} else &.{u8}, &.{.{}});
+}
+
+fn Union(comptime variant: bool) type {
+    return @Union(.auto, null, &.{"item"}, if (variant) &.{u16} else &.{u8}, &.{.{}});
+}
+
+noinline fn useContainer(comptime T: type, value: u8) u8 {
+    return value +% @as(u8, @intCast(@sizeOf(T)));
+}
+
+export fn reifiedContainers(value: u8) u8 {
+    return useContainer(Struct(false), value) +% useContainer(Struct(true), value) +% useContainer(Union(false), value) +% useContainer(Union(true), value);
+}

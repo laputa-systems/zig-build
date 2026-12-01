@@ -11,10 +11,12 @@ import sys
 
 if __package__:
     from .checker import Checker, CheckResult, Location
+    from .contracts import contract_set_digest
     from .parser import Function, parse_dump
     from .structured import read_export
 else:
     from checker import Checker, CheckResult, Location
+    from contracts import contract_set_digest
     from parser import Function, parse_dump
     from structured import read_export
 
@@ -320,13 +322,13 @@ def structured(export: Path, roots: list[str], *, strict: bool, alternatives: in
     if len(set(selected)) != len(selected):
         raise ValueError('duplicate structured root')
     implementation = hashlib.sha256()
-    for filename in ('checker.py', 'contracts.py', 'liveness.py', 'parser.py', 'runner.py', 'structured.py'):
+    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'parser.py', 'runner.py', 'structured.py'):
         source = Path(__file__).with_name(filename).read_bytes()
         implementation.update(filename.encode() + b'\0' + hashlib.sha256(source).digest())
     print(json.dumps({
         'export_sha256': export_digest,
         'checker_sha256': implementation.hexdigest(),
-        'contracts_sha256': hashlib.sha256(Path(__file__).with_name('contracts.py').read_bytes()).hexdigest(),
+        'contracts_sha256': contract_set_digest(),
         'mode': 'strict' if strict else 'default',
         'alternative_bound': alternatives,
         'visit_budget': visit_budget,

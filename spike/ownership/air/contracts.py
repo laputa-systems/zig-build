@@ -1,4 +1,20 @@
+import hashlib
+from pathlib import Path
 import re
+
+if __package__:
+    from .container_bindings import match_container_binding
+else:
+    from container_bindings import match_container_binding
+
+def contract_set_digest() -> str:
+    directory = Path(__file__).parent
+    sources = [directory / 'contracts.py', *sorted(path for path in directory.glob('*_bindings.py') if not path.name.startswith('test_'))]
+    digest = hashlib.sha256()
+    for source in sources:
+        digest.update(source.name.encode() + b'\0' + hashlib.sha256(source.read_bytes()).digest())
+    return digest.hexdigest()
+
 
 BTREE_U32_MAP = r'btree\.map\.Custom\(u32,u32,btree\.map\.AutoContext\(u32\),\.\{ \.max = 31, \.width = null \}\)'
 
@@ -78,7 +94,7 @@ DEBUG_ALLOCATOR_RECEIVER = (
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,
-                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
+                      result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, array_list_u8: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
         return None
     if (generated_error_return and declaration == 'std:lang.zig::@46745'
@@ -130,6 +146,9 @@ def match_declaration(declaration: str | None, source_digest: str | None,
     if (print_safe and source_digest == DEBUG_SOURCE and declaration == 'std:debug.zig::@13485'
             and result_type == 'void' and parameters in ((), ('struct { u8 }',))):
         return declaration, 'print', 'reviewed default debug output with scalar arguments'
+    container = match_container_binding(declaration, source_digest, result_type, parameters, array_list_u8=array_list_u8)
+    if container is not None:
+        return container
     if source_digest == ALLOCATOR_SOURCE:
         if (declaration == 'std:mem/Allocator.zig::@6009' and parameters == ('mem.Allocator',)
                 and result_type == 'error{OutOfMemory}!*u8'):

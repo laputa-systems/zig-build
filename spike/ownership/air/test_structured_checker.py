@@ -151,6 +151,23 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.instruction(state, node, 'root', 1)
         self.assertEqual(next(iter(state.env['2'].tokens)).path, (('elem', '?'),))
 
+    def test_region_budget_counts_stack_slots_that_can_still_be_reached(self):
+        from checker import Frame
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={f'stack:finished:{i}': 'stack' for i in range(4096)})
+        returned = Value(frozenset({Token('stack:finished:1', (), (1, 1))}))
+        state.callers.append(Frame({'0': returned}, {}))
+        state.memory[('global:kept', ())] = aggregate((Value(origin=('stack:finished:2', ())),))
+        node = Instruction('1', 'alloc', '', [], operands=(), result_type='*usize', source=SourceLocation('loop.zig', 1, 1))
+        checker.instruction(state, node, 'caller', 1)
+        self.assertFalse(checker.unproven)
+        current = next(iter(state.env['1'].tokens)).region
+        self.assertEqual(set(state.kind), {'stack:finished:1', 'stack:finished:2', current})
+        full = State(kind={f'stack:live:{i}': 'stack' for i in range(4096)})
+        full.memory.update({(region, ()): Value(constant=1) for region in full.kind})
+        checker.instruction(full, node, 'caller', 1)
+        self.assertIn('budget:regions', checker.unproven)
+
     def test_counted_loop_preserves_the_exit_counter_and_executes_its_body(self):
         loc = SourceLocation('count.zig', 1, 1)
         ref = lambda number: Operand('ref', str(number))

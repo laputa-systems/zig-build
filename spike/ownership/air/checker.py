@@ -2569,7 +2569,9 @@ class Checker:
             self.unknown('unsupported:' + tag)
             out.poison = True
         if len(state.kind) > 4096:
-            self.unknown('budget:regions')
+            collect_unreachable_stack(state, out)
+            if len(state.kind) > 4096:
+                self.unknown('budget:regions')
         if len(out.tokens) > 64 or any(len(token.path) > 64 for token in out.tokens):
             self.unknown('budget:tokens')
             out = Value(poison=True)
@@ -2964,6 +2966,46 @@ def handle_regions(handle: Value) -> frozenset[str]:
 
 def frame_stack(frame: str) -> tuple[str, str]:
     return ('stack:' + frame + ':', 'stack:' + frame + '/')
+
+
+def collect_unreachable_stack(state: State, pending: Value) -> None:
+    reachable = {region for region, _ in state.memory}
+    values = [pending, state.result, *state.env.values(), *state.memory.values()]
+    for frame in state.callers:
+        values.extend(frame.env.values())
+    seen = set()
+    while values:
+        value = values.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        reachable.update(token.region for token in value.tokens)
+        if value.origin is not None:
+            reachable.add(value.origin[0])
+        values.extend(value.fields)
+    for owners in state.owner.values():
+        reachable.update(owners)
+    for key in (*state.lists, *state.maps, *state.list_storage):
+        reachable.update(region for region, _ in key)
+    reachable.update(state.list_storage.values())
+    for summary in state.maps.values():
+        reachable.update(token.region for token in summary.keys)
+        reachable.update(summary.tables)
+        if summary.entries is not None:
+            reachable.update(entry.token.region for entry in summary.entries if entry.token is not None)
+    reachable.update(slot[0] for slot in state.arena_slots.values() if slot is not None)
+    unreachable = {region for region, kind in state.kind.items() if kind == 'stack' and region not in reachable}
+    if not unreachable:
+        return
+    for region in unreachable:
+        del state.kind[region]
+        state.status.pop(region, None)
+        state.owner.pop(region, None)
+        state.extent.pop(region, None)
+        state.allocation_lengths.pop(region, None)
+    state.byte_regions.difference_update(unreachable)
+    state.uncertain.difference_update(unreachable)
+    state.suspended = {token: at for token, at in state.suspended.items() if token.region not in unreachable}
 
 
 def discard_frame(memory: Memory, frame: str):

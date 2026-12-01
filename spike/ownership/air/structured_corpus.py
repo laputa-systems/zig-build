@@ -194,7 +194,8 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                     if modules['sqlite'].resolve() != (bpoz / 'libs/sqlite/src/root.zig').resolve():
                         raise ValueError('SQLite module is outside the pinned checkout')
                     validate_bpoz_checkout(bpoz)
-                    capability = SQLiteCapability(hashlib.sha256(export.read_bytes()).hexdigest())
+                    with export.open('rb') as stream:
+                        capability = SQLiteCapability(hashlib.file_digest(stream, 'sha256').hexdigest())
                     checker_seconds, checker_rss = measured_sqlite_check(
                         export, compiler_digest, path, strip, capability, result_file, Path(directory) / 'checker.stderr')
                 else:

@@ -104,6 +104,13 @@ The structured corpus runner checks the fixture or client sources before binding
 
 For the two pinned intern clients, the Swiss table contracts check the calling pool method, the table specialization and the receiver's initialized state. Insertion retains borrowed string keys. Subsequent lookups check their lifetime. Teardown frees the table and invalidates its receiver.
 
+Run both corpus gates with an absolute compiler path and a clean BPOZ checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. Each command runs the default and strict checker on stripped and unstripped exports. The client gate enforces the expected default verdict and records the strict verdict independently.
+
+```sh
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixtures --compiler "$OWNERSHIP_ZIG" --check
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --compiler "$OWNERSHIP_ZIG" --bpoz "$BPOZ" --check
+```
+
 ### Compiler producer bring-up
 
 The experimental compiler patches live in [patches/o4](patches/o4). The textual AIR recipe above applies only the top-level patch. For a compiler producer build, start from the pinned Zig 0.17.1 source archive and apply both directories in numbered order. The traversal switch `--ownership-probe` writes explicitly incomplete diagnostic JSON to stderr. The structured reader rejects that stream. The probe and the canonical encoder have separate output paths.
@@ -173,14 +180,16 @@ export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
     cd "$O4_DIR/source" || exit 1
     digest=$(shasum -a 256 src/Ownership*.zig src/InternPool.zig src/Sema.zig src/main.zig src/Zcu/PerThread.zig \
         src/Compilation.zig | shasum -a 256)
-    "$OFFICIAL_ZIG" build -Doptimize=ReleaseFast -Ddebug-extensions=true \
+    "$OFFICIAL_ZIG" build -Doptimize=ReleaseSmall -Dstrip=true -Ddebug-extensions=true \
         -Denable-llvm=false -Duse-llvm=true -Dno-langref=true \
-        "-Dversion-string=0.17.1+ownership.${digest%% *}" --prefix "$O4_DIR/out" -j2
+        "-Dversion-string=0.17.1+ownership.${digest%% *}" --prefix "$O4_DIR/out" -j1
 ) || exit 1
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_compiler_export.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_allocator_export.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_identity_controls.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_byte_slices.py "$O4_DIR/out/bin/zig"
+sh bootstrap/buildlib-run -- -B spike/ownership/air/check_slice_descriptor.py "$O4_DIR/out/bin/zig"
+sh bootstrap/buildlib-run -- -B spike/ownership/air/check_intern_operands.py "$O4_DIR/out/bin/zig"
 ```
 
 The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It checks for trace bookkeeping origins in unstripped Debug and in stripped Debug with `-ferror-tracing`. The default stripped run checks that those origins are absent. The allocator gate checks that the live root is accepted and that the stale root has exactly one R1 violation. It verifies the inline deallocation, deferred cleanup and the dereference span with and without stripping.

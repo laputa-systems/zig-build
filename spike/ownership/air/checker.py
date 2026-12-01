@@ -5,12 +5,12 @@ from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
     from .parser import Function, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
     from parser import Function, Instruction, Operand
 
@@ -648,6 +648,133 @@ class Checker:
         state.lists[key] = (count + 1, capacity)
         return Value(), no_allocation
 
+    def intern_list_effect(self, state: State, effect: str, args: list[Value]) -> tuple[Value, bool]:
+        role = 'names' if effect.startswith('intern-names-') else 'chunks'
+        operation = effect.rsplit('-', 1)[1]
+        width = 16 if role == 'names' else 24
+
+        def unsupported(reason: str) -> tuple[Value, bool]:
+            self.unknown('intern-list-' + reason)
+            return Value(poison=True), False
+
+        if not args or args[0].poison or args[0].initialization != 'definite' or len(args[0].tokens) != 1:
+            return unsupported('receiver')
+        receiver = next(iter(args[0].tokens))
+        if (not receiver.path or receiver.path[-1] != ('field', 2 if role == 'names' else 0)
+                or receiver.region.endswith(SUMMARY) or any(index == '?' for _, index in receiver.path)
+                or state.kind.get(receiver.region) not in ('stack', 'heap', 'global')
+                or receiver.region in state.status or receiver.region in state.uncertain):
+            return unsupported('receiver')
+        key = frozenset({(receiver.region, receiver.path)})
+        items_pointer = Value(frozenset({Token(receiver.region, receiver.path + (('field', 0),), receiver.borrow, receiver.identity)}))
+        capacity_pointer = Value(frozenset({Token(receiver.region, receiver.path + (('field', 1),), receiver.borrow, receiver.identity)}))
+        struct = self.memory_load(state, args[0])
+        if (struct.poison or struct.initialization != 'definite' or len(struct.fields) < 3
+                or struct.fields[0].poison or struct.fields[0].initialization != 'definite'
+                or struct.fields[1].poison or struct.fields[1].initialization != 'definite'):
+            return unsupported('state')
+        items, capacity_value, guard = struct.fields[:3]
+        if key not in state.lists:
+            if items.length not in ('zero', 0) or type(capacity_value.constant) is not int or capacity_value.constant != 0:
+                return unsupported('initialization')
+            state.lists[key] = (0, 0)
+        count, capacity = state.lists[key]
+        if (type(count) is not int or type(capacity) is not int or not 0 <= count <= capacity
+                or items.length != ('zero' if count == 0 else count)
+                or type(capacity_value.constant) is not int or capacity_value.constant != capacity):
+            return unsupported('state')
+        storage = state.list_storage.get(key)
+        owners = frozenset()
+        if capacity:
+            if (storage is None or len(items.tokens) != 1 or next(iter(items.tokens)).region != storage
+                    or next(iter(items.tokens)).path or state.kind.get(storage) != 'heap'
+                    or storage in state.status or storage in state.uncertain
+                    or state.extent.get(storage) != 'many' or state.allocation_lengths.get(storage) != capacity * width):
+                return unsupported('storage')
+            owners = state.owner.get(storage, frozenset())
+            if len(owners) != 1:
+                return unsupported('allocator')
+            owner = next(iter(owners))
+            if (state.kind.get(owner) not in ('stack', 'heap', 'global')
+                    or owner in state.status or owner in state.uncertain or owner.endswith(SUMMARY)):
+                return unsupported('allocator')
+        if operation in ('grow', 'append', 'deinit'):
+            if len(args) < 2 or args[1].poison or args[1].initialization != 'definite':
+                return unsupported('allocator')
+            supplied = handle_regions(args[1])
+            if (len(supplied) != 1 or len(args[1].tokens) != 1 or args[1].fields
+                    or next(iter(args[1].tokens)).path or (capacity and supplied != owners)):
+                return unsupported('allocator')
+            allocator = next(iter(supplied))
+            if (state.kind.get(allocator) not in ('stack', 'heap', 'global')
+                    or allocator in state.status or allocator in state.uncertain or allocator.endswith(SUMMARY)):
+                return unsupported('allocator')
+            owners = supplied
+        required = count
+        if operation == 'grow':
+            additional = args[2] if len(args) > 2 else Value(poison=True)
+            if additional.poison or additional.initialization != 'definite' or type(additional.constant) is not int or additional.constant < 0:
+                return unsupported('capacity')
+            required += additional.constant
+        elif operation in ('append', 'push'):
+            required += 1
+        elif operation not in ('pop', 'deinit'):
+            return unsupported('operation')
+        if operation == 'deinit' or required > capacity:
+            if (guard.poison or guard.initialization != 'definite' or len(guard.fields) != 1
+                    or guard.fields[0].poison or guard.fields[0].initialization != 'definite'
+                    or type(guard.fields[0].constant) is not int or guard.fields[0].constant != 0):
+                return unsupported('pointer-stability')
+        if operation == 'deinit':
+            if capacity:
+                self.free(state, dataclasses.replace(items, length=capacity), args[1], 'many', state.loc)
+            state.lists.pop(key, None)
+            state.list_storage.pop(key, None)
+            self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
+            return Value(), False
+        if operation == 'pop':
+            if count == 0:
+                return Value(constant=False), False
+            slot = Value(frozenset({Token(storage, (('elem', count - 1),), state.loc)}))
+            value = self.memory_load(state, slot)
+            self.memory_store(state, items_pointer, dataclasses.replace(items, length='zero' if count == 1 else count - 1))
+            state.lists[key] = (count - 1, capacity)
+            return value, False
+        no_allocation = required <= capacity
+        if required > capacity:
+            if operation == 'push':
+                return unsupported('capacity')
+            new_capacity = required + required // 2 + max(1, 128 // width)
+            if new_capacity >= 1 << 64 or new_capacity * width >= 1 << 64:
+                return unsupported('capacity')
+            new_storage = fresh(state, heap_site('list', key))
+            state.kind[new_storage] = 'heap'
+            state.owner[new_storage] = owners
+            state.extent[new_storage] = 'many'
+            state.allocation_lengths[new_storage] = new_capacity * width
+            if storage is not None:
+                for (region, path), value in list(state.memory.items()):
+                    if region == storage:
+                        state.memory[(new_storage, path)] = value
+                state.status[storage] = state.loc
+                state.uncertain.add(storage)
+            storage = new_storage
+            capacity = new_capacity
+            state.list_storage[key] = storage
+            items = Value(frozenset({Token(storage, (), state.loc)}), length='zero' if count == 0 else count)
+            self.memory_store(state, items_pointer, items)
+            self.memory_store(state, capacity_pointer, Value(constant=capacity))
+        if operation in ('append', 'push'):
+            value_index = 2 if operation == 'append' else 1
+            if len(args) <= value_index or storage is None:
+                return unsupported('item')
+            slot = Value(frozenset({Token(storage, (('elem', count),), state.loc)}))
+            self.memory_store(state, slot, args[value_index], definite=True)
+            count += 1
+            self.memory_store(state, items_pointer, dataclasses.replace(items, length=count))
+        state.lists[key] = (count, capacity)
+        return Value(), no_allocation
+
     def list_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if not args:
             self.unknown('missing-effect')
@@ -1206,6 +1333,9 @@ class Checker:
                 if len(parameters) == len(args):
                     contract = intern_table_contract(caller.declaration, caller.source_digest, callee.declaration,
                                                     callee.source_digest, node.result_type, parameters)
+                    if contract is None:
+                        contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
+                                                        callee.source_digest, node.result_type, parameters)
         if contract:
             identity, effect, _reason = contract
             self.contracts.add(identity)
@@ -1362,6 +1492,12 @@ class Checker:
                 return outcomes
             if effect.startswith('list-byte-'):
                 value, no_allocation = self.byte_list_effect(state, effect, args)
+                if no_allocation and failure is not None:
+                    failure = None
+                    value = dataclasses.replace(value, exit_kind='success')
+                return done(value)
+            if effect.startswith('intern-names-') or effect.startswith('intern-chunks-'):
+                value, no_allocation = self.intern_list_effect(state, effect, args)
                 if no_allocation and failure is not None:
                     failure = None
                     value = dataclasses.replace(value, exit_kind='success')
@@ -2650,7 +2786,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             tuple(sorted((tuple(sorted(place_key(item) for item in key)), region) for key, region in state.list_storage.items())))
 
 
-FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add',
+FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
                               'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
                               'sqlite-column', 'sqlite-dupe'))
 

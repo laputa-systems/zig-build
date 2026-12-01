@@ -85,6 +85,25 @@ PANIC_MESSAGE_LENGTHS = {'std:debug.zig::@8186': len('switch on corrupt value'),
 BTREE_SOURCE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
 INTERN_SOURCE = '2cd20fe3cd195aea3c9a34ee474a8f49112de9ab2118b6a50ff5ac5c2ff311eb'
 SWISS_SOURCE = '49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0'
+ARRAY_LIST_SOURCE = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
+
+
+def intern_list_contract(caller: str | None, caller_digest: str | None, declaration: str | None,
+                         digest: str | None, result: str | None, parameters: tuple[str | None, ...]) -> tuple[str, str, str] | None:
+    if caller_digest != INTERN_SOURCE or digest != ARRAY_LIST_SOURCE or declaration is None:
+        return None
+    names = '*array_list.Aligned([]const u8,null)'
+    chunks = '*array_list.Aligned(intern.Pool.Chunk,null)'
+    bindings = {
+        ('dep/stdx:intern.zig::@2599', 'std:array_list.zig::@64321', (names, 'mem.Allocator', 'usize'), 'error{OutOfMemory}!void'): 'intern-names-grow',
+        ('dep/stdx:intern.zig::@2599', 'std:array_list.zig::@48102', (names, '[]const u8'), 'void'): 'intern-names-push',
+        ('dep/stdx:intern.zig::@2599', 'std:array_list.zig::@70367', (names,), '?[]const u8'): 'intern-names-pop',
+        ('dep/stdx:intern.zig::@3975', 'std:array_list.zig::@47740', (chunks, 'mem.Allocator', 'intern.Pool.Chunk'), 'error{OutOfMemory}!void'): 'intern-chunks-append',
+        ('dep/stdx:intern.zig::@3667', 'std:array_list.zig::@31869', (names, 'mem.Allocator'), 'void'): 'intern-names-deinit',
+        ('dep/stdx:intern.zig::@3667', 'std:array_list.zig::@31869', (chunks, 'mem.Allocator'), 'void'): 'intern-chunks-deinit',
+    }
+    effect = bindings.get((caller, declaration, parameters, result))
+    return (declaration, effect, 'reviewed intern pool list lifetime effect') if effect is not None else None
 
 
 def intern_table_contract(caller: str | None, caller_digest: str | None, declaration: str | None,

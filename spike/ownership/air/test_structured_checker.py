@@ -453,6 +453,164 @@ class StructuredCheckerTests(unittest.TestCase):
             different[index] = replacement
             self.assertIsNone(intern_table_contract(*different))
 
+    def test_intern_list_contract_pins_caller_role_and_specialization(self):
+        from contracts import ARRAY_LIST_SOURCE, INTERN_SOURCE, intern_list_contract
+        names = '*array_list.Aligned([]const u8,null)'
+        chunks = '*array_list.Aligned(intern.Pool.Chunk,null)'
+        cases = (
+            ('@2599', '@64321', (names, 'mem.Allocator', 'usize'), 'error{OutOfMemory}!void', 'intern-names-grow'),
+            ('@2599', '@48102', (names, '[]const u8'), 'void', 'intern-names-push'),
+            ('@2599', '@70367', (names,), '?[]const u8', 'intern-names-pop'),
+            ('@3975', '@47740', (chunks, 'mem.Allocator', 'intern.Pool.Chunk'), 'error{OutOfMemory}!void', 'intern-chunks-append'),
+            ('@3667', '@31869', (chunks, 'mem.Allocator'), 'void', 'intern-chunks-deinit'),
+            ('@3667', '@31869', (names, 'mem.Allocator'), 'void', 'intern-names-deinit'),
+        )
+        for caller, declaration, parameters, result, effect in cases:
+            binding = ['dep/stdx:intern.zig::' + caller, INTERN_SOURCE, 'std:array_list.zig::' + declaration,
+                       ARRAY_LIST_SOURCE, result, parameters]
+            with self.subTest(effect=effect):
+                self.assertEqual(intern_list_contract(*binding)[1], effect)
+                for index, replacement in enumerate(('root:intern.zig::' + caller, 'f' * 64,
+                                                     'root:array_list.zig::' + declaration, 'f' * 64,
+                                                     'unexpected', parameters + ('u8',))):
+                    different = binding.copy()
+                    different[index] = replacement
+                    self.assertIsNone(intern_list_contract(*different))
+
+    def test_intern_list_tracks_descriptor_and_chunk_payloads(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
+        names = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
+        chunks = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        empty = aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),))))
+        checker.memory_store(state, names, empty)
+        checker.memory_store(state, chunks, empty)
+        payload = Value(frozenset({Token('heap:payload', (), (2, 1))}), length=8)
+        checker.intern_list_effect(state, 'intern-names-grow', [names, allocator, Value(constant=1)])
+        checker.intern_list_effect(state, 'intern-names-push', [names, payload])
+        checker.intern_list_effect(state, 'intern-chunks-append', [chunks, allocator, aggregate((payload, Value(constant=8)))])
+        self.assertFalse(checker.unproven)
+        names_key = frozenset({('stack:pool', (('field', 2),))})
+        chunks_key = frozenset({('stack:pool', (('field', 0),))})
+        self.assertEqual(state.lists[names_key], (1, 9))
+        self.assertEqual(state.lists[chunks_key], (1, 6))
+        name_storage = state.list_storage[names_key]
+        chunk_storage = state.list_storage[chunks_key]
+        slot = Value(frozenset({Token(chunk_storage, (('elem', 0), ('field', 0)), (1, 1))}))
+        self.assertEqual(checker.memory_load(state, slot).tokens, payload.tokens)
+        popped, _ = checker.intern_list_effect(state, 'intern-names-pop', [names])
+        self.assertEqual(popped.tokens, payload.tokens)
+        checker.intern_list_effect(state, 'intern-names-push', [names, payload])
+        checker.intern_list_effect(state, 'intern-chunks-deinit', [chunks, allocator])
+        checker.intern_list_effect(state, 'intern-names-deinit', [names, allocator])
+        self.assertFalse(checker.unproven)
+        self.assertIn(name_storage, state.status)
+        self.assertIn(chunk_storage, state.status)
+        self.assertNotIn('heap:payload', state.status)
+
+    def test_intern_list_structured_call_mutates_the_pool_field(self):
+        from contracts import ARRAY_LIST_SOURCE, INTERN_SOURCE
+        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig', INTERN_SOURCE)
+        parameters = ('*array_list.Aligned([]const u8,null)', 'mem.Allocator', 'usize')
+        arguments = [Instruction(str(index), 'arg', '', [], result_type=arg) for index, arg in enumerate(parameters)]
+        callee = Function('callee', [], arguments, 'std:array_list.zig::@64321', 'array_list.zig', ARRAY_LIST_SOURCE)
+        checker = Checker({'caller': [caller], 'callee': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        checker.active = ['caller']
+        state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
+        receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
+        outcomes = checker.call(state, call, [receiver, allocator, Value(constant=1)], 'callee', 'root')
+        self.assertEqual(len(outcomes), 2)
+        key = frozenset({('stack:pool', (('field', 2),))})
+        self.assertEqual(outcomes[0][0].lists[key], (0, 9))
+        self.assertNotIn(key, outcomes[1][0].lists)
+        self.assertFalse(checker.unproven)
+        no_growth = checker.call(outcomes[0][0], call, [receiver, allocator, Value(constant=1)], 'callee', 'root')
+        self.assertEqual(len(no_growth), 1)
+        self.assertEqual(no_growth[0][1].exit_kind, 'success')
+
+    def test_intern_chunk_append_omits_oom_only_with_capacity(self):
+        from contracts import ARRAY_LIST_SOURCE, INTERN_SOURCE
+        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@3975', 'intern.zig', INTERN_SOURCE)
+        parameters = ('*array_list.Aligned(intern.Pool.Chunk,null)', 'mem.Allocator', 'intern.Pool.Chunk')
+        arguments = [Instruction(str(index), 'arg', '', [], result_type=arg) for index, arg in enumerate(parameters)]
+        callee = Function('callee', [], arguments, 'std:array_list.zig::@47740', 'array_list.zig', ARRAY_LIST_SOURCE)
+        checker = Checker({'caller': [caller], 'callee': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        checker.active = ['caller']
+        state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:bytes': 'heap'})
+        receiver = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        chunk = aggregate((Value(frozenset({Token('heap:bytes', (), (1, 1))}), length=4), Value(constant=0)))
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
+        first = checker.call(state, call, [receiver, allocator, chunk], 'callee', 'root')
+        self.assertEqual(len(first), 2)
+        second = checker.call(first[0][0], call, [receiver, allocator, chunk], 'callee', 'root')
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0][1].exit_kind, 'success')
+        self.assertFalse(checker.unproven)
+
+    def test_intern_list_growth_retains_entries_and_marks_old_backing_uncertain(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
+        receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
+        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        payload = Value(frozenset({Token('heap:payload', (), (2, 1))}), length=8)
+        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+        key = frozenset({('stack:pool', (('field', 2),))})
+        for _ in range(9):
+            checker.intern_list_effect(state, 'intern-names-grow', [receiver, allocator, Value(constant=1)])
+            checker.intern_list_effect(state, 'intern-names-push', [receiver, payload])
+        old = state.list_storage[key]
+        checker.intern_list_effect(state, 'intern-names-grow', [receiver, allocator, Value(constant=1)])
+        new = state.list_storage[key]
+        self.assertNotEqual(old, new)
+        self.assertEqual(state.lists[key], (9, 23))
+        self.assertIn(old, state.uncertain)
+        first = Value(frozenset({Token(new, (('elem', 0),), (1, 1))}))
+        self.assertEqual(checker.memory_load(state, first).tokens, payload.tokens)
+        checker.use(state, Value(frozenset({Token(old, (), (1, 1))})))
+        self.assertIn('maybe-dead', checker.unproven)
+
+    def test_intern_list_rejects_wrong_and_stale_storage(self):
+        for mutation in ('wrong-role', 'replacement', 'interior', 'stale', 'extent', 'owner', 'dead-owner', 'uncertain-owner', 'owner-alias', 'locked'):
+            with self.subTest(mutation=mutation):
+                checker = Checker({}, [], lambda _: '')
+                state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
+                receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
+                allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+                checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
+                checker.intern_list_effect(state, 'intern-names-grow', [receiver, allocator, Value(constant=1)])
+                key = frozenset({('stack:pool', (('field', 2),))})
+                storage = state.list_storage[key]
+                items = Value(frozenset({Token('stack:pool', (('field', 2), ('field', 0)), (1, 1))}))
+                if mutation == 'wrong-role':
+                    receiver = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
+                elif mutation in ('replacement', 'interior'):
+                    token = Token('heap:other' if mutation == 'replacement' else storage,
+                                  (('elem', 1),) if mutation == 'interior' else (), (1, 1))
+                    checker.memory_store(state, items, Value(frozenset({token}), length='zero'))
+                elif mutation == 'stale':
+                    state.status[storage] = (2, 1)
+                elif mutation == 'extent':
+                    state.allocation_lengths[storage] -= 1
+                elif mutation == 'owner':
+                    allocator = Value(frozenset({Token('stack:other', (), (1, 1))}))
+                elif mutation == 'dead-owner':
+                    state.status['stack:gpa'] = (2, 1)
+                elif mutation == 'uncertain-owner':
+                    state.uncertain.add('stack:gpa')
+                elif mutation == 'owner-alias':
+                    allocator = Value(frozenset({Token('stack:gpa', (('field', 0),), (1, 1))}))
+                else:
+                    guard = Value(frozenset({Token('stack:pool', (('field', 2), ('field', 2)), (1, 1))}))
+                    checker.memory_store(state, guard, aggregate((Value(constant=1),)))
+                checker.intern_list_effect(state, 'intern-names-deinit', [receiver, allocator])
+                self.assertTrue(checker.unproven)
+
     def test_intern_table_reads_retained_keys_and_invalidates_only_its_storage(self):
         checker = Checker({}, [], lambda _: '')
         state = State(loc=(1, 1))

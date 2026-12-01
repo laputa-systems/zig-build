@@ -598,3 +598,9 @@ Structured allocator matching now uses the compiler's declaration offsets and ex
 ### Nested inline source spans
 
 The compiler built through `0018` retains the innermost and outer call sites in order. The nested probe's load at `export_frames.zig:2:5` carries the source spans on lines 6 and 10 with debug enabled and stripped. The cross-file release and error cleanup context checks also pass. The source recipe digest is `bf3bf47bcfa534b93f6ea5447c9cf1c9ac652d311ca4407bc441416f2b059da4` and executable SHA-256 is `25101be2d6b8c71a1c9aa730ae14645743160970eb481d95ec824a752e0712cd`. The guarded build passes the same input inventory regression.
+
+### Compiled canonical smoke test
+
+The draft compiler at `700d17af` has executable SHA-256 `09525f3bef5002047f5b34fffe50935795521ec1e74c8ad8b4b9d6ecb0c3e70f`. In debug and stripped runs, fresh caches produced byte-identical v2 streams for the same inputs, and direct calls referenced two distinct instances of the same generic declaration. At `k = 4`, the checker accepted the live root and rejected the stack escape with R3 (borrow at line 14, column 5 and escape at line 15, column 5). The header matched the executed compiler digest, `-fno-emit-bin` suppressed object output, and a failed compilation emitted no stream. The smoke disables error tracing. [Reproduction command](../README.md#canonical-export-smoke-test)
+
+The original allocator pair still emitted zero stream bytes and exited 1 in both strip modes. A subsequent diagnostic build including the container capture adapter also passed the compiler smoke test. For the stripped allocator pair, it identified an unsupported array type in `Io/Threaded.zig`'s `destroyPipe` instance. This is a coverage gap in the captured function graph. The textual corpus replay still matches the reference at 42/48 fixtures in each mode and 8/8 clients. Structured corpus qualification remains open.

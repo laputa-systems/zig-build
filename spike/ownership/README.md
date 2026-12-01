@@ -95,7 +95,7 @@ The structured consumer reads typed JSON Lines into the same interpreter as the 
 ```sh
 BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
     sh bootstrap/buildlib-run -- -B spike/ownership/air/runner.py structured \
-    /path/to/ownership.jsonl 'root:pair.zig::live'
+    /path/to/ownership.jsonl 'root:export_specializations.zig::@77'
 ```
 
 Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. The structured contract registry has draft bindings for the allocation/free bring-up pair. The compiled canonical path currently covers the specialization and stack-escape smoke test below.

@@ -9,6 +9,13 @@ else:
     from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 
 
+TRACE_BOOKKEEPING_TAGS = frozenset({
+    'alloc', 'struct_field_ptr_index_0', 'struct_field_ptr_index_1',
+    'struct_field_ptr_index_2', 'struct_field_ptr_index_3', 'array_to_slice',
+    'store', 'store_safe', 'set_err_return_trace',
+})
+
+
 def _object(value: object, label: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError(f'{label} must be an object')
@@ -137,11 +144,10 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         indices.add(index)
         tag = _string(raw.get('tag'), 'instruction tag')
         origin = raw['origin']
-        trace_tags = {'alloc', 'struct_field_ptr_index_0', 'struct_field_ptr_index_1',
-                      'struct_field_ptr_index_2', 'struct_field_ptr_index_3',
-                      'array_to_slice', 'store', 'store_safe', 'set_err_return_trace'}
-        if origin is not None and (origin != 'error_trace_bookkeeping' or tag not in trace_tags):
-            raise ValueError('invalid instruction origin')
+        if origin is not None:
+            if origin != 'error_trace_bookkeeping' or tag not in TRACE_BOOKKEEPING_TAGS:
+                raise ValueError('invalid instruction origin')
+            origin = 'error_trace_bookkeeping'
         operands = raw.get('operands')
         arms = raw.get('arms')
         if not isinstance(operands, list) or not isinstance(arms, list):

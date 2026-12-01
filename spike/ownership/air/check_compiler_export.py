@@ -29,10 +29,8 @@ def check_stream(work: Path, compiler: Path, source: Path, strip: bool) -> None:
     stream = work / 'facts.jsonl'
     stream.write_bytes(outputs[0])
     functions, _ = read_export(stream)
-    def has_trace(nodes):
-        return any(node.origin == 'error_trace_bookkeeping' or any(has_trace(arm) for arm in node.arms)
-                   for node in nodes)
-    if not any(has_trace(function.body) for bodies in functions.values() for function in bodies):
+    if not any(node.origin == 'error_trace_bookkeeping'
+               for bodies in functions.values() for function in bodies for node in function.body):
         raise ValueError('default Debug export omitted error-trace bookkeeping origin')
     metadata = json.loads(outputs[0].split(b'\n', 1)[0])
     with compiler.open('rb') as binary:

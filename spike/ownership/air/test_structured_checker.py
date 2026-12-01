@@ -12,7 +12,8 @@ from structured import read_export
 
 
 class StructuredCheckerTests(unittest.TestCase):
-    def check_allocation(self, *, stale: bool, through_slot: bool = False, source_digest: str = ALLOCATOR_SOURCE):
+    def check_allocation(self, *, stale: bool, through_slot: bool = False,
+                         inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -33,6 +34,10 @@ class StructuredCheckerTests(unittest.TestCase):
         loads.append(instruction(6, 'load', (ref(10 if through_slot else 3),), result_type='u8'))
         release = instruction(5, 'call', (Operand('function', 'destroy-id'), ref(0), ref(3)),
                               result_type='void', source=SourceLocation('release.zig', 9, 14, 'inline release'))
+        if inline_block:
+            release = instruction(11, 'dbg_inline_block', arms=[[
+                release, instruction(12, 'br', (ref(11), void)),
+            ]], result_type='void')
         body = [
             instruction(0, 'alloc', result_type='*mem.Allocator'),
             instruction(1, 'call', (Operand('function', 'create-id'), ref(0)), result_type=allocation_type),
@@ -87,6 +92,14 @@ class StructuredCheckerTests(unittest.TestCase):
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline release'), (7, 5, 'pair.zig')),
         ])
         self.assertEqual(stale['contract_instances'], ['create-id', 'destroy-id'])
+
+    def test_inline_expansion_applies_teardown_once(self):
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                flat = self.check_allocation(stale=stale)
+                nested = self.check_allocation(stale=stale, inline_block=True)
+                for key in ('verdict', 'violations', 'unproven', 'contract_instances', 'requirements'):
+                    self.assertEqual(nested[key], flat[key], key)
 
     def test_liveness_preserves_a_stored_alias_after_free(self):
         self.assertEqual(self.check_allocation(stale=False, through_slot=True)['verdict'], 'accepted')

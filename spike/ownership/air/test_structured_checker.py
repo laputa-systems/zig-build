@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker
+from checker import Checker, State
 from contracts import ALLOCATOR_SOURCE
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
@@ -71,12 +71,12 @@ class StructuredCheckerTests(unittest.TestCase):
                 source['context'] = {'inline_calls': inline_calls, 'cleanup': cleanup}
             return {'index': int(node.number), 'tag': node.tag, 'operands': operands,
                     'arms': [[encode(child) for child in arm] for arm in node.arms],
-                    'result_type': node.result_type, 'source': source}
+                    'result_type': node.result_type, 'source': source, 'origin': node.origin}
 
         allocator_arg = encode(instruction(0, 'arg', result_type='mem.Allocator'))
         unsupported = encode(instruction(2, 'unparsed', (Operand('unsupported', 'callee body'),)))
         records = [
-            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 2,
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 3,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
@@ -97,6 +97,34 @@ class StructuredCheckerTests(unittest.TestCase):
             functions, digest = read_export(path)
         self.assertEqual(digest, hashlib.sha256(data).hexdigest())
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_generated_trace_bookkeeping_keeps_ordinary_memory_analysis(self):
+        marker = 'error_trace_bookkeeping'
+        ref = lambda index: Operand('ref', str(index))
+        def run(marked, dangling=False):
+            origin = marker if marked else None
+            nodes = [
+                Instruction('0', 'alloc', '', [], operands=(), origin=origin),
+                Instruction('1', 'alloc', '', [], operands=(), origin=origin),
+                Instruction('2', 'struct_field_ptr_index_1', '', [], operands=(ref(1),), result_type='*u8', origin=origin),
+                Instruction('3', 'array_to_slice', '', [], operands=(ref(0),), origin=origin),
+                Instruction('4', 'store', '', [], operands=(ref(2), ref(3)), origin=origin),
+                Instruction('5', 'set_err_return_trace', '', [], operands=(ref(1),), origin=origin),
+                Instruction('6', 'ret', '', [], operands=(Operand('constant', None, 'void'),)),
+            ]
+            fn = Function('trace', [], nodes)
+            checker = Checker({'trace': [fn]}, [], lambda _: '')
+            if not dangling:
+                return checker.check('trace')
+            state = State()
+            for node in nodes[:2]:
+                checker.instruction(state, node, 'trace', 1)
+            state.status[next(iter(state.env['1'].tokens)).region] = (1, 1)
+            checker.instruction(state, nodes[5], 'trace', 1)
+            return checker
+        self.assertEqual(run(True)['verdict'], 'accepted')
+        self.assertIn('missing-source', run(False)['unproven'])
+        self.assertTrue(run(True, dangling=True).violations)
 
     def test_shared_transfers_keep_cross_file_locations_and_trust(self):
         valid = self.check_allocation(stale=False)

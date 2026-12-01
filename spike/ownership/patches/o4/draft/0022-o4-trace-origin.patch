@@ -1,0 +1,50 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -2241,0 +2242,4 @@
++
++    if (sema.ownership_source) |source| {
++        for (err_trace_block.instructions.items) |index| try source.error_trace.put(gpa, index, {});
++    }
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -30,0 +31 @@
++error_trace: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+@@ -38,0 +40 @@
++    source.error_trace.deinit(gpa);
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -133,3 +133,2 @@
+-        .dbg_arg_inline, .save_err_return_trace_index,
+-        .set_err_return_trace => {},
+-        .load, .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int,
++        .dbg_arg_inline, .save_err_return_trace_index => {},
++        .load, .ptr_cast, .bit_cast, .int_from_ptr, .ptr_from_int, .array_to_slice,
+@@ -143 +142,2 @@
+-        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr => try writeRef(out, data.un_op, zcu, false, refs),
++        .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
++        .set_err_return_trace => try writeRef(out, data.un_op, zcu, false, refs),
+@@ -195,0 +196,2 @@
++    try out.writeAll(",\"origin\":");
++    try out.writeAll(if (source.error_trace.contains(index)) "\"error_trace_bookkeeping\"" else "null");
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -56 +56 @@
+-        .version = @as(u8, 2),
++        .version = @as(u8, 3),
+--- a/src/OwnershipCapture.zig
++++ b/src/OwnershipCapture.zig
+@@ -35,0 +36,4 @@
++    var trace_it = source.error_trace.keyIterator();
++    while (trace_it.next()) |index| {
++        if (@backingInt(index.*) >= air.instructions.len) return error.InvalidCapture;
++    }
+@@ -41,0 +46,2 @@
++    var error_trace = try source.error_trace.clone(allocator);
++    errdefer error_trace.deinit(allocator);
+@@ -52 +58 @@
+-        .source = .{ .entries = entries, .inline_frames = inline_frames },
++        .source = .{ .entries = entries, .inline_frames = inline_frames, .error_trace = error_trace },
+@@ -80,0 +87 @@
++    try source.error_trace.put(a, @fromBackingInt(0), {});
+@@ -91,0 +99 @@
++    try std.testing.expect(body.source.error_trace.contains(@fromBackingInt(0)));

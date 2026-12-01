@@ -9,26 +9,35 @@ from checker import Checker
 from structured import read_export
 
 
-def command(zig: Path, source: Path, cache: Path, strip: bool) -> list[str]:
+def command(zig: Path, source: Path, cache: Path, *, strip: bool,
+            force_error_tracing: bool = False) -> list[str]:
     return [
         str(zig), 'build-obj', '-target', 'x86_64-linux', '-O', 'Debug', '-fno-llvm',
-        '-fno-emit-bin', '-fno-incremental', '-fno-error-tracing', '--ownership-export',
+        '-fno-emit-bin', '-fno-incremental', '--ownership-export',
         '-fstrip' if strip else '-fno-strip',
+        *(['-ferror-tracing'] if force_error_tracing else []),
         '--cache-dir', str(cache / 'local'), '--global-cache-dir', str(cache / 'global'),
         str(source),
     ]
 
 
-def check_stream(work: Path, compiler: Path, source: Path, strip: bool) -> None:
+def check_stream(work: Path, compiler: Path, source: Path, *, strip: bool,
+                 force_error_tracing: bool) -> None:
     outputs = []
     for cache in ('first', 'second'):
-        outputs.append(subprocess.run(command(compiler, source, work / cache, strip),
-                                      cwd=work, capture_output=True, check=True).stdout)
+        argv = command(compiler, source, work / cache, strip=strip,
+                       force_error_tracing=force_error_tracing)
+        outputs.append(subprocess.run(argv, cwd=work, capture_output=True, check=True).stdout)
     if outputs[0] != outputs[1]:
         raise ValueError('ownership export changed across fresh caches')
     stream = work / 'facts.jsonl'
     stream.write_bytes(outputs[0])
     functions, _ = read_export(stream)
+    has_trace = any(node.origin == 'error_trace_bookkeeping'
+                    for bodies in functions.values() for function in bodies for node in function.body)
+    if has_trace != (force_error_tracing or not strip):
+        raise ValueError(f'unexpected error-trace bookkeeping origin: strip={strip}, '
+                         f'force_error_tracing={force_error_tracing}, has_trace={has_trace}')
     metadata = json.loads(outputs[0].split(b'\n', 1)[0])
     with compiler.open('rb') as binary:
         compiler_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
@@ -71,7 +80,7 @@ def check_stream(work: Path, compiler: Path, source: Path, strip: bool) -> None:
              (15, 5, f'root:{source.name}')),
         ]:
             raise ValueError(f'escape source locations changed: {result["violations"]}')
-        print(f'strip={strip} {name}: {verdict}')
+        print(f'strip={strip} trace={has_trace} {name}: {verdict}')
 
     if (work / f'{source.stem}.o').exists():
         raise ValueError('-fno-emit-bin produced an object')
@@ -85,13 +94,13 @@ def main() -> None:
     scratch.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=scratch, prefix='ownership-export-') as case:
         work = Path(case)
-        for strip in (False, True):
-            run = work / str(strip)
+        for strip, force_error_tracing in ((False, False), (True, False), (True, True)):
+            run = work / f'{strip}-{force_error_tracing}'
             run.mkdir()
-            check_stream(run, compiler, source, strip)
+            check_stream(run, compiler, source, strip=strip, force_error_tracing=force_error_tracing)
         failed = work / 'fail.zig'
         failed.write_text('comptime { @compileError("expected failure"); }\n')
-        result = subprocess.run(command(compiler, failed, work / 'fail', False),
+        result = subprocess.run(command(compiler, failed, work / 'fail', strip=False),
                                 cwd=work, capture_output=True)
         if result.returncode == 0 or result.stdout or b'expected failure' not in result.stderr:
             raise ValueError('failed compilation produced output or did not report its error')

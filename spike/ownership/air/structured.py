@@ -9,6 +9,13 @@ else:
     from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 
 
+TRACE_BOOKKEEPING_TAGS = frozenset({
+    'alloc', 'struct_field_ptr_index_0', 'struct_field_ptr_index_1',
+    'struct_field_ptr_index_2', 'struct_field_ptr_index_3', 'array_to_slice',
+    'store', 'store_safe', 'set_err_return_trace',
+})
+
+
 def _object(value: object, label: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError(f'{label} must be an object')
@@ -53,7 +60,7 @@ def _declaration(value: object, file: str) -> str:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] != 2):
+            or type(record.get('version')) is not int or record['version'] != 3):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -129,13 +136,18 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
     body = []
     for raw in value:
         raw = _object(raw, 'instruction')
-        if raw.keys() != {'index', 'tag', 'operands', 'arms', 'source', 'result_type'}:
+        if raw.keys() != {'index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'}:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
         if index in indices:
             raise ValueError(f'duplicate instruction index: {index}')
         indices.add(index)
         tag = _string(raw.get('tag'), 'instruction tag')
+        origin = raw['origin']
+        if origin is not None:
+            if origin != 'error_trace_bookkeeping' or tag not in TRACE_BOOKKEEPING_TAGS:
+                raise ValueError('invalid instruction origin')
+            origin = 'error_trace_bookkeeping'
         operands = raw.get('operands')
         arms = raw.get('arms')
         if not isinstance(operands, list) or not isinstance(arms, list):
@@ -153,7 +165,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         body.append(Instruction(index, tag, '',
                                 [_body(arm, indices, references, functions) for arm in arms],
                                 operands=operands, source=_source(raw['source']),
-                                result_type=_optional_string(raw['result_type'], 'result type')))
+                                result_type=_optional_string(raw['result_type'], 'result type'), origin=origin))
     return body
 
 
@@ -199,6 +211,8 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                         raise ValueError(f'duplicate function: {name}')
                     indices, references = set(), set()
                     body = _body(record.get('body'), indices, references, function_refs)
+                    if not body:
+                        raise ValueError('empty function body')
                     missing = references - indices
                     if missing:
                         raise ValueError(f'unresolved instruction references: {sorted(missing)}')

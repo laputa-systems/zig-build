@@ -161,7 +161,8 @@ To build the canonical draft, first apply the top-level and O4 patches as above.
 ```sh
 for patch_file in spike/ownership/patches/o4/identity/*.patch \
     spike/ownership/patches/o4/draft/0020-o4-owned-capture.patch \
-    spike/ownership/patches/o4/draft/0021-o4-canonical-export.patch; do
+    spike/ownership/patches/o4/draft/0021-o4-canonical-export.patch \
+    spike/ownership/patches/o4/draft/0022-o4-trace-origin.patch; do
     patch --batch --forward --fuzz=0 -d "$O4_DIR/source" -p1 < "$patch_file" || exit 1
 done
 export TMPDIR="$O4_DIR/tmp"
@@ -177,7 +178,7 @@ export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_compiler_export.py "$O4_DIR/out/bin/zig"
 ```
 
-The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` in debug and stripped mode and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It uses `-fno-error-tracing` because the current transfer and source model does not cover compiler-generated error-tracing bookkeeping. The DebugAllocator pair still fails export in both strip modes on an unsupported compiler fact before any stream is written.
+The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It checks for trace bookkeeping origins in unstripped Debug and in stripped Debug with `-ferror-tracing`. The default stripped run checks that those origins are absent. The DebugAllocator pair still fails export in both strip modes on an unsupported compiler fact before any stream is written.
 
 The qualified build identity includes the downstream commit and dirty state. For the unpatched byte-reproduction check, run the normal release build from a clean checkout of [the qualified source revision](../../docs/evidence.md), `9572e4f`, with the same producer inputs. Turning off a flag in a spike-patched binary cannot reproduce those bytes.
 

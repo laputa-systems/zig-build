@@ -1,0 +1,113 @@
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -20,0 +21 @@
++    generated_union_tag: *const Type,
+@@ -57,0 +59,2 @@
++pub const ScopedDeclaration = struct { declaration: Declaration, namespace: ?*const Type };
++
+@@ -61,2 +64,2 @@
+-    nav_value: Declaration,
+-    nav_reference: Declaration,
++    nav_value: ScopedDeclaration,
++    nav_reference: ScopedDeclaration,
+@@ -68 +71 @@
+-        declaration: Declaration,
++        declaration: ScopedDeclaration,
+@@ -104 +107 @@
+-    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x04");
++    try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x05");
+@@ -164 +167 @@
+-        if (depth == 64) return error.Unsupported;
++        if (depth >= 64) return error.Unsupported;
+@@ -202,0 +206,5 @@
++            .generated_union_tag => |owner| {
++                if (owner.* != .declared_container or owner.declared_container.kind != .union_type) return error.Unsupported;
++                try self.byte(17);
++                try self.ty(owner.*, depth + 1);
++            },
+@@ -216,2 +224,2 @@
+-                        .nav_value => |item| { try self.byte(2); try self.declaration(item); },
+-                        .nav_reference => |item| { try self.byte(3); try self.declaration(item); },
++                        .nav_value => |item| { try self.byte(2); try self.scopedDeclaration(item, depth + 1); },
++                        .nav_reference => |item| { try self.byte(3); try self.scopedDeclaration(item, depth + 1); },
+@@ -293 +301 @@
+-        if (depth == 64) return error.Unsupported;
++        if (depth >= 64) return error.Unsupported;
+@@ -340,0 +349 @@
++                    .generated_union_tag => {},
+@@ -380,0 +390,6 @@
++    fn scopedDeclaration(self: *Encoder, scope: ScopedDeclaration, depth: u8) error{ OutOfMemory, Unsupported }!void {
++        try self.declaration(scope.declaration);
++        try self.byte(@intFromBool(scope.namespace != null));
++        if (scope.namespace) |namespace| try self.ty(namespace.*, depth);
++    }
++
+@@ -390 +405 @@
+-                try self.declaration(decl);
++                try self.scopedDeclaration(decl, depth + 1);
+@@ -495 +510 @@
+-    var args = [_]Value{.{ .slice = .{ .ty = slice_type, .ptr = .{ .ty = pointer, .base = .{ .declaration = d }, .byte_offset = 0 }, .len = 3 } }};
++    var args = [_]Value{.{ .slice = .{ .ty = slice_type, .ptr = .{ .ty = pointer, .base = .{ .declaration = .{ .declaration = d, .namespace = null } }, .byte_offset = 0 }, .len = 3 } }};
+@@ -556 +571 @@
+-    captures[0] = .{ .nav_value = d };
++    captures[0] = .{ .nav_value = .{ .declaration = d, .namespace = null } };
+@@ -559 +574 @@
+-    captures[0] = .{ .nav_reference = d };
++    captures[0] = .{ .nav_reference = .{ .declaration = d, .namespace = null } };
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -135 +135 @@
+-    if (index == .none or depth == 64) return error.Unsupported;
++    if (index == .none or depth >= 64) return error.Unsupported;
+@@ -260,0 +261,6 @@
++        .generated_union_tag => |union_index| {
++            if (kind != .enumeration) return error.Unsupported;
++            const owner = try a.create(Identity.Type);
++            owner.* = try ty(a, zcu, union_index, depth + 1, snapshot);
++            return .{ .generated_union_tag = owner };
++        },
+@@ -312,2 +318,2 @@
+-            .nav_val => |nav| .{ .nav_value = try stableDeclaration(a, try Declaration.resolveGlobal(a, zcu, nav), snapshot) },
+-            .nav_ref => |nav| .{ .nav_reference = try stableDeclaration(a, try Declaration.resolveGlobal(a, zcu, nav), snapshot) },
++            .nav_val => |nav| .{ .nav_value = try scopedDeclaration(a, zcu, nav, snapshot, depth + 1) },
++            .nav_ref => |nav| .{ .nav_reference = try scopedDeclaration(a, zcu, nav, snapshot, depth + 1) },
+@@ -318,0 +325,13 @@
++fn scopedDeclaration(a: std.mem.Allocator, zcu: *Zcu, nav: InternPool.Nav.Index, snapshot: [32]u8, depth: u8) !Identity.ScopedDeclaration {
++    if (depth >= 64) return error.Unsupported;
++    const source = try Declaration.resolveNav(a, zcu, nav);
++    const analysis = zcu.intern_pool.getNav(nav).analysis orelse return error.Unsupported;
++    const namespace = zcu.namespacePtr(analysis.namespace);
++    const enclosing = if (namespace.parent.unwrap() == null) null else owner: {
++        const item = try a.create(Identity.Type);
++        item.* = try ty(a, zcu, namespace.owner_type, depth + 1, snapshot);
++        break :owner item;
++    };
++    return .{ .declaration = try stableDeclaration(a, source, snapshot), .namespace = enclosing };
++}
++
+@@ -320 +339 @@
+-    if (depth == 64) return error.Unsupported;
++    if (depth >= 64) return error.Unsupported;
+@@ -412 +431 @@
+-        .nav => |nav| .{ .declaration = try stableDeclaration(a, try Declaration.resolveGlobal(a, zcu, nav), snapshot) },
++        .nav => |nav| .{ .declaration = try scopedDeclaration(a, zcu, nav, snapshot, depth + 1) },
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -32 +32 @@
+-    return resolveNav(allocator, zcu, owner.owner_nav, false);
++    return resolveNav(allocator, zcu, owner.owner_nav);
+@@ -36 +36,3 @@
+-    return resolveNav(allocator, zcu, nav_index, true);
++    const analysis = zcu.intern_pool.getNav(nav_index).analysis orelse return error.Unsupported;
++    if (zcu.namespacePtr(analysis.namespace).parent.unwrap() != null) return error.Unsupported;
++    return resolveNav(allocator, zcu, nav_index);
+@@ -39,7 +41,2 @@
+-fn resolveNav(allocator: std.mem.Allocator, zcu: *Zcu, nav_index: InternPool.Nav.Index, top_level: bool) !Declaration {
+-    const nav = zcu.intern_pool.getNav(nav_index);
+-    const analysis = nav.analysis orelse return error.Unsupported;
+-    if (top_level and zcu.namespacePtr(analysis.namespace).parent.unwrap() != null) {
+-        std.log.scoped(.ownership_identity).debug("nested declaration {s}", .{nav.fqn.toSlice(&zcu.intern_pool)});
+-        return error.Unsupported;
+-    }
++pub fn resolveNav(allocator: std.mem.Allocator, zcu: *Zcu, nav_index: InternPool.Nav.Index) !Declaration {
++    const analysis = zcu.intern_pool.getNav(nav_index).analysis orelse return error.Unsupported;

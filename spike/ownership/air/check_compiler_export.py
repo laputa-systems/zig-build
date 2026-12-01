@@ -58,6 +58,8 @@ def check_stream(work: Path, compiler: Path, source: Path, *, strip: bool,
         ('strings', 'accepted', b'noinline fn pick('),
         ('labels', 'accepted', b'noinline fn label('),
         ('abi', 'accepted', b'noinline fn fromAbi('),
+        ('members', 'accepted', b'noinline fn fieldCount('),
+        ('tags', 'accepted', b'noinline fn tagOf('),
         ('sentinels', 'accepted', b'noinline fn fromSentinel('),
     )
     for name, verdict, generic_declaration in cases:

@@ -90,3 +90,31 @@ noinline fn fromAbi(comptime T: type, value: u8) u8 {
 export fn abi(value: u8) u8 {
     return fromAbi(c_ulong, value) +% fromAbi(c_uint, value);
 }
+
+fn Family(comptime n: usize) type {
+    return struct {
+        const width = n;
+        const Nested = struct {
+            payload: [width]u8,
+        };
+    };
+}
+
+noinline fn fieldCount(comptime T: type, value: u8) u8 {
+    return value +% @as(u8, @intCast(@sizeOf(T)));
+}
+
+export fn members(value: u8) u8 {
+    return fieldCount(Family(1).Nested, value) +% fieldCount(Family(2).Nested, value);
+}
+
+const First = union(enum) { zero: void, one: u8 };
+const Second = union(enum) { zero: void, one: u8 };
+
+noinline fn tagOf(comptime T: type, value: u8) u8 {
+    return if (T == @typeInfo(First).@"union".tag_type.?) value else value +% 1;
+}
+
+export fn tags(value: u8) u8 {
+    return tagOf(@typeInfo(First).@"union".tag_type.?, value) +% tagOf(@typeInfo(Second).@"union".tag_type.?, value);
+}

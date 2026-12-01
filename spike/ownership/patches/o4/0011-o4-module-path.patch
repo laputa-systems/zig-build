@@ -1,0 +1,122 @@
+diff --git a/src/OwnershipDeclaration.zig b/src/OwnershipDeclaration.zig
+index 4d4a94f..f505556 100644
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -9,6 +9,13 @@ pub const Declaration = struct {
+
+-    pub const Module = enum { root, std };
++    pub const Module = union(enum) { root, std, dependency: []const []const u8 };
++
++    pub fn deinit(self: Declaration, allocator: std.mem.Allocator) void {
++        switch (self.module) {
++            .dependency => |path| allocator.free(path),
++            else => {},
++        }
++    }
+ };
+
+-pub fn resolve(zcu: *Zcu, func_index: InternPool.Index) !Declaration {
++pub fn resolve(allocator: std.mem.Allocator, zcu: *Zcu, func_index: InternPool.Index) !Declaration {
+     const ip = &zcu.intern_pool;
+@@ -29,3 +36,4 @@ pub fn resolve(zcu: *Zcu, func_index: InternPool.Index) !Declaration {
+     const module = file.mod orelse return error.Unsupported;
+-    const module_kind = try classifyModule(module, zcu.root_mod, zcu.std_mod);
++    const module_kind = try classifyModule(allocator, module, zcu.root_mod, zcu.std_mod);
++    errdefer if (module_kind == .dependency) allocator.free(module_kind.dependency);
+     const tree = try file.getTree(zcu);
+@@ -38,5 +46,42 @@ pub fn resolve(zcu: *Zcu, func_index: InternPool.Index) !Declaration {
+
+-fn classifyModule(module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) error{Unsupported}!Declaration.Module {
++fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
+     if (module == root) return .root;
+     if (module == standard) return .std;
++    return .{ .dependency = try modulePath(allocator, root, module) };
++}
++
++fn modulePath(allocator: std.mem.Allocator, root: anytype, target: @TypeOf(root)) ![]const []const u8 {
++    const Node = @TypeOf(root);
++    const Entry = struct { module: Node, path: []const []const u8 };
++    const Edge = struct { name: []const u8, module: Node };
++    var arena = std.heap.ArenaAllocator.init(allocator);
++    defer arena.deinit();
++    const scratch = arena.allocator();
++    var queue: std.ArrayList(Entry) = .empty;
++    var visited = std.AutoHashMap(Node, void).init(scratch);
++    try visited.put(root, {});
++    try queue.append(scratch, .{ .module = root, .path = &.{} });
++    var cursor: usize = 0;
++    while (cursor < queue.items.len) : (cursor += 1) {
++        const entry = queue.items[cursor];
++        var edges: std.ArrayList(Edge) = .empty;
++        for (entry.module.deps.keys(), entry.module.deps.values()) |name, module| {
++            if (name.len == 0) return error.Unsupported;
++            try edges.append(scratch, .{ .name = name, .module = module });
++        }
++        std.mem.sort(Edge, edges.items, {}, struct {
++            fn less(_: void, a: Edge, b: Edge) bool {
++                return std.mem.order(u8, a.name, b.name) == .lt;
++            }
++        }.less);
++        for (edges.items) |edge| {
++            const gop = try visited.getOrPut(edge.module);
++            if (gop.found_existing) continue;
++            const path = try scratch.alloc([]const u8, entry.path.len + 1);
++            @memcpy(path[0..entry.path.len], entry.path);
++            path[entry.path.len] = edge.name;
++            if (edge.module == target) return allocator.dupe([]const u8, path);
++            try queue.append(scratch, .{ .module = edge.module, .path = path });
++        }
++    }
+     return error.Unsupported;
+@@ -44,10 +89,43 @@ fn classifyModule(module: anytype, root: @TypeOf(module), standard: @TypeOf(modu
+
+-test "module provenance uses compiler module identity" {
+-    var root: u8 = 0;
+-    var standard: u8 = 0;
+-    var other: u8 = 0;
+-    try std.testing.expectEqual(Declaration.Module.root, try classifyModule(&root, &root, &standard));
+-    try std.testing.expectEqual(Declaration.Module.std, try classifyModule(&standard, &root, &standard));
+-    try std.testing.expectError(error.Unsupported, classifyModule(&other, &root, &standard));
++test "module paths are shortest and ordered independently of insertion" {
++    const Node = struct { name: []const u8, deps: std.array_hash_map.String(*@This()) };
++    const a = std.testing.allocator;
++    var root: Node = .{ .name = "same", .deps = .empty };
++    defer root.deps.deinit(a);
++    var left: Node = .{ .name = "same", .deps = .empty };
++    defer left.deps.deinit(a);
++    var right: Node = .{ .name = "same", .deps = .empty };
++    defer right.deps.deinit(a);
++    var shared: Node = .{ .name = "same", .deps = .empty };
++    defer shared.deps.deinit(a);
++    var other: Node = .{ .name = "same", .deps = .empty };
++    defer other.deps.deinit(a);
++    try root.deps.put(a, "z", &right);
++    try root.deps.put(a, "a", &left);
++    try right.deps.put(a, "shared", &shared);
++    try left.deps.put(a, "shared", &shared);
++    try left.deps.put(a, "cycle", &root);
++    try left.deps.put(a, "other", &other);
++    try std.testing.expect((try classifyModule(a, &root, &root, &right)) == .root);
++    try std.testing.expect((try classifyModule(a, &right, &root, &right)) == .std);
++    const first = try modulePath(a, &root, &shared);
++    defer a.free(first);
++    try std.testing.expectEqual(@as(usize, 2), first.len);
++    try std.testing.expectEqualStrings("a", first[0]);
++    try std.testing.expectEqualStrings("shared", first[1]);
++    const other_path = try modulePath(a, &root, &other);
++    defer a.free(other_path);
++    try std.testing.expectEqualStrings("other", other_path[1]);
++    try std.testing.expect(!std.mem.eql(u8, first[1], other_path[1]));
++    root.deps.clearRetainingCapacity();
++    try root.deps.put(a, "a", &left);
++    try root.deps.put(a, "z", &right);
++    const swapped = try modulePath(a, &root, &shared);
++    defer a.free(swapped);
++    try std.testing.expectEqualStrings(first[0], swapped[0]);
++    try root.deps.put(a, "direct", &shared);
++    const shorter = try modulePath(a, &root, &shared);
++    defer a.free(shorter);
++    try std.testing.expectEqual(@as(usize, 1), shorter.len);
++    try std.testing.expectEqualStrings("direct", shorter[0]);
+ }
+-

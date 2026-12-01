@@ -88,6 +88,18 @@ BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
 Replay checks the manifest's inputs and compares the complete records. A match reproduces both recorded verdicts. Growth is accepted and destruction reports R1 at the pool teardown. The compressed dumps retain the checked function bodies and the headers for trusted contract instances. For fresh compiler output, run the `clients` command above.
 
 
+## Check a structured ownership stream
+
+The structured consumer reads typed JSON Lines into the same interpreter as the textual AIR reader. Its CFG pass computes SSA liveness independently of the compiler's debug and backend annotations. The reader validates the completion count and digest and rejects unresolved references.
+
+```sh
+BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" \
+    sh bootstrap/buildlib-run -- -B spike/ownership/air/runner.py structured \
+    /path/to/ownership.jsonl 'root:pair.zig::live'
+```
+
+Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSON result includes the fact stream digest, checker and contract implementation digests, selected roots, mode, budgets, and verdict records. The structured contract registry covers the small allocation/free bring-up pair. The compiler exporter remains in progress.
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

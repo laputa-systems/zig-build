@@ -2,9 +2,9 @@ import hashlib
 import json
 from pathlib import Path
 
-try:
+if __package__:
     from .parser import Function, Instruction, Operand, SourceLocation
-except ImportError:
+else:
     from parser import Function, Instruction, Operand, SourceLocation
 
 
@@ -157,7 +157,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     count = _index(record.get('functions'), 'function count')
                     if not result or count != len(result):
                         raise ValueError('function count mismatch or empty export')
-                    if 'sha256' in record and record['sha256'] != records_digest.hexdigest():
+                    if record.get('sha256') != records_digest.hexdigest():
                         raise ValueError('export footer digest mismatch')
                     complete = True
                 else:

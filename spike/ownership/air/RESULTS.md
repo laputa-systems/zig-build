@@ -548,3 +548,13 @@ The client command in the README produced fresh AIR using the unchanged patched 
 | 8 | accepted | rejected, R1 |
 
 The locally retained standalone AIR replay stays at 42 of 48 agreements in each mode. The two compiler-produced control-flow probes still report R1. All 89 unit tests pass with `make ownership-test`. The compact intern bundle matches the complete records at `k = 4` with Python hash seeds 1 and 17 and with the compiler path set to a nonexistent file. Run the [replay command](../README.md#run-the-fast-tests-and-replay-the-intern-clients) to reproduce the accepted growth and rejected destruction verdicts.
+
+## O4 reference and structured consumer
+
+The owner approved the amended exporter design on 2026-12-01. Reference revision `5b20ac6` fixes the unknown-index write regression. An overlapping write contributes possible contents to an initialized slot. A wildcard write alone cannot definitely initialize an unread slot. The regression covers a live overwrite, a stale overwrite, and a field inside an array element.
+
+The textual reference uses `k = 4` and a 2,000,000 instruction-visit budget per root. Its contract and checker digests are in the replay manifest at that revision. It agrees on 42/48 standalone fixtures in each applicable mode and all eight BPOZ client expectations. Replaying the same AIR after adding the structured consumer produced identical verdict tables.
+
+The shared interpreter passes the typed JSONL allocation/free pair, including the cross-file invalidation location and transitive matched instance IDs. The decoder rejects missing or incorrect completion digests, unresolved references, duplicate IDs, unsupported schemas, and incomplete streams. The separate CFG unit tests cover a branch join, a loop backedge, block operands, and error paths. Run the 101 tests with `make ownership-test`.
+
+The new Zig pair in `regressions/export_pair.zig` also reaches accepted and R1 on fresh textual AIR. The invalidation uses the outer source line in that trace because the inline destructor runs in `inline_release.zig`. The compiled structured pair, stripped diagnostics, stable compiler identities, and the final 48/48 and 8/8 structured qualification remain open.

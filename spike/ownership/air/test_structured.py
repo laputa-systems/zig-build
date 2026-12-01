@@ -1,3 +1,4 @@
+import hashlib
 import json
 import tempfile
 import unittest
@@ -16,7 +17,12 @@ class StructuredTests(unittest.TestCase):
     def parse(self, records):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'export.jsonl'
-            path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+            data = b''
+            for record in records:
+                if record.get('kind') == 'complete' and 'sha256' not in record:
+                    record = dict(record, sha256=hashlib.sha256(data).hexdigest())
+                data += (json.dumps(record) + '\n').encode()
+            path.write_bytes(data)
             return parse_export(path)
 
     def test_typed_nodes_and_nested_references(self):
@@ -63,6 +69,13 @@ class StructuredTests(unittest.TestCase):
         for records in invalid:
             with self.subTest(records=records), self.assertRaises(ValueError):
                 self.parse(records)
+
+    def test_completion_footer_requires_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'export.jsonl'
+            path.write_text(''.join(json.dumps(record) + '\n' for record in (HEADER, FUNC, FOOTER)))
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                parse_export(path)
 
     def test_invalid_json_and_truncated_line(self):
         with tempfile.TemporaryDirectory() as directory:

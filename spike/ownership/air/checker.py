@@ -2869,6 +2869,13 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
     if path and path[-1] == ('slice', 'ptr'):
         parent = read_cell(memory, region, path[:-1])
         return Value(parent.tokens, poison=parent.poison, initialization=parent.initialization)
+    if path and path[-1] == ('slice', 'len'):
+        if (region, path) in memory:
+            return Value(poison=True)
+        parent = load_cell(memory, region, path[:-1])
+        length = 0 if parent.length == 'zero' else parent.length
+        return Value(poison=parent.poison, initialization=parent.initialization,
+                     constant=length if type(length) is int and not parent.poison and parent.initialization == 'definite' else None)
     if any(kind == 'elem' for kind, _ in path):
         cells = [value for (cell_region, cell_path), value in memory.items()
                  if cell_region == region and len(cell_path) == len(path)
@@ -2910,7 +2917,9 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value):
         if old is None:
             continue
         step = path[depth]
-        if step[0] == 'field' and isinstance(step[1], int) and step[1] < len(old.fields):
+        if step == ('slice', 'len'):
+            memory[(region, ancestor)] = dataclasses.replace(old, length='unknown')
+        elif step[0] == 'field' and isinstance(step[1], int) and step[1] < len(old.fields):
             fields = tuple(read_cell(memory, region, ancestor + (('field', i),)) for i in range(len(old.fields)))
             rebuilt = aggregate(fields)
             memory[(region, ancestor)] = dataclasses.replace(rebuilt, initialization=old.initialization)

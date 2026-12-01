@@ -3,7 +3,7 @@ import unittest
 from container_bindings import match_container_binding
 from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, state_signature
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
-from parser import Function, Instruction, Operand
+from parser import Function, Instruction, Operand, SourceLocation
 
 
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
@@ -11,6 +11,33 @@ ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
 
 
 class ContainerBindingsTests(unittest.TestCase):
+    def test_slice_descriptor_length_load_tracks_initialization_and_mutation(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:slice': 'stack', 'heap:data': 'heap'})
+        slot = Value(frozenset({Token('stack:slice', (), (1, 1))}))
+        payload = frozenset({Token('heap:data', (), (2, 1))})
+        state.env['0'] = slot
+        source = SourceLocation('slice.zig', 1, 1)
+        projection = Instruction('1', 'ptr_slice_len_ptr', '', [], operands=(Operand('ref', '0'),),
+                                 result_type='*const usize', source=source)
+        load = Instruction('2', 'load', '', [], operands=(Operand('ref', '1'),),
+                           result_type='usize', source=source)
+        checker.instruction(state, projection, 'root', 1)
+        for descriptor, expected in ((Value(payload, length=4), 4), (Value(length='zero'), 0),
+                                     (Value(payload), None), (Value(payload, length=4, poison=True), None),
+                                     (Value(payload, length=4, initialization='partial'), None)):
+            with self.subTest(descriptor=descriptor):
+                checker.memory_store(state, slot, descriptor)
+                checker.instruction(state, load, 'root', 1)
+                self.assertEqual(state.env['2'].constant, expected)
+                if descriptor.poison or descriptor.initialization == 'partial':
+                    self.assertTrue(state.env['2'].poison)
+        checker.memory_store(state, slot, Value(payload, length=4))
+        checker.memory_store(state, state.env['1'], Value(constant=2))
+        self.assertEqual(checker.memory_load(state, slot).length, 'unknown')
+        checker.instruction(state, load, 'root', 1)
+        self.assertTrue(state.env['2'].poison)
+
     def test_empty_mutable_slice_has_length_but_no_address(self):
         checker = Checker({}, [], lambda _: '')
         literal = Operand('empty_mutable_slice', None, '[]u8')

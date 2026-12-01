@@ -4,6 +4,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from check_compiler_export import command
+from checker import Checker, State
 from parser import Function, Instruction, Operand
 from structured import read_export
 
@@ -58,6 +59,30 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
     pointer = instruction(body, 'ptr_add', '[*]u8', tuple(Operand('ref', arg.number) for arg in args[:2]))
     view = instruction(body, 'slice', '[]u8', (Operand('ref', pointer.number), Operand('ref', args[2].number)))
     check_return(body, view)
+    body = function(functions, source, 'sumSlice')
+    line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if text.strip() == 'for (values) |value| {')
+    counters = [node for node in body.body if node.tag == 'alloc' and node.result_type == '*usize'
+                and node.source is not None and node.source.file == f'root:{source.name}' and node.source.line == line]
+    if len(counters) != 1:
+        raise ValueError(f'sumSlice: expected one loop counter at line {line}, got {counters}')
+    stores = [node for node in body.body if node.tag in ('store', 'store_safe')
+              and node.operands == (Operand('ref', counters[0].number), Operand('constant', 0, 'usize'))
+              and node.source is not None and node.source.file == f'root:{source.name}' and node.source.line == line]
+    if len(stores) != 1:
+        raise ValueError(f'sumSlice: expected one loop counter initialization at line {line}, got {stores}')
+
+
+def check_unrelated_missing_source() -> None:
+    checker = Checker({}, [], lambda _: '')
+    state = State()
+    checker.instruction(state, Instruction('0', 'alloc', '', [], operands=(), result_type='*usize'), 'negative', 1)
+    if 'missing-source' not in checker.unproven:
+        raise ValueError('source-less unrelated allocation was not marked unproven')
+    checker.unproven.clear()
+    store = Instruction('1', 'store_safe', '', [], operands=(Operand('ref', '0'), Operand('constant', 0, 'usize')))
+    checker.instruction(state, store, 'negative', 1)
+    if 'missing-source' not in checker.unproven:
+        raise ValueError('source-less unrelated store was not marked unproven')
 
 
 def main() -> None:
@@ -65,6 +90,7 @@ def main() -> None:
     source = (Path(__file__).with_name('regressions') / 'export_intern_operands.zig').resolve(strict=True)
     scratch = Path('.work/tmp').resolve()
     scratch.mkdir(parents=True, exist_ok=True)
+    check_unrelated_missing_source()
     with TemporaryDirectory(dir=scratch, prefix='intern-operands-') as directory:
         work = Path(directory)
         for strip in (False, True):
@@ -76,7 +102,7 @@ def main() -> None:
             stream.write_bytes(result.stdout)
             functions, _ = read_export(stream)
             check_functions(functions, source)
-            print(f'strip={strip}: cast, max, bit-or, not, pointer and slice operands verified')
+            print(f'strip={strip}: cast, max, bit-or, not, pointer, slice and loop sources verified')
 
 
 if __name__ == '__main__':

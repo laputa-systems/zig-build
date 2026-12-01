@@ -1,0 +1,9 @@
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -3869,2 +3869,3 @@
+     const ptr = try block.addTy(.alloc, ptr_type);
++    if (sema.ownership_source) |source| source.setLocation(ptr, var_src);
+     const ptr_inst = ptr.toIndex().?;
+@@ -30082 +30083,2 @@
++    if (sema.ownership_source) |source| source.setLocation(store_inst, src);
+     try sema.checkComptimeKnownStore(block, store_inst, operand_src);

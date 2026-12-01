@@ -77,10 +77,12 @@
                      else => return error.Unsupported,
                  }
                  if (tag.integer.* != .integer) return error.Unsupported;
-@@ -858,3 +901,53 @@
+@@ -856,5 +899,62 @@
+     try std.testing.expect(!std.mem.eql(u8, first, second));
+     callback.generic_owner = d;
      callback.arguments = &arguments;
-     try std.testing.expectError(error.Unsupported, encode(a, instance));
- }
++    try std.testing.expectError(error.Unsupported, encode(a, instance));
++}
 +
 +test "reified enum keys preserve source and all semantic inputs" {
 +    const a = std.testing.allocator;
@@ -107,8 +109,8 @@
 +    defer a.free(open);
 +    try std.testing.expect(!std.mem.eql(u8, first, open));
 +    fields[0].value = .unsupported;
-+    try std.testing.expectError(error.Unsupported, encode(a, instance));
-+}
+     try std.testing.expectError(error.Unsupported, encode(a, instance));
+ }
 +
 +test "reified container keys preserve ordered field attributes" {
 +    const a = std.testing.allocator;
@@ -128,6 +130,13 @@
 +    const changed = try encode(a, instance);
 +    defer a.free(changed);
 +    try std.testing.expect(!std.mem.eql(u8, first, changed));
++    fields[0].ty = .bool;
++    const default: Value = .{ .boolean = true };
++    fields[0].default = &default;
++    fields[0].is_comptime = true;
++    const known = try encode(a, instance);
++    defer a.free(known);
++    try std.testing.expect(!std.mem.eql(u8, first, known));
 +    fields[0].ty = .unsupported;
 +    try std.testing.expectError(error.Unsupported, encode(a, instance));
 +}
@@ -157,7 +166,7 @@
      };
      const tracked = declared.zir_index.resolveFull(ip) orelse return error.Unsupported;
      if (tracked.inst == .main_struct_inst) {
-@@ -320,6 +323,99 @@
+@@ -320,6 +323,103 @@
          };
      }
      return .{ .declared_container = .{ .kind = kind, .declaration = source, .captures = encoded } };
@@ -188,7 +197,11 @@
 +    const file = zcu.fileByIndex(tracked.file);
 +    const zir = if (file.zir) |*item| item else return error.Unsupported;
 +    const instruction = zir.instructions.get(@backingInt(tracked.inst));
-+    if (instruction.tag != .extended or instruction.data.extended.opcode != opcode) return error.Unsupported;
++    switch (instruction.tag) {
++        .extended => if (instruction.data.extended.opcode != opcode) return error.Unsupported,
++        .struct_init, .struct_init_ref, .struct_init_anon => if (opcode != .reify_struct) return error.Unsupported,
++        else => return error.Unsupported,
++    }
 +    const baseline: Zcu.LazySrcLoc.Baseline = .{ .inst = site, .node = .main };
 +    const resolved_file, const node = baseline.resolve(zcu) orelse return error.Unsupported;
 +    if (resolved_file != tracked.file) return error.Unsupported;

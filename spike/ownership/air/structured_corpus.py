@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ from structured import read_export
 BUDGET = 2_000_000
 ALTERNATIVES = 4
 TARGET = 'x86_64-linux.5.10...7.2-musl'
+TARGET_ARGUMENT = 'x86_64-linux'
 
 
 def select_roots(functions, source: Path, client: bool) -> list[str]:
@@ -40,13 +42,49 @@ def select_roots(functions, source: Path, client: bool) -> list[str]:
     return sorted(identity for identity, _ in entries)
 
 
-def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work: Path, strip: bool, *, client: bool = False) -> tuple[Path, float, int]:
+class Interrupted(BaseException):
+    def __init__(self, signum: int):
+        self.signum = signum
+
+
+def interrupt(signum, _frame):
+    signal.signal(signum, signal.SIG_DFL)
+    raise Interrupted(signum)
+
+
+def measured_process(argv: list[str], output: Path, errors: Path) -> tuple[float, int]:
     if sys.platform not in ('darwin', 'linux'):
-        raise ValueError('compiler RSS measurement requires macOS or Linux')
+        raise ValueError('RSS measurement requires macOS or Linux')
+    start = time.monotonic()
+    with output.open('wb') as out, errors.open('wb') as err:
+        process = subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=err)
+        try:
+            _, status, usage = os.wait4(process.pid, 0)
+            process.returncode = os.waitstatus_to_exitcode(status)
+        except BaseException:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise
+    elapsed = time.monotonic() - start
+    if process.returncode:
+        diagnostic = errors.read_text(errors='replace')
+        raise RuntimeError(f'{argv[0]} exit {process.returncode}; stderr:\n{diagnostic}')
+    rss_bytes = usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
+    return elapsed, rss_bytes
+
+
+def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work: Path, strip: bool, *, client: bool = False) -> tuple[Path, float, int]:
     work.mkdir(parents=True, exist_ok=True)
     output = work / 'facts.jsonl'
     errors = work / 'compiler.stderr'
-    argv = [str(compiler), 'build-exe' if client else 'build-obj', '-target', TARGET,
+    argv = [str(compiler), 'build-exe' if client else 'build-obj', '-target', TARGET_ARGUMENT,
             '-O', 'Debug', '-fno-llvm', '-fno-emit-bin', '-fno-incremental', '--ownership-export',
             '-fstrip' if strip else '-fno-strip', '--cache-dir', str(work / 'cache'),
             '--global-cache-dir', str(work / 'global')]
@@ -57,24 +95,7 @@ def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work:
         argv.extend(f'-M{name}={path}' for name, path in modules.items())
     else:
         argv.append(str(source))
-    start = time.monotonic()
-    with output.open('wb') as out, errors.open('wb') as err:
-        process = subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=err)
-        try:
-            _, status, usage = os.wait4(process.pid, 0)
-            process.returncode = os.waitstatus_to_exitcode(status)
-        except BaseException:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
-    elapsed = time.monotonic() - start
-    if process.returncode:
-        diagnostic = errors.read_text(errors='replace')
-        raise RuntimeError(f'{source}: compiler exit {process.returncode}; stderr:\n{diagnostic}')
-    rss_bytes = usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
+    elapsed, rss_bytes = measured_process(argv, output, errors)
     return output, elapsed, rss_bytes
 
 
@@ -87,7 +108,7 @@ def check_export(export: Path, compiler_digest: str, source: Path, client: bool,
         raise ValueError(f'{source}: export compiler, target, optimize or strip identity mismatch')
     roots = select_roots(functions, source, client)
     modes = {}
-    for strict in ((False,) if client else (True, False)):
+    for strict in (True, False):
         start = time.monotonic()
         results = [Checker(functions, [], lambda _: '', strict, BUDGET, ALTERNATIVES,
                            sqlite=sqlite).check(root) for root in roots]
@@ -134,13 +155,17 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
         for strip in (False, True):
             with tempfile.TemporaryDirectory(prefix='structured-corpus-', dir=scratch) as directory:
                 export, export_seconds, export_rss = compile_export(compiler, path, modules, Path(directory), strip, client=kind == 'clients')
-                digest, roots, modes = check_export(export, compiler_digest, path, kind == 'clients', strip, 'sqlite' in modules)
+                result_file = Path(directory) / 'checker.json'
+                checker_args = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', str(export), compiler_digest, str(path),
+                                str(int(kind == 'clients')), str(int(strip)), str(int('sqlite' in modules))]
+                checker_seconds, checker_rss = measured_process(checker_args, result_file, Path(directory) / 'checker.stderr')
+                digest, roots, modes = json.loads(result_file.read_text())
                 export_bytes = export.stat().st_size
             for mode, result in modes.items():
-                expected = header(path)['expect']
+                expected = None if kind == 'clients' and mode == 'strict' else header(path)['expect']
                 if kind == 'fixtures' and mode == 'default' and label == 'disjoint/overlap_invalid':
                     expected = 'accepted'
-                if result['verdict'] != expected:
+                if expected is not None and result['verdict'] != expected:
                     failures.append(f"{label} strip={strip} {mode}: expected {expected}, observed {result['verdict']}")
                 result['expected'] = expected
                 result['reason'], result['contracts'] = describe(result['records'])
@@ -149,7 +174,8 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
                               'export_sha256': digest, 'export_bytes': export_bytes,
                               'checker_sha256': checker_digest, 'contracts_sha256': contracts_digest,
                               'target': TARGET, 'optimize': 'debug',
-                              'export_seconds': export_seconds, 'export_peak_rss_bytes': export_rss, 'roots': roots,
+                              'export_seconds': export_seconds, 'export_peak_rss_bytes': export_rss,
+                              'checker_seconds': checker_seconds, 'checker_peak_rss_bytes': checker_rss, 'roots': roots,
                               'alternative_bound': ALTERNATIVES, 'visit_budget': BUDGET,
                               'modes': modes}, sort_keys=True), flush=True)
     if check:
@@ -159,7 +185,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description='Export and check the ownership corpus. Each case runs in both strip and checker modes. The first compiler or export error stops the run.')
+    parser = argparse.ArgumentParser(description='Export and check the ownership corpus. Each case runs in both strip and checker modes. The first compiler or export error stops the run.', epilog='Example: structured_corpus.py fixtures --compiler /path/to/zig --case escape/stack_valid --check')
     parser.add_argument('kind', choices=('fixtures', 'clients'), help='corpus to check')
     parser.add_argument('--compiler', required=True, type=Path, help='explicit ownership-export compiler')
     parser.add_argument('--bpoz', type=Path, help='pinned big-pile-of-zig checkout, required for clients')
@@ -170,8 +196,18 @@ def main() -> int:
 
 
 if __name__ == '__main__':
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(signum, interrupt)
     try:
-        raise SystemExit(main())
+        if sys.argv[1:2] == ['--worker']:
+            export, compiler_digest, source, client, strip, sqlite = sys.argv[2:]
+            print(json.dumps(check_export(Path(export), compiler_digest, Path(source), bool(int(client)), bool(int(strip)), bool(int(sqlite)))))
+        else:
+            raise SystemExit(main())
+    except Interrupted as error:
+        print('structured corpus: interrupted', file=sys.stderr)
+        signal.signal(error.signum, signal.SIG_DFL)
+        os.kill(os.getpid(), error.signum)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print('structured corpus: ' + str(error), file=sys.stderr)
         raise SystemExit(1)

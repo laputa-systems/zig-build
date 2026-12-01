@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import signal
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from parser import Function
-from structured_corpus import TARGET, check_export, compile_export, run, select_roots
+from structured_corpus import Interrupted, TARGET, TARGET_ARGUMENT, check_export, compile_export, measured_process, run, select_roots
 
 
 class StructuredCorpusTests(unittest.TestCase):
@@ -40,14 +41,14 @@ class StructuredCorpusTests(unittest.TestCase):
             work = Path(directory)
             with patch('structured_corpus.subprocess.Popen') as run, patch('structured_corpus.os.wait4', return_value=(1, 256, SimpleNamespace(ru_maxrss=1))):
                 run.return_value.pid = 1
-                with self.assertRaisesRegex(RuntimeError, 'compiler exit 1'):
+                with self.assertRaisesRegex(RuntimeError, 'exit 1'):
                     compile_export(Path('/compiler'), Path('/client.zig'), {}, work, True, client=True)
                 command = run.call_args.args[0]
                 self.assertEqual(command[1], 'build-exe')
                 self.assertIn('--ownership-export', command)
                 self.assertIn('-fstrip', command)
                 self.assertNotIn('--verbose-air', command)
-                self.assertIn(TARGET, command)
+                self.assertIn(TARGET_ARGUMENT, command)
 
     def test_each_export_has_a_disposable_private_directory(self):
         directories = []
@@ -61,17 +62,49 @@ class StructuredCorpusTests(unittest.TestCase):
                 output.write_bytes(b'facts')
                 return output, 1.0, 42
             record = {'verdict': 'accepted', 'violations': [], 'unproven': [], 'contracts': []}
-            def check_fake(*_args):
-                return 'digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}
-            with patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.check_export', side_effect=check_fake), redirect_stdout(io.StringIO()) as output:
+            def check_fake(_argv, output, _errors):
+                output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}]))
+                return 0.2, 55
+            with patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_process', side_effect=check_fake), redirect_stdout(io.StringIO()) as output:
                 run(compiler, 'fixtures', None, 'escape/stack_valid', False)
                 run(compiler, 'fixtures', None, 'escape/stack_valid', False)
             self.assertEqual(len(set(directories)), 4)
             self.assertTrue(all(not path.exists() for path in directories))
             rows = [json.loads(line) for line in output.getvalue().splitlines()]
-            self.assertTrue(all(row['export_peak_rss_bytes'] == 42 and row['checker_sha256'] and row['contracts_sha256'] for row in rows))
+            self.assertTrue(all(row['export_peak_rss_bytes'] == 42 and row['checker_peak_rss_bytes'] == 55 and row['checker_sha256'] and row['contracts_sha256'] for row in rows))
 
-    def test_client_only_checks_default_and_sqlite_follows_dependencies(self):
+    def test_interrupt_terminates_and_reaps_child(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch('structured_corpus.subprocess.Popen') as child, patch('structured_corpus.os.wait4', side_effect=Interrupted(signal.SIGINT)):
+                with self.assertRaises(Interrupted):
+                    measured_process(['/compiler'], root / 'out', root / 'err')
+                child.return_value.terminate.assert_called_once()
+                child.return_value.wait.assert_called_once_with(timeout=5)
+
+    def test_strict_client_observation_has_no_expected_verdict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compiler = root / 'zig'
+            compiler.write_bytes(b'compiler')
+            def compile_fake(_compiler, _source, _modules, work, _strip, *, client):
+                self.assertTrue(client)
+                output = work / 'facts.jsonl'
+                output.write_bytes(b'facts')
+                return output, 1.0, 42
+            def check_fake(_argv, output, _errors):
+                def record(verdict):
+                    return {'verdict': verdict, 'records': [{'verdict': verdict, 'violations': [], 'unproven': [], 'contracts': []}], 'check_seconds': 0.1}
+                output.write_text(json.dumps(['digest', ['identity'], {'strict': record('rejected'), 'default': record('accepted')}]))
+                return 0.2, 55
+            with patch('structured_corpus.validate_bpoz_checkout'), patch('structured_corpus.client_modules', return_value={}), patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_process', side_effect=check_fake), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(run(compiler, 'clients', root, 'sqlite_dupe_valid', True), 0)
+            for line in output.getvalue().splitlines():
+                modes = json.loads(line)['modes']
+                self.assertIsNone(modes['strict']['expected'])
+                self.assertEqual(modes['default']['expected'], 'accepted')
+
+    def test_client_checks_both_modes_and_sqlite_follows_dependencies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'main.zig'
@@ -83,7 +116,7 @@ class StructuredCorpusTests(unittest.TestCase):
             with patch('structured_corpus.read_export', return_value=({'id': [function]}, 'digest')), patch('structured_corpus.Checker') as checker:
                 checker.return_value.check.return_value = {'verdict': 'accepted'}
                 _, _, modes = check_export(export, 'a' * 64, source, True, False, False)
-                self.assertEqual(list(modes), ['default'])
+                self.assertEqual(list(modes), ['strict', 'default'])
                 self.assertFalse(checker.call_args.kwargs['sqlite'])
                 check_export(export, 'a' * 64, source, True, False, True)
                 self.assertTrue(checker.call_args.kwargs['sqlite'])

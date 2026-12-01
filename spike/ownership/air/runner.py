@@ -1,6 +1,7 @@
 import collections
 from collections.abc import Callable
 import concurrent.futures
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -153,7 +154,8 @@ def client_dump(client: Path, modules: dict[str, Path]) -> Path:
     return output
 
 
-def analyze_client(client: Path, dump: Path, modules: dict[str, Path]) -> CheckResult:
+def analyze_client(client: Path, dump: Path, modules: dict[str, Path], *, alternatives: int = ALTERNATIVES,
+                   visit_budget: int = 2_000_000) -> CheckResult:
     sources = {client.stem: client.read_text()}
     if 'stdx' in modules:
         stdx = modules['stdx'].parent
@@ -164,11 +166,11 @@ def analyze_client(client: Path, dump: Path, modules: dict[str, Path]) -> CheckR
         matches = [key for key in sources if name.startswith(key + '.')]
         return sources[max(matches, key=len)] if matches else ''
 
-    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, alternatives=ALTERNATIVES, sqlite='sqlite' in modules)
+    checker = Checker(parse_dump(dump), [key + '.' for key in sources], source_for, False, visit_budget, alternatives, sqlite='sqlite' in modules)
     return checker.check(client.stem + '.main')
 
 
-def clients(bpoz: Path, check: bool) -> int:
+def validate_bpoz_checkout(bpoz: Path):
     revision = subprocess.run(['git', '-C', str(bpoz), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     if revision != BPOZ_REVISION:
         raise ValueError(f'big-pile-of-zig is at {revision}, expected {BPOZ_REVISION}')
@@ -176,6 +178,10 @@ def clients(bpoz: Path, check: bool) -> int:
                             'libs/sqlite/src', 'libs/stdx/src'], capture_output=True, text=True, check=True).stdout
     if dirty:
         raise ValueError('big-pile-of-zig SQLite or stdx sources differ from the pinned revision')
+
+
+def clients(bpoz: Path, check: bool) -> int:
+    validate_bpoz_checkout(bpoz)
     paths = sorted((SPIKE / 'bpoz').glob('*.zig'))
     if not ZIG.is_file():
         raise ValueError(f'prototype compiler is missing: {ZIG}')
@@ -191,6 +197,31 @@ def clients(bpoz: Path, check: bool) -> int:
         rows.append((path.stem, expected, result['verdict']))
     print(f'agreement: {sum(observed == expected for _, expected, observed in rows)}/{len(rows)}')
     return report_gate(rows) if check else 0
+
+
+def replay_intern(bpoz: Path) -> int:
+    validate_bpoz_checkout(bpoz)
+    bundle = SPIKE / 'air/replay'
+    manifest = json.loads((bundle / 'manifest.json').read_text())
+    if manifest['schema'] != 1 or manifest['bpoz_revision'] != BPOZ_REVISION or not manifest['cases']:
+        raise ValueError('incompatible intern replay manifest')
+    for relative, digest in manifest['inputs'].items():
+        with (ROOT / relative).open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                raise ValueError(f'intern replay input differs from the manifest: {relative}')
+    failures = []
+    for case in manifest['cases']:
+        client = ROOT / case['client']
+        result = analyze_client(client, bundle / case['dump'], client_modules(client, bpoz),
+                                alternatives=manifest['alternatives'], visit_budget=manifest['visit_budget'])
+        reason, _ = describe([result])
+        label = result['function']
+        print(f"{label} | {result['verdict']} | {reason}")
+        if json.dumps(result, sort_keys=True) != json.dumps(case['record'], sort_keys=True):
+            failures.append(f'{label}: record differs from the manifest')
+    for failure in failures:
+        print('replay failed: ' + failure, file=sys.stderr)
+    return 1 if failures else 0
 
 
 def source_graph(root: Path, module_dir: Path) -> dict[Path, str]:
@@ -272,6 +303,8 @@ def main() -> int:
         return fixtures('--check' in sys.argv[2:])
     if len(sys.argv) in (3, 4) and sys.argv[1] == 'clients' and sys.argv[3:] in ([], ['--check']):
         return clients(Path(sys.argv[2]).resolve(), '--check' in sys.argv[3:])
+    if len(sys.argv) == 3 and sys.argv[1] == 'replay-intern':
+        return replay_intern(Path(sys.argv[2]).resolve())
     if len(sys.argv) >= 5 and sys.argv[1] == 'module':
         options = sys.argv[5:]
         strict = '--strict' in options
@@ -289,7 +322,7 @@ def main() -> int:
             raise ValueError('alternative bound must be positive')
         records = Path(outputs[0].split('=', 1)[1]) if outputs else None
         return module(Path(sys.argv[2]), Path(sys.argv[3]).resolve(), Path(sys.argv[4]).resolve(), strict, budget, check, records, alternatives)
-    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--alternatives=N] [--records=PATH]')
+    raise ValueError('usage: runner.py fixtures [--check] | clients BPOZ_CHECKOUT [--check] | replay-intern BPOZ_CHECKOUT | module DUMP ROOT MODULE_DIR [--strict] [--check] [--visit-budget=N] [--alternatives=N] [--records=PATH]')
 
 if __name__ == '__main__':
     try:

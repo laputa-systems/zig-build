@@ -5,7 +5,7 @@ QUALIFIED_LOCK ?= $(CURDIR)/qualified.lock.json
 OUT_DIR ?= $(CURDIR)/dist/release
 TARGET ?= $(shell uname -m)-linux-musl
 
-.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test verify release-check
+.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test ownership-test verify release-check
 .DEFAULT_GOAL := build
 
 build:
@@ -46,6 +46,10 @@ clean:
 test:
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) scripts/test_inputs.py
+
+ownership-test:
+	mkdir -p "$(TMPDIR)"
+	$(PYTHON) -m unittest discover -s spike/ownership/air
 
 release-check:
 	$(PYTHON) scripts/release.py "$(DIST)" "$(QUALIFIED_LOCK)"

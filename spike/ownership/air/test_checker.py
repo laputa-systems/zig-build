@@ -10,14 +10,211 @@ SWISS = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
 SWISS_FUNCTIONS = dict(ALLOCATOR, **{SWISS + '.' + name: [Function(SWISS + '.' + name, [])] for name in ('get', 'put', 'deinit')})
 
 class CheckerTests(unittest.TestCase):
-    def check(self, lines: str, strict: bool = False, functions: dict[str, list[Function]] | None = None) -> CheckResult:
+    def check(self, lines: str, strict: bool = False, functions: dict[str, list[Function]] | None = None, *, alternatives: int = 4) -> CheckResult:
         body = [line for line in lines.splitlines() if line]
         function = Function('example.main', body)
         all_functions = {'example.main': [function]}
         if functions:
             all_functions.update(functions)
-        checker = Checker(all_functions, ['example.'], lambda _: 'fn main() void {}', strict)
+        checker = Checker(all_functions, ['example.'], lambda _: 'fn main() void {}', strict, alternatives=alternatives)
         return checker.check('example.main')
+
+    def test_loop_exit_keeps_lifetime_effects_after_backedge_fixpoint(self):
+        prefix = """
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = load(bool, <*bool, &example.flag>)
+"""
+        destroy = "        %8!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])\n"
+        for bound in (1, 2, 4, 8):
+            for invalid in (False, True):
+                for repeat in (False, True):
+                    for nested in (False, True):
+                        with self.subTest(bound=bound, invalid=invalid, repeat=repeat, nested=nested):
+                            exit_arm = (destroy if invalid else '') + "        %9!= br(%3, @.void_value)\n"
+                            stay_arm = ("        %10!= repeat(%4)\n" if repeat else
+                                        "        %10!= unreach()\n")
+                            if nested:
+                                exit_arm = "        %11!= block(void, {\n" + ''.join(
+                                    '  ' + line for line in exit_arm.splitlines(keepends=True)
+                                ) + "        })\n"
+                            body = prefix + """
+  %3!= block(void, {
+    %4!= loop(void, {
+      %5!= cond_br(%2, {
+""" + exit_arm + "      }, {\n" + stay_arm + """      })
+    })
+  })
+  %12 = load(u8, %1)
+  %13!= ret_safe(@.void_value)
+"""
+                            result = self.check(body, functions=ALLOCATOR, alternatives=bound)
+                            self.assertEqual(result['verdict'], 'rejected' if invalid else 'accepted')
+
+    def test_forced_memory_join_keeps_uninitialized_alternative(self):
+        for bound in (1, 2, 4, 8):
+            for reverse in (False, True):
+                for complete in (False, True):
+                    with self.subTest(bound=bound, reverse=reverse, complete=complete):
+                        arms = list(range(5))
+                        if reverse:
+                            arms.reverse()
+                        body = "  %0 = alloc(**u8)\n  %1 = load(usize, <*usize, &example.selector>)\n"
+                        body += "  %2!= block(void, {\n    %3!= switch_br(%1, "
+                        cases = []
+                        for index, arm in enumerate(arms):
+                            case = "else" if index == 4 else f"[<usize, {index}>]"
+                            block = case + " => {\n"
+                            if arm < 4 or complete:
+                                block += f"      %{10 + arm} = alloc(*u8)\n"
+                                block += f"      %{20 + arm}!= store(%0, %{10 + arm})\n"
+                            block += f"      %{30 + arm}!= br(%2, @.void_value)\n"
+                            cases.append(block)
+                        body += "    }, ".join(cases) + "    })\n  })\n"
+                        body += "  %40 = load(*u8, %0)\n  %41 = load(u8, %40)\n  %42!= ret_safe(@.void_value)\n"
+                        result = self.check(body, alternatives=bound)
+                        self.assertEqual(result['verdict'], 'accepted' if complete else 'unproven')
+
+    def test_fallible_allocation_keeps_error_handlers_reachable(self):
+        prefix = """
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %3 = call(<fn (*mem.Allocator) error{OutOfMemory}!*u8, (function 'mem.Allocator.create__func_1')>, [%0])
+"""
+        for form in ('try', 'is_err', 'is_non_err'):
+            for invalid in (False, True):
+                with self.subTest(form=form, invalid=invalid):
+                    error_arm = "    %7 = load(u8, %1)\n" if invalid else ''
+                    error_arm += "    %8!= ret_safe(@.void_value)\n"
+                    success_arm = "    %9!= ret_safe(@.void_value)\n"
+                    if form == 'try':
+                        branch = "  %4 = try(%3, {\n" + error_arm + "  })\n" + success_arm.replace('    ', '  ')
+                    else:
+                        arms = (error_arm, success_arm) if form == 'is_err' else (success_arm, error_arm)
+                        branch = f"  %4 = {form}(%3)\n  %5!= cond_br(%4, {{\n" + "  }, {\n".join(arms) + "  })\n"
+                    result = self.check(prefix + branch, functions=ALLOCATOR)
+                    self.assertEqual(result['verdict'], 'rejected' if invalid else 'accepted')
+
+    def test_scalar_folding_cannot_prune_zig_integer_outcomes(self):
+        for calculation, expected in (
+            ('trunc(u8, <u16, 256>)', 0),
+            ('div_trunc(<i16, -3>, <i16, 2>)', -1),
+            ('rem(<i16, -3>, <i16, 2>)', -1),
+        ):
+            for invalid in (False, True):
+                with self.subTest(calculation=calculation, invalid=invalid):
+                    read = "    %6 = load(u8, %1)\n" if invalid else ''
+                    result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %3 = {calculation}
+  %4 = cmp_eq(%3, {expected})
+  %5!= cond_br(%4, {{
+{read}    %7!= ret_safe(@.void_value)
+  }}, {{
+    %8!= ret_safe(@.void_value)
+  }})
+""", functions=ALLOCATOR)
+                    self.assertEqual(result['verdict'], 'rejected' if invalid else 'accepted')
+
+    def test_list_deinit_preserves_free_obligations(self):
+        for repeat in (False, True):
+            for wrong_allocator in (False, True):
+                with self.subTest(repeat=repeat, wrong_allocator=wrong_allocator):
+                    handle = '%6' if wrong_allocator else '%0'
+                    again = f"  %8!= call(<fn (*{LIST}, *mem.Allocator) void, (function '{LIST}.deinit')>, [%1, %0])\n" if repeat else ''
+                    result = self.check(f"""
+  %0 = alloc(*mem.Allocator)
+  %1 = alloc(*{LIST})
+  %2!= store(%1, <{LIST}, .{{ .items = &.{{}}[0..0], .capacity = 0 }}>)
+  %3 = alloc(*u8)
+  %4!= call(<fn (*{LIST}, *mem.Allocator, *u8) void, (function '{LIST}.append')>, [%1, %0, %3])
+  %6 = alloc(*mem.Allocator)
+  %7!= call(<fn (*{LIST}, *mem.Allocator) void, (function '{LIST}.deinit')>, [%1, {handle}])
+{again}  %9!= ret_safe(@.void_value)
+""", functions=LIST_FUNCTIONS)
+                    self.assertEqual(result['verdict'], 'rejected' if repeat or wrong_allocator else 'accepted')
+
+    def test_free_checks_one_allocation_base_with_multiple_origins(self):
+        checker = Checker({}, [], lambda _: '')
+        allocation = Value(frozenset({Token('heap:items', (), (1, 1)), Token('heap:items', (), (2, 1))}))
+        allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        state = State(kind={'heap:items': 'heap'}, owner={'heap:items': frozenset({'stack:allocator'})},
+                      extent={'heap:items': 'many'})
+        checker.free(state, allocation, allocator, 'many', (3, 1))
+        self.assertEqual(state.status, {'heap:items': (3, 1)})
+        self.assertFalse(checker.violations)
+        self.assertFalse(checker.unproven)
+
+    def test_zero_or_one_loop_iterations_match_unrolled_lifetime_effects(self):
+        prefix = """
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+"""
+        for bound in (1, 2, 4, 8):
+            for enters in (False, True):
+                with self.subTest(bound=bound, enters=enters):
+                    condition = '@.bool_true' if enters else '@.bool_false'
+                    destroy = "        %6!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])\n"
+                    loop = f"""
+  %2!= block(void, {{
+    %3!= loop(void, {{
+      %4!= cond_br({condition}, {{
+{destroy}        %7!= br(%2, @.void_value)
+      }}, {{
+        %8!= br(%2, @.void_value)
+      }})
+    }})
+  }})
+"""
+                    unrolled = destroy.replace('        ', '  ') if enters else ''
+                    suffix = "  %9 = load(u8, %1)\n  %10!= ret_safe(@.void_value)\n"
+                    for body in (loop, unrolled):
+                        result = self.check(prefix + body + suffix, functions=ALLOCATOR, alternatives=bound)
+                        self.assertEqual(result['verdict'], 'rejected' if enters else 'accepted')
+                        self.assertEqual({violation[0] for violation in result['violations']}, {'R1'} if enters else set())
+
+    def test_failure_preserves_list_and_swiss_memory(self):
+        allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        container = Value(frozenset({Token('stack:container', (), (1, 1))}))
+        pointer = Value(frozenset({Token('global:element', (), (1, 1))}))
+        for name, functions, args, initial in (
+            (LIST + '.append', LIST_FUNCTIONS, [container, allocator, pointer],
+             aggregate((Value(length='zero'), Value(constant=0)))),
+            (SWISS + '.put', SWISS_FUNCTIONS, [container, allocator, pointer, Value(constant=3)], Value()),
+        ):
+            with self.subTest(name=name):
+                checker = Checker(functions, [], lambda _: '')
+                state = State(kind={'stack:allocator': 'stack', 'stack:container': 'stack', 'global:element': 'global'})
+                checker.memory_store(state, container, initial)
+                signature = state_signature(state)
+                node = Instruction('7', 'call', f"<fn (*u8) error{{OutOfMemory}}!void, (function '{name}')>, [%0])", [])
+                success, error = checker.call(state, node, args, name, 'main')
+                self.assertEqual(error[1].exit_kind, 'error')
+                self.assertEqual(state_signature(error[0]), signature)
+                self.assertEqual(success[1].exit_kind, 'success')
+                self.assertNotEqual(state_signature(success[0]), signature)
+                self.assertFalse(checker.unproven)
+
+    def test_error_alternative_preserves_intervening_cleanup(self):
+        body = """
+  %0 = alloc(*mem.Allocator)
+  %1 = call(<fn (*mem.Allocator) *u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %2 = call(<fn (*mem.Allocator) error{OutOfMemory}!*u8, (function 'mem.Allocator.create__func_1')>, [%0])
+  %3!= call(<fn (*mem.Allocator, *u8) void, (function 'mem.Allocator.destroy__func_2')>, [%0, %1])
+  %4 = is_err(%2)
+  %5!= cond_br(%4, {
+    %6 = load(u8, %1)
+    %7!= ret_safe(@.void_value)
+  }, {
+    %8!= ret_safe(@.void_value)
+  })
+"""
+        result = self.check(body, functions=ALLOCATOR)
+        self.assertEqual(result['verdict'], 'rejected')
+        self.assertEqual({violation[0] for violation in result['violations']}, {'R1'})
 
     def test_sqlite_row_invalidation_is_shared_by_statement_aliases(self):
         step_name = 'root.Statement.step'
@@ -44,17 +241,18 @@ class CheckerTests(unittest.TestCase):
 
         step = Instruction('2', 'call', '', [])
         state.loc = (6, 5)
-        done, current = checker.call(state, step, [alias], step_name, 'main')
-        checker.instruction(state, Instruction('3', 'is_non_err', '%2)', []), 'main', 1)
-        self.assertIsNone(state.env['3'].constant)
-        stale_read = Instruction('5', 'slice_elem_val', '%10, @.zero_usize)', [])
-        checker.instruction(state, Instruction('4', 'cond_br', '%3, {', [[], [stale_read]]), 'main', 1)
-        self.assertIn(('R1', (0, 0), (6, 5), (6, 5)), checker.violations)
-        for outcome in (done[0], current[0], state.errors['2'][0]):
+        done, current, error = checker.call(state, step, [alias], step_name, 'main')
+        for outcome, result in (done, current, error):
             self.assertEqual(outcome.status, {'first-row': (6, 5)})
+            outcome.env['2'] = result
+            checker.instruction(outcome, Instruction('3', 'is_non_err', '%2)', []), 'main', 1)
+            self.assertIs(outcome.env['3'].constant, result.exit_kind == 'success')
+        stale_read = Instruction('5', 'slice_elem_val', '%10, @.zero_usize)', [])
+        checker.instruction(error[0], Instruction('4', 'cond_br', '%3, {', [[], [stale_read]]), 'main', 1)
+        self.assertIn(('R1', (0, 0), (6, 5), (6, 5)), checker.violations)
         self.assertIs(done[1].constant, False)
         replacement = next(iter(current[1].tokens)).region
-        self.assertNotIn(replacement, state.errors['2'][0].kind)
+        self.assertNotIn(replacement, error[0].kind)
 
         reset = Instruction('3', 'call', '', [])
         state.loc = (7, 5)
@@ -87,6 +285,21 @@ class CheckerTests(unittest.TestCase):
         self.assertFalse(checker.unproven)
         self.assertEqual(state.status['connection'], (4, 1))
 
+
+    def test_sqlite_busy_close_keeps_connection_and_statement_live(self):
+        name = 'root.Connection.close'
+        checker = Checker({name: [Function(name, [])]}, [], lambda _: '', sqlite=True)
+        wrapper = Value(frozenset({Token('connection-wrapper', (), (1, 1))}))
+        handle = Value(frozenset({Token('connection', (), (1, 1))}))
+        state = State(kind={'connection': 'sqlite-connection', 'statement': 'sqlite-statement'},
+                      owner={'statement': frozenset({'connection'})})
+        checker.memory_store(state, wrapper, aggregate((handle, Value(constant=False))))
+        before = state_signature(state)
+        node = Instruction('1', 'call', '', [])
+        [(after, result)] = checker.call(state, node, [wrapper], name, 'main')
+        self.assertEqual(result.exit_kind, 'error')
+        self.assertEqual(state_signature(after), before)
+        self.assertFalse(checker.unproven)
 
     def test_ret_load_reads_return_slot(self):
         result = self.check('''
@@ -148,7 +361,7 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(result['violations'][0][0], 'R1')
 
     def test_load_after_conditional_store_is_unproven(self):
-        result = self.check("""
+        body = """
   %0 = alloc(**u8)
   %1 = alloc(*u8)
   %2!= block(void, {
@@ -163,9 +376,12 @@ class CheckerTests(unittest.TestCase):
   %7 = load(*u8, %0)
   %8 = load(u8, %7)
   %9!= ret_safe(@.void_value)
-""")
-        self.assertEqual(result['verdict'], 'unproven')
-        self.assertIn('unknown-provenance', result['unproven'])
+"""
+        for bound in (1, 2, 4, 8):
+            with self.subTest(bound=bound):
+                result = self.check(body, alternatives=bound)
+                self.assertEqual(result['verdict'], 'unproven')
+                self.assertIn('unknown-provenance', result['unproven'])
 
     def test_strict_mode_rejects_overlapping_borrows(self):
         body = """
@@ -628,7 +844,7 @@ class CheckerTests(unittest.TestCase):
         variants = [State(kind={'heap:a#1': 'stack'}, status=dict(base.status), extent=dict(base.extent), generation=dict(base.generation)),
                     State(kind=dict(base.kind), status=dict(base.status), extent={'heap:a#1': 'many'}, generation=dict(base.generation)),
                     State(kind=dict(base.kind), status=dict(base.status), extent=dict(base.extent), generation={'site': 3}),
-                    State(kind=dict(base.kind), status=dict(base.status), extent=dict(base.extent), generation=dict(base.generation), checks={'4': ('7', True)})]
+                    State(kind=dict(base.kind), status=dict(base.status), extent=dict(base.extent), generation=dict(base.generation), env={'4': Value(exit_kind='error')})]
         self.assertEqual(len({state_signature(base)} | {state_signature(state) for state in variants}), 5)
 
     def test_merge_keeps_only_facts_common_to_every_input(self):
@@ -862,7 +1078,7 @@ class CheckerTests(unittest.TestCase):
         state = State()
         state.kind['stack:s'] = 'stack'
         checker.memory_store(state, Value(frozenset([Token('stack:s', (), (1, 1))])), Value())
-        self.assertIn(('stack:s', ()), state.initialized)
+        self.assertEqual(state.memory[('stack:s', ())].initialization, 'definite')
 
     def test_uninitialised_cell_is_unknown_for_pointers_but_scalar_for_bytes(self):
         pointer = self.check("""

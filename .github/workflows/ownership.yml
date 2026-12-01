@@ -1,0 +1,32 @@
+name: Ownership AIR
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ownership.yml
+      - Makefile
+      - bootstrap/buildlib-run
+      - bootstrap/python.lock
+      - spike/ownership/**
+  push:
+    branches:
+      - spike/ownership
+    paths:
+      - .github/workflows/ownership.yml
+      - Makefile
+      - bootstrap/buildlib-run
+      - bootstrap/python.lock
+      - spike/ownership/**
+permissions:
+  contents: read
+jobs:
+  ownership:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl
+      - run: make ownership-test

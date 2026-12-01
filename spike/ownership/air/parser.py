@@ -1,5 +1,6 @@
 import collections
 import dataclasses
+import gzip
 import re
 from pathlib import Path
 
@@ -70,7 +71,8 @@ def parse_dump(path: str | Path) -> dict[str, list[Function]]:
     functions = collections.defaultdict(list)
     name = None
     body = []
-    with open(path, encoding='utf-8', errors='replace') as stream:
+    read = gzip.open if Path(path).suffix == '.gz' else open
+    with read(path, 'rt', encoding='utf-8', errors='replace') as stream:
         for line in stream:
             if line.startswith('# Begin Function AIR: '):
                 name = line[len('# Begin Function AIR: '):].rstrip('\n')[:-1]

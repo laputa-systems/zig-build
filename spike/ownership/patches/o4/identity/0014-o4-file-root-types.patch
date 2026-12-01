@@ -31,7 +31,7 @@ index 7d30cf34..267062ee 100644
 +    };
 +}
 +
- fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
+ pub fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
 diff --git a/src/OwnershipInstance.zig b/src/OwnershipInstance.zig
 index c7f62551..aa7dd5bf 100644
 --- a/src/OwnershipInstance.zig

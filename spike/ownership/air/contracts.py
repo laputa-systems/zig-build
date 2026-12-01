@@ -80,6 +80,8 @@ ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b
 MEM_SOURCE = 'db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e'
 ARENA_SOURCE = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
 DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
+PANIC_MESSAGE_LENGTHS = {'std:debug.zig::@8186': len('switch on corrupt value'),
+                         'std:debug.zig::@6283': len('attempt to use null value')}
 BTREE_SOURCE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
 INTERN_SOURCE = '2cd20fe3cd195aea3c9a34ee474a8f49112de9ab2118b6a50ff5ac5c2ff311eb'
 SWISS_SOURCE = '49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0'

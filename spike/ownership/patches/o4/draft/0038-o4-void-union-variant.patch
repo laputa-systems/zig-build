@@ -1,0 +1,29 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -256,6 +256,17 @@
+             },
+             .big_int => try out.writeAll("{\"unsupported\":\"large integer\"}"),
+         },
++        .un => |value| {
++            if (value.val != .void_value or value.tag == .none or ip.indexToKey(value.tag) != .enum_tag) {
++                try out.writeAll("{\"unsupported\":\"union payload\"}");
++                return;
++            }
++            try out.writeAll("{\"void_variant\":");
++            try writeAggregateElement(out, zcu, value.tag, depth + 1, remaining);
++            try out.writeAll(",\"type\":");
++            try writeType(out, zcu, .fromInterned(value.ty));
++            try out.writeByte('}');
++        },
+         .enum_tag => |tag| {
+             const number = ip.indexToKey(tag.int).int;
+             switch (number.storage) {
+@@ -299,7 +310,7 @@
+     } else if (ref.toInterned()) |interned| {
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+-            .aggregate, .undef, .err, .error_union => try writeAggregateValue(out, zcu, interned),
++            .aggregate, .undef, .un, .err, .error_union => try writeAggregateValue(out, zcu, interned),
+             .slice => |slice| try writeByteSlice(out, zcu, slice),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {

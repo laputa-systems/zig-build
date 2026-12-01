@@ -5,12 +5,12 @@ from typing import Literal, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_SOURCE, intern_table_contract, match_declaration
+    from .contracts import DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_table_contract, match_declaration
     from .liveness import live_after
     from .parser import Function, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_SOURCE, intern_table_contract, match_declaration
+    from contracts import DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_table_contract, match_declaration
     from liveness import live_after
     from parser import Function, Instruction, Operand
 
@@ -249,7 +249,7 @@ def structured_uses(node: Instruction) -> Iterable[str]:
 
 def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
-    if (default_panic and function.declaration == 'std:debug.zig::@8186'
+    if (default_panic and function.declaration is not None and function.declaration in PANIC_MESSAGE_LENGTHS
             and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
         body = [node for node in function.body if node.tag != 'dbg_stmt']
         if body and body[0].tag == 'save_err_return_trace_index' and body[0].operands == () and body[0].result_type == 'usize':
@@ -263,11 +263,12 @@ def structured_contract(function: Function, result_type: str | None, functions: 
             return None
         target, message, trace = call.operands
         if (target.kind != 'function' or not isinstance(target.value, str)
-                or message != Operand('byte_slice', 23, '[]const u8') or trace != Operand('ref', optional.number)):
+                or message != Operand('byte_slice', PANIC_MESSAGE_LENGTHS[function.declaration], '[]const u8')
+                or trace != Operand('ref', optional.number)):
             return None
         entries = functions.get(target.value, [])
         if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
-            return function.declaration, 'panic', 'corrupt switch calls the reviewed default panic handler'
+            return function.declaration, 'panic', 'safety check calls the reviewed default panic handler'
         return None
     contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, reviewed_fixtures=reviewed_fixtures, generated_error_return=generated_error_return)
     if contract and contract[1] == 'print' and not parameters:

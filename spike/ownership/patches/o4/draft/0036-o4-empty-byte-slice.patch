@@ -1,0 +1,59 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -142,8 +142,15 @@
+     if (base_type.flags.size != .one or !base_type.flags.is_const or base_type.flags.is_volatile or
+         base_type.flags.is_allowzero or base_type.flags.address_space != .generic or
+         base_type.flags.vector_index != .none or base_type.packed_offset.host_size != 0 or
+-        base_type.packed_offset.bit_offset != 0 or base_type.child != backing.ty or array.child != .u8_type or backing.storage != .bytes)
++        base_type.packed_offset.bit_offset != 0 or base_type.child != backing.ty or array.child != .u8_type)
+         return out.writeAll("{\"unsupported\":\"byte slice backing type\"}");
++    switch (backing.storage) {
++        .bytes => {},
++        .elems => |items| if (array.len != 0 or array.sentinel != .zero_u8 or
++            items.len > 1 or (items.len == 1 and items[0] != .zero_u8))
++            return out.writeAll("{\"unsupported\":\"byte slice backing storage\"}"),
++        .repeated_elem => return out.writeAll("{\"unsupported\":\"byte slice backing storage\"}"),
++    }
+     const len = switch (ip.indexToKey(slice.len)) {
+         .int => |number| switch (number.storage) {
+             .u64 => |value| value,
+--- a/src/InternPool.zig
++++ b/src/InternPool.zig
+@@ -10064,7 +10064,36 @@
+     } });
+     try std.testing.expect(another_array_i32 == array_i32);
+ }
++
++test "byte literal backing storage" {
++    const gpa = std.testing.allocator;
++    const io = std.testing.io;
++    var ip: InternPool = .empty;
++    try ip.init(gpa, io, 1);
++    defer ip.deinit(gpa, io);
+-
++
++    const empty_type = try ip.get(gpa, io, .main, .{ .array_type = .{
++        .len = 0, .child = .u8_type, .sentinel = .zero_u8,
++    } });
++    const empty_bytes = try ip.getOrPutString(gpa, io, .main, "\x00", .maybe_embedded_nulls);
++    const empty_literal = try ip.get(gpa, io, .main, .{ .aggregate = .{
++        .ty = empty_type, .storage = .{ .bytes = empty_bytes },
++    } });
++    const empty_storage = ip.indexToKey(empty_literal).aggregate.storage;
++    try std.testing.expect(empty_storage == .elems);
++    try std.testing.expect(empty_storage.elems.len <= 1);
++    if (empty_storage.elems.len == 1) try std.testing.expectEqual(Index.zero_u8, empty_storage.elems[0]);
++
++    const literal_type = try ip.get(gpa, io, .main, .{ .array_type = .{
++        .len = 8, .child = .u8_type, .sentinel = .zero_u8,
++    } });
++    const literal_bytes = try ip.getOrPutString(gpa, io, .main, "retained\x00", .maybe_embedded_nulls);
++    const literal = try ip.get(gpa, io, .main, .{ .aggregate = .{
++        .ty = literal_type, .storage = .{ .bytes = literal_bytes },
++    } });
++    try std.testing.expect(ip.indexToKey(literal).aggregate.storage == .bytes);
++}
++
+ pub fn childType(ip: *const InternPool, i: Index) Index {
+     return switch (ip.indexToKey(i)) {
+         .ptr_type => |ptr_type| ptr_type.child,

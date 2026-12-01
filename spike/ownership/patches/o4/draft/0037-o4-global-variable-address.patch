@@ -1,0 +1,24 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -307,6 +307,21 @@
+                 else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+             },
+             .ptr => |ptr| {
++                if (!callee and ptr.base_addr == .nav and ptr.byte_offset == 0) {
++                    const pointer_type = ip.indexToKey(ptr.ty).ptr_type;
++                    const nav = ip.getNav(ptr.base_addr.nav);
++                    if (nav.resolved) |resolved| {
++                        if (!resolved.@"const" and !resolved.@"threadlocal" and !resolved.is_extern_decl and
++                            resolved.@"addrspace" == .generic and pointer_type.child == resolved.type and
++                            pointer_type.flags.size == .one and !pointer_type.flags.is_volatile and
++                            !pointer_type.flags.is_allowzero and pointer_type.flags.address_space == .generic and
++                            pointer_type.flags.vector_index == .none and pointer_type.packed_offset.host_size == 0 and
++                            pointer_type.packed_offset.bit_offset == 0)
++                        {
++                            return writeStaticAddress(out, zcu, ptr);
++                        }
++                    }
++                }
+                 if (callee and ptr.byte_offset == 0) {
+                     switch (ptr.base_addr) {
+                         .nav => |nav_index| {

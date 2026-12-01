@@ -179,6 +179,8 @@ export ZIG_GLOBAL_CACHE_DIR="$O4_DIR/build-global"
 ) || exit 1
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_compiler_export.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_allocator_export.py "$O4_DIR/out/bin/zig"
+sh bootstrap/buildlib-run -- -B spike/ownership/air/check_identity_controls.py "$O4_DIR/out/bin/zig"
+sh bootstrap/buildlib-run -- -B spike/ownership/air/check_byte_slices.py "$O4_DIR/out/bin/zig"
 ```
 
 The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It checks for trace bookkeeping origins in unstripped Debug and in stripped Debug with `-ferror-tracing`. The default stripped run checks that those origins are absent. The allocator gate checks that the live root is accepted and that the stale root has exactly one R1 violation. It verifies the inline deallocation, deferred cleanup and the dereference span with and without stripping.

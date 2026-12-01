@@ -128,8 +128,8 @@
 +    const stderr = std.debug.lockStderr(&buffer);
 +    defer std.debug.unlockStderr();
 +    const w = &stderr.file_writer.interface;
-+    w.print("{{\"kind\":\"ownership-input-inventory\",\"complete\":false,\"scope\":\"content-only\",\"sha256\":\"{s}\",\"module_configuration_sha256\":\"{s}\"}}\n", .{ std.fmt.bytesToHex(result, .lower), std.fmt.bytesToHex(options, .lower) }) catch return stderr.file_writer.err.?;
-+    w.flush() catch return stderr.file_writer.err.?;
++    w.print("{{\"kind\":\"ownership-input-inventory\",\"complete\":false,\"scope\":\"content-only\",\"sha256\":\"{s}\",\"module_configuration_sha256\":\"{s}\"}}\n", .{ std.fmt.bytesToHex(result, .lower), std.fmt.bytesToHex(options, .lower) }) catch return stderr.file_writer.err orelse error.OutOfMemory;
++    w.flush() catch return stderr.file_writer.err orelse error.OutOfMemory;
 +}
 --- /dev/null
 +++ b/src/OwnershipInventoryDigest.zig

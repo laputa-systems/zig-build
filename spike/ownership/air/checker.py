@@ -55,6 +55,13 @@ class Value:
     constant: bool | int | None = None
 
 
+type Path = tuple[tuple[str, int | str], ...]
+type TokenKey = tuple[str, tuple[tuple[str, str], ...], tuple[int, int], str]
+type PlaceKey = tuple[str, tuple[tuple[str, str], ...]]
+type Canonical = tuple[tuple[TokenKey, ...], tuple[Canonical, ...], tuple[str, Path] | None, bool, str, SliceLength, bool | int | None]
+type CanonicalCache = dict[int, tuple[Value, Canonical]]
+
+
 def union(values: Iterable[Value]) -> Value:
     values = list(values)
     if not values:
@@ -207,6 +214,7 @@ class Checker:
         self.peak_alternatives = 0
         self.merges: set[str] = set()
         self.iterations = 0
+        self.canonical_cache: CanonicalCache = {}
         self.teardown_depth = 0
 
     def unknown(self, reason: str):
@@ -379,41 +387,41 @@ class Checker:
                 write_cell(state.memory, region, (('elem', '?'),), content)
             self.free(state, old, handle, 'many', state.loc, trusted=True)
             self.memory_store(state, items_pointer, Value(frozenset([Token(region, (), state.loc)])))
-            if count == MANY or capacity == MANY:
+            if not isinstance(count, int) or not isinstance(capacity, int):
                 return MANY
             return max(count + required, capacity * 2, 1)
 
         def full() -> bool:
-            return count != MANY and capacity != MANY and count >= capacity
+            return isinstance(count, int) and isinstance(capacity, int) and count >= capacity
 
         if effect == 'list-grow':
             required = args[2].constant if len(args) > 2 and isinstance(args[2].constant, int) else 1
-            if full() or (count != MANY and count + required > capacity) or not self.memory_load(state, items_pointer).tokens:
+            if full() or (isinstance(count, int) and isinstance(capacity, int) and count + required > capacity) or not self.memory_load(state, items_pointer).tokens:
                 capacity = grow(required)
-            if count != MANY:
-                count = min(count, capacity) if capacity != MANY else count
+            if isinstance(count, int) and isinstance(capacity, int):
+                count = min(count, capacity)
             state.lists[list_key] = (count, capacity)
             return Value()
         if effect in ('list-append', 'list-push', 'list-add', 'list-slot'):
             if full() or not self.memory_load(state, items_pointer).tokens:
-                if effect in ('list-push', 'list-slot') and count != MANY:
+                if effect in ('list-push', 'list-slot') and isinstance(count, int):
                     self.unknown('capacity')
                     return Value(poison=True)
                 capacity = grow(1)
-            elif (count == MANY or capacity == MANY) and effect in ('list-append', 'list-add'):
+            elif (not isinstance(count, int) or not isinstance(capacity, int)) and effect in ('list-append', 'list-add'):
                 capacity = grow(1)
             items = self.memory_load(state, items_pointer)
             slot = Value(frozenset(element(token) for token in items.tokens), poison=items.poison or not items.tokens)
             if effect in ('list-append', 'list-push'):
                 self.memory_store(state, slot, args[-1], definite=True)
-                state.lists[list_key] = (count if count == MANY else count + 1, capacity)
+                state.lists[list_key] = (count + 1 if isinstance(count, int) else count, capacity)
                 return Value()
-            state.lists[list_key] = (count if count == MANY else count + 1, capacity)
+            state.lists[list_key] = (count + 1 if isinstance(count, int) else count, capacity)
             return slot
         if effect == 'list-pop':
             items = self.memory_load(state, items_pointer)
             slot = Value(frozenset(element(token) for token in items.tokens), poison=items.poison or not items.tokens)
-            state.lists[list_key] = (count if count == MANY else max(count - 1, 0), capacity)
+            state.lists[list_key] = (max(count - 1, 0) if isinstance(count, int) else count, capacity)
             return self.memory_load(state, slot)
         if effect == 'list-deinit':
             items = self.memory_load(state, items_pointer)
@@ -1135,7 +1143,7 @@ class Checker:
                         if output.flow == 'br:' + node.number:
                             output.flow = ''
                         exits.append(output)
-                widen_loop(head + backedges)
+                widen_loop(head + backedges, self.canonical_cache)
                 return self.join(head + exits + backedges, 'loop:' + frame + ':' + node.number)
             head = [clone_state(state)]
             previous = None
@@ -1157,12 +1165,12 @@ class Checker:
                         if output.flow == 'br:' + node.number:
                             output.flow = ''
                         exits.append(output)
-                widen_loop(head + backedges)
+                widen_loop(head + backedges, self.canonical_cache)
                 candidates = head + backedges if iteration == 0 else backedges
                 self.normalize_alternatives(candidates)
                 head = self.select(candidates, 'loop:' + frame + ':' + node.number)
-                signature = (tuple(sorted((state_signature(candidate) for candidate in head), key=hash)),
-                             tuple(sorted((state_signature(candidate) for candidate in exits), key=hash)))
+                signature = (tuple(sorted((state_signature(candidate, cache=self.canonical_cache) for candidate in head), key=hash)),
+                             tuple(sorted((state_signature(candidate, cache=self.canonical_cache) for candidate in exits), key=hash)))
                 if signature == previous:
                     break
                 previous = signature
@@ -1281,7 +1289,7 @@ class Checker:
             self.cap_errors(state)
         unique = {}
         for state in states:
-            key = state_signature(state, soft=False)
+            key = state_signature(state, soft=False, cache=self.canonical_cache)
             if key in unique:
                 kept = unique[key]
                 for ref, value in list(kept.assumptions.items()):
@@ -1304,7 +1312,7 @@ class Checker:
         for key, alternatives in list(state.errors.items()):
             unique = {}
             for alternative in alternatives:
-                unique.setdefault(state_signature(alternative), alternative)
+                unique.setdefault(state_signature(alternative, cache=self.canonical_cache), alternative)
             ordered = list(unique.values())
             if len(ordered) > self.alternatives:
                 site = 'errors:' + key
@@ -1313,7 +1321,7 @@ class Checker:
             state.errors[key] = ordered
 
     def check(self, name: str) -> CheckResult:
-        _CANONICAL.clear()
+        self.canonical_cache.clear()
         self.unproven.clear()
         self.violations.clear()
         self.contracts.clear()
@@ -1352,7 +1360,6 @@ def print_scope(text: str) -> bool:
     return all(PRINT_ARGUMENT.fullmatch(field) for field in fields)
 
 
-type Path = tuple[tuple[str, int | str], ...]
 type Memory = dict[tuple[str, Path], Value]
 
 
@@ -1362,20 +1369,20 @@ CURRENT = 2
 
 
 def widen_max(left: Count, right: Count) -> Count:
-    if left == MANY or right == MANY:
+    if isinstance(left, str) or isinstance(right, str):
         return MANY
     return max(left, right)
 
 
 def widen_min(left: Count, right: Count) -> Count:
-    if left == MANY:
+    if isinstance(left, str):
         return right
-    if right == MANY:
+    if isinstance(right, str):
         return left
     return min(left, right)
 
 
-def widen_loop(states: list[State]):
+def widen_loop(states: list[State], cache: CanonicalCache | None = None):
     keys = {key for state in states for key in state.lists}
     for key in keys:
         values = {state.lists.get(key) for state in states}
@@ -1389,7 +1396,7 @@ def widen_loop(states: list[State]):
         present = [value for value in values if value is not None]
         if len(present) < 2 or any(value.tokens or value.fields or value.poison or value.length != 'unknown' for value in present):
             continue
-        if len({canonical(value) for value in present}) > 1:
+        if len({canonical(value, cache) for value in present}) > 1:
             for state in states:
                 if place in state.memory:
                     state.memory[place] = Value()
@@ -1731,32 +1738,33 @@ def merge_states(states: list[State], site: str) -> State:
 
 
 
-def canonical(value: Value):
-    cached = _CANONICAL.get(id(value))
+def canonical(value: Value, cache: CanonicalCache | None = None) -> Canonical:
+    if cache is None:
+        cache = {}
+    cached = cache.get(id(value))
     if cached is not None and cached[0] is value:
         return cached[1]
     key = (tuple(sorted(token_key(token) for token in value.tokens)),
-           tuple(canonical(field) for field in value.fields),
+           tuple(canonical(field, cache) for field in value.fields),
            value.origin, value.poison, value.exit_kind, value.length, value.constant)
-    _CANONICAL[id(value)] = (value, key)
+    cache[id(value)] = (value, key)
     return key
 
 
-_CANONICAL: dict[int, tuple[Value, tuple]] = {}
-
-
-def token_key(token: Token):
+def token_key(token: Token) -> TokenKey:
     return token.region, tuple((name, str(index)) for name, index in token.path), token.borrow, token.identity
 
 
-def place_key(place):
+def place_key(place: tuple[str, Path]) -> PlaceKey:
     return place[0], tuple((name, str(index)) for name, index in place[1])
 
 
-def state_signature(state: State, soft: bool = True) -> tuple:
-    frames = tuple((tuple(sorted((key, canonical(value)) for key, value in frame.env.items())),
+def state_signature(state: State, soft: bool = True, cache: CanonicalCache | None = None) -> tuple:
+    if cache is None:
+        cache = {}
+    frames = tuple((tuple(sorted((key, canonical(value, cache)) for key, value in frame.env.items())),
                     tuple(sorted(frame.checks.items())), tuple(sorted(frame.success.items())), tuple(sorted(frame.assumptions.items())),
-                    tuple(sorted((key, tuple(state_signature(alternative) for alternative in alternatives))
+                    tuple(sorted((key, tuple(state_signature(alternative, True, cache) for alternative in alternatives))
                                  for key, alternatives in frame.errors.items())))
                    for frame in state.callers)
     maps = tuple(sorted((tuple(sorted(place_key(item) for item in key)), tuple(sorted(token_key(token) for token in summary.keys)),
@@ -1765,9 +1773,9 @@ def state_signature(state: State, soft: bool = True) -> tuple:
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())),
             tuple(sorted(state.generation.items())), tuple(sorted(state.checks.items())), tuple(sorted(state.success.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
-            tuple(sorted((region, path) for region, path in state.initialized)) if soft else (), tuple(sorted(state.byte_regions)), state.flow, canonical(state.result),
-            tuple(sorted((key, tuple(state_signature(alternative) for alternative in alternatives)) for key, alternatives in state.errors.items())),
-            tuple(sorted((place_key(k), canonical(v)) for k, v in state.memory.items())), tuple(sorted((k, canonical(v)) for k, v in state.env.items())),
+            tuple(sorted((region, path) for region, path in state.initialized)) if soft else (), tuple(sorted(state.byte_regions)), state.flow, canonical(state.result, cache),
+            tuple(sorted((key, tuple(state_signature(alternative, True, cache) for alternative in alternatives)) for key, alternatives in state.errors.items())),
+            tuple(sorted((place_key(k), canonical(v, cache)) for k, v in state.memory.items())), tuple(sorted((k, canonical(v, cache)) for k, v in state.env.items())),
             tuple(sorted((token_key(k), v) for k, v in state.suspended.items())), frames, maps,
             tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())))
 

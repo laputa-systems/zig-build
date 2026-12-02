@@ -197,6 +197,8 @@ sh bootstrap/buildlib-run -- -B spike/ownership/air/check_intern_operands.py "$O
 
 The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It checks for trace bookkeeping origins in unstripped Debug and in stripped Debug with `-ferror-tracing`. The default stripped run checks that those origins are absent. The allocator gate checks that the live root is accepted and that the stale root has exactly one R1 violation. It verifies the inline deallocation, deferred cleanup and the dereference span with and without stripping.
 
+On x86-64 Linux, run `python3.15 -B spike/ownership/air/check_mixed_inputs.py /path/to/llvm-linked/zig` to verify that changing an included C header changes the ownership input digest and that a failed C compilation emits no stream.
+
 The qualified build identity includes the downstream commit and dirty state. For the unpatched byte-reproduction check, run the normal release build from a clean checkout of [the qualified source revision](../../docs/evidence.md), `9572e4f`, with the same producer inputs. Turning off a flag in a spike-patched binary cannot reproduce those bytes.
 
 ## Run the scoreboard

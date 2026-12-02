@@ -1,0 +1,53 @@
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -8,9 +8,7 @@
+ const Sha256 = std.crypto.hash.sha2.Sha256;
+ const log = std.log.scoped(.ownership_identity);
+ 
+-fn compilerDigest(io: std.Io) ![32]u8 {
+-    const file = try std.process.openExecutable(io, .{});
+-    defer file.close(io);
++fn fileDigest(io: std.Io, file: std.Io.File) ![32]u8 {
+     var reader = file.reader(io, &.{});
+     var buffer: [8192]u8 = undefined;
+     var hash = Sha256.init(.{});
+@@ -20,6 +18,12 @@
+         if (n < buffer.len) break;
+     }
+     return hash.finalResult();
++}
++
++fn compilerDigest(io: std.Io) ![32]u8 {
++    const file = try std.process.openExecutable(io, .{});
++    defer file.close(io);
++    return fileDigest(io, file);
+ }
+ 
+ fn validSourceFile(file: []const u8) bool {
+@@ -33,7 +37,6 @@
+ 
+ pub fn emit(comp: *Compilation) !void {
+     const zcu = comp.zcu orelse return error.MissingZigCompilation;
+-    if (comp.config.any_c_source_files) return error.UnsupportedCInputs;
+     try comp.ownership_bodies.seal(comp.io);
+     const bodies = try comp.ownership_bodies.sealedBodies(comp.io);
+     const snapshot = try Inventory.collect(zcu, true) orelse return error.IncompleteInputInventory;
+@@ -42,6 +45,18 @@
+     input_hash.update(&snapshot.content);
+     input_hash.update(&snapshot.configuration);
+     input_hash.update(&comp.cache_parent.hash.peekBin());
++    if (comp.c_objects.items.len != 0) {
++        input_hash.update("zig-ownership-c-objects-v1");
++        for (comp.c_objects.items) |object| {
++            const path = switch (object.status) {
++                .success => |success| success.object_path,
++                else => return error.IncompleteCObject,
++            };
++            const file = try path.root_dir.handle.openFile(comp.io, path.sub_path, .{});
++            defer file.close(comp.io);
++            input_hash.update(&try fileDigest(comp.io, file));
++        }
++    }
+     const inputs = input_hash.finalResult();
+ 
+     var arena = std.heap.ArenaAllocator.init(comp.gpa);

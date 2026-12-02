@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 import subprocess
@@ -96,16 +97,34 @@ class RunTest(unittest.TestCase):
     def test_a_failing_case_stops_cases_that_have_not_started(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             files = CorpusFiles(directory)
-            cases = files.load() * 50
+            template, = files.load()
+            cases = [dataclasses.replace(template, modules=(score.Module(str(i), files.source),)) for i in range(50)]
             started = []
 
-            def check(case: score.Case) -> list[score.Record]:
-                started.append(case)
+            def check(build: list[score.Case]) -> list[score.Record]:
+                started.extend(build)
                 raise score.ScoreError('first case fails')
 
             with self.assertRaisesRegex(score.ScoreError, 'first case fails'):
                 score.score(cases, check, 1)
             self.assertLess(len(started), len(cases))
+
+    def test_sibling_entries_share_compilation_but_retain_individual_judgments(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            case, = CorpusFiles(directory).load()
+            cases = [case, dataclasses.replace(case, id='sibling', entry='all', expect='invalid'),
+                     dataclasses.replace(case, id='libc', libc=True)]
+            builds = []
+
+            def check(build: list[score.Case]) -> list[score.Record]:
+                builds.append([item.id for item in build])
+                return [score.case_record(item, root=item.entry, verdict='accepted') for item in build]
+
+            rows, summary = score.score(cases, check, 1)
+            self.assertEqual(builds, [['case', 'sibling'], ['libc']])
+            self.assertEqual([row.id for row in rows], [case.id for case in cases])
+            self.assertEqual(rows[1].root, 'all')
+            self.assertEqual(sum(group['wrong_acceptances'] for group in summary.values()), 1)
 
     def test_an_external_checkout_at_another_revision_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

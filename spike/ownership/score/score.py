@@ -4,6 +4,7 @@ import concurrent.futures
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import os
 import subprocess
@@ -227,42 +228,52 @@ def decode_case(text: str) -> Case:
     return Case(**fields | {'source': Path(fields['source']), 'modules': ()})
 
 
-def check_case(case: Case, compiler: Path, scratch: Path, budget: int) -> list[Record]:
-    blank = functools.partial(Record, corpus=case.corpus, id=case.id, slice=case.slice, expect=case.expect, rule=case.rule)
+def case_record(case: Case, **fields) -> Record:
+    return Record(corpus=case.corpus, id=case.id, slice=case.slice, expect=case.expect, rule=case.rule, **fields)
+
+
+def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -> list[Record]:
+    case = cases[0]
     with tempfile.TemporaryDirectory(prefix='score-', dir=scratch) as directory:
         work = Path(directory)
         export = work / 'facts.jsonl'
         try:
             plain_status, plain_seconds = run_capped(compile_argv(compiler, case, work, False), work / 'plain.out', work / 'plain.err')
         except MemoryLimitExceeded:
-            return [blank(root='-', verdict='unproven', reasons=('compile:memory-limit',))]
+            return [case_record(item, root='-', verdict='unproven', reasons=('compile:memory-limit',)) for item in cases]
         if plain_status:
             raise ScoreError(f'{case.corpus}/{case.id}: source does not compile: {(work / "plain.err").read_text(errors="replace")[-400:]}')
         try:
             status, export_seconds = run_capped(compile_argv(compiler, case, work, True), export, work / 'export.err')
         except MemoryLimitExceeded:
-            return [blank(root='-', verdict='unproven', reasons=('export:memory-limit',), plain_seconds=plain_seconds)]
+            return [case_record(item, root='-', verdict='unproven', reasons=('export:memory-limit',), plain_seconds=plain_seconds) for item in cases]
         timing = {'export_seconds': export_seconds, 'plain_seconds': plain_seconds}
         if status or not export.stat().st_size:
-            return [blank(root='-', verdict='unproven', reasons=(export_failure(work / 'export.err'),), **timing)]
+            reason = export_failure(work / 'export.err')
+            return [case_record(item, root='-', verdict='unproven', reasons=(reason,), **timing) for item in cases]
         timing['export_bytes'] = export.stat().st_size
-        try:
-            worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), encode_case(case), str(budget)],
-                                          work / 'checker.json', work / 'checker.err')
-        except MemoryLimitExceeded:
-            return [blank(root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
-        if worker_status:
-            raise ScoreError(f'{case.corpus}/{case.id}: checker failed: {(work / "checker.err").read_text(errors="replace")[-600:]}')
-        results = json.loads((work / 'checker.json').read_text())
-        if not results:
-            return [blank(root='-', verdict='unproven', reasons=('export:no-root-instance',), **timing)]
-        if case.judge == 'case':
-            results = [fold(results)]
-        records = []
-        for result in results:
-            records.append(blank(**result | {name: tuple(result[name]) for name in ('rules', 'reasons', 'contracts')}, **timing))
-            timing = {}
-        return records
+        return [record for item in cases for record in check_roots(item, export, work, budget, timing)]
+
+
+def check_roots(case: Case, export: Path, work: Path, budget: int, timing: dict) -> list[Record]:
+    blank = functools.partial(case_record, case)
+    try:
+        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), encode_case(case), str(budget)],
+                                      work / 'checker.json', work / 'checker.err')
+    except MemoryLimitExceeded:
+        return [blank(root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
+    if worker_status:
+        raise ScoreError(f'{case.corpus}/{case.id}: checker failed: {(work / "checker.err").read_text(errors="replace")[-600:]}')
+    results = json.loads((work / 'checker.json').read_text())
+    if not results:
+        return [blank(root='-', verdict='unproven', reasons=('export:no-root-instance',), **timing)]
+    if case.judge == 'case':
+        results = [fold(results)]
+    records = []
+    for result in results:
+        records.append(blank(**result | {name: tuple(result[name]) for name in ('rules', 'reasons', 'contracts')}, **timing))
+        timing = {}
+    return records
 
 
 def fold(results: list[dict]) -> dict:
@@ -307,14 +318,19 @@ def summarize(records: Iterable[Record]) -> dict:
     return summary
 
 
-def score(cases: list[Case], check: Callable[[Case], list[Record]], jobs: int) -> tuple[list[Record], dict]:
+def build_key(case: Case) -> tuple[Path, str, bool, tuple[Module, ...], tuple[str, ...] | None]:
+    return case.source, case.build, case.libc, case.modules, case.root_imports
+
+
+def score(cases: list[Case], check: Callable[[list[Case]], list[Record]], jobs: int) -> tuple[list[Record], dict]:
     if not cases:
         raise ScoreError('no cases selected')
     for case in cases:
         verify_source(case)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
-        records = [record for group in pool.map(check, cases) for record in group]
+        builds = (list(group) for _, group in itertools.groupby(cases, key=build_key))
+        records = [record for group in pool.map(check, builds) for record in group]
     finally:
         pool.shutdown(cancel_futures=True)
     return records, summarize(records)
@@ -374,7 +390,7 @@ def main() -> int:
         corpora = args.corpus or sorted(json.loads(LOCK.read_text())['corpora'])
         cases = [case for corpus in corpora for case in load_cases(corpus, roots) if args.slice in ('all', case.slice)]
         with tempfile.TemporaryDirectory(prefix='score-run-', dir=scratch_directory()) as scratch:
-            records, summary = score(cases, functools.partial(check_case, compiler=compiler, scratch=Path(scratch), budget=args.budget), args.jobs)
+            records, summary = score(cases, functools.partial(check_build, compiler=compiler, scratch=Path(scratch), budget=args.budget), args.jobs)
     except ScoreError as error:
         print(f'score: {error}', file=sys.stderr)
         return 1

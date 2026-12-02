@@ -24,7 +24,7 @@ AUTHORED = frozenset({'fixtures', 'clients', 'rust-parity'})
 VISIT_BUDGET = 200_000
 ALTERNATIVES = 4
 MEMORY_LIMIT_BYTES = 4 << 30
-POLL_SECONDS = 0.1
+POLL_SECONDS = 0.5
 
 
 class ScoreError(Exception):

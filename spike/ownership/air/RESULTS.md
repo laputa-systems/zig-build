@@ -629,6 +629,8 @@ The earlier compiler `c1fbe196` emitted a byte-identical 26,350,958-byte unstrip
 
 ### Structured fixtures and six clients
 
+These verdicts use contracts that `structured_corpus.py` grants to the reviewed corpus files. The [scoreboard baseline](#scoreboard-baseline-o6) gives the results without that grant.
+
 At checker revision `b87d663b2`, 54 independent compile-only runs produced 108 exports, one stripped and one unstripped per case. The development compiler SHA-256 was `dfb28812d0dd5eed85496d08170f8bf47072e1a6df836d48fb51a597c2d01ec7`. The runner used Debug for `x86_64-linux`, a budget of 2,000,000 visits per root and an alternative bound of four. Each row below gives case counts for either strip configuration.
 
 | Corpus | Mode | Accepted | Rejected | Unproven |
@@ -647,6 +649,8 @@ The development compiler with SHA-256 `d9a4688e44df9efae3ec4aad93355d475fdfcfdd7
 Each client interpreted eight distinct function bodies. The unstripped exports contained 2,124 function instances and each client relied on 16 additional trusted instances. Stripped exports contained 1,334 and each client relied on 15. These results used the pinned BPOZ source, Debug x86-64 Linux target and checker limits from the preceding section. Reproduce by selecting the client cases `intern_growth_valid` and `intern_destroy_invalid`.
 
 ### Coverage and cost of the eight pinned clients
+
+These verdicts use contracts that `structured_corpus.py` grants to the reviewed corpus files. The [scoreboard baseline](#scoreboard-baseline-o6) gives the results without that grant.
 
 On the same compiler and checker, all 48 standalone fixtures also matched in both strip modes. Default mode accepted 25, rejected 20 and left three unproven. Strict mode accepted 24, rejected 21 and left the same three unproven. Its additional rejection was `disjoint/overlap_invalid`. The three expected unproven cases were `arena/copy_deinit_unproven`, `calls/runtime_pointer_unproven` and `disjoint/dynamic_index_unproven`.
 
@@ -690,6 +694,8 @@ Keep R4 opt-in. It distinguished the overlapping fixture, while lifetime checkin
 
 ### Native x86-64 Linux qualification
 
+These verdicts use contracts that `structured_corpus.py` grants to the reviewed corpus files. The [scoreboard baseline](#scoreboard-baseline-o6) gives the results without that grant.
+
 The native Stage 2 build at `677c734d2` matched the development run on all 112 exports. For every fixture, client, and strip setting, both checker modes agreed on verdicts, violation locations, and reasons for unproven results. Each mode accepted four client roots and rejected four with exactly one R1 per rejection. All eight client roots listed their trusted instances and left no unresolved calls, missing effects, parameter requirements, or unproven reasons.
 
 The Stage 2 specialization check emitted identical bytes from independent caches for each strip and trace setting. A deliberate Sema error produced no stream. The allocator check accepted the live root and reported one R1 for the stale root in both strip settings, with the inline invalidation and deferred cleanup locations preserved.
@@ -697,3 +703,41 @@ The Stage 2 specialization check emitted identical bytes from independent caches
 The compiler SHA-256 and installed build ID are recorded with the native bootstrap and cache controls. [Ownership compiler build](../build-entry.md)
 
 To reproduce the matrix, run the two corpus commands with the installed Stage 2 binary as `OWNERSHIP_ZIG` and BPOZ at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. Both commands run at `k = 4` and a budget of 2,000,000 visits per root. Compare the JSONL by case and strip setting, including each mode's verdict, violations, and unproven reasons. Run `check_compiler_export.py` and `check_allocator_export.py` against the same Stage 2 binary. This run used a container with one CPU, a 10 GiB memory limit, and zero swap. [Corpus and focused checks](../README.md)
+
+## Scoreboard baseline (O6)
+
+The scoreboard runs checker `e77208a58` unchanged, with no contract granted by corpus. The compiler is the development build with SHA-256 `d9a4688e44df9efae3ec4aad93355d475fdfcfdd7fbf0cb530f68142714c487c`. Exports are stripped Debug for `x86_64-linux`, with an alternative bound of four and 200,000 visits per root. The `mutants` row used 5,000 visits and covers the development slice alone. Its held-out slice of 1,721 cases has no baseline, because the checker spends its whole budget on each case to reach `unproven`. No corpus has a wrong acceptance or a false rejection. [Run the scoreboard](../README.md#run-the-scoreboard)
+
+| Corpus | Slice | Valid | Invalid | Accepted | Rejected | Unproven | Acceptance rate | Rejection rate |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fixtures` | dev | 27 | 21 | 0 | 2 | 46 | 0% | 9.5% |
+| `clients` | dev | 4 | 4 | 1 | 1 | 6 | 25% | 25% |
+| `rust-parity` | dev | 36 | 36 | 0 | 0 | 72 | 0% | 0% |
+| `variants` | dev | 10 | 0 | 0 | 0 | 10 | 0% | n/a |
+| `variants` | held-out | 47 | 0 | 1 | 0 | 46 | 2.1% | n/a |
+| `juliet` | dev | 257 | 257 | 0 | 1 | 513 | 0% | 0.4% |
+| `juliet` | held-out | 1,064 | 1,064 | 0 | 1 | 2,127 | 0% | 0.1% |
+| `bpoz-modules` | dev | 6 | 0 | 0 | 0 | 6 | 0% | n/a |
+| `bpoz-modules` | held-out | 38 | 0 | 0 | 0 | 38 | 0% | n/a |
+| `mutants` | dev | 87 | 363 | 0 | 0 | 450 | 0% | 0% |
+
+The earlier 48 of 48 and 8 of 8 results depend on contracts that `structured_corpus.py` grants when the corpus files hash to the reviewed inventory. Without that grant the checker descends into the print, panic, and allocator bodies and exhausts its budget. Every unproven fixture reports `budget:visits`, `unsupported:assembly`, `unsupported:atomic_rmw`, and `recursive-summary`.
+
+The export stops most held-out cases before the checker runs.
+
+| Corpus | Cases stopped at export | Reason |
+| --- | ---: | --- |
+| `juliet` | 2,638 of 2,642 | `export:Unsupported`: one unsupported identity in a translated C file fails the whole stream |
+| `bpoz-modules` | 44 of 44 | `export:unsupported-build-mode`: the exporter refuses `zig test` |
+
+The four `juliet` cases that export are the two CWE-562 pairs. Both `bad` functions are rejected under R3. Both `good` functions are unproven.
+
+Corpus sizes and exclusions:
+
+- **`juliet`:** 1,321 translated files give 2,642 cases. 115 of 1,436 source cases are excluded by name (8.0%): 43 use `goto`, which `translate-c` cannot translate, 36 define one struct in two parts, and 36 hit a wide-string translation defect. Two translations into different directories gave identical bytes.
+- **`rust-parity`:** 36 pairs cover 11 rustc error codes and the four problem cases of the non-lexical-lifetimes RFC. `check_rust.py` confirms the rustc 1.100.1 verdict of all 72 Rust twins. Sixteen cases run in strict mode.
+- **`variants`:** 57 edits of the four valid clients. Each ran clean under official 0.17.1 on native x86-64 Linux.
+- **`bpoz-modules`:** 44 of 46 libraries. `ssh` needs a CPU feature flag and `walk` needs a `translate-c` header module (4.3% excluded).
+- **`mutants`:** 1,721 mutants from 450 generated valid programs, across seven operators. Each kept mutant faulted on two runs under official 0.17.1 on native x86-64 Linux, and 41 mutants that ran clean were discarded. `oracle.jsonl` records each fault class.
+
+Export took 5.7 times the ordinary compile-only time on `fixtures` and 7.2 times on `clients`. The checker used 1,553 s for the 48 fixtures and 126 s for the eight clients. On `mutants`, export took 6.3 times the ordinary compile, and the two compiles per case used 53 minutes of CPU for 450 cases against 91 s in the checker.

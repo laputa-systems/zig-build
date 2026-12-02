@@ -54,6 +54,7 @@ ownership-test:
 	$(PYTHON) -m unittest discover -s spike/ownership/score
 
 ownership-score:
+	@test -n "$(OWNERSHIP_ZIG)" || { echo 'ownership-score: set OWNERSHIP_ZIG to the ownership-export compiler' >&2; exit 2; }
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) spike/ownership/score/score.py --compiler "$(OWNERSHIP_ZIG)" --out "$(OWNERSHIP_SCORE_OUT)" $(OWNERSHIP_SCORE_ARGS)
 

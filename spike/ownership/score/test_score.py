@@ -38,6 +38,15 @@ class CorpusFiles:
 
 
 class OutcomeTest(unittest.TestCase):
+    def test_package_roots_account_for_empty_tests_and_keep_failed_exports(self) -> None:
+        accepted = dataclasses.replace(record('valid', 'accepted'), export_bytes=3)
+        empty = dataclasses.replace(record('valid', 'unproven'), root='-', reasons=('export:no-root-instance',),
+                                    plain_seconds=2.0, export_seconds=5.0, export_bytes=13)
+        failed = dataclasses.replace(empty, reasons=('export:memory-limit',))
+        self.assertEqual(score.package_records([empty, failed]), [empty, failed])
+        self.assertEqual(score.package_records([empty, failed, accepted]),
+                         [failed, dataclasses.replace(accepted, plain_seconds=2.0, export_seconds=5.0, export_bytes=16)])
+
     def test_accepting_an_invalid_case_fails_the_run(self) -> None:
         summary = score.summarize([record('invalid', 'accepted'), record('valid', 'accepted')])
         self.assertEqual(summary['c/dev']['wrong_acceptances'], 1)

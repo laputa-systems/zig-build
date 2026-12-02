@@ -7,6 +7,7 @@ import hashlib
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ from process import check_interrupted, run_cli
 SPIKE = ROOT / 'spike/ownership'
 sys.path.insert(0, str(SPIKE / 'air'))
 from capped_process import MEMORY_LIMIT_BYTES, MemoryLimitExceeded, run_measured
+from package_builds import PackageBuildError, TestInvocation, read_test_invocations
 
 CORPORA = SPIKE / 'corpora'
 LOCK = CORPORA / 'corpora.lock.json'
@@ -155,8 +157,8 @@ def verify_source(case: Case) -> None:
         raise ScoreError(f'{case.corpus}/{case.id}: source does not match its pin')
 
 
-def run_capped(argv: list[str], output: Path, errors: Path, limit_bytes: int = MEMORY_LIMIT_BYTES) -> tuple[int, float]:
-    status, seconds, _ = run_measured(argv, output, errors, ROOT, limit_bytes, check_interrupted)
+def run_capped(argv: list[str], output: Path, errors: Path, limit_bytes: int = MEMORY_LIMIT_BYTES, *, cwd: Path = ROOT) -> tuple[int, float]:
+    status, seconds, _ = run_measured(argv, output, errors, cwd, limit_bytes, check_interrupted)
     return status, seconds
 
 
@@ -271,23 +273,96 @@ def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -
     case = cases[0]
     with tempfile.TemporaryDirectory(prefix='score-', dir=scratch) as directory:
         work = Path(directory)
-        export = work / 'facts.jsonl'
+        records = check_invocation(cases, compiler, work, budget)
+        if case.package is None or len(records) != 1 or records[0].root != '-' or records[0].reasons != ('export:no-root-instance',):
+            return records
+        if len(cases) != 1:
+            raise ScoreError('package test configurations must be scored independently')
+        if sys.platform == 'darwin' and os.uname().machine == 'arm64':
+            raise ScoreError('configured package tests build native tools; run the scoreboard on x86-64 Linux')
+        checkout = work / 'checkout'
+        revision = json.loads(LOCK.read_text())['inputs']['bpoz']['revision']
+        cwd = checkout / 'libs' / case.package.name
+        for argv in (['git', 'clone', '--quiet', '--shared', '--no-checkout', str(case.package.parent.parent), str(checkout)],
+                     ['git', '-C', str(checkout), 'checkout', '--quiet', '--detach', revision]):
+            try:
+                status, _ = run_capped(argv, work / 'git.out', work / 'git.err')
+            except MemoryLimitExceeded:
+                return [dataclasses.replace(records[0], reasons=('export:staging-memory-limit',))]
+            if status:
+                raise ScoreError(f'cannot stage pinned package tests: {(work / "git.err").read_text(errors="replace")[-400:]}')
+        shutil.copyfile(Path(__file__).with_name('package-tests.zig'), cwd / 'ownership-compile.zig')
+        shutil.copyfile(cwd / 'build.zig.zon', cwd / 'ownership-compile.zig.zon')
+        flags = ['build', '--build-file', 'ownership-compile.zig', '--cache-dir', str(work / 'build-cache'),
+                 '--verbose', '-Dtarget=x86_64-linux',
+                 '-Doptimize=Debug', 'ownership-test-builds', '-j1']
+        errors = work / 'configure.err'
         try:
-            plain_status, plain_seconds = run_capped(compile_argv(compiler, case, work, False), work / 'plain.out', work / 'plain.err')
+            status, _ = run_capped([str(compiler), *flags], work / 'configure.out', errors, cwd=cwd)
         except MemoryLimitExceeded:
-            return [case_record(item, root='-', verdict='unproven', reasons=('compile:memory-limit',)) for item in cases]
-        if plain_status:
-            raise ScoreError(f'{case.corpus}/{case.id}: source does not compile: {(work / "plain.err").read_text(errors="replace")[-400:]}')
+            return [dataclasses.replace(records[0], reasons=('export:configure-memory-limit',))]
+        if status:
+            raise ScoreError(f'{case.corpus}/{case.id}: package test configuration failed: {errors.read_text(errors="replace")[-400:]}')
         try:
-            status, export_seconds = run_capped(compile_argv(compiler, case, work, True), export, work / 'export.err')
-        except MemoryLimitExceeded:
-            return [case_record(item, root='-', verdict='unproven', reasons=('export:memory-limit',), plain_seconds=plain_seconds) for item in cases]
-        timing = {'export_seconds': export_seconds, 'plain_seconds': plain_seconds}
-        if status or not export.stat().st_size:
-            reason = export_failure(work / 'export.err')
-            return [case_record(item, root='-', verdict='unproven', reasons=(reason,), **timing) for item in cases]
-        timing['export_bytes'] = export.stat().st_size
-        return [record for item in cases for record in check_roots(item, export, work, budget, timing)]
+            invocations = read_test_invocations(errors.read_text(), cwd)
+        except PackageBuildError as exc:
+            raise ScoreError(f'{case.corpus}/{case.id}: {exc}') from exc
+        for index, invocation in enumerate(invocations):
+            (_, source, imports), *modules = invocation.modules
+            configured = dataclasses.replace(case, package=cwd, source=source,
+                                             sha256=hashlib.sha256(source.read_bytes()).hexdigest(), root_imports=imports,
+                                             modules=tuple(Module(*module) for module in modules))
+            output = work / str(index)
+            output.mkdir()
+            records.extend(check_invocation([configured], compiler, output, budget, invocation=invocation, cwd=cwd))
+        return package_records(records)
+
+
+def package_records(records: list[Record]) -> list[Record]:
+    empty = [i for i, record in enumerate(records)
+             if record.root == '-' and record.reasons == ('export:no-root-instance',)]
+    if not empty:
+        return records
+    recipient = next((i for i, record in enumerate(records) if record.root != '-'), empty[0])
+    absorbed = set(empty) - {recipient}
+    first = records[recipient]
+    combined = dataclasses.replace(first, **{
+        key: getattr(first, key) + sum(getattr(records[i], key) for i in absorbed)
+        for key in ('plain_seconds', 'export_seconds', 'export_bytes')})
+    return [combined if i == recipient else record for i, record in enumerate(records) if i not in absorbed]
+
+
+def check_invocation(cases: list[Case], compiler: Path, work: Path, budget: int, *,
+                     invocation: TestInvocation | None = None, cwd: Path = ROOT) -> list[Record]:
+    case = cases[0]
+
+    def command(export: bool) -> list[str]:
+        if invocation is None:
+            return compile_argv(compiler, case, work, export)
+        argv = [str(compiler), 'test', *invocation.arguments, '--test-no-exec',
+                '--cache-dir', str(work / ('cache' if export else 'plain-cache')),
+                '--global-cache-dir', str(work / ('global' if export else 'plain-global'))]
+        if export:
+            argv.append('--ownership-export')
+        return argv
+
+    export = work / 'facts.jsonl'
+    try:
+        plain_status, plain_seconds = run_capped(command(False), work / 'plain.out', work / 'plain.err', cwd=cwd)
+    except MemoryLimitExceeded:
+        return [case_record(item, root='-', verdict='unproven', reasons=('compile:memory-limit',)) for item in cases]
+    if plain_status:
+        raise ScoreError(f'{case.corpus}/{case.id}: source does not compile: {(work / "plain.err").read_text(errors="replace")[-400:]}')
+    try:
+        status, export_seconds = run_capped(command(True), export, work / 'export.err', cwd=cwd)
+    except MemoryLimitExceeded:
+        return [case_record(item, root='-', verdict='unproven', reasons=('export:memory-limit',), plain_seconds=plain_seconds) for item in cases]
+    timing = {'export_seconds': export_seconds, 'plain_seconds': plain_seconds}
+    if status or not export.stat().st_size:
+        reason = export_failure(work / 'export.err')
+        return [case_record(item, root='-', verdict='unproven', reasons=(reason,), **timing) for item in cases]
+    timing['export_bytes'] = export.stat().st_size
+    return [record for item in cases for record in check_roots(item, export, work, budget, timing)]
 
 
 def check_roots(case: Case, export: Path, work: Path, budget: int, timing: dict) -> list[Record]:

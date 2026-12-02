@@ -204,7 +204,7 @@ The scoreboard runs one checker revision over six pinned corpora and fails on a 
 
 Consecutive cases with identical compiler inputs share their plain compilation and ownership export. Each entry point still runs its own capped checker. Each case reports the elapsed times and byte size of the build it used, including when two cases belong to different slices.
 
-Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary natively on macOS arm64. The self-hosted aarch64 backend grows without bound (`ZIG-3`). The scoreboard compiles with `-fno-emit-bin`, which is safe there.
+Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary natively on macOS arm64. The self-hosted aarch64 backend grows without bound (`ZIG-3`). Run the full scoreboard on x86-64 Linux with the LLVM-linked ownership compiler. Package test preparation can build native tools, generated objects, and C sources.
 
 1. Prepare the three external inputs.
    - `bpoz`: a `big-pile-of-zig` checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`.
@@ -217,6 +217,8 @@ Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary
    ```
 
 3. Read `summary.json` and `records.jsonl` under `.work/tmp/ownership-score`.
+
+For BPOZ libraries, the scoreboard checks the pinned module build first. If its completed export contains no package-owned root, the scoreboard checks every test compilation under the pinned package’s `test` step. It stages the pinned revision in a temporary clone and retains the package’s module graph, generated inputs, filters, and target flags. Compiler failures, unreadable exports, and packages with no roots fail the run.
 
 To run one corpus, add `--corpus <name>` to `OWNERSHIP_SCORE_ARGS`. To run the development slice alone, add `--slice dev`. The full run takes over an hour, so use it at milestones.
 

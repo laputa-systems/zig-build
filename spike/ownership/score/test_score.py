@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,7 +30,7 @@ class CorpusFiles:
         self.manifest.write_text(''.join(json.dumps(case) + '\n' for case in cases))
 
     def pin(self) -> None:
-        self.lock.write_text(json.dumps({'sample': {'manifest_sha256': hashlib.sha256(self.manifest.read_bytes()).hexdigest()}}))
+        self.lock.write_text(json.dumps({'inputs': {}, 'corpora': {'sample': {'manifest_sha256': hashlib.sha256(self.manifest.read_bytes()).hexdigest()}}}))
 
     def load(self, corpus: str = 'sample') -> list[score.Case]:
         return score.load_cases(corpus, {'repo': self.root}, self.root / 'corpora', self.lock)
@@ -89,6 +90,34 @@ class PinTest(unittest.TestCase):
             with self.assertRaisesRegex(score.ScoreError, 'source does not match its pin'):
                 score.score(cases, lambda case: ran.append(case) or [], 1)
             self.assertEqual(ran, [])
+
+
+class RunTest(unittest.TestCase):
+    def test_a_failing_case_stops_cases_that_have_not_started(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            cases = files.load() * 50
+            started = []
+
+            def check(case: score.Case) -> list[score.Record]:
+                started.append(case)
+                raise score.ScoreError('first case fails')
+
+            with self.assertRaisesRegex(score.ScoreError, 'first case fails'):
+                score.score(cases, check, 1)
+            self.assertLess(len(started), len(cases))
+
+    def test_an_external_checkout_at_another_revision_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory, 'checkout')
+            checkout.mkdir()
+            git = ['git', '-C', str(checkout), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
+            subprocess.run([*git, 'init', '--quiet'], check=True)
+            subprocess.run([*git, 'commit', '--quiet', '--allow-empty', '-m', 'one'], check=True)
+            lock = Path(directory, 'lock.json')
+            lock.write_text(json.dumps({'inputs': {'bpoz': {'revision': '0' * 40}}, 'corpora': {}}))
+            with self.assertRaisesRegex(score.ScoreError, 'pinned 0000'):
+                score.verify_inputs({'bpoz': checkout}, lock)
 
 
 class ModuleGraphTest(unittest.TestCase):

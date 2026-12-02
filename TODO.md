@@ -1,5 +1,5 @@
 Prefix: ZIG
-Next: 5
+Next: 6
 
 # Open work
 ### ZIG-4 · P1 · Owned Zig rejects ARM NEON bfloat16 loads
@@ -27,5 +27,14 @@ Next: 5
 - **Problem:** `zig build-exe main.zig -fno-llvm` with `pub fn main() void {}` grows past 2 GB within 5 s on m1-max (macOS 27.2.1, arm64) with the official 0.17.1 seed and the zig-build compiler alike; left running, memorystatus killed it at 80 GB of compressed memory and one run made the host reboot. provenance.sh therefore uses -fllvm off x86-64, so the non-LLVM backend is unqualified there.
 - **Recommendation:** Reduce the empty-program case under a hard RSS cap, find the looping stage (codegen or MachO link), fix it in a laputa-systems/zig fork with an upstream draft, then restore -fno-llvm coverage on aarch64 hosts.
 - **Fix with:** root-cause
+- **Effort:** M
+
+### ZIG-5 · P3 · Harden the ownership corpus builder scripts against interrupts and bad input
+
+- **Area:** Tooling
+- **Where:** spike/ownership/corpora/juliet/build.py; spike/ownership/corpora/mutants/oracle.py; spike/ownership/corpora/mutants/generate.py
+- **Problem:** The standards review of the O6 corpus builders found that build.py and oracle.py keep running queued work after a failure or Ctrl-C and have no signal policy; an interrupted build.py leaves a partial output directory that the next run refuses; oracle.py records a child killed by Ctrl-C as a compile error or abnormal exit and treats it as done on resume, fails on a partial trailing results line, leaks its tar process when ssh fails, and interpolates the remote scratch path unquoted; build.py never checks the archive digest in juliet.lock.json; generate.py and oracle.py lack CLI help and generate.py lacks input annotations. The scripts ran correctly once to build the pinned corpora, and the scoreboard verifies their output by digest, so the defects affect only a future rebuild.
+- **Recommendation:** Route both tools through scripts/process.py run_cli and run_owned, cancel queued futures on the first failure, write outputs through a temporary directory with an atomic rename, verify the Juliet archive digest before translating, quote the remote path, and add help text and annotations.
+- **Fix with:** isolate-effects
 - **Effort:** M
 

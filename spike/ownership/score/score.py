@@ -98,7 +98,7 @@ class Record:
 
 def load_cases(corpus: str, roots: dict[str, Path], corpora: Path = CORPORA, lock: Path = LOCK) -> list[Case]:
     manifest = corpora / corpus / 'cases.jsonl'
-    pins = json.loads(lock.read_text())
+    pins = json.loads(lock.read_text())['corpora']
     if corpus not in pins:
         raise ScoreError(f'{corpus}: corpus is not pinned in {lock.name}')
     data = manifest.read_bytes()
@@ -133,6 +133,18 @@ def decode_module(module: list | dict, roots: dict[str, Path], corpus: str) -> M
     return Module(module['name'], roots[module['base']] / module['path'], imports)
 
 
+def verify_inputs(roots: dict[str, Path], lock: Path = LOCK) -> None:
+    for name, pin in json.loads(lock.read_text())['inputs'].items():
+        if name not in roots:
+            continue
+        git = ['git', '-C', str(roots[name])]
+        revision = subprocess.run([*git, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+        if revision != pin['revision']:
+            raise ScoreError(f'{name}: checkout is at {revision}, pinned {pin["revision"]}')
+        if subprocess.run([*git, 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, check=True).stdout:
+            raise ScoreError(f'{name}: checkout has changes to tracked files')
+
+
 def verify_source(case: Case) -> None:
     if not case.source.is_file():
         raise ScoreError(f'{case.corpus}/{case.id}: missing source {case.source}')
@@ -158,6 +170,8 @@ def group_rss_bytes(group: int) -> int:
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
         return total
+    if sys.platform != 'darwin':
+        raise ScoreError(f'memory limits are implemented for Linux and macOS, not {sys.platform}')
     listing = subprocess.run(['ps', '-axo', 'pgid=,rss='], capture_output=True, text=True, check=True).stdout
     return sum(int(rss) * 1024 for pgid, rss in (line.split() for line in listing.splitlines()) if int(pgid) == group)
 
@@ -275,11 +289,14 @@ def check_case(case: Case, compiler: Path, scratch: Path, budget: int) -> list[R
         export = work / 'facts.jsonl'
         try:
             plain_status, plain_seconds = run_capped(compile_argv(compiler, case, work, False), work / 'plain.out', work / 'plain.err')
-            status, export_seconds = run_capped(compile_argv(compiler, case, work, True), export, work / 'export.err')
         except MemoryLimitExceeded:
-            return [blank(root='-', verdict='unproven', reasons=('export:memory-limit',))]
+            return [blank(root='-', verdict='unproven', reasons=('compile:memory-limit',))]
         if plain_status:
             raise ScoreError(f'{case.corpus}/{case.id}: source does not compile: {(work / "plain.err").read_text(errors="replace")[-400:]}')
+        try:
+            status, export_seconds = run_capped(compile_argv(compiler, case, work, True), export, work / 'export.err')
+        except MemoryLimitExceeded:
+            return [blank(root='-', verdict='unproven', reasons=('export:memory-limit',), plain_seconds=plain_seconds)]
         timing = {'export_seconds': export_seconds, 'plain_seconds': plain_seconds}
         if status or not export.stat().st_size:
             return [blank(root='-', verdict='unproven', reasons=(export_failure(work / 'export.err'),), **timing)]
@@ -350,8 +367,11 @@ def score(cases: list[Case], check: Callable[[Case], list[Record]], jobs: int) -
         raise ScoreError('no cases selected')
     for case in cases:
         verify_source(case)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    try:
         records = [record for group in pool.map(check, cases) for record in group]
+    finally:
+        pool.shutdown(cancel_futures=True)
     return records, summarize(records)
 
 
@@ -368,6 +388,13 @@ def write_atomically(path: Path, text: str) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError('must be at least 1')
+    return value
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description='Score one checker revision over the pinned ownership corpora. Exits 1 on a wrong acceptance, an empty selection, or an unpinned input. Every compiler and checker process is killed above 4 GiB resident memory and its case is recorded as unproven.',
@@ -377,7 +404,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument('--slice', choices=('dev', 'held-out', 'all'), default='all', help='cases to run')
     result.add_argument('--input', action='append', default=[], metavar='NAME=PATH',
                         help='directory holding the sources of an external corpus base: bpoz, juliet, or mutants; repeat for several')
-    result.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2), help='parallel cases')
+    result.add_argument('--jobs', type=positive, default=max(1, (os.cpu_count() or 2) // 2), help='parallel cases')
     result.add_argument('--budget', type=int, default=VISIT_BUDGET, help='instruction visits per root')
     result.add_argument('--out', required=True, type=Path, help='directory for records.jsonl and summary.json')
     return result
@@ -398,7 +425,8 @@ def main() -> int:
         roots[name] = Path(path).resolve()
     compiler = args.compiler.resolve()
     try:
-        corpora = args.corpus or sorted(json.loads(LOCK.read_text()))
+        verify_inputs(roots)
+        corpora = args.corpus or sorted(json.loads(LOCK.read_text())['corpora'])
         cases = [case for corpus in corpora for case in load_cases(corpus, roots) if args.slice in ('all', case.slice)]
         with tempfile.TemporaryDirectory(prefix='score-run-', dir=scratch_directory()) as scratch:
             records, summary = score(cases, functools.partial(check_case, compiler=compiler, scratch=Path(scratch), budget=args.budget), args.jobs)

@@ -9,6 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from capped_process import run_measured, wait_capped
 from checker import Checker, CorpusCapability
 from contracts import contract_set_digest
 from runner import BPOZ_REVISION, ROOT, SPIKE, client_modules, describe, header, validate_bpoz_checkout, verdict
@@ -49,35 +50,12 @@ def interrupt(signum, _frame):
     raise Interrupted(signum)
 
 
-def peak_rss_bytes(usage) -> int:
-    return usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024
-
-
 def measured_process(argv: list[str], output: Path, errors: Path) -> tuple[float, int]:
-    if sys.platform not in ('darwin', 'linux'):
-        raise ValueError('RSS measurement requires macOS or Linux')
-    start = time.monotonic()
-    with output.open('wb') as out, errors.open('wb') as err:
-        process = subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=err)
-        try:
-            _, status, usage = os.wait4(process.pid, 0)
-            process.returncode = os.waitstatus_to_exitcode(status)
-        except BaseException:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            raise
-    elapsed = time.monotonic() - start
-    if process.returncode:
+    status, elapsed, peak = run_measured(argv, output, errors, ROOT)
+    if status:
         diagnostic = errors.read_text(errors='replace')
-        raise RuntimeError(f'{argv[0]} exit {process.returncode}; stderr:\n{diagnostic}')
-    return elapsed, peak_rss_bytes(usage)
+        raise RuntimeError(f'{argv[0]} exit {status}; stderr:\n{diagnostic}')
+    return elapsed, peak
 
 
 def compile_export(compiler: Path, source: Path, modules: dict[str, Path], work: Path, strip: bool, *, client: bool = False) -> tuple[Path, float, int]:
@@ -127,6 +105,7 @@ def measured_corpus_check(export: Path, compiler_digest: str, source: Path, clie
     pid = os.fork()
     if pid == 0:
         try:
+            os.setsid()
             with output.open('w') as out, errors.open('w') as err:
                 try:
                     json.dump(check_export(export, compiler_digest, source, client, strip, capability), out)
@@ -136,24 +115,10 @@ def measured_corpus_check(export: Path, compiler_digest: str, source: Path, clie
             os._exit(0)
         except BaseException:
             os._exit(1)
-    try:
-        _, status, usage = os.wait4(pid, 0)
-    except BaseException:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 5
-            while not os.waitpid(pid, os.WNOHANG)[0]:
-                if time.monotonic() >= deadline:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                    break
-                time.sleep(0.01)
-        except ProcessLookupError:
-            os.waitpid(pid, 0)
-        raise
-    if os.waitstatus_to_exitcode(status):
+    status, peak = wait_capped(pid)
+    if status:
         raise RuntimeError(f'checker failed; stderr:\n{errors.read_text(errors="replace")}')
-    return time.monotonic() - start, peak_rss_bytes(usage)
+    return time.monotonic() - start, peak
 
 
 def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: bool) -> int:

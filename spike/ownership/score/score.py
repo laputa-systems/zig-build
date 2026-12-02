@@ -6,7 +6,6 @@ import functools
 import hashlib
 import json
 import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -18,13 +17,14 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from process import check_interrupted, run_cli
 SPIKE = ROOT / 'spike/ownership'
+sys.path.insert(0, str(SPIKE / 'air'))
+from capped_process import MEMORY_LIMIT_BYTES, MemoryLimitExceeded, run_measured
+
 CORPORA = SPIKE / 'corpora'
 LOCK = CORPORA / 'corpora.lock.json'
 AUTHORED = frozenset({'fixtures', 'clients', 'rust-parity'})
 VISIT_BUDGET = 200_000
 ALTERNATIVES = 4
-MEMORY_LIMIT_BYTES = 4 << 30
-POLL_SECONDS = 0.5
 
 
 class ScoreError(Exception):
@@ -152,51 +152,9 @@ def verify_source(case: Case) -> None:
         raise ScoreError(f'{case.corpus}/{case.id}: source does not match its pin')
 
 
-class MemoryLimitExceeded(Exception):
-    pass
-
-
-def group_rss_bytes(group: int) -> int:
-    if sys.platform == 'linux':
-        total = 0
-        page = os.sysconf('SC_PAGE_SIZE')
-        for entry in os.scandir('/proc'):
-            if not entry.name.isdigit():
-                continue
-            try:
-                stat = Path(entry.path, 'stat').read_text()
-                if int(stat.rsplit(') ', 1)[1].split()[2]) == group:
-                    total += int(Path(entry.path, 'statm').read_text().split()[1]) * page
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                continue
-        return total
-    if sys.platform != 'darwin':
-        raise ScoreError(f'memory limits are implemented for Linux and macOS, not {sys.platform}')
-    listing = subprocess.run(['ps', '-axo', 'pgid=,rss='], capture_output=True, text=True, check=True).stdout
-    return sum(int(rss) * 1024 for pgid, rss in (line.split() for line in listing.splitlines()) if int(pgid) == group)
-
-
 def run_capped(argv: list[str], output: Path, errors: Path, limit_bytes: int = MEMORY_LIMIT_BYTES) -> tuple[int, float]:
-    check_interrupted()
-    start = time.monotonic()
-    with output.open('wb') as out, errors.open('wb') as err:
-        process = subprocess.Popen(argv, cwd=ROOT, stdout=out, stderr=err, start_new_session=True)
-        try:
-            while process.poll() is None:
-                check_interrupted()
-                if group_rss_bytes(process.pid) > limit_bytes:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                    raise MemoryLimitExceeded(argv[0])
-                time.sleep(POLL_SECONDS)
-        except BaseException:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
-            raise
-    return process.returncode, time.monotonic() - start
+    status, seconds, _ = run_measured(argv, output, errors, ROOT, limit_bytes, check_interrupted)
+    return status, seconds
 
 
 def compile_argv(compiler: Path, case: Case, work: Path, export: bool) -> list[str]:
@@ -239,7 +197,6 @@ def export_failure(errors: Path) -> str:
 
 
 def check_export(export: Path, case: Case, budget: int) -> list[dict]:
-    sys.path.insert(0, str(SPIKE / 'air'))
     from checker import Checker
     from structured import read_export, select_roots
 

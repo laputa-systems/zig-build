@@ -1,10 +1,11 @@
 import hashlib
 import io
 import json
+import os
 import signal
+import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -39,8 +40,8 @@ class StructuredCorpusTests(unittest.TestCase):
     def test_compiler_failure_is_not_a_textual_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
-            with patch('structured_corpus.subprocess.Popen') as run, patch('structured_corpus.os.wait4', return_value=(1, 256, SimpleNamespace(ru_maxrss=1))):
-                run.return_value.pid = 1
+            (work / 'compiler.stderr').write_text('compiler failure')
+            with patch('structured_corpus.run_measured', return_value=(1, 0.1, 1024)) as run:
                 with self.assertRaisesRegex(RuntimeError, 'exit 1'):
                     compile_export(Path('/compiler'), Path('/client.zig'), {}, work, True, client=True)
                 command = run.call_args.args[0]
@@ -112,20 +113,28 @@ class StructuredCorpusTests(unittest.TestCase):
     def test_interrupt_terminates_and_reaps_child(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch('structured_corpus.subprocess.Popen') as child, patch('structured_corpus.os.wait4', side_effect=Interrupted(signal.SIGINT)):
-                with self.assertRaises(Interrupted):
-                    measured_process(['/compiler'], root / 'out', root / 'err')
-                child.return_value.terminate.assert_called_once()
-                child.return_value.wait.assert_called_once_with(timeout=5)
+            observed = []
 
-    def test_interrupted_corpus_worker_is_killed_after_bounded_wait(self):
+            def interrupt(group: int) -> None:
+                observed.append(group)
+                raise Interrupted(signal.SIGINT)
+
+            with patch('capped_process.group_rss_bytes', side_effect=interrupt), self.assertRaises(Interrupted):
+                measured_process([sys.executable, '-c', 'import time; time.sleep(30)'], root / 'out', root / 'err')
+            (pid,) = observed
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pid, 0)
+
+    def test_interrupted_corpus_worker_is_killed_and_reaped(self):
         capability = CorpusCapability('digest', print_safe=True)
-        with patch('structured_corpus.os.fork', return_value=123), patch('structured_corpus.os.wait4', side_effect=Interrupted(signal.SIGINT)), patch('structured_corpus.os.kill') as kill, patch('structured_corpus.os.waitpid', side_effect=[(0, 0), (123, 0)]) as wait, patch('structured_corpus.time.monotonic', side_effect=[0, 1, 7]):
+        with patch('structured_corpus.os.fork', return_value=123), patch('capped_process.os.wait4', side_effect=Interrupted(signal.SIGINT)), patch('capped_process.os.killpg') as kill, patch('capped_process.os.waitpid') as wait:
             with self.assertRaises(Interrupted):
                 measured_corpus_check(Path('export'), 'compiler', Path('source'), False, False,
                                       capability, Path('output'), Path('errors'))
-        self.assertEqual(kill.call_args_list, [unittest.mock.call(123, signal.SIGTERM), unittest.mock.call(123, signal.SIGKILL)])
-        self.assertEqual(wait.call_count, 2)
+        kill.assert_called_once_with(123, signal.SIGKILL)
+        wait.assert_called_once_with(123, 0)
 
     def test_strict_client_observation_has_no_expected_verdict(self):
         with tempfile.TemporaryDirectory() as directory:

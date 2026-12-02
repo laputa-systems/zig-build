@@ -196,6 +196,28 @@ The smoke test compiles two specializations of the same declaration and checks t
 
 The qualified build identity includes the downstream commit and dirty state. For the unpatched byte-reproduction check, run the normal release build from a clean checkout of [the qualified source revision](../../docs/evidence.md), `9572e4f`, with the same producer inputs. Turning off a flag in a spike-patched binary cannot reproduce those bytes.
 
+## Run the scoreboard
+
+The scoreboard runs one checker revision over six pinned corpora and fails on a wrong acceptance, an empty selection, or an input that differs from its pin. It grants no contract by corpus, so results describe programs the checker has not seen. Each compiler and checker process is killed above 4 GiB resident memory, and its case is recorded as `unproven`.
+
+Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary natively on macOS arm64. The self-hosted aarch64 backend grows without bound (`ZIG-3`). The scoreboard compiles with `-fno-emit-bin`, which is safe there.
+
+1. Prepare the three external inputs.
+   - `bpoz`: a `big-pile-of-zig` checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`.
+   - `juliet`: on x86-64 Linux, download the archive named in `corpora/juliet/juliet.lock.json`, extract it into a new empty directory, and run `corpora/juliet/build.py --archive <dir> --compiler <zig> --out <juliet-dir> --work <scratch>`.
+   - `mutants`: run `corpora/mutants/generate.py --seed 20261202 --count 450 --cases corpora/mutants/cases.jsonl --out <mutants-dir>`.
+2. Run the scoreboard from the repository root.
+
+   ```sh
+   make ownership-score OWNERSHIP_ZIG=<zig> OWNERSHIP_SCORE_ARGS="--input bpoz=<bpoz-dir> --input juliet=<juliet-dir> --input mutants=<mutants-dir>"
+   ```
+
+3. Read `summary.json` and `records.jsonl` under `.work/tmp/ownership-score`.
+
+To run one corpus, add `--corpus <name>` to `OWNERSHIP_SCORE_ARGS`. To run the development slice alone, add `--slice dev`. The full run takes over an hour, so use it at milestones.
+
+After you change a corpus, regenerate its `cases.jsonl` with the corpus's own script, then run `corpora/pin.py <corpus>` to record the new manifest digest. While you change the checker, read held-out results as counts and reason codes, not case sources.
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

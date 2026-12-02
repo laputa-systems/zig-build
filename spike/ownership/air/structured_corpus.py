@@ -12,7 +12,7 @@ from pathlib import Path
 from checker import Checker, CorpusCapability
 from contracts import contract_set_digest
 from runner import BPOZ_REVISION, ROOT, SPIKE, client_modules, describe, header, validate_bpoz_checkout, verdict
-from structured import read_export
+from structured import read_export, select_roots as select_export_roots
 
 
 BUDGET = 2_000_000
@@ -31,25 +31,12 @@ def fixture_inventory(paths: list[Path], root: Path) -> str:
 
 
 def select_roots(functions, source: Path, client: bool) -> list[str]:
-    file_id = f'root:{source.name}'
-    entries = [(identity, bodies[0]) for identity, bodies in functions.items()
-               if len(bodies) == 1 and bodies[0].declaration.startswith(file_id + '::')
-               and bodies[0].source_file == source.name]
-    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    if any(function.source_digest != source_digest for _, function in entries):
-        raise ValueError(f'{source}: root source digest mismatch')
-    if client:
-        marker = b'pub fn main('
-        data = source.read_bytes()
-        if data.count(marker) != 1:
-            raise ValueError(f'{source}: expected one main declaration')
-        declaration = f'{file_id}::@{data.index(marker)}'
-        entries = [(identity, function) for identity, function in entries if function.declaration == declaration]
-        if len(entries) != 1:
-            raise ValueError(f'{source}: expected one main instance, got {len(entries)}')
-    if not entries:
+    roots = select_export_roots(functions, source, b'pub fn main(' if client else None)
+    if client and len(roots) != 1:
+        raise ValueError(f'{source}: expected one main instance, got {len(roots)}')
+    if not roots:
         raise ValueError(f'{source}: no root-file instances in export')
-    return sorted(identity for identity, _ in entries)
+    return roots
 
 
 class Interrupted(BaseException):

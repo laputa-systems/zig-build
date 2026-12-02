@@ -320,3 +320,20 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
     if missing:
         raise ValueError(f'{path}: unresolved function references: {sorted(missing)}')
     return result, digest.hexdigest()
+
+
+def select_roots(functions: dict[str, list[Function]], source: Path, marker: bytes | None) -> list[str]:
+    file_id = f'root:{source.name}'
+    entries = [(identity, bodies[0]) for identity, bodies in functions.items()
+               if len(bodies) == 1 and bodies[0].declaration.startswith(file_id + '::')
+               and bodies[0].source_file == source.name]
+    data = source.read_bytes()
+    source_digest = hashlib.sha256(data).hexdigest()
+    if any(function.source_digest != source_digest for _, function in entries):
+        raise ValueError(f'{source}: root source digest mismatch')
+    if marker is not None:
+        if data.count(marker) != 1:
+            raise ValueError(f'{source}: expected one entry marker')
+        declaration = f'{file_id}::@{data.index(marker)}'
+        entries = [(identity, function) for identity, function in entries if function.declaration == declaration]
+    return sorted(identity for identity, _ in entries)

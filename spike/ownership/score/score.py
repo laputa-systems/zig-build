@@ -238,28 +238,15 @@ def export_failure(errors: Path) -> str:
     return 'export:compile-error'
 
 
-def select_roots(functions, case: Case) -> list[str]:
-    file_id = f'root:{case.source.name}'
-    entries = [(identity, bodies[0]) for identity, bodies in functions.items()
-               if len(bodies) == 1 and bodies[0].declaration.startswith(file_id + '::')]
-    if case.entry != 'all':
-        data = case.source.read_bytes()
-        marker = case.entry.encode()
-        if data.count(marker) != 1:
-            raise ScoreError(f'{case.corpus}/{case.id}: entry marker must occur once')
-        declaration = f'{file_id}::@{data.index(marker)}'
-        entries = [(identity, function) for identity, function in entries if function.declaration == declaration]
-    return sorted(identity for identity, _ in entries)
-
-
 def check_export(export: Path, case: Case, budget: int) -> list[dict]:
     sys.path.insert(0, str(SPIKE / 'air'))
     from checker import Checker
-    from structured import read_export
+    from structured import read_export, select_roots
 
     functions, _ = read_export(export)
     results = []
-    for root in select_roots(functions, case):
+    marker = None if case.entry == 'all' else case.entry.encode()
+    for root in select_roots(functions, case.source, marker):
         start = time.monotonic()
         result = Checker(functions, [], lambda _: '', case.mode == 'strict', budget, ALTERNATIVES).check(root)
         results.append({

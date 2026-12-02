@@ -21,6 +21,7 @@ from process import check_interrupted, run_cli
 SPIKE = ROOT / 'spike/ownership'
 sys.path.insert(0, str(SPIKE / 'air'))
 from capped_process import MEMORY_LIMIT_BYTES, MemoryLimitExceeded, run_measured
+from parser import Function
 from package_builds import PackageBuildError, TestInvocation, read_test_invocations
 
 CORPORA = SPIKE / 'corpora'
@@ -225,11 +226,10 @@ def package_directories(case: Case) -> dict[str, Path]:
     return directories
 
 
-def check_export(export: Path, case: Case, budget: int) -> list[dict]:
+def check_functions(functions: dict[str, list[Function]], case: Case, budget: int) -> list[dict]:
     from checker import Checker
-    from structured import PackageSources, read_export, select_roots
+    from structured import PackageSources, select_roots
 
-    functions, _ = read_export(export)
     results = []
     marker = None if case.entry == 'all' else case.entry.encode()
     scope = 'module' if case.build == 'test' and marker is None else 'file'
@@ -247,6 +247,13 @@ def check_export(export: Path, case: Case, budget: int) -> list[dict]:
             'trusted_instances': result.get('trusted_instance_count', 0), 'visits': result['visits'],
             'checker_seconds': time.monotonic() - start})
     return results
+
+
+def check_entries(export: Path, cases: Iterable[Case], budget: int) -> list[list[dict]]:
+    from structured import read_export
+
+    functions, _ = read_export(export)
+    return [check_functions(functions, case, budget) for case in cases]
 
 
 def encode_case(case: Case, work: Path) -> str:
@@ -362,19 +369,28 @@ def check_invocation(cases: list[Case], compiler: Path, work: Path, budget: int,
         reason = export_failure(work / 'export.err')
         return [case_record(item, root='-', verdict='unproven', reasons=(reason,), **timing) for item in cases]
     timing['export_bytes'] = export.stat().st_size
-    return [record for item in cases for record in check_roots(item, export, work, budget, timing)]
+    return check_roots(cases, export, work, budget, timing)
 
 
-def check_roots(case: Case, export: Path, work: Path, budget: int, timing: dict) -> list[Record]:
-    blank = functools.partial(case_record, case)
+def check_roots(cases: list[Case], export: Path, work: Path, budget: int, timing: dict) -> list[Record]:
+    entries = work / 'entries.jsonl'
+    entries.write_text(''.join(encode_case(case, work) + '\n' for case in cases))
     try:
-        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), encode_case(case, work), str(budget)],
+        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), str(entries), str(budget)],
                                       work / 'checker.json', work / 'checker.err')
     except MemoryLimitExceeded:
-        return [blank(root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
+        if len(cases) > 1:
+            return [record for case in cases for record in check_roots([case], export, work, budget, timing)]
+        return [case_record(cases[0], root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
     if worker_status:
+        case = cases[0]
         raise ScoreError(f'{case.corpus}/{case.id}: checker failed: {(work / "checker.err").read_text(errors="replace")[-600:]}')
-    results = json.loads((work / 'checker.json').read_text())
+    groups = json.loads((work / 'checker.json').read_text())
+    return [record for case, results in zip(cases, groups, strict=True) for record in entry_records(case, results, timing)]
+
+
+def entry_records(case: Case, results: list[dict], timing: dict) -> list[Record]:
+    blank = functools.partial(case_record, case)
     if not results:
         return [blank(root='-', verdict='unproven', reasons=('export:no-root-instance',), **timing)]
     if case.judge == 'case':
@@ -492,8 +508,9 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     if sys.argv[1:2] == ['--check-export']:
-        export, case, budget = sys.argv[2:]
-        json.dump(check_export(Path(export), decode_case(case), int(budget)), sys.stdout)
+        export, entries, budget = sys.argv[2:]
+        with Path(entries).open() as lines:
+            json.dump(check_entries(Path(export), (decode_case(line) for line in lines), int(budget)), sys.stdout)
         return 0
     args = parser().parse_args()
     roots = {'repo': SPIKE}

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 import score
@@ -142,6 +143,27 @@ class RunTest(unittest.TestCase):
             self.assertEqual(rows[1].root, 'all')
             self.assertEqual(sum(group['wrong_acceptances'] for group in summary.values()), 1)
 
+    def test_group_memory_limit_preserves_independent_entry_results(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            first, = files.load()
+            second = dataclasses.replace(first, id='sibling')
+            observed = []
+
+            def capped(argv: list[str], out: Path, err: Path) -> tuple[int, float]:
+                cases = [json.loads(line)['id'] for line in Path(argv[-2]).read_text().splitlines()]
+                observed.append(cases)
+                if first.id in cases:
+                    raise score.MemoryLimitExceeded('entry exceeds limit')
+                out.write_text('[[]]')
+                return 0, 0.0
+
+            with patch.object(score, 'run_capped', side_effect=capped):
+                records = score.check_roots([first, second], files.source, files.root, 100, {})
+            self.assertEqual(observed, [[first.id, second.id], [first.id], [second.id]])
+            self.assertEqual([(r.id, r.reasons) for r in records],
+                             [(first.id, ('checker:memory-limit',)), (second.id, ('export:no-root-instance',))])
+
     def test_an_external_checkout_at_another_revision_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             checkout = Path(directory, 'checkout')
@@ -179,17 +201,17 @@ class ModuleGraphTest(unittest.TestCase):
             export = root / 'facts.jsonl'
             export.write_bytes(stream + (json.dumps(footer) + '\n').encode())
             case = score.Case('bpoz-modules', 'library', source, '', 'test', 'all', 'valid')
-            self.assertCountEqual([row['root'] for row in score.check_export(export, case, 100)],
+            self.assertCountEqual([row['root'] for row in score.check_entries(export, [case], 100)[0]],
                                   ['root:root.zig::@0', 'root:helper.zig::@0'])
             package_case = dataclasses.replace(case, package=root, modules=(
                 score.Module('owned', helper), score.Module('foreign', third_party),
             ), root_imports=('z=owned', 'library=owned', 'external=foreign'))
             worker_case = score.decode_case(score.encode_case(package_case, Path(directory)))
-            self.assertCountEqual([row['root'] for row in score.check_export(export, worker_case, 100)],
+            self.assertCountEqual([row['root'] for row in score.check_entries(export, [worker_case], 100)[0]],
                                   ['root:root.zig::@0', 'root:helper.zig::@0', 'dep/library:helper.zig::@0'])
             helper.write_text('pub fn changed() void {}')
             with self.assertRaisesRegex(ValueError, 'source digest mismatch'):
-                score.check_export(export, case, 100)
+                score.check_entries(export, [case], 100)[0]
 
     def test_each_module_receives_only_its_own_imports(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

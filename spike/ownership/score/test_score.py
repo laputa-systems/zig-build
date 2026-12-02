@@ -91,6 +91,23 @@ class PinTest(unittest.TestCase):
             self.assertEqual(ran, [])
 
 
+class ModuleGraphTest(unittest.TestCase):
+    def test_each_module_receives_only_its_own_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            case = score.Case(corpus='c', id='i', source=work / 'root.zig', sha256='', build='test', entry='all', expect='valid',
+                              root_imports=('a',), modules=(
+                                  score.Module('a', work / 'a.zig', ('b', 'options')),
+                                  score.Module('b', work / 'b.zig'),
+                                  score.Module('options', None, (), 'pub const fast = true;\n')))
+            argv = score.compile_argv(Path('zig'), case, work, False)
+            graph = argv[argv.index('--dep'):]
+            generated = work / 'generated/options.zig'
+            self.assertEqual(graph, ['--dep', 'a', f'-Mroot={work / "root.zig"}', '--dep', 'b', '--dep', 'options',
+                                     f'-Ma={work / "a.zig"}', f'-Mb={work / "b.zig"}', f'-Moptions={generated}'])
+            self.assertEqual(generated.read_text(), 'pub const fast = true;\n')
+
+
 class MemoryLimitTest(unittest.TestCase):
     def test_a_process_above_the_limit_is_killed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -32,6 +32,14 @@ class ScoreError(Exception):
 
 
 @dataclasses.dataclass(frozen=True)
+class Module:
+    name: str
+    path: Path | None
+    imports: tuple[str, ...] = ()
+    generated_source: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class Case:
     corpus: str
     id: str
@@ -42,7 +50,8 @@ class Case:
     expect: str
     rule: str | None = None
     mode: str = 'default'
-    modules: tuple[tuple[str, Path], ...] = ()
+    modules: tuple[Module, ...] = ()
+    root_imports: tuple[str, ...] | None = None
     libc: bool = False
     judge: str = 'case'
 
@@ -101,13 +110,27 @@ def load_cases(corpus: str, roots: dict[str, Path], corpora: Path = CORPORA, loc
         base = entry.pop('base')
         if base not in roots:
             raise ScoreError(f'{corpus}: case {entry["id"]} needs the {base} input root')
-        modules = tuple((name, roots[module_base] / path) for name, module_base, path in entry.pop('modules', []))
-        cases.append(Case(corpus=corpus, source=roots[base] / entry.pop('source'), modules=modules, **entry))
+        modules = tuple(decode_module(module, roots, corpus) for module in entry.pop('modules', []))
+        root_imports = entry.pop('root_imports', None)
+        cases.append(Case(corpus=corpus, source=roots[base] / entry.pop('source'), modules=modules,
+                          root_imports=None if root_imports is None else tuple(root_imports), **entry))
     if not cases:
         raise ScoreError(f'{corpus}: corpus is empty')
     if len({case.id for case in cases}) != len(cases):
         raise ScoreError(f'{corpus}: duplicate case id')
     return cases
+
+
+def decode_module(module: list | dict, roots: dict[str, Path], corpus: str) -> Module:
+    if isinstance(module, list):
+        name, base, path = module
+        return Module(name, roots[base] / path)
+    imports = tuple(module.get('imports', ()))
+    if 'generated_source' in module:
+        return Module(module['name'], None, imports, module['generated_source'])
+    if module['base'] not in roots:
+        raise ScoreError(f'{corpus}: module {module["name"]} needs the {module["base"]} input root')
+    return Module(module['name'], roots[module['base']] / module['path'], imports)
 
 
 def verify_source(case: Case) -> None:
@@ -173,10 +196,19 @@ def compile_argv(compiler: Path, case: Case, work: Path, export: bool) -> list[s
     if case.libc:
         argv.append('-lc')
     if case.modules:
-        for name, _ in case.modules:
+        root_imports = case.root_imports if case.root_imports is not None else tuple(module.name for module in case.modules)
+        for name in root_imports:
             argv.extend(('--dep', name))
         argv.append(f'-Mroot={case.source}')
-        argv.extend(f'-M{name}={path}' for name, path in case.modules)
+        for module in case.modules:
+            for name in module.imports:
+                argv.extend(('--dep', name))
+            path = module.path
+            if module.generated_source is not None:
+                path = work / 'generated' / f'{module.name}.zig'
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(module.generated_source)
+            argv.append(f'-M{module.name}={path}')
     else:
         argv.append(str(case.source))
     return argv
@@ -228,12 +260,12 @@ def check_export(export: Path, case: Case, budget: int) -> list[dict]:
 
 
 def encode_case(case: Case) -> str:
-    return json.dumps(dataclasses.asdict(case) | {'source': str(case.source), 'modules': [[name, str(path)] for name, path in case.modules]})
+    return json.dumps(dataclasses.asdict(case) | {'source': str(case.source), 'modules': []})
 
 
 def decode_case(text: str) -> Case:
     fields = json.loads(text)
-    return Case(**fields | {'source': Path(fields['source']), 'modules': tuple((name, Path(path)) for name, path in fields['modules'])})
+    return Case(**fields | {'source': Path(fields['source']), 'modules': ()})
 
 
 def check_case(case: Case, compiler: Path, scratch: Path, budget: int) -> list[Record]:

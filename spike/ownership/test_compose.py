@@ -30,12 +30,15 @@ class CompositionTest(unittest.TestCase):
                 downloads = checkout / ".work" / "tmp" / "inputs" / "downloads"
                 downloads.mkdir(parents=True)
                 shutil.copyfile(archive, downloads / SOURCE_DIGEST)
+                destination = checkout / "patches" / "9999-ownership.patch"
+                if overlays:
+                    destination.write_bytes(overlays[0])
                 env = {**os.environ, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "diff.noprefix",
                        "GIT_CONFIG_VALUE_0": "true", "GIT_CONFIG_KEY_1": "diff.renames",
                        "GIT_CONFIG_VALUE_1": "true", "GIT_EXTERNAL_DIFF": "/nonexistent/diff"}
                 subprocess.run([sys.executable, "-B", ROOT / "spike" / "ownership" / "compose.py", checkout, ROOT],
                                env=env, check=True, stdout=subprocess.DEVNULL)
-                overlay = (checkout / "patches" / "9999-ownership.patch").read_bytes()
+                overlay = destination.read_bytes()
                 self.assertNotIn(str(checkout).encode(), overlay)
                 for line in overlay.splitlines():
                     if line.startswith(b"diff --git ") and b".orig" in line:

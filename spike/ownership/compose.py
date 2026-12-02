@@ -11,7 +11,7 @@ checkout, root = (Path(value).resolve() for value in sys.argv[1:])
 sys.path.insert(0, str(checkout / "scripts"))
 from buildlib import locks
 from fetch import fetch_source
-from prepare import prepare_source, unpack
+from prepare import unpack
 
 
 def apply(source: Path, patches: list[Path]) -> None:
@@ -30,7 +30,10 @@ for directory in series:
     if not group:
         raise ValueError(f"empty ownership patch group: {directory}")
     patches.extend(group)
-release_patches = sorted((checkout / "patches").glob("*.patch"))
+destination = checkout / "patches" / "9999-ownership.patch"
+release_patches = sorted(path for path in destination.parent.glob("*.patch") if path != destination)
+if not release_patches:
+    raise ValueError("the Zig source patch series is empty")
 with tarfile.open(archive) as source_archive:
     original_backups = {
         Path(*Path(member.name).parts[1:])
@@ -44,7 +47,8 @@ git_diff = ["git", "-c", "core.quotePath=false", "diff", "--no-index", "--no-ext
             "--src-prefix=a/", "--dst-prefix=b/"]
 with TemporaryDirectory(prefix="ownership-compose-", dir=checkout / ".work" / "tmp") as temporary:
     work = Path(temporary)
-    release_source = prepare_source(archive, work / "release")
+    release_source = unpack(archive, work / "release")
+    apply(release_source, release_patches)
     composed = unpack(archive, work / "composed")
     apply(composed, patches)
     apply(composed, release_patches)
@@ -63,10 +67,11 @@ with TemporaryDirectory(prefix="ownership-compose-", dir=checkout / ".work" / "t
     overlay = overlay.replace(("b" + str(composed) + "/").encode(), b"b/")
     overlay = overlay.replace(("a" + str(composed) + "/").encode(), b"a/")
     overlay = overlay.replace(("b" + str(release_source) + "/").encode(), b"b/")
-    destination = checkout / "patches" / "9999-ownership.patch"
-    destination.write_bytes(overlay)
-    apply(release_source, [destination])
-    comparison = subprocess.run([*git_diff, "--quiet", "--", str(release_source), str(composed)], env=git_env)
-    if comparison.returncode != 0:
-        destination.unlink()
-        raise ValueError("release overlay does not reproduce the composed source")
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        candidate = Path(staging) / destination.name
+        candidate.write_bytes(overlay)
+        apply(release_source, [candidate])
+        comparison = subprocess.run([*git_diff, "--quiet", "--", str(release_source), str(composed)], env=git_env)
+        if comparison.returncode != 0:
+            raise ValueError("release overlay does not reproduce the composed source")
+        candidate.replace(destination)

@@ -652,7 +652,7 @@ class Checker:
                 self.unknown('unsupported-structured-operand')
                 return Value(poison=True)
             if operand.kind == 'constant':
-                if operand.value is None and operand_type(operand).startswith('?'):
+                if operand.value is None and operand_type(operand).startswith(('?', '[*c]')):
                     return Value(constant=False)
                 return Value(constant=operand.value)
             return Value(poison=True)

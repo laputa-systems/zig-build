@@ -116,6 +116,13 @@ class StructuredCheckerTests(unittest.TestCase):
                 checker.instruction(state, cast, 'size', 1)
                 self.assertEqual(state.env['1'].constant, expected)
 
+    def test_c_null_pointer_compares_equal_to_optional_null(self):
+        checker = Checker({}, [], lambda _: '')
+        c_null = Operand('constant', None, '[*c]u8')
+        absent = Operand('constant', None, '?*anyopaque')
+        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
+        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
+
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')

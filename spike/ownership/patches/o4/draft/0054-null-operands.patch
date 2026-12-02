@@ -1,0 +1,46 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -71,7 +71,15 @@
+     }
+ }
+ 
++fn writeNull(out: *std.Io.Writer, zcu: *Zcu, ty: InternPool.Index) !void {
++    try out.writeAll("{\"constant\":null,\"type\":");
++    try writeType(out, zcu, .fromInterned(ty));
++    try out.writeByte('}');
++}
++
+ fn writeStaticAddress(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Ptr) !void {
++    if (pointer.base_addr == .int and pointer.byte_offset == 0 and Type.fromInterned(pointer.ty).isCPtr(zcu))
++        return writeNull(out, zcu, pointer.ty);
+     if (pointer.base_addr != .nav or pointer.byte_offset != 0) {
+         try out.writeAll("{\"unsupported\":\"non-declaration address\"}");
+         return;
+@@ -296,9 +304,7 @@
+                 try out.writeAll("{\"unsupported\":\"aggregate optional payload\"}");
+                 return;
+             }
+-            try out.writeAll("{\"constant\":null,\"type\":");
+-            try writeType(out, zcu, .fromInterned(optional.ty));
+-            try out.writeByte('}');
++            try writeNull(out, zcu, optional.ty);
+         },
+         else => try out.writeAll("{\"unsupported\":\"aggregate element\"}"),
+     }
+@@ -348,7 +354,7 @@
+     } else if (ref.toInterned()) |interned| {
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+-            .aggregate, .undef, .un, .err, .error_union => try writeAggregateValue(out, zcu, interned),
++            .aggregate, .undef, .un, .err, .error_union, .opt => try writeAggregateValue(out, zcu, interned),
+             .slice => |slice| try writeByteSlice(out, zcu, slice),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {
+@@ -367,6 +373,7 @@
+                 else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+             },
+             .ptr => |ptr| {
++                if (!callee and ptr.base_addr == .int) return writeStaticAddress(out, zcu, ptr);
+                 if (!callee and ptr.base_addr == .nav and ptr.byte_offset == 0) {
+                     const pointer_type = ip.indexToKey(ptr.ty).ptr_type;
+                     const nav = ip.getNav(ptr.base_addr.nav);

@@ -74,10 +74,9 @@ def _header(record: dict[str, object]) -> None:
         raise ValueError('strip must be a boolean')
 
 
-def _error_set_type(type_name: str) -> bool:
-    return (type_name == 'anyerror'
-            or (type_name.startswith('error{') and type_name.endswith('}'))
-            or (type_name.startswith('@typeInfo(') and type_name.endswith('.error_union.error_set')))
+ERROR_SET = r'(?:anyerror|error\{.*\}|@typeInfo\(.*\.error_union\.error_set)'
+ERROR_SET_TYPE = re.compile(ERROR_SET, re.DOTALL)
+ERROR_UNION_PREFIX = re.compile(ERROR_SET + '!', re.DOTALL)
 
 
 def _operand(value: object, depth: int = 0, *, external_callee: bool = False) -> Operand:
@@ -125,7 +124,7 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False) ->
                 raise ValueError('empty mutable slice requires an ordinary mutable slice and true')
             return Operand(kind, None, type_name)
         if kind == 'error':
-            if not _error_set_type(type_name):
+            if not ERROR_SET_TYPE.fullmatch(type_name):
                 raise ValueError('error literal requires an error set type')
             return Operand('error', _string(value[kind], 'error name'), type_name)
         if kind == 'error_union':
@@ -133,7 +132,7 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False) ->
                 raise ValueError('error union requires an error union type')
             variant = _object(value[kind], 'error union')
             if set(variant) == {'error'}:
-                if not _error_set_type(type_name.rsplit('!', 1)[0]):
+                if not ERROR_UNION_PREFIX.match(type_name):
                     raise ValueError('error union requires an error set type')
                 return Operand('error_union_error', _string(variant['error'], 'error name'), type_name)
             if set(variant) != {'payload'}:
@@ -142,7 +141,7 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False) ->
             if payload.kind != 'unsupported':
                 if payload.type_name is None or not type_name.endswith('!' + payload.type_name):
                     raise ValueError('error union payload type mismatch')
-                if not _error_set_type(type_name[:-(len(payload.type_name) + 1)]):
+                if not ERROR_SET_TYPE.fullmatch(type_name[:-(len(payload.type_name) + 1)]):
                     raise ValueError('error union requires an error set type')
             return Operand('error_union_payload', (payload,), type_name)
         if kind == 'static_address':

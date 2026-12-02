@@ -160,6 +160,16 @@ class StructuredTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
 
+    def test_error_variant_can_have_a_fallible_function_pointer_payload(self):
+        operand = {'error_union': {'error': 'NoHandler'}, 'type': 'anyerror!*const fn () anyerror!void'}
+        fn = dict(FUNC, body=[dict(NODE, operands=[operand])])
+        value, = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].body[0].operands
+        self.assertEqual((value.kind, value.value, value.type_name),
+                         ('error_union_error', 'NoHandler', operand['type']))
+        bad = dict(operand, type='u8!*const fn () anyerror!void')
+        with self.assertRaisesRegex(ValueError, 'error set type'):
+            self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
+
     def test_typed_aggregate_and_undefined(self):
         operand = {'aggregate': [{'constant': 7, 'type': 'u8'},
                                  {'aggregate': [{'undefined': True, 'type': '*u8'},

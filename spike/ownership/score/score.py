@@ -339,12 +339,12 @@ def write_atomically(path: Path, text: str) -> None:
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description='Score one checker revision over the pinned ownership corpora. Exits 1 on a wrong acceptance, an empty selection, or an unpinned input. Every compiler and checker process is killed above 4 GiB resident memory and its case is recorded as unproven.',
-        epilog='Example: score.py --compiler /path/to/zig --corpus fixtures --out .work/tmp/score-out')
+        epilog='Example: score.py --compiler /path/to/zig --corpus clients --input bpoz=/path/to/big-pile-of-zig --out .work/tmp/score-out')
     result.add_argument('--compiler', required=True, type=Path, help='ownership-export compiler')
     result.add_argument('--corpus', action='append', help='corpus to run; repeat for several; default is every pinned corpus')
     result.add_argument('--slice', choices=('dev', 'held-out', 'all'), default='all', help='cases to run')
-    result.add_argument('--bpoz', type=Path, help='pinned big-pile-of-zig checkout')
-    result.add_argument('--juliet', type=Path, help='directory of translated Juliet cases')
+    result.add_argument('--input', action='append', default=[], metavar='NAME=PATH',
+                        help='directory holding the sources of an external corpus base: bpoz, juliet, or mutants; repeat for several')
     result.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) // 2), help='parallel cases')
     result.add_argument('--budget', type=int, default=VISIT_BUDGET, help='instruction visits per root')
     result.add_argument('--out', required=True, type=Path, help='directory for records.jsonl and summary.json')
@@ -358,10 +358,12 @@ def main() -> int:
         return 0
     args = parser().parse_args()
     roots = {'repo': SPIKE}
-    if args.bpoz:
-        roots['bpoz'] = args.bpoz.resolve()
-    if args.juliet:
-        roots['juliet'] = args.juliet.resolve()
+    for item in args.input:
+        name, separator, path = item.partition('=')
+        if not separator or not Path(path).is_dir():
+            print(f'score: --input needs NAME=DIRECTORY, got {item}', file=sys.stderr)
+            return 2
+        roots[name] = Path(path).resolve()
     compiler = args.compiler.resolve()
     try:
         corpora = args.corpus or sorted(json.loads(LOCK.read_text()))

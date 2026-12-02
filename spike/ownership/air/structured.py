@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import Function, Instruction, Operand, SourceLocation, SourceSpan
+    from .parser import ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
 else:
-    from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
+    from parser import ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
 
 
 TRACE_BOOKKEEPING_TAGS = frozenset({
@@ -61,7 +61,7 @@ def _declaration(value: object, file: str | None = None) -> str:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -80,10 +80,17 @@ def _error_set_type(type_name: str) -> bool:
             or (type_name.startswith('@typeInfo(') and type_name.endswith('.error_union.error_set')))
 
 
-def _operand(value: object, depth: int = 0) -> Operand:
+def _operand(value: object, depth: int = 0, *, external_callee: bool = False) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
+    if external_callee and set(value) == {'external'}:
+        target = _object(value['external'], 'external callee')
+        if set(target) != {'symbol', 'library', 'signature', 'declaration_sha256'}:
+            raise ValueError('invalid external callee fields')
+        return Operand('external', ExternalFunction(
+            _string(target['symbol'], 'external symbol'), _optional_string(target['library'], 'external library'),
+            _string(target['signature'], 'external signature'), _sha256(target['declaration_sha256'], 'external declaration digest')))
     literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union', 'byte_slice', 'void_variant', 'empty_mutable_slice'}
     kinds = set(value) & ({'ref', 'type', 'constant', 'function', 'unsupported'} | literal_kinds)
     if kinds & (literal_kinds | {'constant'}):
@@ -204,7 +211,7 @@ def _source(value: object) -> SourceLocation | None:
                           tuple(_span(site) for site in inline_calls), cleanup)
 
 
-def _body(value: object, indices: set[str], references: set[str], functions: set[str]) -> list[Instruction]:
+def _body(value: object, indices: set[str], references: set[str], functions: set[str], version: int) -> list[Instruction]:
     if not isinstance(value, list):
         raise ValueError('body must be an array')
     body = []
@@ -228,7 +235,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         arms = raw.get('arms')
         if not isinstance(operands, list) or not isinstance(arms, list):
             raise ValueError('instruction operands and arms must be arrays')
-        operands = tuple(_operand(item) for item in operands)
+        call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
+        operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0)
+                         for index, item in enumerate(operands))
         if (origin is not None and tag == 'call_never_tail'
                 and (len(operands) != 1 or operands[0].kind != 'function' or arms or raw['result_type'] != 'void')):
             raise ValueError('invalid compiler error return call')
@@ -242,7 +251,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
             elif operand.kind == 'function':
                 functions.add(operand.value)
         body.append(Instruction(index, tag, '',
-                                [_body(arm, indices, references, functions) for arm in arms],
+                                [_body(arm, indices, references, functions, version) for arm in arms],
                                 operands=operands, source=_source(raw['source']),
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin))
     return body
@@ -289,7 +298,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     if name in result:
                         raise ValueError(f'duplicate function: {name}')
                     indices, references = set(), set()
-                    body = _body(record.get('body'), indices, references, function_refs)
+                    body = _body(record.get('body'), indices, references, function_refs, version)
                     if not body:
                         raise ValueError('empty function body')
                     missing = references - indices
@@ -300,7 +309,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     if source_digest is not None:
                         source_digest = _sha256(source_digest, 'source digest')
                     result[name] = [Function(name, [], body, _declaration(record.get('decl'), file), file, source_digest)]
-                elif kind == 'unsupported_identity' and version == 5:
+                elif kind == 'unsupported_identity' and version >= 5:
                     if record.keys() != {'kind', 'decl', 'file', 'source_digest'}:
                         raise ValueError('invalid unsupported identity record')
                     file = _string(record['file'], 'function file')

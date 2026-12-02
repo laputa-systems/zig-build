@@ -7,12 +7,12 @@ if __package__:
     from .contracts import match as contract_match
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
-    from .parser import Function, Instruction, Operand
+    from .parser import ExternalFunction, Function, Instruction, Operand
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
-    from parser import Function, Instruction, Operand
+    from parser import ExternalFunction, Function, Instruction, Operand
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -1620,8 +1620,10 @@ class Checker:
                     if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
                                              or contains_arena(argument, marker)):
                         state.ambiguous_arenas.add(marker)
-            self.unresolved.add((self.active[-1], state.loc, name or '<indirect>'))
-            self.unknown('unresolved-callee')
+            target = node.operands[0].value if node.operands else None
+            external = isinstance(target, ExternalFunction)
+            self.unresolved.add((self.active[-1], state.loc, target.symbol if external else name or '<indirect>'))
+            self.unknown('undeclared-external' if external else 'unresolved-callee')
             return done(Value(poison=True))
         callee = self.functions[name][0]
         if node.operands is None:

@@ -55,6 +55,21 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=5), dict(missing, id=FUNCTION_ID), FOOTER])
 
+    def test_external_callee_identifies_its_symbol_signature_and_declaration(self):
+        external = {'symbol': 'acquire', 'library': 'handles', 'signature': 'fn () callconv(.c) void',
+                    'declaration_sha256': 'e' * 64}
+        call = dict(NODE, tag='call', operands=[{'external': external}], result_type='void')
+        records = [dict(HEADER, version=6), dict(FUNC, body=[call]), FOOTER]
+        fn = self.parse(records)[FUNCTION_ID][0]
+        operand = fn.body[0].operands[0]
+        self.assertEqual(operand.kind, 'external')
+        self.assertEqual((operand.value.symbol, operand.value.library, operand.value.signature,
+                          operand.value.declaration_sha256), tuple(external.values()))
+        with self.assertRaises(ValueError):
+            self.parse([dict(HEADER, version=5), *records[1:]])
+        with self.assertRaises(ValueError):
+            self.parse([records[0], dict(FUNC, body=[dict(call, tag='ret')]), FOOTER])
+
     def test_typed_nodes_and_nested_references(self):
         node = {'index': 3, 'tag': 'call', 'operands': [
             {'function': FUNCTION_ID}, {'ref': 0}, {'type': '*u8'},

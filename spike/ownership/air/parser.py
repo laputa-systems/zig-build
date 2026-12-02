@@ -6,9 +6,17 @@ from pathlib import Path
 
 
 @dataclasses.dataclass(frozen=True)
+class ExternalFunction:
+    symbol: str
+    library: str | None
+    signature: str
+    declaration_sha256: str
+
+
+@dataclasses.dataclass(frozen=True)
 class Operand:
     kind: str
-    value: str | int | bool | None | tuple[Operand, ...]
+    value: str | int | bool | None | ExternalFunction | tuple[Operand, ...]
     type_name: str | None = None
 
 

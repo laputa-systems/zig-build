@@ -1,0 +1,63 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -301,6 +301,30 @@
+         },
+         else => try out.writeAll("{\"unsupported\":\"aggregate element\"}"),
+     }
++}
++
++fn writeExternalCallee(out: *std.Io.Writer, zcu: *Zcu, external: InternPool.Key.Extern) !void {
++    const ip = &zcu.intern_pool;
++    if (external.source != .syntax or ip.indexToFuncType(external.ty) == null)
++        return out.writeAll("{\"unsupported\":\"external callee declaration\"}");
++    const baseline: Zcu.LazySrcLoc.Baseline = .{ .inst = external.zir_index, .node = .main };
++    const file_index, const node = baseline.resolve(zcu) orelse
++        return out.writeAll("{\"unsupported\":\"external callee source\"}");
++    const tree = try zcu.fileByIndex(file_index).getTree(zcu);
++    var digest: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(tree.getNodeSource(node), &digest, .{});
++    const symbol = external.name.toSlice(ip);
++    const library = external.lib_name.toSlice(ip);
++    if (!std.unicode.utf8ValidateSlice(symbol) or (library != null and !std.unicode.utf8ValidateSlice(library.?)))
++        return out.writeAll("{\"unsupported\":\"external symbol encoding\"}");
++    const signature = try std.fmt.allocPrint(zcu.gpa, "{f}", .{Type.fromInterned(external.ty).fmt(zcu)});
++    defer zcu.gpa.free(signature);
++    try std.json.Stringify.value(.{ .external = .{
++        .symbol = symbol,
++        .library = library,
++        .signature = signature,
++        .declaration_sha256 = &std.fmt.bytesToHex(digest, .lower),
++    } }, .{}, out);
+ }
+ 
+ fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, refs: ?*References) !void {
+@@ -324,6 +348,10 @@
+                     try out.writeByte('}');
+                 },
+                 .big_int => try out.writeAll("{\"unsupported\":\"large integer\"}"),
++            },
++            .@"extern" => |external| {
++                if (callee) try writeExternalCallee(out, zcu, external)
++                else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+             },
+             .func => {
+                 if (callee) try writeCallee(out, zcu, interned, refs)
+@@ -351,6 +379,7 @@
+                             const nav = ip.getNav(nav_index);
+                             if (nav.resolved) |resolved| {
+                                 if (resolved.value != .none) switch (ip.indexToKey(resolved.value)) {
++                                    .@"extern" => |external| return writeExternalCallee(out, zcu, external),
+                                     .func => {
+                                         try writeCallee(out, zcu, resolved.value, refs);
+                                         return;
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 5),
++        .version = @as(u8, 6),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

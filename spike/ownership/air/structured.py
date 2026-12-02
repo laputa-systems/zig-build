@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
+from typing import Literal
 
 if __package__:
     from .parser import Function, Instruction, Operand, SourceLocation, SourceSpan
@@ -330,18 +331,29 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
     return result, digest.hexdigest()
 
 
-def select_roots(functions: dict[str, list[Function]], source: Path, marker: bytes | None) -> list[str]:
-    file_id = f'root:{source.name}'
-    entries = [(identity, bodies[0]) for identity, bodies in functions.items()
-               if len(bodies) == 1 and bodies[0].declaration.startswith(file_id + '::')
-               and bodies[0].source_file == source.name]
+def select_roots(functions: dict[str, list[Function]], source: Path, marker: bytes | None, *,
+                 scope: Literal['file', 'module'] = 'file') -> list[str]:
     data = source.read_bytes()
-    source_digest = hashlib.sha256(data).hexdigest()
-    if any(function.source_digest != source_digest for _, function in entries):
-        raise ValueError(f'{source}: root source digest mismatch')
+    digests = {source.name: hashlib.sha256(data).hexdigest()}
+    declaration = None
     if marker is not None:
         if data.count(marker) != 1:
             raise ValueError(f'{source}: expected one entry marker')
-        declaration = f'{file_id}::@{data.index(marker)}'
-        entries = [(identity, function) for identity, function in entries if function.declaration == declaration]
-    return sorted(identity for identity, _ in entries)
+        declaration = f'root:{source.name}::@{data.index(marker)}'
+    roots = []
+    for identity, bodies in functions.items():
+        if len(bodies) != 1:
+            continue
+        function = bodies[0]
+        file = function.source_file
+        if file is None or function.declaration is None or not function.declaration.startswith(f'root:{file}::'):
+            continue
+        if scope == 'file' and file != source.name:
+            continue
+        if file not in digests:
+            digests[file] = hashlib.sha256((source.parent / file).read_bytes()).hexdigest()
+        if digests[file] != function.source_digest:
+            raise ValueError(f'{source.parent / file}: root source digest mismatch')
+        if declaration is None or function.declaration == declaration:
+            roots.append(identity)
+    return sorted(roots)

@@ -199,7 +199,7 @@ The qualified build identity includes the downstream commit and dirty state. For
 
 ## Run the scoreboard
 
-The scoreboard runs one checker revision over six pinned corpora and fails on a wrong acceptance, an empty selection, or an input that differs from its pin. It grants no contract by corpus, so results describe programs the checker has not seen. The scoreboard and the structured corpus runner sample each compiler and checker process group against a 4 GiB resident memory limit. On an observed overrun they kill the group. The scoreboard records the case as `unproven`, and the structured corpus runner reports a failed run.
+The scoreboard runs one checker revision over six pinned corpora and fails on a wrong acceptance, an empty selection, or an input that differs from its pin. It grants no contract by corpus, so results describe programs the checker has not seen. For a library test build, the scoreboard checks instances from every analyzed source file in the module under test and verifies each file against its exported digest. The scoreboard and the structured corpus runner sample each compiler and checker process group against a 4 GiB resident memory limit. On an observed overrun they kill the group. The scoreboard records the case as `unproven`, and the structured corpus runner reports a failed run.
 
 Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary natively on macOS arm64. The self-hosted aarch64 backend grows without bound (`ZIG-3`). The scoreboard compiles with `-fno-emit-bin`, which is safe there.
 

@@ -203,7 +203,8 @@ def check_export(export: Path, case: Case, budget: int) -> list[dict]:
     functions, _ = read_export(export)
     results = []
     marker = None if case.entry == 'all' else case.entry.encode()
-    for root in select_roots(functions, case.source, marker):
+    scope = 'module' if case.build == 'test' and marker is None else 'file'
+    for root in select_roots(functions, case.source, marker, scope=scope):
         start = time.monotonic()
         result = Checker(functions, [], lambda _: '', case.mode == 'strict', budget, ALTERNATIVES).check(root)
         results.append({

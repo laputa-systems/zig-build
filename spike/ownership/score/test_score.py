@@ -121,6 +121,31 @@ class RunTest(unittest.TestCase):
 
 
 class ModuleGraphTest(unittest.TestCase):
+    def test_module_score_includes_sibling_files_and_excludes_runner_and_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'root.zig'
+            source.write_text('pub const helper = @import("helper.zig");')
+            helper = root / 'helper.zig'
+            helper.write_text('pub fn call() void {}')
+            records = [{'kind': 'header', 'schema': 'zig-ownership-export', 'version': 5,
+                        'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
+                        'target': 'x86_64-linux', 'optimize': 'debug', 'strip': True}]
+            for module, file in (('root', source), ('root', helper), ('dep/library', helper),
+                                 ('test_runner/ubsan_rt', helper)):
+                records.append({'kind': 'unsupported_identity', 'decl': f'{module}:{file.name}::@0',
+                                'file': file.name, 'source_digest': hashlib.sha256(file.read_bytes()).hexdigest()})
+            stream = b''.join((json.dumps(row) + '\n').encode() for row in records)
+            footer = {'kind': 'complete', 'functions': 4, 'sha256': hashlib.sha256(stream).hexdigest()}
+            export = root / 'facts.jsonl'
+            export.write_bytes(stream + (json.dumps(footer) + '\n').encode())
+            case = score.Case('bpoz-modules', 'library', source, '', 'test', 'all', 'valid')
+            self.assertCountEqual([row['root'] for row in score.check_export(export, case, 100)],
+                                  ['root:root.zig::@0', 'root:helper.zig::@0'])
+            helper.write_text('pub fn changed() void {}')
+            with self.assertRaisesRegex(ValueError, 'source digest mismatch'):
+                score.check_export(export, case, 100)
+
     def test_each_module_receives_only_its_own_imports(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)

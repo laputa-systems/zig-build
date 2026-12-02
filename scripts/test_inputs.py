@@ -14,6 +14,7 @@ from build import LLVM_VERSION, check_macho_dependencies, native_build_target, o
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
+from producer_pin import load_producer_revision
 from qualify import compare_native, failed_steps, native_matrix_args, native_os, run_matrix
 from release import TARGETS, assemble
 
@@ -308,6 +309,23 @@ def check_failed_step_names(work: Path) -> None:
         raise ValueError(f"failed step names differ: {failed_steps(log)}")
 
 
+def check_producer_pin(work: Path) -> None:
+    lock = work / "producer.lock.json"
+    revision = "a" * 40
+    lock.write_text(json.dumps({"producer_revision": revision}), encoding="utf-8")
+    if load_producer_revision(lock) != revision:
+        raise ValueError("producer pin reader changed a valid revision")
+    lock.write_text(json.dumps({"producer_revision": ""}), encoding="utf-8")
+    if load_producer_revision(lock) is not None:
+        raise ValueError("producer pin reader accepted an empty revision")
+    lock.write_text(json.dumps({"producer_revision": "not-a-commit"}), encoding="utf-8")
+    try:
+        load_producer_revision(lock)
+    except ValueError:
+        return
+    raise ValueError("producer pin reader accepted an invalid revision")
+
+
 def main() -> int:
     try:
         target = targets.native_target()
@@ -319,6 +337,7 @@ def main() -> int:
         check_build_cancellation(signal.SIGTERM)
         check_macho_allowlist()
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
+            check_producer_pin(Path(work))
             check_release_assembly(Path(work), source_lock.get("zig").version)
             check_sdk_archive_digest(Path(work))
             check_deterministic_package(Path(work), source_lock.get("zig").version)

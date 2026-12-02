@@ -1,0 +1,108 @@
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import score
+
+
+def record(expect: str, verdict: str, rule: str | None = None, rules: tuple[str, ...] = ()) -> score.Record:
+    return score.Record(corpus='c', id='i', root='r', slice='dev', expect=expect, rule=rule, verdict=verdict, rules=rules)
+
+
+class CorpusFiles:
+    def __init__(self, directory: str) -> None:
+        self.root = Path(directory)
+        self.source = self.root / 'case.zig'
+        self.source.write_text('pub fn main() void {}\n')
+        self.manifest = self.root / 'corpora/sample/cases.jsonl'
+        self.manifest.parent.mkdir(parents=True)
+        self.lock = self.root / 'corpora/corpora.lock.json'
+        self.write_manifest([{'id': 'case', 'base': 'repo', 'source': 'case.zig', 'build': 'exe', 'entry': 'pub fn main(',
+                              'expect': 'valid', 'sha256': hashlib.sha256(self.source.read_bytes()).hexdigest()}])
+        self.pin()
+
+    def write_manifest(self, cases: list[dict]) -> None:
+        self.manifest.write_text(''.join(json.dumps(case) + '\n' for case in cases))
+
+    def pin(self) -> None:
+        self.lock.write_text(json.dumps({'sample': {'manifest_sha256': hashlib.sha256(self.manifest.read_bytes()).hexdigest()}}))
+
+    def load(self, corpus: str = 'sample') -> list[score.Case]:
+        return score.load_cases(corpus, {'repo': self.root}, self.root / 'corpora', self.lock)
+
+
+class OutcomeTest(unittest.TestCase):
+    def test_accepting_an_invalid_case_fails_the_run(self) -> None:
+        summary = score.summarize([record('invalid', 'accepted'), record('valid', 'accepted')])
+        self.assertEqual(summary['c/dev']['wrong_acceptances'], 1)
+        self.assertEqual(score.failures(summary), ['c/dev: 1 wrong acceptances'])
+
+    def test_unproven_and_rejected_invalid_cases_do_not_fail_the_run(self) -> None:
+        summary = score.summarize([record('invalid', 'unproven'), record('invalid', 'rejected')])
+        self.assertEqual(score.failures(summary), [])
+
+    def test_a_rejection_under_another_rule_does_not_count_toward_the_rejection_rate(self) -> None:
+        summary = score.summarize([record('invalid', 'rejected', 'R1', ('R2',)), record('invalid', 'rejected', 'R1', ('R1',))])
+        self.assertEqual(summary['c/dev']['rejection_rate'], 0.5)
+
+    def test_rejecting_a_valid_case_is_a_false_rejection(self) -> None:
+        summary = score.summarize([record('valid', 'rejected'), record('valid', 'unproven'), record('valid', 'accepted')])
+        self.assertEqual(summary['c/dev']['false_rejections'], 1)
+        self.assertEqual(summary['c/dev']['acceptance_rate'], 0.3333)
+
+
+class PinTest(unittest.TestCase):
+    def test_an_empty_selection_fails(self) -> None:
+        with self.assertRaisesRegex(score.ScoreError, 'no cases selected'):
+            score.score([], lambda case: [], 1)
+
+    def test_an_empty_corpus_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            files.write_manifest([])
+            files.pin()
+            with self.assertRaisesRegex(score.ScoreError, 'corpus is empty'):
+                files.load()
+
+    def test_a_corpus_absent_from_the_lock_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(score.ScoreError, 'not pinned'):
+                CorpusFiles(directory).load('other')
+
+    def test_a_manifest_edited_after_pinning_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            files.manifest.write_text(files.manifest.read_text().replace('"valid"', '"invalid"'))
+            with self.assertRaisesRegex(score.ScoreError, 'does not match its pin'):
+                files.load()
+
+    def test_a_source_edited_after_pinning_fails_before_any_case_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            cases = files.load()
+            files.source.write_text('pub fn main() void { }\n')
+            ran = []
+            with self.assertRaisesRegex(score.ScoreError, 'source does not match its pin'):
+                score.score(cases, lambda case: ran.append(case) or [], 1)
+            self.assertEqual(ran, [])
+
+
+class MemoryLimitTest(unittest.TestCase):
+    def test_a_process_above_the_limit_is_killed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            hog = [sys.executable, '-c', 'import time; block = bytearray(400 << 20); time.sleep(60)']
+            with self.assertRaises(score.MemoryLimitExceeded):
+                score.run_capped(hog, Path(directory, 'out'), Path(directory, 'err'), limit_bytes=100 << 20)
+
+    def test_a_process_under_the_limit_reports_its_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            status, _ = score.run_capped([sys.executable, '-c', 'raise SystemExit(3)'], Path(directory, 'out'), Path(directory, 'err'))
+            self.assertEqual(status, 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

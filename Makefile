@@ -1,11 +1,12 @@
 export TMPDIR := $(CURDIR)/.work/tmp
 export BUILDLIB_CACHE := $(TMPDIR)/buildlib
 PYTHON := env -u BUILDLIB_SRC -u PYTHONPATH sh bootstrap/buildlib-run -- -B
+OWNERSHIP_SCORE_OUT ?= .work/tmp/ownership-score
 QUALIFIED_LOCK ?= $(CURDIR)/qualified.lock.json
 OUT_DIR ?= $(CURDIR)/dist/release
 TARGET ?= $(shell uname -m)-linux-musl
 
-.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test ownership-test verify release-check
+.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test ownership-test ownership-score verify release-check
 .DEFAULT_GOAL := build
 
 build:
@@ -50,6 +51,11 @@ test:
 ownership-test:
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) -m unittest discover -s spike/ownership/air
+	$(PYTHON) -m unittest discover -s spike/ownership/score
+
+ownership-score:
+	mkdir -p "$(TMPDIR)"
+	$(PYTHON) spike/ownership/score/score.py --compiler "$(OWNERSHIP_ZIG)" --out "$(OWNERSHIP_SCORE_OUT)" $(OWNERSHIP_SCORE_ARGS)
 
 release-check:
 	$(PYTHON) scripts/release.py "$(DIST)" "$(QUALIFIED_LOCK)"

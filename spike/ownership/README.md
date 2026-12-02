@@ -221,7 +221,7 @@ Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary
 
 3. Read `summary.json` and `records.jsonl` under `.work/tmp/ownership-score`.
 
-For BPOZ libraries, the scoreboard checks the pinned module build first. If its completed export contains no package-owned root, the scoreboard checks every test compilation under the pinned package’s `test` step. It stages the pinned revision in a temporary clone and retains the package’s module graph, generated inputs, filters, and target flags. Compiler failures, unreadable exports, and packages with no roots fail the run.
+For BPOZ libraries, the scoreboard checks the pinned module build first. If its completed export contains no package-owned root, the scoreboard checks every test compilation under the pinned package’s `test` step. It stages the pinned revision in a temporary clone and retains the package’s module graph, generated inputs, filters, and target flags. A malformed export gives each affected entry the reason `export:invalid-stream` and fails the run after the other entries are scored. Compiler failures and packages with no roots also fail the run.
 
 To run one corpus, add `--corpus <name>` to `OWNERSHIP_SCORE_ARGS`. To run the development slice alone, add `--slice dev`. The full run takes over an hour, so use it at milestones.
 

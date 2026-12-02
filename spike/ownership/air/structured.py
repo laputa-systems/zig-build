@@ -266,6 +266,10 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+class InvalidExport(ValueError):
+    pass
+
+
 def parse_export(path: str | Path) -> dict[str, list[Function]]:
     functions, _ = read_export(path)
     return functions
@@ -331,12 +335,12 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 if kind != 'complete':
                     records_digest.update(line)
             except (ValueError, RecursionError) as exc:
-                raise ValueError(f'{path}:{line_number}: {exc}') from exc
+                raise InvalidExport(f'{path}:{line_number}: {exc}') from exc
     if not complete:
-        raise ValueError(f'{path}: incomplete export')
+        raise InvalidExport(f'{path}: incomplete export')
     missing = function_refs - result.keys()
     if missing:
-        raise ValueError(f'{path}: unresolved function references: {sorted(missing)}')
+        raise InvalidExport(f'{path}: unresolved function references: {sorted(missing)}')
     return result, digest.hexdigest()
 
 

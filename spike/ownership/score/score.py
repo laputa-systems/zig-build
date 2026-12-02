@@ -382,6 +382,9 @@ def check_roots(cases: list[Case], export: Path, work: Path, budget: int, timing
         if len(cases) > 1:
             return [record for case in cases for record in check_roots([case], export, work, budget, timing)]
         return [case_record(cases[0], root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
+    if worker_status == os.EX_DATAERR:
+        return [case_record(case, root='-', verdict='unproven', reasons=('export:invalid-stream',), **timing)
+                for case in cases]
     if worker_status:
         case = cases[0]
         raise ScoreError(f'{case.corpus}/{case.id}: checker failed: {(work / "checker.err").read_text(errors="replace")[-600:]}')
@@ -508,9 +511,15 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     if sys.argv[1:2] == ['--check-export']:
+        from structured import InvalidExport
+
         export, entries, budget = sys.argv[2:]
-        with Path(entries).open() as lines:
-            json.dump(check_entries(Path(export), (decode_case(line) for line in lines), int(budget)), sys.stdout)
+        try:
+            with Path(entries).open() as lines:
+                json.dump(check_entries(Path(export), (decode_case(line) for line in lines), int(budget)), sys.stdout)
+        except InvalidExport as error:
+            print(error, file=sys.stderr)
+            return os.EX_DATAERR
         return 0
     args = parser().parse_args()
     roots = {'repo': SPIKE}

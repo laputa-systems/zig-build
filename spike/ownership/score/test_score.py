@@ -143,6 +143,22 @@ class RunTest(unittest.TestCase):
             self.assertEqual(rows[1].root, 'all')
             self.assertEqual(sum(group['wrong_acceptances'] for group in summary.values()), 1)
 
+    def test_invalid_shared_export_fails_each_entry_and_keeps_other_results(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            first, = files.load()
+            second = dataclasses.replace(first, id='sibling')
+            stream = files.root / 'facts'
+            stream.write_bytes(b'{"kind":"header"}\n')
+            rows = score.check_roots([first, second], stream, files.root, 100, {'export_bytes': stream.stat().st_size})
+            self.assertEqual([(r.id, r.verdict, r.reasons, r.export_bytes) for r in rows],
+                             [(case.id, 'unproven', ('export:invalid-stream',), stream.stat().st_size)
+                              for case in (first, second)])
+            rows.append(score.case_record(first, root='main', verdict='accepted'))
+            summary = score.summarize(rows)
+            self.assertEqual(sum(group['records'] for group in summary.values()), 3)
+            self.assertTrue(score.failures(summary))
+
     def test_group_memory_limit_preserves_independent_entry_results(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             files = CorpusFiles(directory)

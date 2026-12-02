@@ -1,0 +1,11 @@
+{
+ "compiler": {
+  "sha256": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
+  "version": "0.17.1"
+ },
+ "count": 450,
+ "mutants": 1721,
+ "run_seconds": 20,
+ "seed": 20261202,
+ "valid_programs": 450
+}

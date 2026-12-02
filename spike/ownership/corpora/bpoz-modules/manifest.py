@@ -1,4 +1,5 @@
 import argparse
+import base64
 import hashlib
 import json
 import subprocess
@@ -26,22 +27,72 @@ def require_file(bpoz: Path, relative: str, owner: str) -> Path:
     return path
 
 
+def fixture_identifier(path: str) -> str:
+    name = Path(path).name.removesuffix('.base64')
+    return name.replace('-', '_').replace('.', '_')
+
+
+def fixtures_source(bpoz: Path, paths: list[str], owner: str) -> str:
+    lines = ['fn zeros(comptime length: usize) *const [length:0]u8 {',
+             '    const bytes: [length:0]u8 = @splat(0);',
+             '    return &bytes;',
+             '}']
+    for path in sorted(paths):
+        decoded = base64.b64decode(require_file(bpoz, path, owner).read_bytes())
+        lines.append(f'pub const {fixture_identifier(path)} = zeros({len(decoded)});')
+    return '\n'.join(lines) + '\n'
+
+
+def import_target(spec: str) -> str:
+    return spec.rpartition('=')[2]
+
+
+def closure(registry: dict, imports: list[str], owner: str) -> list[str]:
+    seen: set[str] = set()
+    pending = [import_target(spec) for spec in imports]
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        if name not in registry:
+            raise ValueError(f'{owner}: import {name} is not in the module registry')
+        seen.add(name)
+        pending.extend(import_target(spec) for spec in registry[name]['imports'])
+    return sorted(seen)
+
+
+def module_entry(bpoz: Path, name: str, spec: dict) -> dict:
+    entry = {'name': name, 'imports': spec['imports']}
+    if 'generated' in spec:
+        entry['generated_source'] = spec['generated']
+    elif 'fixtures_from' in spec:
+        entry['generated_source'] = fixtures_source(bpoz, spec['fixtures_from'], f'module {name}')
+    else:
+        require_file(bpoz, spec['path'], f'module {name}')
+        entry.update(base=spec['base'], path=spec['path'])
+    return entry
+
+
 def cases(bpoz: Path, table: dict) -> list[dict]:
     present = sorted(path.name for path in (bpoz / 'libs').iterdir() if path.is_dir())
-    libraries, excluded = table['libraries'], table['excluded']
+    libraries, excluded, registry = table['libraries'], table['excluded'], table['modules']
     accounted = sorted(set(libraries) | set(excluded))
     if set(libraries) & set(excluded) or accounted != present:
         raise ValueError(f'modules.json does not cover libs/ exactly once: {sorted(set(present) ^ set(accounted))}')
     result = []
+    used: set[str] = set()
     for library, entry in sorted(libraries.items()):
         source = require_file(bpoz, entry['root'], library)
-        for name, path in entry['imports']:
-            require_file(bpoz, path, f'{library} import {name}')
+        names = closure(registry, entry['imports'], library)
+        used.update(names)
         result.append({
             'id': library, 'base': 'bpoz', 'source': entry['root'],
             'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'build': 'test', 'entry': 'all',
             'judge': 'root', 'expect': 'valid', 'libc': entry['libc'],
-            'modules': [[name, 'bpoz', path] for name, path in entry['imports']]})
+            'modules': [module_entry(bpoz, name, registry[name]) for name in names],
+            'root_imports': entry['imports']})
+    if unused := sorted(set(registry) - used):
+        raise ValueError(f'modules.json registers modules no case reaches: {unused}')
     return result
 
 

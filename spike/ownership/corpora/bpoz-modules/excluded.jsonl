@@ -1,12 +1,2 @@
-{"cause": "imports `fixtures`, a module the build generates from a write-file step, and `fastmem`, which needs its own generated `fastmem_options` module; nested dependencies and generated modules", "library": "compress"}
-{"cause": "imports `utf`, which needs its own generated `dispatch_options` module; nested dependency and generated option module", "library": "encoding"}
-{"cause": "imports the generated `fastmem_options` module", "library": "fastmem"}
-{"cause": "imports `http`, `stdx` and `compress`, whose own imports (`tls`, `fastmem`, `fixtures`, `aegis`) are nested dependencies; the build also generates option modules", "library": "grpc"}
-{"cause": "imports `tls`, `tls_nonblocking`, `quic-io` and generated `h3_options`; `http` and `tls` need their own nested dependencies", "library": "http"}
-{"cause": "imports `compress`, which needs nested `fastmem`, `aegis` and generated `fixtures` modules", "library": "image"}
-{"cause": "imports `spectra`, which needs nested `aegis` and `kernels_teddy` modules", "library": "regex"}
-{"cause": "its test root `src/test.zig` imports the generated `sshz_build_options` module and, at the baseline x86-64 CPU, reaches `std.crypto.aes.soft` code that fails to compile under this compiler (a CPU feature flag such as `-mcpu` would be needed)", "library": "ssh"}
-{"cause": "imports the generated `build_options` module", "library": "text"}
-{"cause": "its test root `src/test.zig` imports `fixtures` (which itself imports `testingx`), the generated `build_options` module and the translate-c `openssl_c` module, and links OpenSSL through libc", "library": "tls"}
-{"cause": "imports the generated `dispatch_options` module", "library": "utf"}
-{"cause": "imports `zlob`, a module over a translate-c header with nested `walker`, `dirent`, `zlob_flags` and `zlob_header` modules", "library": "walk"}
+{"cause": "its test root `src/test.zig` needs the generated `sshz_build_options` module, whose constants (23 algorithm flags, trace_level off, channel_capacity 4, version 0.1.0) are expressible; but at the baseline x86-64 CPU the AES-CTR path reaches `std.crypto.aes.soft` (`var i = 0;` at soft.zig:318 and :338, comptime_int must be const or comptime), which fails to compile under this compiler; BPOZ's build uses the native CPU, and the scorer has no `-mcpu` knob", "library": "ssh"}
+{"cause": "imports `zlob`, whose nested `zlob_core`, `zlob_flags` and `walker` modules reach `zlob_header`, a translate-c module over `include/zlob.h`; translate-c is out of scope and the module graph also needs `zio`", "library": "walk"}

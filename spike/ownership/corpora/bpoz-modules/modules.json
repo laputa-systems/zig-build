@@ -1,25 +1,12 @@
 {
  "excluded": {
-  "compress": "imports `fixtures`, a module the build generates from a write-file step, and `fastmem`, which needs its own generated `fastmem_options` module; nested dependencies and generated modules",
-  "encoding": "imports `utf`, which needs its own generated `dispatch_options` module; nested dependency and generated option module",
-  "fastmem": "imports the generated `fastmem_options` module",
-  "grpc": "imports `http`, `stdx` and `compress`, whose own imports (`tls`, `fastmem`, `fixtures`, `aegis`) are nested dependencies; the build also generates option modules",
-  "http": "imports `tls`, `tls_nonblocking`, `quic-io` and generated `h3_options`; `http` and `tls` need their own nested dependencies",
-  "image": "imports `compress`, which needs nested `fastmem`, `aegis` and generated `fixtures` modules",
-  "regex": "imports `spectra`, which needs nested `aegis` and `kernels_teddy` modules",
-  "ssh": "its test root `src/test.zig` imports the generated `sshz_build_options` module and, at the baseline x86-64 CPU, reaches `std.crypto.aes.soft` code that fails to compile under this compiler (a CPU feature flag such as `-mcpu` would be needed)",
-  "text": "imports the generated `build_options` module",
-  "tls": "its test root `src/test.zig` imports `fixtures` (which itself imports `testingx`), the generated `build_options` module and the translate-c `openssl_c` module, and links OpenSSL through libc",
-  "utf": "imports the generated `dispatch_options` module",
-  "walk": "imports `zlob`, a module over a translate-c header with nested `walker`, `dirent`, `zlob_flags` and `zlob_header` modules"
+  "ssh": "its test root `src/test.zig` needs the generated `sshz_build_options` module, whose constants (23 algorithm flags, trace_level off, channel_capacity 4, version 0.1.0) are expressible; but at the baseline x86-64 CPU the AES-CTR path reaches `std.crypto.aes.soft` (`var i = 0;` at soft.zig:318 and :338, comptime_int must be const or comptime), which fails to compile under this compiler; BPOZ's build uses the native CPU, and the scorer has no `-mcpu` knob",
+  "walk": "imports `zlob`, whose nested `zlob_core`, `zlob_flags` and `walker` modules reach `zlob_header`, a translate-c module over `include/zlob.h`; translate-c is out of scope and the module graph also needs `zio`"
  },
  "libraries": {
   "aho-corasick": {
    "imports": [
-    [
-     "testingx",
-     "libs/testingx/src/root.zig"
-    ]
+    "testingx"
    ],
    "libc": false,
    "root": "libs/aho-corasick/src/root.zig"
@@ -31,10 +18,7 @@
   },
   "bencode": {
    "imports": [
-    [
-     "stdx",
-     "libs/stdx/src/root.zig"
-    ]
+    "stdx"
    ],
    "libc": false,
    "root": "libs/bencode/src/root.zig"
@@ -43,6 +27,15 @@
    "imports": [],
    "libc": false,
    "root": "libs/cli/src/root.zig"
+  },
+  "compress": {
+   "imports": [
+    "fastmem",
+    "aegis=compress_aegis",
+    "fixtures=compress_fixtures"
+   ],
+   "libc": false,
+   "root": "libs/compress/src/root.zig"
   },
   "cpio": {
    "imports": [],
@@ -66,36 +59,66 @@
   },
   "dirs": {
    "imports": [
-    [
-     "known-folders",
-     "libs/dirs/known-folders.zig"
-    ]
+    "known-folders"
    ],
    "libc": false,
    "root": "libs/dirs/src/root.zig"
   },
+  "encoding": {
+   "imports": [
+    "utf"
+   ],
+   "libc": false,
+   "root": "libs/encoding/src/root.zig"
+  },
   "extract": {
    "imports": [
-    [
-     "archive",
-     "libs/archive/src/root.zig"
-    ],
-    [
-     "compress",
-     "libs/compress/src/root.zig"
-    ],
-    [
-     "rootfs",
-     "libs/rootfs/src/root.zig"
-    ]
+    "archive",
+    "compress",
+    "rootfs"
    ],
    "libc": false,
    "root": "libs/extract/src/root.zig"
+  },
+  "fastmem": {
+   "imports": [
+    "fastmem_options=fastmem_options_hooks"
+   ],
+   "libc": false,
+   "root": "libs/fastmem/src/root.zig"
+  },
+  "grpc": {
+   "imports": [
+    "http=http_without_h3",
+    "stdx",
+    "compress"
+   ],
+   "libc": true,
+   "root": "libs/grpc/src/root.zig"
   },
   "html": {
    "imports": [],
    "libc": false,
    "root": "libs/html/src/root.zig"
+  },
+  "http": {
+   "imports": [
+    "stdx",
+    "tls",
+    "tls_nonblocking",
+    "tls_std",
+    "quic-io=quic_io",
+    "h3_options=h3_options_on"
+   ],
+   "libc": true,
+   "root": "libs/http/src/root.zig"
+  },
+  "image": {
+   "imports": [
+    "compress"
+   ],
+   "libc": false,
+   "root": "libs/image/src/root.zig"
   },
   "ini": {
    "imports": [],
@@ -124,20 +147,14 @@
   },
   "patch": {
    "imports": [
-    [
-     "aegis",
-     "libs/patch/aegis.zig"
-    ]
+    "aegis"
    ],
    "libc": true,
    "root": "libs/patch/src/root.zig"
   },
   "pg": {
    "imports": [
-    [
-     "stdx",
-     "libs/stdx/src/root.zig"
-    ]
+    "stdx"
    ],
    "libc": false,
    "root": "libs/pg/src/root.zig"
@@ -158,14 +175,16 @@
    "root": "libs/protobuf/src/root.zig"
   },
   "quic": {
-   "imports": [
-    [
-     "tls",
-     "libs/tls/src/root.zig"
-    ]
-   ],
+   "imports": [],
    "libc": false,
    "root": "libs/quic/src/root.zig"
+  },
+  "regex": {
+   "imports": [
+    "spectra"
+   ],
+   "libc": false,
+   "root": "libs/regex/src/root.zig"
   },
   "rootfs": {
    "imports": [],
@@ -173,9 +192,12 @@
    "root": "libs/rootfs/src/root.zig"
   },
   "shakedown": {
-   "imports": [],
-   "libc": false,
-   "root": "libs/shakedown/src/root.zig"
+   "imports": [
+    "shakedown",
+    "zio"
+   ],
+   "libc": true,
+   "root": "libs/shakedown/tests/fault_sites.zig"
   },
   "sqlite": {
    "imports": [],
@@ -184,23 +206,40 @@
   },
   "stdx": {
    "imports": [
-    [
-     "testingx",
-     "libs/testingx/src/root.zig"
-    ]
+    "testingx"
    ],
    "libc": false,
    "root": "libs/stdx/src/root.zig"
   },
   "sys": {
-   "imports": [],
+   "imports": [
+    "sys",
+    "xsh_contract"
+   ],
    "libc": false,
-   "root": "libs/sys/src/root.zig"
+   "root": "libs/sys/tests/wire_test.zig"
   },
   "testingx": {
    "imports": [],
    "libc": false,
    "root": "libs/testingx/src/root.zig"
+  },
+  "text": {
+   "imports": [
+    "build_options=text_options"
+   ],
+   "libc": false,
+   "root": "libs/text/src/root.zig"
+  },
+  "tls": {
+   "imports": [
+    "build_options=tls_options",
+    "stdx",
+    "testingx",
+    "fixtures=tls_fixtures"
+   ],
+   "libc": true,
+   "root": "libs/tls/src/test_native.zig"
   },
   "toml": {
    "imports": [],
@@ -208,16 +247,15 @@
    "root": "libs/toml/src/root.zig"
   },
   "tracy": {
-   "imports": [],
+   "imports": [
+    "tracy_options"
+   ],
    "libc": false,
    "root": "libs/tracy/src/root.zig"
   },
   "trust": {
    "imports": [
-    [
-     "tls",
-     "libs/tls/src/root.zig"
-    ]
+    "tls"
    ],
    "libc": false,
    "root": "libs/trust/src/root.zig"
@@ -227,13 +265,15 @@
    "libc": false,
    "root": "libs/uring/src/root.zig"
   },
-  "websocket": {
+  "utf": {
    "imports": [
-    [
-     "http",
-     "libs/http/src/root.zig"
-    ]
+    "dispatch_options=utf_dispatch_pin"
    ],
+   "libc": false,
+   "root": "libs/utf/src/root.zig"
+  },
+  "websocket": {
+   "imports": [],
    "libc": false,
    "root": "libs/websocket/src/root.zig"
   },
@@ -242,5 +282,294 @@
    "libc": false,
    "root": "libs/yaml/src/root.zig"
   }
+ },
+ "modules": {
+  "aegis": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/patch/aegis.zig"
+  },
+  "archive": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/archive/src/root.zig"
+  },
+  "compress": {
+   "base": "bpoz",
+   "imports": [
+    "fastmem",
+    "aegis=compress_aegis",
+    "fixtures=compress_fixtures"
+   ],
+   "path": "libs/compress/src/root.zig"
+  },
+  "compress_aegis": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/compress/donor/aegis/src/root.zig"
+  },
+  "compress_fixtures": {
+   "fixtures_from": [
+    "libs/compress/src/brotli/dictionary.bin.base64",
+    "libs/compress/src/brotli/testdata/cli_golden_q9_w16.br.base64",
+    "libs/compress/src/flate/testdata/huffman-null-max.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-null-max.in.base64",
+    "libs/compress/src/flate/testdata/huffman-pi.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-rand-1k.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-rand-1k.in.base64",
+    "libs/compress/src/flate/testdata/huffman-rand-limit.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-rand-max.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-rand-max.in.base64",
+    "libs/compress/src/flate/testdata/huffman-shifts.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-text-shift.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-text.golden.base64",
+    "libs/compress/src/flate/testdata/huffman-zero.golden.base64",
+    "libs/compress/src/zstd/testdata/dict-100.bin.base64",
+    "libs/compress/src/zstd/testdata/dict-big.zst.base64",
+    "libs/compress/src/zstd/testdata/dict-missing-symbols.bin.base64",
+    "libs/compress/src/zstd/testdata/dict-s00-noid.zst.base64",
+    "libs/compress/src/zstd/testdata/dict-s00.zst.base64",
+    "libs/compress/src/zstd/testdata/dict-s01-r100.zst.base64",
+    "libs/compress/src/zstd/testdata/dict-s01-raw.zst.base64",
+    "libs/compress/src/zstd/testdata/dict-trained.bin.base64",
+    "libs/compress/src/zstd/testdata/dict-zero-weight.bin.base64",
+    "libs/compress/src/zstd/testdata/dict-zw.zst.base64",
+    "libs/compress/src/xz/testdata/xz-streams.corpus.base64",
+    "libs/compress/src/xz/testdata/xz-7zip.corpus.base64",
+    "libs/compress/src/xz/testdata/xz-invalid.corpus.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-1.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-2.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-3.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-4.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-5.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-6.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-7.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-8.bz2.base64",
+    "libs/compress/src/bzip2/testdata/large-ref-9.bz2.base64"
+   ],
+   "imports": []
+  },
+  "fastmem": {
+   "base": "bpoz",
+   "imports": [
+    "fastmem_options"
+   ],
+   "path": "libs/fastmem/src/root.zig"
+  },
+  "fastmem_options": {
+   "generated": "pub const X86Experiment = enum { auto, none, medium_layout, medium_entry, small_paths, x86f_pairs, x86f_chunks, x86f_zen4, x86f_source, x86f_dispatch, x86f_temporal, x86f_source64, x86g_temporal, x86g_medium };\npub const x86_experiment: X86Experiment = .auto;\npub const x86_dispatch_small_max: u32 = 128;\npub const x86_vec: ?u32 = null;\npub const x86_inline_max: ?u32 = null;\npub const x86_rep_movsb_min: ?u64 = null;\npub const x86_nt_min: ?u64 = null;\npub const x86_rep_stosb_min: ?u64 = null;\npub const x86_memset_nt_min: ?u64 = null;\npub const x86_alias_mask: ?u64 = null;\npub const x86_rep_src_align_mask: ?u64 = null;\npub const x86_rep_fwd_gap_min: ?u64 = null;\npub const x86_fwd_source_min: ?u64 = null;\npub const x86_copy_source_min: ?u64 = null;\npub const X86Variant = enum { auto, entry, high_regs, tiered, compact, medium_first, ymm_medium, straight_1k };\npub const x86_variant: X86Variant = .auto;\npub const small_copy: []const u8 = \"auto\";\npub const small_move: []const u8 = \"auto\";\npub const small_set: []const u8 = \"auto\";\npub const x86_small_masked_set: bool = true;\npub const mid_entry: []const u8 = \"auto\";\npub const x86_dispatch: bool = true;\npub const x86_test_hooks: bool = false;\npub const instance: []const u8 = \"0000000000000000\";\npub const x86_resolver_trap: bool = false;\npub const export_kernels: bool = false;\n",
+   "imports": []
+  },
+  "fastmem_options_hooks": {
+   "generated": "pub const X86Experiment = enum { auto, none, medium_layout, medium_entry, small_paths, x86f_pairs, x86f_chunks, x86f_zen4, x86f_source, x86f_dispatch, x86f_temporal, x86f_source64, x86g_temporal, x86g_medium };\npub const x86_experiment: X86Experiment = .auto;\npub const x86_dispatch_small_max: u32 = 128;\npub const x86_vec: ?u32 = null;\npub const x86_inline_max: ?u32 = null;\npub const x86_rep_movsb_min: ?u64 = null;\npub const x86_nt_min: ?u64 = null;\npub const x86_rep_stosb_min: ?u64 = null;\npub const x86_memset_nt_min: ?u64 = null;\npub const x86_alias_mask: ?u64 = null;\npub const x86_rep_src_align_mask: ?u64 = null;\npub const x86_rep_fwd_gap_min: ?u64 = null;\npub const x86_fwd_source_min: ?u64 = null;\npub const x86_copy_source_min: ?u64 = null;\npub const X86Variant = enum { auto, entry, high_regs, tiered, compact, medium_first, ymm_medium, straight_1k };\npub const x86_variant: X86Variant = .auto;\npub const small_copy: []const u8 = \"auto\";\npub const small_move: []const u8 = \"auto\";\npub const small_set: []const u8 = \"auto\";\npub const x86_small_masked_set: bool = true;\npub const mid_entry: []const u8 = \"auto\";\npub const x86_dispatch: bool = true;\npub const x86_test_hooks: bool = true;\npub const instance: []const u8 = \"0000000000000000\";\npub const x86_resolver_trap: bool = false;\npub const export_kernels: bool = false;\n",
+   "imports": []
+  },
+  "h3_options_off": {
+   "generated": "pub const enabled: bool = false;\n",
+   "imports": []
+  },
+  "h3_options_on": {
+   "generated": "pub const enabled: bool = true;\n",
+   "imports": []
+  },
+  "http_without_h3": {
+   "base": "bpoz",
+   "imports": [
+    "stdx",
+    "tls",
+    "tls_nonblocking",
+    "tls_std",
+    "h3_options=h3_options_off"
+   ],
+   "path": "libs/http/src/root.zig"
+  },
+  "known-folders": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/dirs/known-folders.zig"
+  },
+  "quic": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/quic/src/root.zig"
+  },
+  "quic_io": {
+   "base": "bpoz",
+   "imports": [
+    "quic",
+    "quic-tls=quic_tls"
+   ],
+   "path": "libs/quic/src/io.zig"
+  },
+  "quic_tls": {
+   "base": "bpoz",
+   "imports": [
+    "quic",
+    "tls"
+   ],
+   "path": "libs/quic/src/tls.zig"
+  },
+  "regex_aegis": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/regex/deps/aegis/src/root.zig"
+  },
+  "regex_avx2": {
+   "base": "bpoz",
+   "imports": [
+    "kernels_teddy=regex_teddy"
+   ],
+   "path": "libs/regex/donor/src/kernels/x86_avx2.zig"
+  },
+  "regex_ladar": {
+   "base": "bpoz",
+   "imports": [
+    "aegis=regex_aegis"
+   ],
+   "path": "libs/regex/deps/ladar/src/cpu.zig"
+  },
+  "regex_ssse3": {
+   "base": "bpoz",
+   "imports": [
+    "kernels_teddy=regex_teddy"
+   ],
+   "path": "libs/regex/donor/src/kernels/x86_ssse3.zig"
+  },
+  "regex_teddy": {
+   "base": "bpoz",
+   "imports": [
+    "aegis=regex_aegis"
+   ],
+   "path": "libs/regex/donor/src/kernels/teddy.zig"
+  },
+  "regex_xenoglyph": {
+   "base": "bpoz",
+   "imports": [
+    "aegis=regex_aegis"
+   ],
+   "path": "libs/regex/deps/xenoglyph/src/xenoglyph.zig"
+  },
+  "rootfs": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/rootfs/src/root.zig"
+  },
+  "shakedown": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/shakedown/src/root.zig"
+  },
+  "spectra": {
+   "base": "bpoz",
+   "imports": [
+    "aegis=regex_aegis",
+    "xenoglyph=regex_xenoglyph",
+    "ladar=regex_ladar",
+    "kernels_teddy=regex_teddy",
+    "kernels_x86_ssse3=regex_ssse3",
+    "kernels_x86_avx2=regex_avx2"
+   ],
+   "path": "libs/regex/donor/src/spectra.zig"
+  },
+  "stdx": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/stdx/src/root.zig"
+  },
+  "sys": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/sys/src/root.zig"
+  },
+  "testingx": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "libs/testingx/src/root.zig"
+  },
+  "text_options": {
+   "generated": "pub const conformance_dir: []const u8 = \"\";\n",
+   "imports": []
+  },
+  "tls": {
+   "base": "bpoz",
+   "imports": [
+    "build_options=tls_options",
+    "stdx"
+   ],
+   "path": "libs/tls/src/root.zig"
+  },
+  "tls_fixtures": {
+   "base": "bpoz",
+   "imports": [
+    "testingx"
+   ],
+   "path": "libs/tls/tests/fixtures/fixtures.zig"
+  },
+  "tls_nonblocking": {
+   "base": "bpoz",
+   "imports": [
+    "tls"
+   ],
+   "path": "libs/tls/integrations/tls-nonblocking/src/root.zig"
+  },
+  "tls_options": {
+   "generated": "pub const Crypto = enum { auto, native, openssl, @\"aws-lc\", boringssl };\npub const crypto: Crypto = .native;\npub const crypto_approved_only: bool = false;\n",
+   "imports": []
+  },
+  "tls_std": {
+   "base": "bpoz",
+   "imports": [
+    "tls"
+   ],
+   "path": "libs/tls/integrations/tls-std/src/root.zig"
+  },
+  "tracy_options": {
+   "generated": "pub const enable: bool = false;\npub const enable_allocation: bool = false;\npub const enable_callstack: bool = false;\npub const enable_on_demand: bool = false;\n",
+   "imports": []
+  },
+  "utf": {
+   "base": "bpoz",
+   "imports": [
+    "dispatch_options=utf_dispatch"
+   ],
+   "path": "libs/utf/src/root.zig"
+  },
+  "utf_dispatch": {
+   "generated": "pub const Role = enum { off, main, kernel, tables };\npub const role: Role = .main;\npub const prefix: []const u8 = \"utf_00000000\";\npub const pin: bool = false;\n",
+   "imports": []
+  },
+  "utf_dispatch_pin": {
+   "generated": "pub const Role = enum { off, main, kernel, tables };\npub const role: Role = .main;\npub const prefix: []const u8 = \"utf_00000000\";\npub const pin: bool = true;\n",
+   "imports": []
+  },
+  "xsh_contract": {
+   "base": "bpoz",
+   "imports": [],
+   "path": "tests/xsh-contract/contract.zig"
+  },
+  "zio": {
+   "base": "bpoz",
+   "imports": [
+    "zio_build_options=zio_options"
+   ],
+   "path": "vendor/zio/src/zio.zig"
+  },
+  "zio_options": {
+   "generated": "pub const backend: ?[]const u8 = null;\npub const scheduling: []const u8 = \"work_stealing\";\npub const resolve_beneath_mode: []const u8 = \"strict\";\npub const no_hacks: bool = false;\npub const scheduler_metrics: bool = true;\npub const debug_cancel: bool = false;\n",
+   "imports": []
+  }
+ },
+ "notes": {
+  "compress_fixtures": "BPOZ builds this module from a write-file step that decodes committed base64 fixtures; manifest.py emits one constant per fixture with the decoded length and zero bytes, so types match and contents do not",
+  "fastmem_options": "values for x86_64-linux at the baseline CPU: dispatch on, test hooks off; fastmem_options_hooks is the fastmem test module (test hooks on); instance is a fixed placeholder for a path-derived hash",
+  "grpc": "grpc defaults to crypto auto standalone, which needs libcrypto headers; the root build passes native, which is modelled here",
+  "http": "the BPOZ root build opens http with h3 on and crypto native, so http imports quic-io and h3_options enabled; grpc opens http with h3 off, hence http_without_h3",
+  "regex": "BPOZ compiles the ssse3 and avx2 kernel modules with extra CPU features; the scorer has no per-module CPU option so they compile at baseline",
+  "shakedown": "BPOZ tests only tests/fault_sites.zig, which imports shakedown and zio",
+  "sys": "BPOZ tests tests/wire_test.zig, linux_test.zig, unix_test.zig, xsh_contract.zig, netlink_test.zig, consumer_check.zig and privileged_test.zig, never src/root.zig; wire_test.zig is used as the widest test of the library own module",
+  "tls": "default native crypto backend; tests are src/test_native.zig and src/test_native_core.zig, the first is used; libc is on because src/entropy.zig references std.c",
+  "tracy": "BPOZ tests src/root.zig itself (with tracy_options all false) and docs/examples/root.zig",
+  "utf_dispatch": "baseline x86-64 selects runtime dispatch (role main); utf_dispatch_pin is utf own test build (pin on); prefix is a fixed placeholder for a hash",
+  "yaml": "BPOZ tests src/root.zig itself, which pulls in every src/*_test.zig, plus test/ and examples/ roots that import the yaml module"
  }
 }

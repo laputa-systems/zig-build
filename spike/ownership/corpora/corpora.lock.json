@@ -8,6 +8,9 @@
  "fixtures": {
   "manifest_sha256": "44387da2ee8b969565c85e871cabb157d2c10fe086165bbd8dc59533e81ce4dc"
  },
+ "juliet": {
+  "manifest_sha256": "0ca62c93e8182c5977b9a639cd3cd2d436981a44c94ee25c6592a5a676beaa4b"
+ },
  "rust-parity": {
   "manifest_sha256": "1f3764ca3dde5d3ca09ac5afa51812386562e927b0bfea78d2d35fd42cb1d0c3"
  },

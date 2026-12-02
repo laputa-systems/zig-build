@@ -25,6 +25,15 @@ def observe(compiler: Path, source: Path, work: Path) -> ExternalFunction:
     result = Checker(functions, [], lambda _: '', False).check(root)
     if result['verdict'] != 'unproven' or 'undeclared-external' not in result['unproven']:
         raise ValueError(f'external call without a contract: {result}')
+    for marker in (b'export fn converted(', b'export fn castLocal('):
+        (converted,) = select_roots(functions, source, marker)
+        (call,) = (node for node in functions[converted][0].body if node.tag == 'call')
+        operand = call.operands[0]
+        if operand.kind != 'unsupported' or operand.value != 'callee signature mismatch':
+            raise ValueError(f'cast call bound to a declaration: {operand}')
+        result = Checker(functions, [], lambda _: '', False).check(converted)
+        if result['verdict'] != 'unproven':
+            raise ValueError(f'cast call needs proof of its signature: {result}')
     return target
 
 
@@ -33,7 +42,16 @@ def main(compiler: Path) -> None:
         work = Path(directory)
         source = work / 'handles.zig'
         program = ('extern "c" fn release(ptr: ?*anyopaque) void;\n'
-                   'export fn destroy(ptr: ?*anyopaque) void { release(ptr); }\n')
+                   'export fn destroy(ptr: ?*anyopaque) void { release(ptr); }\n'
+                   'fn local(ptr: ?*anyopaque) callconv(.c) void { _ = ptr; }\n'
+                   'export fn converted(ptr: usize) void {\n'
+                   '    const f: *const fn (usize) callconv(.c) void = @ptrCast(&release);\n'
+                   '    f(ptr);\n'
+                   '}\n'
+                   'export fn castLocal(ptr: usize) void {\n'
+                   '    const f: *const fn (usize) callconv(.c) void = @ptrCast(&local);\n'
+                   '    f(ptr);\n'
+                   '}\n')
         source.write_text(program)
         original = observe(compiler, source, work)
         source.write_text('\n' + program)

@@ -1,0 +1,11 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -379,6 +379,8 @@
+                         .nav => |nav_index| {
+                             const nav = ip.getNav(nav_index);
+                             if (nav.resolved) |resolved| {
++                                if (ip.indexToKey(ptr.ty).ptr_type.child != resolved.type)
++                                    return out.writeAll("{\"unsupported\":\"callee signature mismatch\"}");
+                                 if (resolved.value != .none) switch (ip.indexToKey(resolved.value)) {
+                                     .@"extern" => |external| return writeExternalCallee(out, zcu, external),
+                                     .func => {

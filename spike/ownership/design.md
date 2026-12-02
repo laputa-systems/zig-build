@@ -137,7 +137,7 @@ Source spans carry one-based file coordinates. The optional source context conta
 
 Operands carry instruction references, types, function instances, or typed values. Version 4 carries aggregate elements in order and identifies undefined elements explicitly. Aggregate expansion emits an unsupported operand when it reaches the node or nesting budget. An address of a file-scope declaration uses the same stable declaration key as a function. The checker can establish the address's lifetime and must establish the pointee's contents separately. The checker normalizes these operands directly into the existing Python interpreter. Every analyzed instance contributes a record regardless of the contract set.
 
-Version 6 identifies direct calls to external function declarations by linkage symbol, optional library, function signature and SHA-256 of the declaration's source bytes. Moving the declaration preserves its digest. An unbound external callee is unproven and its symbol appears in the unresolved-call report.
+Version 6 identifies direct calls to external function declarations by linkage symbol, optional library, function signature and SHA-256 of the declaration's source bytes. Moving the declaration preserves its digest. An unbound external callee is unproven and its symbol appears in the unresolved-call report. A function pointer cast to a different signature has an unsupported call target, including when its original declaration has an analyzed body.
 
 ### 3.2 Stable identities
 

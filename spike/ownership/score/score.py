@@ -337,7 +337,16 @@ def score(cases: list[Case], check: Callable[[list[Case]], list[Record]], jobs: 
 
 
 def failures(summary: dict) -> list[str]:
-    return [f'{name}: {entry["wrong_acceptances"]} wrong acceptances' for name, entry in summary.items() if entry['wrong_acceptances']]
+    failed = []
+    for name, group in summary.items():
+        if group['wrong_acceptances']:
+            failed.append(f'{name}: {group["wrong_acceptances"]} wrong acceptances')
+        if group['false_rejections']:
+            failed.append(f'{name}: false rejections ({group["false_rejections"]})')
+        for reason, count in sorted(group['unproven_reasons'].items()):
+            if reason.startswith('export:'):
+                failed.append(f'{name}: {reason} ({count})')
+    return failed
 
 
 def write_atomically(path: Path, text: str) -> None:
@@ -358,7 +367,7 @@ def positive(text: str) -> int:
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
-        description='Score one checker revision over the pinned ownership corpora. Exits 1 on a wrong acceptance, an empty selection, or an unpinned input. Every compiler and checker process is killed above 4 GiB resident memory and its case is recorded as unproven.',
+        description='Score one checker revision over the pinned ownership corpora. Exits 1 on a wrong acceptance, a false rejection, an export failure, an empty selection, or an unpinned input. Every compiler and checker process is killed above 4 GiB resident memory and its case is recorded as unproven.',
         epilog='Example: score.py --compiler /path/to/zig --corpus clients --input bpoz=/path/to/big-pile-of-zig --out .work/tmp/score-out')
     result.add_argument('--compiler', required=True, type=Path, help='ownership-export compiler')
     result.add_argument('--corpus', action='append', help='corpus to run; repeat for several; default is every pinned corpus')

@@ -53,8 +53,15 @@ class OutcomeTest(unittest.TestCase):
 
     def test_rejecting_a_valid_case_is_a_false_rejection(self) -> None:
         summary = score.summarize([record('valid', 'rejected'), record('valid', 'unproven'), record('valid', 'accepted')])
+        self.assertEqual(score.failures(summary), ['c/dev: false rejections (1)'])
         self.assertEqual(summary['c/dev']['false_rejections'], 1)
         self.assertEqual(summary['c/dev']['acceptance_rate'], 0.3333)
+
+    def test_unproven_export_failures_fail_the_run_with_their_reason(self) -> None:
+        rows = [dataclasses.replace(record('valid', 'unproven'), reasons=(reason,))
+                for reason in ('export:no-root-instance', 'export:memory-limit', 'budget:visits')]
+        self.assertEqual(score.failures(score.summarize(rows)),
+                         ['c/dev: export:memory-limit (1)', 'c/dev: export:no-root-instance (1)'])
 
 
 class PinTest(unittest.TestCase):

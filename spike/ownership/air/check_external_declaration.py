@@ -25,6 +25,11 @@ def observe(compiler: Path, source: Path, work: Path) -> ExternalFunction:
     result = Checker(functions, [], lambda _: '', False).check(root)
     if result['verdict'] != 'unproven' or 'undeclared-external' not in result['unproven']:
         raise ValueError(f'external call without a contract: {result}')
+    (callback,) = select_roots(functions, source, b'export fn callback(')
+    (local,) = select_roots(functions, source, b'noinline fn local(')
+    (call,) = (node for node in functions[callback][0].body if node.tag == 'call')
+    if (call.operands[0].kind, call.operands[0].value) != ('function', local):
+        raise ValueError('a matching callback lost its noinline declaration')
     for marker in (b'export fn converted(', b'export fn castLocal('):
         (converted,) = select_roots(functions, source, marker)
         (call,) = (node for node in functions[converted][0].body if node.tag == 'call')
@@ -43,7 +48,11 @@ def main(compiler: Path) -> None:
         source = work / 'handles.zig'
         program = ('extern "c" fn release(ptr: ?*anyopaque) void;\n'
                    'export fn destroy(ptr: ?*anyopaque) void { release(ptr); }\n'
-                   'fn local(ptr: ?*anyopaque) callconv(.c) void { _ = ptr; }\n'
+                   'noinline fn local(ptr: ?*anyopaque) callconv(.c) void { _ = ptr; }\n'
+                   'export fn callback(ptr: ?*anyopaque) void {\n'
+                   '    const f: *const fn (?*anyopaque) callconv(.c) void = &local;\n'
+                   '    f(ptr);\n'
+                   '}\n'
                    'export fn converted(ptr: usize) void {\n'
                    '    const f: *const fn (usize) callconv(.c) void = @ptrCast(&release);\n'
                    '    f(ptr);\n'

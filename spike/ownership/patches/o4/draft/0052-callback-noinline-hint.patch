@@ -1,0 +1,26 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -326,6 +326,14 @@
+         .signature = signature,
+         .declaration_sha256 = &std.fmt.bytesToHex(digest, .lower),
+     } }, .{}, out);
++}
++
++fn sameCalleeSignature(ip: *const InternPool, pointer_child: InternPool.Index, declaration: InternPool.Index) bool {
++    if (pointer_child == declaration) return true;
++    var pointer_type = ip.indexToFuncType(pointer_child) orelse return false;
++    const declaration_type = ip.indexToFuncType(declaration) orelse return false;
++    pointer_type.is_noinline = declaration_type.is_noinline;
++    return pointer_type.eql(declaration_type, ip);
+ }
+ 
+ fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, refs: ?*References) !void {
+@@ -379,7 +387,7 @@
+                         .nav => |nav_index| {
+                             const nav = ip.getNav(nav_index);
+                             if (nav.resolved) |resolved| {
+-                                if (ip.indexToKey(ptr.ty).ptr_type.child != resolved.type)
++                                if (!sameCalleeSignature(ip, ip.indexToKey(ptr.ty).ptr_type.child, resolved.type))
+                                     return out.writeAll("{\"unsupported\":\"callee signature mismatch\"}");
+                                 if (resolved.value != .none) switch (ip.indexToKey(resolved.value)) {
+                                     .@"extern" => |external| return writeExternalCallee(out, zcu, external),

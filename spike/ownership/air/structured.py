@@ -48,7 +48,7 @@ def _sha256(value: object, label: str) -> str:
 def _declaration(value: object, file: str | None = None) -> str:
     declaration = _string(value, 'declaration')
     key = re.fullmatch(
-        r'(?:root|std|dep(?:/[A-Za-z0-9_-]+)+):([^:]+)::(@(?:0|[1-9][0-9]*)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
+        r'(?:root|test_runner|std|dep(?:/[A-Za-z0-9_-]+)+):([^:]+)::(@(?:0|[1-9][0-9]*)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
         declaration,
     )
     if (not key or (file is not None and key[1] != file) or '\\' in key[1]
@@ -60,7 +60,7 @@ def _declaration(value: object, file: str | None = None) -> str:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] != 4):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -266,7 +266,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
     records_digest = hashlib.sha256()
     result = {}
     function_refs = set()
-    header = False
+    version = None
     complete = False
     with open(path, 'rb') as stream:
         for line_number, line in enumerate(stream, 1):
@@ -276,9 +276,9 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     raise ValueError('unterminated export record')
                 record = _object(json.loads(line.decode('utf-8'), object_pairs_hook=_unique_object), 'record')
                 kind = record.get('kind')
-                if not header:
+                if version is None:
                     _header(record)
-                    header = True
+                    version = record['version']
                 elif complete:
                     raise ValueError('record after complete footer')
                 elif kind == 'func':
@@ -299,6 +299,14 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     if source_digest is not None:
                         source_digest = _sha256(source_digest, 'source digest')
                     result[name] = [Function(name, [], body, _declaration(record.get('decl'), file), file, source_digest)]
+                elif kind == 'unsupported_identity' and version == 5:
+                    if record.keys() != {'kind', 'decl', 'file', 'source_digest'}:
+                        raise ValueError('invalid unsupported identity record')
+                    file = _string(record['file'], 'function file')
+                    declaration = _declaration(record['decl'], file)
+                    source_digest = _sha256(record['source_digest'], 'source digest')
+                    name = f'unsupported:{line_number}'
+                    result[name] = [Function(name, [], [], declaration, file, source_digest, unsupported_identity=True)]
                 elif kind == 'complete':
                     count = _index(record.get('functions'), 'function count')
                     if not result or count != len(result):

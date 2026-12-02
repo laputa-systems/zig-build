@@ -28,6 +28,33 @@ class StructuredTests(unittest.TestCase):
             path.write_bytes(data)
             return parse_export(path)
 
+    def test_unidentified_instances_remain_unproven_without_affecting_other_roots(self):
+        from checker import Checker
+
+        missing = {'kind': 'unsupported_identity', 'decl': 'root:main.zig::@11',
+                   'file': 'main.zig', 'source_digest': 'a' * 64}
+        ordinary = dict(FUNC, body=[dict(NODE, tag='ret_safe', operands=[{'constant': None}])])
+        caller = dict(FUNC, id='d' * 64, decl='root:main.zig::@22',
+                      body=[dict(NODE, tag='call', operands=[{'unsupported': 'callee identity or body unavailable'}],
+                                 result_type='void'), dict(NODE, index=1, operands=[{'constant': None}])])
+        functions = self.parse([dict(HEADER, version=5), ordinary, caller, missing, missing,
+                                dict(FOOTER, functions=4)])
+        self.assertEqual(len(functions), 4)
+        for identity in functions:
+            result = Checker(functions, [], lambda _: '', False).check(identity)
+            if identity == FUNCTION_ID:
+                self.assertEqual(result['verdict'], 'accepted')
+            elif identity == caller['id']:
+                self.assertEqual(result['verdict'], 'unproven')
+                self.assertIn('unresolved-callee', result['unproven'])
+            else:
+                self.assertEqual(result['verdict'], 'unproven')
+                self.assertEqual(result['unproven'], ['unsupported:instance-identity'])
+        with self.assertRaises(ValueError):
+            self.parse([HEADER, missing, FOOTER])
+        with self.assertRaises(ValueError):
+            self.parse([dict(HEADER, version=5), dict(missing, id=FUNCTION_ID), FOOTER])
+
     def test_typed_nodes_and_nested_references(self):
         node = {'index': 3, 'tag': 'call', 'operands': [
             {'function': FUNCTION_ID}, {'ref': 0}, {'type': '*u8'},

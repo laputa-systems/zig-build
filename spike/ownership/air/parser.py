@@ -48,6 +48,7 @@ class Function:
     declaration: str | None = None
     source_file: str | None = None
     source_digest: str | None = None
+    unsupported_identity: bool = False
 
     @property
     def body(self) -> list[Instruction]:

@@ -2711,7 +2711,10 @@ class Checker:
                 arg_type = node.text if node.operands is None else node.result_type or ''
                 loc = (source_line(self.source_for(name), name), 1) if node.operands is None else instruction_location(node)
                 args.append(Value(frozenset([Token(region, (), loc)])) if pointer_type(arg_type) or 'mem.Allocator' in arg_type else Value())
-        self.function(fn, state, args, name)
+        if fn.unsupported_identity:
+            self.unknown('unsupported:instance-identity')
+        else:
+            self.function(fn, state, args, name)
         verdict = 'rejected' if self.violations else 'unproven' if self.unproven else 'accepted'
         result: CheckResult = {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'contract_instances': sorted(self.contract_instances), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
         if fn.declaration is not None:

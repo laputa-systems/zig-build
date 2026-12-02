@@ -687,3 +687,13 @@ To measure the cost of rechecking an edit, the stripped SQLite copy client ran f
 | Canonical export, 13,297,496 bytes | 2.988 s (2.963–3.042) | 2.974 s (2.953–3.091) |
 
 Keep R4 opt-in. It distinguished the overlapping fixture, while lifetime checking alone found every client violation. The measured scope supports checking these clients explicitly. The warm edit still required a complete export and a separate checker invocation.
+
+### Native x86-64 Linux qualification
+
+The native Stage 2 build at `677c734d2` matched the development run on all 112 exports. For every fixture, client, and strip setting, both checker modes agreed on verdicts, violation locations, and reasons for unproven results. Each mode accepted four client roots and rejected four with exactly one R1 per rejection. All eight client roots listed their trusted instances and left no unresolved calls, missing effects, parameter requirements, or unproven reasons.
+
+The Stage 2 specialization check emitted identical bytes from independent caches for each strip and trace setting. A deliberate Sema error produced no stream. The allocator check accepted the live root and reported one R1 for the stale root in both strip settings, with the inline invalidation and deferred cleanup locations preserved.
+
+The compiler SHA-256 and installed build ID are recorded with the native bootstrap and cache controls. [Ownership compiler build](../build-entry.md)
+
+To reproduce the matrix, run the two corpus commands with the installed Stage 2 binary as `OWNERSHIP_ZIG` and BPOZ at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. Both commands run at `k = 4` and a budget of 2,000,000 visits per root. Compare the JSONL by case and strip setting, including each mode's verdict, violations, and unproven reasons. Run `check_compiler_export.py` and `check_allocator_export.py` against the same Stage 2 binary. This run used a container with one CPU, a 10 GiB memory limit, and zero swap. [Corpus and focused checks](../README.md)

@@ -1,6 +1,6 @@
 # Ownership-checked Zig: O4 export and checker design
 
-Status: the owner approved the O4 design on 2026-12-01. Implementation and qualification are in progress. The textual AIR prototype implements part of the bounded ownership model below; its current results are in `air/RESULTS.md`. All compiler citations refer to the pinned, unpatched Zig 0.17.1 source at `.work/tmp/source/zig-0.17.1`. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`.
+The owner approved the O4 design on 2026-12-01. The canonical exporter and checker passed the O4 and O5 qualification gates. Compiler citations refer to the pinned, unpatched Zig 0.17.1 source. Fixture paths are relative to `spike/ownership/fixtures/` on `spike/ownership`. [Qualification results](air/RESULTS.md)
 
 ## Owner decisions (2026-11-30)
 

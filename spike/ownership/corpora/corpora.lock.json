@@ -1,4 +1,7 @@
 {
+ "bpoz-modules": {
+  "manifest_sha256": "14ea13190136e860b48182c6914c0606985c5c841052b70a9089535f9a0c3084"
+ },
  "clients": {
   "manifest_sha256": "278274fd1046c3bea1401ca8d935d39eb0b922ea3690a773a1fe97598d9b00f7"
  },
@@ -7,5 +10,8 @@
  },
  "rust-parity": {
   "manifest_sha256": "1f3764ca3dde5d3ca09ac5afa51812386562e927b0bfea78d2d35fd42cb1d0c3"
+ },
+ "variants": {
+  "manifest_sha256": "426711b335ce48f8c2f0f9504fe0d76828188fcd1dc1f58ff00ac5ad832c27d0"
  }
 }

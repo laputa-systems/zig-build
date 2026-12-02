@@ -1,0 +1,169 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -10,13 +10,14 @@
+ 
+ pub const References = struct {
+     functions: *const FunctionIds,
++    lines: *OwnershipSource.SourceLines,
+     defined: std.DynamicBitSetUnmanaged,
+     used: std.DynamicBitSetUnmanaged,
+ 
+-    pub fn init(a: std.mem.Allocator, count: usize, functions: *const FunctionIds) !References {
++    pub fn init(a: std.mem.Allocator, count: usize, functions: *const FunctionIds, lines: *OwnershipSource.SourceLines) !References {
+         var defined = try std.DynamicBitSetUnmanaged.initEmpty(a, count);
+         errdefer defined.deinit(a);
+-        return .{ .functions = functions, .defined = defined, .used = try .initEmpty(a, count) };
++        return .{ .functions = functions, .lines = lines, .defined = defined, .used = try .initEmpty(a, count) };
+     }
+ 
+     pub fn deinit(refs: *References, a: std.mem.Allocator) void {
+@@ -512,8 +513,9 @@
+     }
+     try out.writeAll("],\"source\":");
+     if (source.entries.items[@backingInt(index)]) |fact| {
+-        if (try OwnershipSource.resolveFact(zcu, fact)) |resolved| {
+-            try writeSource(out, zcu, source, fact, resolved, refs != null);
++        const lines = if (refs) |r| r.lines else null;
++        if (try OwnershipSource.resolveFact(zcu, fact, lines)) |resolved| {
++            try writeSource(out, zcu, source, fact, resolved, lines);
+         } else try out.writeAll("null");
+     } else try out.writeAll("null");
+     try out.writeAll(",\"result_type\":");
+@@ -526,24 +528,24 @@
+     try out.writeByte('}');
+ }
+ 
+-fn writeSource(out: *std.Io.Writer, zcu: *Zcu, source: *const OwnershipSource, fact: OwnershipSource.Fact, resolved: OwnershipSource.Resolved, canonical: bool) !void {
++fn writeSource(out: *std.Io.Writer, zcu: *Zcu, source: *const OwnershipSource, fact: OwnershipSource.Fact, resolved: OwnershipSource.Resolved, lines: ?*OwnershipSource.SourceLines) !void {
+     var calls: std.ArrayList(OwnershipSource.Resolved) = .empty;
+     defer calls.deinit(zcu.gpa);
+     var frame_index = fact.inline_frame;
+     while (frame_index) |index| {
+         const frame = source.inline_frames.items[index];
+-        const call = try OwnershipSource.resolveLocation(zcu, frame.call) orelse return out.writeAll("null");
++        const call = try OwnershipSource.resolveLocation(zcu, frame.call, lines) orelse return out.writeAll("null");
+         try calls.append(zcu.gpa, call);
+         frame_index = frame.parent;
+     }
+-    try writeSpanFields(out, zcu, resolved, canonical);
++    try writeSpanFields(out, zcu, resolved, lines);
+     if (calls.items.len != 0 or fact.cleanup) {
+         try out.writeAll(",\"context\":{");
+         if (calls.items.len != 0) {
+             try out.writeAll("\"inline_calls\":[");
+             for (calls.items, 0..) |call, index| {
+                 if (index != 0) try out.writeByte(',');
+-                try writeSpanFields(out, zcu, call, canonical);
++                try writeSpanFields(out, zcu, call, lines);
+                 try out.writeByte('}');
+             }
+             try out.writeByte(']');
+@@ -557,10 +559,10 @@
+     try out.writeByte('}');
+ }
+ 
+-fn writeSpanFields(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved, canonical: bool) !void {
++fn writeSpanFields(out: *std.Io.Writer, zcu: *Zcu, resolved: OwnershipSource.Resolved, lines: ?*OwnershipSource.SourceLines) !void {
+     var path = std.Io.Writer.Allocating.init(zcu.gpa);
+     defer path.deinit();
+-    if (canonical) {
++    if (lines != null) {
+         const module = resolved.file.mod orelse return error.MissingSourceModule;
+         const identity = try OwnershipDeclaration.classifyModule(zcu.gpa, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+         defer switch (identity) { .dependency, .runner_dependency => |segments| zcu.gpa.free(segments), else => {} };
+@@ -572,8 +574,7 @@
+     try std.json.Stringify.value(path.written(), .{}, out);
+     try out.print(",\"line\":{d},\"column\":{d}", .{ resolved.line, resolved.column });
+     if (resolved.span) |span| {
+-        const text = try resolved.file.getSource(zcu);
+-        const end = std.zig.findLineColumn(text, span.end);
++        const end = try OwnershipSource.position(lines, zcu, resolved.file, span.end);
+         try out.print(",\"end_line\":{d},\"end_column\":{d}", .{ end.line + 1, end.column + 1 });
+     }
+ }
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -82,16 +82,47 @@
+     span: ?std.zig.Ast.Span,
+ };
+ 
+-pub fn resolveLocation(zcu: *Zcu, location: Zcu.LazySrcLoc) !?Resolved {
++pub const SourceLines = struct {
++    arena: std.mem.Allocator,
++    by_file: std.AutoHashMapUnmanaged(*Zcu.File, []const u32) = .empty,
++};
++
++const Position = struct { line: usize, column: usize };
++
++fn compareOffset(a: u32, b: u32) std.math.Order {
++    return std.math.order(a, b);
++}
++
++pub fn position(lines: ?*SourceLines, zcu: *Zcu, file: *Zcu.File, offset: u32) !Position {
++    const text = try file.getSource(zcu);
++    const index = lines orelse {
++        const loc = std.zig.findLineColumn(text, offset);
++        return .{ .line = loc.line, .column = loc.column };
++    };
++    if (offset > text.len) return error.InvalidSourceOffset;
++    const entry = try index.by_file.getOrPut(index.arena, file);
++    if (!entry.found_existing) {
++        var starts: std.ArrayList(u32) = .empty;
++        try starts.append(index.arena, 0);
++        for (text, 0..) |byte, i| {
++            if (byte == '\n') try starts.append(index.arena, @intCast(i + 1));
++        }
++        entry.value_ptr.* = starts.items;
++    }
++    const starts = entry.value_ptr.*;
++    const line = std.sort.upperBound(u32, starts, offset, compareOffset) - 1;
++    return .{ .line = line, .column = offset - starts[line] };
++}
++
++pub fn resolveLocation(zcu: *Zcu, location: Zcu.LazySrcLoc, lines: ?*SourceLines) !?Resolved {
+     if (location.offset == .unneeded) return null;
+     const src = location.upgradeOrLost(zcu) orelse return null;
+     const span = try src.span(zcu);
+-    const text = try src.file_scope.getSource(zcu);
+-    const position = std.zig.findLineColumn(text, span.main);
++    const pos = try position(lines, zcu, src.file_scope, span.main);
+     return .{
+         .file = src.file_scope,
+-        .line = std.math.add(u32, @intCast(position.line), 1) catch return null,
+-        .column = std.math.add(u32, @intCast(position.column), 1) catch return null,
++        .line = std.math.add(u32, @intCast(pos.line), 1) catch return null,
++        .column = std.math.add(u32, @intCast(pos.column), 1) catch return null,
+         .span = span,
+     };
+ }
+@@ -111,9 +142,9 @@
+     };
+ }
+ 
+-pub fn resolveFact(zcu: *Zcu, fact: Fact) !?Resolved {
++pub fn resolveFact(zcu: *Zcu, fact: Fact, lines: ?*SourceLines) !?Resolved {
+     if (fact.location) |location| {
+-        if (try resolveLocation(zcu, location)) |resolved| return resolved;
++        if (try resolveLocation(zcu, location, lines)) |resolved| return resolved;
+     }
+     if (fact.statement) |statement| return resolveStatement(zcu, statement);
+     return null;
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -66,6 +66,7 @@
+         ids.putAssumeCapacityNoClobber(index, std.fmt.bytesToHex(digest, .lower));
+     }
+     const records = try a.alloc(Stream.Record, bodies.count());
++    var lines: @import("OwnershipSource.zig").SourceLines = .{ .arena = a };
+     var it = bodies.iterator();
+     for (records) |*record| {
+         const entry = it.next().?;
+@@ -102,7 +103,7 @@
+         try out.writer.print(",\"source_digest\":\"{s}\",\"body\":", .{std.fmt.bytesToHex(source_digest, .lower)});
+         const main_body = body.air.getMainBody();
+         if (main_body.len == 0) return error.EmptyFunctionBody;
+-        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids);
++        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids, &lines);
+         defer refs.deinit(a);
+         try Ownership.writeBody(body.air, &out.writer, main_body, zcu, &body.source, &refs);
+         try refs.validate();

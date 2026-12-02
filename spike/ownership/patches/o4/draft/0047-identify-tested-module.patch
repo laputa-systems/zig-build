@@ -1,0 +1,117 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -400,7 +400,7 @@
+     defer path.deinit();
+     if (canonical) {
+         const module = resolved.file.mod orelse return error.MissingSourceModule;
+-        const identity = try OwnershipDeclaration.classifyModule(zcu.gpa, module, zcu.root_mod, zcu.std_mod);
++        const identity = try OwnershipDeclaration.classifyModule(zcu.gpa, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+         defer if (identity == .dependency) zcu.gpa.free(identity.dependency);
+         try writeModuleKey(&path.writer, identity);
+         try path.writer.writeByte(':');
+@@ -419,6 +419,7 @@
+ pub fn writeModuleKey(out: *std.Io.Writer, module: OwnershipDeclaration.Declaration.Module) !void {
+     switch (module) {
+         .root => try out.writeAll("root"),
++        .test_runner => try out.writeAll("test_runner"),
+         .std => try out.writeAll("std"),
+         .dependency => |path| {
+             try out.writeAll("dep");
+@@ -443,6 +444,7 @@
+     try out.writeAll("{\"module\":");
+     switch (decl.module) {
+         .root => try out.writeAll("\"root\""),
++        .test_runner => try out.writeAll("\"test_runner\""),
+         .std => try out.writeAll("\"std\""),
+         .dependency => |path| {
+             try out.writeAll("{\"dependency\":");
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -8,7 +8,7 @@
+     byte_offset: u32,
+     file_index: Zcu.File.Index,
+ 
+-    pub const Module = union(enum) { root, std, dependency: []const []const u8 };
++    pub const Module = union(enum) { root, test_runner, std, dependency: []const []const u8 };
+ 
+     pub fn deinit(self: Declaration, allocator: std.mem.Allocator) void {
+         switch (self.module) {
+@@ -44,7 +44,7 @@
+     const file_index, const node = baseline.resolve(zcu) orelse return error.Unsupported;
+     const file = zcu.fileByIndex(file_index);
+     const module = file.mod orelse return error.Unsupported;
+-    const module_kind = try classifyModule(allocator, module, zcu.root_mod, zcu.std_mod);
++    const module_kind = try classifyModule(allocator, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+     errdefer if (module_kind == .dependency) allocator.free(module_kind.dependency);
+     const tree = try file.getTree(zcu);
+     return .{
+@@ -76,15 +76,16 @@
+     const file = zcu.fileByIndex(tracked.file);
+     const module = file.mod orelse return error.Unsupported;
+     return .{
+-        .module = try classifyModule(allocator, module, zcu.root_mod, zcu.std_mod),
++        .module = try classifyModule(allocator, module, zcu.main_mod, zcu.root_mod, zcu.std_mod),
+         .file = file.sub_file_path,
+         .byte_offset = 0,
+         .file_index = tracked.file,
+     };
+ }
+ 
+-pub fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
++pub fn classifyModule(allocator: std.mem.Allocator, module: anytype, root: @TypeOf(module), runner: @TypeOf(module), standard: @TypeOf(module)) !Declaration.Module {
+     if (module == root) return .root;
++    if (module == runner) return .test_runner;
+     if (module == standard) return .std;
+     return .{ .dependency = try modulePath(allocator, root, module) };
+ }
+@@ -145,8 +146,9 @@
+     try left.deps.put(a, "shared", &shared);
+     try left.deps.put(a, "cycle", &root);
+     try left.deps.put(a, "other", &other);
+-    try std.testing.expect((try classifyModule(a, &root, &root, &right)) == .root);
+-    try std.testing.expect((try classifyModule(a, &right, &root, &right)) == .std);
++    try std.testing.expect((try classifyModule(a, &root, &root, &left, &right)) == .root);
++    try std.testing.expect((try classifyModule(a, &right, &root, &left, &right)) == .std);
++    try std.testing.expect((try classifyModule(a, &left, &root, &left, &right)) == .test_runner);
+     const first = try modulePath(a, &root, &shared);
+     defer a.free(first);
+     try std.testing.expectEqual(@as(usize, 2), first.len);
+--- a/src/OwnershipInventory.zig
++++ b/src/OwnershipInventory.zig
+@@ -18,7 +18,7 @@
+             }
+         }
+     }
+-    const identity = try Declaration.classifyModule(a, module, zcu.root_mod, zcu.std_mod);
++    const identity = try Declaration.classifyModule(a, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+     defer switch (identity) { .dependency => |path| a.free(path), else => {} };
+     var out = std.Io.Writer.Allocating.init(a);
+     defer out.deinit();
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -71,6 +71,7 @@
+     var bytes: std.ArrayList(u8) = .empty;
+     switch (module) {
+         .root => try bytes.appendSlice(a, "root"),
++        .test_runner => try bytes.appendSlice(a, "test_runner"),
+         .std => try bytes.appendSlice(a, "std"),
+         .dependency => |segments| {
+             try bytes.appendSlice(a, "dependency:");
+@@ -296,7 +297,7 @@
+     const resolved_file, const node = baseline.resolve(zcu) orelse return error.Unsupported;
+     if (resolved_file != tracked.file) return error.Unsupported;
+     const module = file.mod orelse return error.Unsupported;
+-    const module_kind = try Declaration.classifyModule(a, module, zcu.root_mod, zcu.std_mod);
++    const module_kind = try Declaration.classifyModule(a, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+     const tree = try file.getTree(zcu);
+     const offset = tree.tokenStart(tree.firstToken(node));
+     const path = try a.alloc([]const u8, 1);
+@@ -361,7 +362,7 @@
+     const resolved_file, const node = baseline.resolve(zcu) orelse return error.Unsupported;
+     if (resolved_file != tracked.file) return error.Unsupported;
+     const module = file.mod orelse return error.Unsupported;
+-    const module_kind = try Declaration.classifyModule(a, module, zcu.root_mod, zcu.std_mod);
++    const module_kind = try Declaration.classifyModule(a, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+     const tree = try file.getTree(zcu);
+     const path = try a.alloc([]const u8, 1);
+     path[0] = try std.fmt.allocPrint(a, "reify-byte:{d}", .{tree.tokenStart(tree.firstToken(node))});

@@ -1,0 +1,124 @@
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -50,12 +50,10 @@
+     var ids: Ownership.FunctionIds = .empty;
+     try ids.ensureUnusedCapacity(a, bodies.count());
+     var keys = bodies.keyIterator();
+-    var unsupported: usize = 0;
+     while (keys.next()) |key| {
+         const index = key.*;
+         const encoded = Instance.encode(a, zcu, index, inputs) catch |err| switch (err) {
+             error.Unsupported => {
+-                unsupported += 1;
+                 const ip = &zcu.intern_pool;
+                 const function = ip.indexToKey(index).func;
+                 log.debug("unsupported function {s}", .{ip.getNav(function.owner_nav).fqn.toSlice(ip)});
+@@ -67,17 +65,12 @@
+         Sha256.hash(encoded, &digest, .{});
+         ids.putAssumeCapacityNoClobber(index, std.fmt.bytesToHex(digest, .lower));
+     }
+-    if (unsupported != 0) {
+-        log.debug("{d}/{d} function identities unsupported", .{ unsupported, bodies.count() });
+-        return error.Unsupported;
+-    }
+     const records = try a.alloc(Stream.Record, bodies.count());
+     var it = bodies.iterator();
+     for (records) |*record| {
+         const entry = it.next().?;
+         const index = entry.key_ptr.*;
+         const body = entry.value_ptr;
+-        const id = ids.getPtr(index).?;
+         const declaration = try Declaration.resolve(a, zcu, index);
+         defer declaration.deinit(a);
+         if (!validSourceFile(declaration.file)) return error.InvalidDeclarationFile;
+@@ -91,6 +84,15 @@
+         try Ownership.writeModuleKey(&key.writer, declaration.module);
+         try key.writer.print(":{s}::@{d}", .{ declaration.file, declaration.byte_offset });
+ 
++        const id = ids.getPtr(index) orelse {
++            record.* = .{ .id = null, .json = try std.json.Stringify.valueAlloc(a, .{
++                .kind = "unsupported_identity",
++                .decl = key.written(),
++                .file = declaration.file,
++                .source_digest = &std.fmt.bytesToHex(source_digest, .lower),
++            }, .{}) };
++            continue;
++        };
+         var out = std.Io.Writer.Allocating.init(a);
+         defer out.deinit();
+         try out.writer.print("{{\"kind\":\"func\",\"id\":\"{s}\",\"decl\":", .{id});
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -10,7 +10,7 @@
+ };
+ 
+ pub const Record = struct {
+-    id: []const u8,
++    id: ?[]const u8,
+     json: []const u8,
+ };
+ 
+@@ -23,7 +23,9 @@
+ }
+ 
+ fn lessThan(_: void, a: Record, b: Record) bool {
+-    return std.mem.lessThan(u8, a.id, b.id);
++    const left = a.id orelse return b.id != null or std.mem.lessThan(u8, a.json, b.json);
++    const right = b.id orelse return false;
++    return std.mem.lessThan(u8, left, right);
+ }
+ 
+ pub fn encode(allocator: Allocator, header: Header, records: []const Record) ![]u8 {
+@@ -36,24 +38,33 @@
+     defer allocator.free(sorted);
+     std.mem.sort(Record, sorted, {}, lessThan);
+     for (sorted, 0..) |record, i| {
+-        if (!digestValid(record.id) or !std.unicode.utf8ValidateSlice(record.json) or
++        if (!std.unicode.utf8ValidateSlice(record.json) or
+             std.mem.indexOfAny(u8, record.json, "\r\n") != null)
+             return error.InvalidRecord;
+-        if (i > 0 and std.mem.eql(u8, sorted[i - 1].id, record.id)) return error.DuplicateFunction;
+         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, record.json, .{});
+         defer parsed.deinit();
+         if (parsed.value != .object) return error.InvalidRecord;
+         const kind = parsed.value.object.get("kind") orelse return error.InvalidRecord;
++        if (kind != .string) return error.InvalidRecord;
++        const expected = record.id orelse {
++            if (!std.mem.eql(u8, kind.string, "unsupported_identity") or parsed.value.object.contains("id"))
++                return error.InvalidRecord;
++            continue;
++        };
++        if (!digestValid(expected)) return error.InvalidRecord;
++        if (i > 0) if (sorted[i - 1].id) |previous| {
++            if (std.mem.eql(u8, previous, expected)) return error.DuplicateFunction;
++        };
+         const id = parsed.value.object.get("id") orelse return error.InvalidRecord;
+-        if (kind != .string or id != .string or !std.mem.eql(u8, kind.string, "func") or
+-            !std.mem.eql(u8, id.string, record.id)) return error.InvalidRecord;
++        if (id != .string or !std.mem.eql(u8, kind.string, "func") or
++            !std.mem.eql(u8, id.string, expected)) return error.InvalidRecord;
+     }
+     var output: std.ArrayList(u8) = .empty;
+     errdefer output.deinit(allocator);
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 4),
++        .version = @as(u8, 5),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -60,10 +60,7 @@
+     if (refs) |r| {
+         const body_owner = zcu.intern_pool.unwrapCoercedFunc(function);
+         const id = r.functions.get(body_owner) orelse {
+-            const ip = &zcu.intern_pool;
+-            const owner = ip.indexToKey(body_owner).func.owner_nav;
+-            std.log.scoped(.ownership_identity).debug("missing analyzed body {s}", .{ip.getNav(owner).fqn.toSlice(ip)});
+-            return error.MissingCalleeBody;
++            return out.writeAll("{\"unsupported\":\"callee identity or body unavailable\"}");
+         };
+         try out.print("{{\"function\":\"{s}\"}}", .{id});
+     } else {

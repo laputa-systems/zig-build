@@ -48,7 +48,7 @@ def _sha256(value: object, label: str) -> str:
 def _declaration(value: object, file: str | None = None) -> str:
     declaration = _string(value, 'declaration')
     key = re.fullmatch(
-        r'(?:root|test_runner|std|dep(?:/[A-Za-z0-9_-]+)+):([^:]+)::(@(?:0|[1-9][0-9]*)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
+        r'(?:root|test_runner(?:/[A-Za-z0-9_-]+)*|std|dep(?:/[A-Za-z0-9_-]+)+):([^:]+)::(@(?:0|[1-9][0-9]*)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)',
         declaration,
     )
     if (not key or (file is not None and key[1] != file) or '\\' in key[1]

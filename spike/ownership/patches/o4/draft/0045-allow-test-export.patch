@@ -1,0 +1,9 @@
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -3627,4 +3627,5 @@
+     if (ownership_capture) {
+-        if (arg_mode != .build or emit_bin != .no or incremental or listen != .none or ownership_probe)
++        const exportable = arg_mode == .build or (arg_mode == .zig_test and test_no_exec);
++        if (!exportable or emit_bin != .no or incremental or listen != .none or ownership_probe)
+             fatal("--ownership-export requires a non-incremental Zig build with -fno-emit-bin and no compiler server or probe", .{});
+     }

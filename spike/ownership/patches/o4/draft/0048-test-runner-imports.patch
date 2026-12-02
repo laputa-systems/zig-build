@@ -1,0 +1,130 @@
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -8,11 +8,11 @@
+     byte_offset: u32,
+     file_index: Zcu.File.Index,
+ 
+-    pub const Module = union(enum) { root, test_runner, std, dependency: []const []const u8 };
++    pub const Module = union(enum) { root, test_runner, std, dependency: []const []const u8, runner_dependency: []const []const u8 };
+ 
+     pub fn deinit(self: Declaration, allocator: std.mem.Allocator) void {
+         switch (self.module) {
+-            .dependency => |path| allocator.free(path),
++            .dependency, .runner_dependency => |path| allocator.free(path),
+             else => {},
+         }
+     }
+@@ -45,7 +45,7 @@
+     const file = zcu.fileByIndex(file_index);
+     const module = file.mod orelse return error.Unsupported;
+     const module_kind = try classifyModule(allocator, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+-    errdefer if (module_kind == .dependency) allocator.free(module_kind.dependency);
++    errdefer switch (module_kind) { .dependency, .runner_dependency => |path| allocator.free(path), else => {} };
+     const tree = try file.getTree(zcu);
+     return .{
+         .module = module_kind,
+@@ -87,7 +87,14 @@
+     if (module == root) return .root;
+     if (module == runner) return .test_runner;
+     if (module == standard) return .std;
+-    return .{ .dependency = try modulePath(allocator, root, module) };
++    const path = modulePath(allocator, root, module) catch |err| switch (err) {
++        error.Unsupported => {
++            if (runner == root) return err;
++            return .{ .runner_dependency = try modulePath(allocator, runner, module) };
++        },
++        else => |failure| return failure,
++    };
++    return .{ .dependency = path };
+ }
+ 
+ fn modulePath(allocator: std.mem.Allocator, root: anytype, target: @TypeOf(root)) ![]const []const u8 {
+@@ -149,6 +149,16 @@
+     try std.testing.expect((try classifyModule(a, &root, &root, &left, &right)) == .root);
+     try std.testing.expect((try classifyModule(a, &right, &root, &left, &right)) == .std);
+     try std.testing.expect((try classifyModule(a, &left, &root, &left, &right)) == .test_runner);
++    var test_runner: Node = .{ .name = "runner", .deps = .empty };
++    defer test_runner.deps.deinit(a);
++    var runtime: Node = .{ .name = "same", .deps = .empty };
++    try test_runner.deps.put(a, "a", &runtime);
++    const attached = try classifyModule(a, &runtime, &root, &test_runner, &right);
++    defer a.free(attached.runner_dependency);
++    try std.testing.expectEqualStrings("a", attached.runner_dependency[0]);
++    const from_main = try classifyModule(a, &left, &root, &test_runner, &right);
++    defer a.free(from_main.dependency);
++    try std.testing.expectEqualStrings("a", from_main.dependency[0]);
+     const first = try modulePath(a, &root, &shared);
+     defer a.free(first);
+     try std.testing.expectEqual(@as(usize, 2), first.len);
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -398,7 +398,7 @@
+     if (canonical) {
+         const module = resolved.file.mod orelse return error.MissingSourceModule;
+         const identity = try OwnershipDeclaration.classifyModule(zcu.gpa, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+-        defer if (identity == .dependency) zcu.gpa.free(identity.dependency);
++        defer switch (identity) { .dependency, .runner_dependency => |segments| zcu.gpa.free(segments), else => {} };
+         try writeModuleKey(&path.writer, identity);
+         try path.writer.writeByte(':');
+         try path.writer.writeAll(resolved.file.sub_file_path);
+@@ -418,8 +418,8 @@
+         .root => try out.writeAll("root"),
+         .test_runner => try out.writeAll("test_runner"),
+         .std => try out.writeAll("std"),
+-        .dependency => |path| {
+-            try out.writeAll("dep");
++        .dependency, .runner_dependency => |path| {
++            try out.writeAll(if (module == .dependency) "dep" else "test_runner");
+             for (path) |segment| {
+                 if (segment.len == 0) return error.InvalidModuleAlias;
+                 for (segment) |c| {
+@@ -443,8 +443,8 @@
+         .root => try out.writeAll("\"root\""),
+         .test_runner => try out.writeAll("\"test_runner\""),
+         .std => try out.writeAll("\"std\""),
+-        .dependency => |path| {
+-            try out.writeAll("{\"dependency\":");
++        .dependency, .runner_dependency => |path| {
++            try out.print("{{\"{s}\":", .{@tagName(decl.module)});
+             try std.json.Stringify.value(path, .{}, out);
+             try out.writeByte('}');
+         },
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -73,8 +73,9 @@
+         .root => try bytes.appendSlice(a, "root"),
+         .test_runner => try bytes.appendSlice(a, "test_runner"),
+         .std => try bytes.appendSlice(a, "std"),
+-        .dependency => |segments| {
+-            try bytes.appendSlice(a, "dependency:");
++        .dependency, .runner_dependency => |segments| {
++            try bytes.appendSlice(a, @tagName(module));
++            try bytes.append(a, ':');
+             for (segments) |segment| {
+                 const length = try std.fmt.allocPrint(a, "{d}:", .{segment.len});
+                 try bytes.appendSlice(a, length);
+--- a/src/OwnershipInventory.zig
++++ b/src/OwnershipInventory.zig
+@@ -19,14 +19,17 @@
+         }
+     }
+     const identity = try Declaration.classifyModule(a, module, zcu.main_mod, zcu.root_mod, zcu.std_mod);
+-    defer switch (identity) { .dependency => |path| a.free(path), else => {} };
++    defer switch (identity) { .dependency, .runner_dependency => |path| a.free(path), else => {} };
+     var out = std.Io.Writer.Allocating.init(a);
+     defer out.deinit();
+     try out.writer.writeAll(@tagName(identity));
+-    if (identity == .dependency) for (identity.dependency) |component| {
+-        try out.writer.print("/{d}:", .{component.len});
+-        try out.writer.writeAll(component);
+-    };
++    switch (identity) {
++        .dependency, .runner_dependency => |path| for (path) |component| {
++            try out.writer.print("/{d}:", .{component.len});
++            try out.writer.writeAll(component);
++        },
++        else => {},
++    }
+     return a.dupe(u8, out.written());
+ }
+ 

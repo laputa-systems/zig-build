@@ -2812,7 +2812,7 @@ def rename_token(token: Token, old: str, new: str) -> Token:
 
 
 def rename_value(value: Value, old: str, new: str) -> Value:
-    if not any(t.region == old for t in value.tokens) and not value.fields:
+    if not value.fields and not (value.origin and value.origin[0] == old) and not any(t.region == old for t in value.tokens):
         return value
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)

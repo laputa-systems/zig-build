@@ -17,6 +17,19 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_loaded_field_origin_follows_its_storage_generation(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'heap:record#1': 'heap', 'payload': 'heap'}, generation={'heap:record': 1})
+        path = (('field', 1),)
+        slot = Value(frozenset({Token('heap:record#1', path, (1, 1))}))
+        payload = Value(frozenset({Token('payload', (), (2, 1))}))
+        checker.memory_store(state, slot, payload)
+        state.result = checker.memory_load(state, slot)
+        checker.normalize(state)
+        self.assertEqual(state.result.origin, ('heap:record#2', path))
+        self.assertEqual(state.result.tokens, payload.tokens)
+        self.assertEqual(state.memory[state.result.origin].tokens, payload.tokens)
+
     def test_writes_check_the_full_borrowed_byte_range(self):
         for offset, length, expected in ((5, 2, True), (6, 2, False), (1, 3, True), (0, 2, False)):
             with self.subTest(offset=offset, length=length):

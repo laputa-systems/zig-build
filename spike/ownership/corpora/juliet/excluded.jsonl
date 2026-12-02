@@ -1,0 +1,115 @@
+{"case": "CWE415_Double_Free__malloc_free_char_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE415_Double_Free__malloc_free_char_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE415_Double_Free__malloc_free_int64_t_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE415_Double_Free__malloc_free_int64_t_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE415_Double_Free__malloc_free_int_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE415_Double_Free__malloc_free_int_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE415_Double_Free__malloc_free_long_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE415_Double_Free__malloc_free_long_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE415_Double_Free__malloc_free_struct_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE415_Double_Free__malloc_free_struct_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE415_Double_Free__malloc_free_wchar_t_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE415_Double_Free__malloc_free_wchar_t_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE416_Use_After_Free__malloc_free_char_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE416_Use_After_Free__malloc_free_int64_t_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE416_Use_After_Free__malloc_free_int_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE416_Use_After_Free__malloc_free_long_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE416_Use_After_Free__malloc_free_struct_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE416_Use_After_Free__malloc_free_wchar_t_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE416_Use_After_Free__return_freed_ptr_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_char_alloca_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_char_alloca_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_char_declare_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_char_declare_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_char_static_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_char_static_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int64_t_alloca_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int64_t_alloca_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int64_t_declare_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int64_t_declare_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int64_t_static_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int64_t_static_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int_alloca_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int_alloca_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int_declare_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int_declare_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int_static_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_int_static_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_long_alloca_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_long_alloca_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_long_declare_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_long_declare_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_long_static_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_long_static_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_struct_alloca_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_struct_alloca_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_struct_declare_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_struct_declare_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_struct_static_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_struct_static_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_wchar_t_alloca_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_wchar_t_alloca_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_wchar_t_declare_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_wchar_t_declare_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_wchar_t_static_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE590_Free_Memory_Not_on_Heap__free_wchar_t_static_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_connect_socket_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_connect_socket_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_console_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_console_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_environment_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_environment_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_file_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_file_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_fixed_string_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_fixed_string_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_listen_socket_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__char_listen_socket_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_connect_socket_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_connect_socket_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_console_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_console_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_01", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_02", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_03", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_04", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_05", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_06", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_07", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_08", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_09", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_10", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_11", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_12", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_13", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_14", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_15", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_16", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_17", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_21", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_22", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_31", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_32", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_34", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_41", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_42", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_44", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_45", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_51", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_52", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_53", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_54", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_61", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_63", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_64", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_65", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_66", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_environment_68", "cause": "translated source does not compile: expected pointer type, found '[3:0]c_int'"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_file_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_file_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_fixed_string_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_fixed_string_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_listen_socket_18", "cause": "translate-c demoted a function to extern (TODO goto)"}
+{"case": "CWE761_Free_Pointer_Not_at_Start_of_Buffer__wchar_t_listen_socket_67", "cause": "parts redefine a shared type or function, so one translation unit is impossible"}

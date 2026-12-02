@@ -1,0 +1,22 @@
+{
+ "archive": {
+  "name": "Juliet Test Suite for C/C++ v1.3",
+  "sha256": "ada9d7e1c323d283446df3f55bdee0d00bda1fed786785fe98764d58688f38eb",
+  "size": 152957342,
+  "url": "https://samate.nist.gov/SARD/downloads/test-suites/2017-10-01-juliet-test-suite-for-c-cplusplus-v1-3.zip"
+ },
+ "layout": "translated files live at <out>/<path under C/testcases>/<case>.zig; build.py rewrites the zig lib directory, the archive directory and the work directory in the output to <zig-lib>, <juliet> and <work>, so output bytes do not depend on those locations",
+ "plain_compile": "zig build-obj -target x86_64-linux-musl -lc -O Debug -fno-llvm -fno-emit-bin -fno-incremental -fstrip <translated file>; a case whose file fails this compile is excluded because the scorer rejects a source that does not compile",
+ "translator": {
+  "flags": [
+   "-target",
+   "x86_64-linux-musl",
+   "-lc",
+   "-D__builtin_alloca=alloca",
+   "-I",
+   "{support}"
+  ],
+  "invocation": "zig translate-c <flags> -I <directory of the case> <source>; a multi-file case is translated from a generated wrapper that includes each part file in letter order; INCLUDEMAIN is left undefined because the Juliet guard is #ifdef INCLUDEMAIN and defining it to 0 still compiles main; the musl alloca.h macro alloca expands to __builtin_alloca, which translate-c cannot translate, so -D__builtin_alloca=alloca keeps the call to the extern alloca declaration",
+  "sha256": "7557614db9788f108dc50d16301e997e3b70532893d8b849988130aa422c09d7"
+ }
+}

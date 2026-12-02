@@ -149,7 +149,11 @@ class RunTest(unittest.TestCase):
 class ModuleGraphTest(unittest.TestCase):
     def test_module_score_includes_sibling_files_and_excludes_runner_and_imports(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory, 'package')
+            root.mkdir()
+            third_party = Path(directory, 'other', 'helper.zig')
+            third_party.parent.mkdir()
+            third_party.write_text('pub fn separate() void {}')
             source = root / 'root.zig'
             source.write_text('pub const helper = @import("helper.zig");')
             helper = root / 'helper.zig'
@@ -158,16 +162,22 @@ class ModuleGraphTest(unittest.TestCase):
                         'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
                         'target': 'x86_64-linux', 'optimize': 'debug', 'strip': True}]
             for module, file in (('root', source), ('root', helper), ('dep/library', helper),
-                                 ('test_runner/ubsan_rt', helper)):
+                                 ('test_runner/ubsan_rt', helper), ('dep/external', third_party)):
                 records.append({'kind': 'unsupported_identity', 'decl': f'{module}:{file.name}::@0',
                                 'file': file.name, 'source_digest': hashlib.sha256(file.read_bytes()).hexdigest()})
             stream = b''.join((json.dumps(row) + '\n').encode() for row in records)
-            footer = {'kind': 'complete', 'functions': 4, 'sha256': hashlib.sha256(stream).hexdigest()}
+            footer = {'kind': 'complete', 'functions': 5, 'sha256': hashlib.sha256(stream).hexdigest()}
             export = root / 'facts.jsonl'
             export.write_bytes(stream + (json.dumps(footer) + '\n').encode())
             case = score.Case('bpoz-modules', 'library', source, '', 'test', 'all', 'valid')
             self.assertCountEqual([row['root'] for row in score.check_export(export, case, 100)],
                                   ['root:root.zig::@0', 'root:helper.zig::@0'])
+            package_case = dataclasses.replace(case, package=root, modules=(
+                score.Module('owned', helper), score.Module('foreign', third_party),
+            ), root_imports=('z=owned', 'library=owned', 'external=foreign'))
+            worker_case = score.decode_case(score.encode_case(package_case, Path(directory)))
+            self.assertCountEqual([row['root'] for row in score.check_export(export, worker_case, 100)],
+                                  ['root:root.zig::@0', 'root:helper.zig::@0', 'dep/library:helper.zig::@0'])
             helper.write_text('pub fn changed() void {}')
             with self.assertRaisesRegex(ValueError, 'source digest mismatch'):
                 score.check_export(export, case, 100)

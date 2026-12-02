@@ -55,6 +55,7 @@ class Case:
     root_imports: tuple[str, ...] | None = None
     libc: bool = False
     judge: str = 'case'
+    package: Path | None = None
 
     @property
     def slice(self) -> str:
@@ -113,8 +114,9 @@ def load_cases(corpus: str, roots: dict[str, Path], corpora: Path = CORPORA, loc
             raise ScoreError(f'{corpus}: case {entry["id"]} needs the {base} input root')
         modules = tuple(decode_module(module, roots, corpus) for module in entry.pop('modules', []))
         root_imports = entry.pop('root_imports', None)
+        package = roots[base] / 'libs' / entry['id'] if corpus == 'bpoz-modules' else None
         cases.append(Case(corpus=corpus, source=roots[base] / entry.pop('source'), modules=modules,
-                          root_imports=None if root_imports is None else tuple(root_imports), **entry))
+                          root_imports=None if root_imports is None else tuple(root_imports), package=package, **entry))
     if not cases:
         raise ScoreError(f'{corpus}: corpus is empty')
     if len({case.id for case in cases}) != len(cases):
@@ -197,14 +199,40 @@ def export_failure(errors: Path) -> str:
     return 'export:compile-error'
 
 
+def package_directories(case: Case) -> dict[str, Path]:
+    root_imports = case.root_imports if case.root_imports is not None else tuple(m.name for m in case.modules)
+    modules = {module.name: module for module in case.modules}
+    modules['root'] = Module('root', case.source, root_imports)
+    queue = collections.deque([('root', 'root')])
+    directories = {}
+    seen = {'root'}
+    while queue:
+        name, namespace = queue.popleft()
+        module = modules[name]
+        if module.path is not None:
+            directories[namespace] = module.path.parent
+        children = {}
+        for spec in module.imports:
+            alias, separator, target = spec.partition('=')
+            children[alias] = target if separator else alias
+        for alias, target in sorted(children.items()):
+            if target not in seen:
+                seen.add(target)
+                parent = 'dep' if name == 'root' else namespace
+                queue.append((target, f'{parent}/{alias}'))
+    return directories
+
+
 def check_export(export: Path, case: Case, budget: int) -> list[dict]:
     from checker import Checker
-    from structured import read_export, select_roots
+    from structured import PackageSources, read_export, select_roots
 
     functions, _ = read_export(export)
     results = []
     marker = None if case.entry == 'all' else case.entry.encode()
     scope = 'module' if case.build == 'test' and marker is None else 'file'
+    if case.package is not None and scope == 'module':
+        scope = PackageSources(case.package, package_directories(case))
     for root in select_roots(functions, case.source, marker, scope=scope):
         start = time.monotonic()
         result = Checker(functions, [], lambda _: '', case.mode == 'strict', budget, ALTERNATIVES).check(root)
@@ -219,13 +247,20 @@ def check_export(export: Path, case: Case, budget: int) -> list[dict]:
     return results
 
 
-def encode_case(case: Case) -> str:
-    return json.dumps(dataclasses.asdict(case) | {'source': str(case.source), 'modules': []})
+def encode_case(case: Case, work: Path) -> str:
+    modules = [{'name': m.name, 'path': str(m.path or work / 'generated' / f'{m.name}.zig'), 'imports': m.imports}
+               for m in case.modules] if case.package is not None else []
+    return json.dumps(dataclasses.asdict(case) | {'source': str(case.source), 'modules': modules,
+                                                  'package': str(case.package) if case.package is not None else None})
 
 
 def decode_case(text: str) -> Case:
     fields = json.loads(text)
-    return Case(**fields | {'source': Path(fields['source']), 'modules': ()})
+    modules = tuple(Module(m['name'], Path(m['path']), tuple(m['imports'])) for m in fields['modules'])
+    imports = fields['root_imports']
+    return Case(**fields | {'source': Path(fields['source']), 'modules': modules,
+                            'root_imports': tuple(imports) if imports is not None else None,
+                            'package': Path(fields['package']) if fields['package'] is not None else None})
 
 
 def case_record(case: Case, **fields) -> Record:
@@ -258,7 +293,7 @@ def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -
 def check_roots(case: Case, export: Path, work: Path, budget: int, timing: dict) -> list[Record]:
     blank = functools.partial(case_record, case)
     try:
-        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), encode_case(case), str(budget)],
+        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), encode_case(case, work), str(budget)],
                                       work / 'checker.json', work / 'checker.err')
     except MemoryLimitExceeded:
         return [blank(root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]

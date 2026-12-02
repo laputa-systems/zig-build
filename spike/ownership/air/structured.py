@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -339,10 +340,19 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
     return result, digest.hexdigest()
 
 
+@dataclass(frozen=True)
+class PackageSources:
+    directory: Path
+    module_directories: dict[str, Path]
+
+
 def select_roots(functions: dict[str, list[Function]], source: Path, marker: bytes | None, *,
-                 scope: Literal['file', 'module'] = 'file') -> list[str]:
+                 scope: Literal['file', 'module'] | PackageSources = 'file') -> list[str]:
     data = source.read_bytes()
-    digests = {source.name: hashlib.sha256(data).hexdigest()}
+    directories = scope.module_directories if isinstance(scope, PackageSources) else {'root': source.parent}
+    package = scope.directory.resolve() if isinstance(scope, PackageSources) else None
+    digests = {source: hashlib.sha256(data).hexdigest()}
+    verified_paths: dict[tuple[str, str], Path | None] = {}
     declaration = None
     if marker is not None:
         if data.count(marker) != 1:
@@ -354,14 +364,26 @@ def select_roots(functions: dict[str, list[Function]], source: Path, marker: byt
             continue
         function = bodies[0]
         file = function.source_file
-        if file is None or function.declaration is None or not function.declaration.startswith(f'root:{file}::'):
+        if file is None or function.declaration is None:
+            continue
+        namespace, _, local = function.declaration.partition(':')
+        if namespace not in directories or not local.startswith(f'{file}::'):
             continue
         if scope == 'file' and file != source.name:
             continue
-        if file not in digests:
-            digests[file] = hashlib.sha256((source.parent / file).read_bytes()).hexdigest()
-        if digests[file] != function.source_digest:
-            raise ValueError(f'{source.parent / file}: root source digest mismatch')
+        key = namespace, file
+        if key not in verified_paths:
+            path = directories[namespace] / file
+            if package is not None:
+                path = path.resolve()
+            verified_paths[key] = path if package is None or path.is_relative_to(package) else None
+        path = verified_paths[key]
+        if path is None:
+            continue
+        if path not in digests:
+            digests[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digests[path] != function.source_digest:
+            raise ValueError(f'{path}: root source digest mismatch')
         if declaration is None or function.declaration == declaration:
             roots.append(identity)
     return sorted(roots)

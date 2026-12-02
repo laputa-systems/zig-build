@@ -384,7 +384,11 @@ def check_invocation(cases: list[Case], compiler: Path, work: Path, budget: int,
     except MemoryLimitExceeded:
         return [case_record(item, root='-', verdict='unproven', reasons=('compile:memory-limit',)) for item in cases]
     if plain_status:
-        raise ScoreError(f'{case.corpus}/{case.id}: source does not compile: {(work / "plain.err").read_text(errors="replace")[-400:]}')
+        if all(item.slice == 'dev' for item in cases):
+            diagnostic = (work / 'plain.err').read_text(errors='replace')[-400:]
+            print(f'{case.corpus}/{case.id}: source does not compile: {diagnostic}', file=sys.stderr)
+        return [case_record(item, root='-', verdict='unproven', reasons=('compile:error',), plain_seconds=plain_seconds)
+                for item in cases]
     try:
         status, export_seconds = run_capped(command(True), export, work / 'export.err', cwd=cwd)
     except MemoryLimitExceeded:

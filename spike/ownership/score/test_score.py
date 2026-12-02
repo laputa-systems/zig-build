@@ -1,5 +1,7 @@
+import contextlib
 import dataclasses
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -121,6 +123,35 @@ class PinTest(unittest.TestCase):
 
 
 class RunTest(unittest.TestCase):
+    def test_plain_compile_failure_scores_all_siblings_and_finishes_other_builds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            files = CorpusFiles(directory)
+            first, = files.load()
+            sibling = dataclasses.replace(first, id='sibling')
+            independent = dataclasses.replace(first, id='independent', libc=True)
+            compiler = files.root / 'zig'
+            compiler.write_text('#!/bin/sh\necho "source compilation failed" >&2\nexit 1\n')
+            compiler.chmod(0o755)
+
+            def check(cases: list[score.Case]) -> list[score.Record]:
+                if cases == [independent]:
+                    return [score.case_record(independent, root='main', verdict='accepted')]
+                return score.check_build(cases, compiler, files.root, 100)
+
+            diagnostics = io.StringIO()
+            with contextlib.redirect_stderr(diagnostics):
+                rows, summary = score.score([first, sibling, independent], check, 1)
+            self.assertEqual(diagnostics.getvalue(), '')
+            self.assertEqual([(r.id, r.root, r.verdict, r.reasons) for r in rows], [
+                (first.id, '-', 'unproven', ('compile:error',)),
+                (sibling.id, '-', 'unproven', ('compile:error',)),
+                (independent.id, 'main', 'accepted', ()),
+            ])
+            self.assertEqual(score.failures(summary), [f'{first.corpus}/{first.slice}: compile:error (2)'])
+            with contextlib.redirect_stderr(diagnostics):
+                check([dataclasses.replace(first, corpus='fixtures')])
+            self.assertIn('source compilation failed', diagnostics.getvalue())
+
     def test_a_failing_case_stops_cases_that_have_not_started(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             files = CorpusFiles(directory)

@@ -160,6 +160,14 @@ class StructuredTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.parse([HEADER, dict(FUNC, body=[dict(NODE, operands=[bad])]), FOOTER])
 
+    def test_inline_inferred_error_union_preserves_its_payload(self):
+        operand = {'error_union': {'payload': {'constant': 7, 'type': 'u32'}},
+                   'type': 'adhoc_inferred_error_set!u32'}
+        fn = dict(FUNC, body=[dict(NODE, operands=[operand])])
+        value, = self.parse([HEADER, fn, FOOTER])[FUNCTION_ID][0].body[0].operands
+        self.assertEqual((value.kind, value.value[0].value, value.type_name),
+                         ('error_union_payload', 7, operand['type']))
+
     def test_error_variant_can_have_a_fallible_function_pointer_payload(self):
         operand = {'error_union': {'error': 'NoHandler'}, 'type': 'anyerror!*const fn () anyerror!void'}
         fn = dict(FUNC, body=[dict(NODE, operands=[operand])])

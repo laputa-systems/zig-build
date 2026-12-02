@@ -75,7 +75,7 @@ def _header(record: dict[str, object]) -> None:
         raise ValueError('strip must be a boolean')
 
 
-ERROR_SET = r'(?:anyerror|error\{.*\}|@typeInfo\(.*\.error_union\.error_set)'
+ERROR_SET = r'(?:anyerror|adhoc_inferred_error_set|error\{.*\}|@typeInfo\(.*\.error_union\.error_set)'
 ERROR_SET_TYPE = re.compile(ERROR_SET, re.DOTALL)
 ERROR_UNION_PREFIX = re.compile(ERROR_SET + '!', re.DOTALL)
 

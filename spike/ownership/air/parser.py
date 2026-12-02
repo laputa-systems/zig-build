@@ -6,6 +6,13 @@ from pathlib import Path
 
 
 @dataclasses.dataclass(frozen=True)
+class DefinitionBinding:
+    qualified_name: str
+    signature: str
+    declaration_sha256: str
+
+
+@dataclasses.dataclass(frozen=True)
 class ExternalFunction:
     symbol: str
     library: str | None
@@ -57,6 +64,7 @@ class Function:
     source_file: str | None = None
     source_digest: str | None = None
     unsupported_identity: bool = False
+    binding: DefinitionBinding | None = None
 
     @property
     def body(self) -> list[Instruction]:

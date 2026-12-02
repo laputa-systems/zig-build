@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
+    from .parser import DefinitionBinding, ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
 else:
-    from parser import ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
+    from parser import DefinitionBinding, ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
 
 
 TRACE_BOOKKEEPING_TAGS = frozenset({
@@ -60,9 +60,19 @@ def _declaration(value: object, file: str | None = None) -> str:
     return declaration
 
 
+def _binding(value: object) -> DefinitionBinding | None:
+    if value is None:
+        return None
+    fields = _object(value, 'definition binding')
+    if fields.keys() != {'qualified_name', 'signature', 'declaration_sha256'}:
+        raise ValueError('missing or unexpected definition binding fields')
+    return DefinitionBinding(_string(fields['qualified_name'], 'qualified name'), _string(fields['signature'], 'signature'),
+                             _sha256(fields['declaration_sha256'], 'declaration digest'))
+
+
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -296,6 +306,11 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 elif complete:
                     raise ValueError('record after complete footer')
                 elif kind == 'func':
+                    binding = None
+                    if version >= 7:
+                        if 'binding' not in record:
+                            raise ValueError('missing definition binding')
+                        binding = _binding(record.pop('binding'))
                     if record.keys() - {'kind', 'id', 'decl', 'file', 'body', 'source_digest'}:
                         raise ValueError('unexpected function fields')
                     name = _sha256(record.get('id'), 'function id')
@@ -312,7 +327,8 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     source_digest = record.get('source_digest')
                     if source_digest is not None:
                         source_digest = _sha256(source_digest, 'source digest')
-                    result[name] = [Function(name, [], body, _declaration(record.get('decl'), file), file, source_digest)]
+                    result[name] = [Function(name, [], body, _declaration(record.get('decl'), file), file, source_digest,
+                                             binding=binding)]
                 elif kind == 'unsupported_identity' and version >= 5:
                     if record.keys() != {'kind', 'decl', 'file', 'source_digest'}:
                         raise ValueError('invalid unsupported identity record')

@@ -189,6 +189,7 @@ sh bootstrap/buildlib-run -- -B spike/ownership/air/check_allocator_export.py "$
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_identity_controls.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_partial_identity.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_external_declaration.py "$O4_DIR/out/bin/zig"
+sh bootstrap/buildlib-run -- -B spike/ownership/air/check_definition_binding.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_null_operands.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_byte_slices.py "$O4_DIR/out/bin/zig"
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_slice_descriptor.py "$O4_DIR/out/bin/zig"

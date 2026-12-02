@@ -55,6 +55,22 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=5), dict(missing, id=FUNCTION_ID), FOOTER])
 
+    def test_definition_binding_identifies_a_body_independently_of_its_offset(self):
+        binding = {'qualified_name': 'root.Thing.value', 'signature': 'fn (u32) u32',
+                   'declaration_sha256': 'e' * 64}
+        header = dict(HEADER, version=7)
+        for offset in (1, 40):
+            fn = dict(FUNC, decl=f'root:main.zig::@{offset}', binding=binding)
+            function = self.parse([header, fn, FOOTER])[FUNCTION_ID][0]
+            self.assertEqual((function.binding.qualified_name, function.binding.signature,
+                              function.binding.declaration_sha256), tuple(binding.values()))
+        self.assertIsNone(self.parse([header, dict(FUNC, binding=None), FOOTER])[FUNCTION_ID][0].binding)
+        for incomplete in (FUNC, dict(FUNC, binding={}), dict(FUNC, binding=dict(binding, declaration_sha256='x'))):
+            with self.assertRaises(ValueError):
+                self.parse([header, incomplete, FOOTER])
+        with self.assertRaises(ValueError):
+            self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
+
     def test_external_callee_identifies_its_symbol_signature_and_declaration(self):
         external = {'symbol': 'acquire', 'library': 'handles', 'signature': 'fn () callconv(.c) void',
                     'declaration_sha256': 'e' * 64}

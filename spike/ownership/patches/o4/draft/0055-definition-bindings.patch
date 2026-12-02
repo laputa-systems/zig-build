@@ -1,0 +1,87 @@
+--- a/src/OwnershipDeclaration.zig
++++ b/src/OwnershipDeclaration.zig
+@@ -7,6 +7,7 @@
+     file: []const u8,
+     byte_offset: u32,
+     file_index: Zcu.File.Index,
++    node: ?std.zig.Ast.Node.Index = null,
+ 
+     pub const Module = union(enum) { root, test_runner, std, dependency: []const []const u8, runner_dependency: []const []const u8 };
+ 
+@@ -51,6 +52,7 @@
+         .module = module_kind,
+         .file = file.sub_file_path,
+         .byte_offset = tree.tokenStart(tree.firstToken(node)),
++        .node = node,
+         .file_index = file_index,
+     };
+ }
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -33,6 +33,38 @@
+         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+     }
+     return true;
++}
++
++const Zcu = @import("Zcu.zig");
++const InternPool = @import("InternPool.zig");
++const Type = @import("Type.zig");
++const Node = std.zig.Ast.Node.Index;
++const DefinitionNodes = std.AutoHashMapUnmanaged(Node, Node);
++const DefinitionFiles = std.AutoHashMapUnmanaged(Zcu.File.Index, DefinitionNodes);
++
++fn writeBinding(out: *std.Io.Writer, a: std.mem.Allocator, files: *DefinitionFiles, zcu: *Zcu, index: InternPool.Index, declaration: Declaration.Declaration) !void {
++    const node = declaration.node orelse return out.writeAll("null");
++    const tree = try zcu.fileByIndex(declaration.file_index).getTree(zcu);
++    const file = try files.getOrPut(a, declaration.file_index);
++    if (!file.found_existing) {
++        file.value_ptr.* = .empty;
++        for (tree.nodes.items(.tag), 0..) |tag, i| {
++            if (tag != .fn_decl) continue;
++            const definition: Node = @enumFromInt(i);
++            try file.value_ptr.put(a, tree.nodeData(definition).node_and_node[0], definition);
++        }
++    }
++    const definition = if (tree.nodeTag(node) == .fn_decl) node else file.value_ptr.get(node) orelse return out.writeAll("null");
++    const ip = &zcu.intern_pool;
++    const function = ip.indexToKey(index).func;
++    const owner = if (function.generic_owner == .none) function else ip.indexToKey(function.generic_owner).func;
++    const name = ip.getNav(owner.owner_nav).fqn.toSlice(ip);
++    const signature = try std.fmt.allocPrint(zcu.gpa, "{f}", .{Type.fromInterned(function.ty).fmt(zcu)});
++    defer zcu.gpa.free(signature);
++    if (!std.unicode.utf8ValidateSlice(name) or !std.unicode.utf8ValidateSlice(signature)) return out.writeAll("null");
++    var digest: [32]u8 = undefined;
++    Sha256.hash(tree.getNodeSource(definition), &digest, .{});
++    try std.json.Stringify.value(.{ .qualified_name = name, .signature = signature, .declaration_sha256 = &std.fmt.bytesToHex(digest, .lower) }, .{}, out);
+ }
+ 
+ pub fn emit(comp: *Compilation) !void {
+@@ -81,6 +113,7 @@
+         ids.putAssumeCapacityNoClobber(index, std.fmt.bytesToHex(digest, .lower));
+     }
+     const records = try a.alloc(Stream.Record, bodies.count());
++    var definitions: DefinitionFiles = .empty;
+     var lines: @import("OwnershipSource.zig").SourceLines = .{ .arena = a };
+     var it = bodies.iterator();
+     for (records) |*record| {
+@@ -115,6 +148,8 @@
+         try std.json.Stringify.value(key.written(), .{}, &out.writer);
+         try out.writer.writeAll(",\"file\":");
+         try std.json.Stringify.value(declaration.file, .{}, &out.writer);
++        try out.writer.writeAll(",\"binding\":");
++        try writeBinding(&out.writer, a, &definitions, zcu, index, declaration);
+         try out.writer.print(",\"source_digest\":\"{s}\",\"body\":", .{std.fmt.bytesToHex(source_digest, .lower)});
+         const main_body = body.air.getMainBody();
+         if (main_body.len == 0) return error.EmptyFunctionBody;
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 6),
++        .version = @as(u8, 7),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

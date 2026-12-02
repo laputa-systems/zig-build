@@ -69,9 +69,9 @@ class OutcomeTest(unittest.TestCase):
 
     def test_unproven_export_failures_fail_the_run_with_their_reason(self) -> None:
         rows = [dataclasses.replace(record('valid', 'unproven'), reasons=(reason,))
-                for reason in ('export:no-root-instance', 'export:memory-limit', 'budget:visits')]
+                for reason in ('compile:memory-limit', 'export:no-root-instance', 'export:memory-limit', 'budget:visits')]
         self.assertEqual(score.failures(score.summarize(rows)),
-                         ['c/dev: export:memory-limit (1)', 'c/dev: export:no-root-instance (1)'])
+                         ['c/dev: compile:memory-limit (1)', 'c/dev: export:memory-limit (1)', 'c/dev: export:no-root-instance (1)'])
 
 
 class PinTest(unittest.TestCase):

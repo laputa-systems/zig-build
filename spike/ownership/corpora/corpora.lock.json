@@ -11,6 +11,9 @@
  "juliet": {
   "manifest_sha256": "0ca62c93e8182c5977b9a639cd3cd2d436981a44c94ee25c6592a5a676beaa4b"
  },
+ "mutants": {
+  "manifest_sha256": "60d9620a8434cd5bbf3eff1f9c0afca25c09238a0eb29c45237490e1b0676dd7"
+ },
  "rust-parity": {
   "manifest_sha256": "1f3764ca3dde5d3ca09ac5afa51812386562e927b0bfea78d2d35fd42cb1d0c3"
  },

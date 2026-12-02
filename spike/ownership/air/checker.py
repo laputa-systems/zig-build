@@ -40,6 +40,7 @@ class CheckResult(TypedDict):
     unproven: list[str]
     contracts: list[str]
     contract_instances: list[str]
+    reached_instances: NotRequired[list[str]]
     interpreted_instances: NotRequired[list[str]]
     interpreted_instance_count: NotRequired[int]
     trusted_instance_count: NotRequired[int]
@@ -486,6 +487,7 @@ class Checker:
         self.violations: set[tuple[str, Location, Location, Location]] = set()
         self.contracts: set[str] = set()
         self.contract_instances: set[str] = set()
+        self.reached_instances: set[str] = set()
         self.interpreted_instances: set[str] = set()
         self.missing: set[str] = set()
         self.unresolved: set[tuple[str, Location, str]] = set()
@@ -1625,6 +1627,7 @@ class Checker:
             self.unresolved.add((self.active[-1], state.loc, target.symbol if external else name or '<indirect>'))
             self.unknown('undeclared-external' if external else 'unresolved-callee')
             return done(Value(poison=True))
+        self.reached_instances.add(name)
         callee = self.functions[name][0]
         if node.operands is None:
             contract = contract_match(name, sqlite=self.sqlite)
@@ -2693,6 +2696,7 @@ class Checker:
         self.violations.clear()
         self.contracts.clear()
         self.contract_instances.clear()
+        self.reached_instances = {name}
         self.interpreted_instances.clear()
         self.missing.clear()
         self.unresolved.clear()
@@ -2721,7 +2725,8 @@ class Checker:
         result: CheckResult = {'function': name, 'verdict': verdict, 'violations': sorted(self.violations), 'unproven': sorted(self.unproven), 'contracts': sorted(self.contracts), 'contract_instances': sorted(self.contract_instances), 'missing': sorted(self.missing), 'unresolved': sorted(self.unresolved), 'requirements': sorted(self.requirements, key=repr), 'discharged': sorted(self.discharged), 'alternatives': self.peak_alternatives, 'merges': sorted(self.merges), 'visits': self.visits, 'iterations': self.iterations}
         if fn.declaration is not None:
             trusted_only = self.contract_instances - self.interpreted_instances
-            result.update(interpreted_instances=sorted(self.interpreted_instances),
+            result.update(reached_instances=sorted(self.reached_instances),
+                          interpreted_instances=sorted(self.interpreted_instances),
                           interpreted_instance_count=len(self.interpreted_instances),
                           trusted_instance_count=len(self.contract_instances),
                           trusted_only_instances=sorted(trusted_only),

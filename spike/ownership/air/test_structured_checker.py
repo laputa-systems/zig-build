@@ -91,6 +91,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker(functions, [], lambda _: '')
         for root, interpreted in ((root_a, [root_a, helper]), (root_b, [root_b])):
             result = checker.check(root)
+            self.assertEqual(result['reached_instances'], sorted([*interpreted, trusted]))
             self.assertEqual(result['interpreted_instances'], sorted(interpreted))
             self.assertEqual(result['interpreted_instance_count'], len(interpreted))
             self.assertEqual(result['contract_instances'], [trusted])
@@ -102,6 +103,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(direct['contract_instances'], [])
         self.assertEqual(direct['trusted_only_instances'], [])
         limited = Checker(functions, [], lambda _: '', visit_budget=2).check(root_a)
+        self.assertEqual(limited['reached_instances'], sorted([root_a, helper]))
         self.assertEqual(limited['interpreted_instances'], [root_a])
         self.assertEqual(limited['contract_instances'], [])
 

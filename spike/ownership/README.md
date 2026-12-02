@@ -221,6 +221,8 @@ Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary
 
 3. Read `summary.json` and `records.jsonl` under `.work/tmp/ownership-score`.
 
+Score records list the reached and trusted instance IDs by owner. The summary’s `trusted_share` divides the number of distinct trusted instances by the number of distinct reached instances across the slice. A root and each resolved callee count as reached, including a callee whose checker budget expires before its first instruction. The `trust_by_owner` measures distinguish corpus, standard library, and other dependencies. For package tests, corpus ownership uses the same verified package files as root selection. For other cases it covers the root module. An owner with zero reached instances has a null share.
+
 For BPOZ libraries, the scoreboard checks the pinned module build first. If its completed export contains no package-owned root, the scoreboard checks every test compilation under the pinned package’s `test` step. It stages the pinned revision in a temporary clone and retains the package’s module graph, generated inputs, filters, and target flags. A malformed export gives each affected entry the reason `export:invalid-stream` and fails the run after the other entries are scored. Compiler failures and packages with no roots also fail the run.
 
 To run one corpus, add `--corpus <name>` to `OWNERSHIP_SCORE_ARGS`. To run the development slice alone, add `--slice dev`. The full run takes over an hour, so use it at milestones.

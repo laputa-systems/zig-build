@@ -39,6 +39,16 @@ class CorpusFiles:
 
 
 class OutcomeTest(unittest.TestCase):
+    def test_trusted_share_counts_each_reached_instance_once_across_roots(self) -> None:
+        first = dataclasses.replace(record('valid', 'accepted'),
+                                    reached={'corpus': ['a'], 'std': ['s', 't']}, trusted={'std': ['s']})
+        second = dataclasses.replace(first, reached={'corpus': ['a', 'b'], 'std': ['s']},
+                                     trusted={'corpus': ['b'], 'std': ['s']})
+        summary = score.summarize([first, second])['c/dev']
+        self.assertEqual(summary['trusted_share'], 0.5)
+        self.assertEqual(summary['trust_by_owner']['corpus'], {'reached': 2, 'trusted': 1, 'share': 0.5})
+        self.assertEqual(summary['trust_by_owner']['std'], {'reached': 2, 'trusted': 1, 'share': 0.5})
+
     def test_package_roots_account_for_empty_tests_and_keep_failed_exports(self) -> None:
         accepted = dataclasses.replace(record('valid', 'accepted'), export_bytes=3)
         empty = dataclasses.replace(record('valid', 'unproven'), root='-', reasons=('export:no-root-instance',),
@@ -223,8 +233,13 @@ class ModuleGraphTest(unittest.TestCase):
                 score.Module('owned', helper), score.Module('foreign', third_party),
             ), root_imports=('z=owned', 'library=owned', 'external=foreign'))
             worker_case = score.decode_case(score.encode_case(package_case, Path(directory)))
-            self.assertCountEqual([row['root'] for row in score.check_entries(export, [worker_case], 100)[0]],
+            rows, = score.check_entries(export, [worker_case], 100)
+            self.assertCountEqual([row['root'] for row in rows],
                                   ['root:root.zig::@0', 'root:helper.zig::@0', 'dep/library:helper.zig::@0'])
+            folded = score.fold(rows)
+            self.assertEqual(set(folded['reached']), {'corpus'})
+            self.assertEqual(len(folded['reached']['corpus']), 3)
+            self.assertEqual(folded['trusted'], {})
             helper.write_text('pub fn changed() void {}')
             with self.assertRaisesRegex(ValueError, 'source digest mismatch'):
                 score.check_entries(export, [case], 100)[0]

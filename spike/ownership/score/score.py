@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -81,12 +81,17 @@ class Record:
     reasons: tuple[str, ...] = ()
     contracts: tuple[str, ...] = ()
     interpreted_instances: int = 0
-    trusted_instances: int = 0
+    reached: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    trusted: dict[str, list[str]] = dataclasses.field(default_factory=dict)
     visits: int = 0
     export_seconds: float = 0.0
     plain_seconds: float = 0.0
     checker_seconds: float = 0.0
     export_bytes: int = 0
+
+    @property
+    def trusted_instances(self) -> int:
+        return sum(map(len, self.trusted.values()))
 
     @property
     def outcome(self) -> str:
@@ -226,7 +231,7 @@ def package_directories(case: Case) -> dict[str, Path]:
     return directories
 
 
-def check_functions(functions: dict[str, list[Function]], case: Case, budget: int) -> list[dict]:
+def check_functions(functions: dict[str, list[Function]], export_digest: str, case: Case, budget: int) -> list[dict]:
     from checker import Checker
     from structured import PackageSources, select_roots
 
@@ -235,7 +240,26 @@ def check_functions(functions: dict[str, list[Function]], case: Case, budget: in
     scope = 'module' if case.build == 'test' and marker is None else 'file'
     if case.package is not None and scope == 'module':
         scope = PackageSources(case.package, package_directories(case))
-    for root in select_roots(functions, case.source, marker, scope=scope):
+    roots = select_roots(functions, case.source, marker, scope=scope)
+    package_roots = set(roots) if isinstance(scope, PackageSources) else None
+
+    def by_owner(identities: Iterable[str]) -> dict[str, list[str]]:
+        groups: dict[str, list[str]] = collections.defaultdict(list)
+        for identity in identities:
+            declaration = functions[identity][0].declaration
+            if declaration is None:
+                raise ScoreError(f'missing exported declaration for {identity}')
+            namespace = declaration.partition(':')[0]
+            if namespace == 'std':
+                owner = 'std'
+            elif (identity in package_roots if package_roots is not None else namespace == 'root'):
+                owner = 'corpus'
+            else:
+                owner = 'other'
+            groups[owner].append(f'{export_digest}/{identity}' if identity.startswith('unsupported:') else identity)
+        return dict(groups)
+
+    for root in roots:
         start = time.monotonic()
         result = Checker(functions, [], lambda _: '', case.mode == 'strict', budget, ALTERNATIVES).check(root)
         results.append({
@@ -244,7 +268,8 @@ def check_functions(functions: dict[str, list[Function]], case: Case, budget: in
             'reasons': sorted({reason.split('(')[0] for reason in result['unproven']}),
             'contracts': sorted(result['contracts']),
             'interpreted_instances': result.get('interpreted_instance_count', 0),
-            'trusted_instances': result.get('trusted_instance_count', 0), 'visits': result['visits'],
+            'reached': by_owner(result['reached_instances']), 'trusted': by_owner(result['contract_instances']),
+            'visits': result['visits'],
             'checker_seconds': time.monotonic() - start})
     return results
 
@@ -252,8 +277,8 @@ def check_functions(functions: dict[str, list[Function]], case: Case, budget: in
 def check_entries(export: Path, cases: Iterable[Case], budget: int) -> list[list[dict]]:
     from structured import read_export
 
-    functions, _ = read_export(export)
-    return [check_functions(functions, case, budget) for case in cases]
+    functions, digest = read_export(export)
+    return [check_functions(functions, digest, case, budget) for case in cases]
 
 
 def encode_case(case: Case, work: Path) -> str:
@@ -396,7 +421,7 @@ def entry_records(case: Case, results: list[dict], timing: dict) -> list[Record]
     blank = functools.partial(case_record, case)
     if not results:
         return [blank(root='-', verdict='unproven', reasons=('export:no-root-instance',), **timing)]
-    if case.judge == 'case':
+    if case.judge == 'case' and len(results) > 1:
         results = [fold(results)]
     records = []
     for result in results:
@@ -405,14 +430,23 @@ def entry_records(case: Case, results: list[dict], timing: dict) -> list[Record]
     return records
 
 
+def distinct_instances(groups: Iterable[Mapping[str, Iterable[str]]]) -> dict[str, set[str]]:
+    combined: dict[str, set[str]] = collections.defaultdict(set)
+    for group in groups:
+        for owner, identities in group.items():
+            combined[owner].update(identities)
+    return combined
+
+
 def fold(results: list[dict]) -> dict:
     verdicts = {result['verdict'] for result in results}
     return {
         'root': '*' if len(results) > 1 else results[0]['root'],
         'verdict': next(verdict for verdict in ('rejected', 'unproven', 'accepted') if verdict in verdicts),
         **{name: sorted({item for result in results for item in result[name]}) for name in ('rules', 'reasons', 'contracts')},
-        **{name: sum(result[name] for result in results)
-           for name in ('interpreted_instances', 'trusted_instances', 'visits', 'checker_seconds')}}
+        **{name: {owner: sorted(ids) for owner, ids in distinct_instances(r[name] for r in results).items()}
+           for name in ('reached', 'trusted')},
+        **{name: sum(result[name] for result in results) for name in ('interpreted_instances', 'visits', 'checker_seconds')}}
 
 
 def rate(numerator: int, denominator: int) -> float | None:
@@ -428,8 +462,8 @@ def summarize(records: Iterable[Record]) -> dict:
         outcomes = collections.Counter(record.outcome for record in group)
         valid = sum(record.expect == 'valid' for record in group)
         invalid = len(group) - valid
-        interpreted = sum(record.interpreted_instances for record in group)
-        trusted = sum(record.trusted_instances for record in group)
+        reached = distinct_instances(record.reached for record in group)
+        trusted = distinct_instances(record.trusted for record in group)
         plain = sum(record.plain_seconds for record in group)
         summary[f'{corpus}/{part}'] = {
             'records': len(group), 'valid': valid, 'invalid': invalid,
@@ -438,7 +472,10 @@ def summarize(records: Iterable[Record]) -> dict:
             'false_rejections': outcomes['false-rejection'],
             'rejection_rate': rate(outcomes['rejected-right'], invalid),
             'acceptance_rate': rate(outcomes['accepted-right'], valid),
-            'trusted_share': rate(trusted, trusted + interpreted),
+            'trusted_share': rate(len(set().union(*trusted.values())), len(set().union(*reached.values()))),
+            'trust_by_owner': {owner: {'reached': len(reached[owner]), 'trusted': len(trusted[owner]),
+                                      'share': rate(len(trusted[owner]), len(reached[owner]))}
+                               for owner in ('corpus', 'std', 'other')},
             'trusted_declarations': len({name for record in group for name in record.contracts}),
             'export_over_plain_compile': rate(round(sum(record.export_seconds for record in group) * 10_000), round(plain * 10_000)),
             'checker_seconds': round(sum(record.checker_seconds for record in group), 3),
@@ -478,13 +515,12 @@ def failures(summary: dict) -> list[str]:
     return failed
 
 
-def write_atomically(path: Path, text: str) -> None:
-    temporary = path.with_name(path.name + '.tmp')
-    try:
-        temporary.write_text(text)
+def write_atomically(path: Path, lines: Iterable[str]) -> None:
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        with temporary.open('w') as output:
+            output.writelines(lines)
         os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def positive(text: str) -> int:
@@ -540,12 +576,13 @@ def main() -> int:
         print(f'score: {error}', file=sys.stderr)
         return 1
     args.out.mkdir(parents=True, exist_ok=True)
-    write_atomically(args.out / 'records.jsonl', ''.join(
-        json.dumps(dataclasses.asdict(record) | {'outcome': record.outcome}, sort_keys=True) + '\n' for record in records))
+    write_atomically(args.out / 'records.jsonl', (
+        json.dumps(dataclasses.asdict(record) | {'outcome': record.outcome, 'trusted_instances': record.trusted_instances},
+                   sort_keys=True) + '\n' for record in records))
     with compiler.open('rb') as binary:
         identity = {'compiler_sha256': hashlib.file_digest(binary, 'sha256').hexdigest(), 'visit_budget': args.budget,
                     'alternative_bound': ALTERNATIVES, 'slice': args.slice, 'corpora': corpora}
-    write_atomically(args.out / 'summary.json', json.dumps({'run': identity, 'summary': summary}, indent=1, sort_keys=True) + '\n')
+    write_atomically(args.out / 'summary.json', [json.dumps({'run': identity, 'summary': summary}, indent=1, sort_keys=True) + '\n'])
     print(json.dumps(summary, indent=1, sort_keys=True))
     failed = failures(summary)
     for failure in failed:

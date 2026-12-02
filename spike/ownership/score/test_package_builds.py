@@ -26,6 +26,13 @@ class ConfiguredBuildTests(unittest.TestCase):
             command, = read_test_invocations('ownership-test-count 1\ninfo(verbose): /seed/zig test @args', package)
             self.assertEqual(command.arguments, ('-Mroot=a b.zig', '--test-filter', 'line"quoted'))
 
+    def test_response_file_backslashes_follow_the_compiler_iterator(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            package = Path(temp)
+            (package / 'args').write_bytes(br'"-Mroot=lib.zig" "--test-filter" "one\\two" "--listen=-"')
+            command, = read_test_invocations('ownership-test-count 1\ninfo(verbose): /seed/zig test @args', package)
+            self.assertEqual(command.arguments, ('-Mroot=lib.zig', '--test-filter', r'one\\two'))
+
     def test_missing_test_commands_fail_preparation(self) -> None:
         with self.assertRaises(PackageBuildError):
             read_test_invocations('ownership-test-count 2\ninfo(verbose): /seed/zig build-exe configure.zig', Path('/package'))

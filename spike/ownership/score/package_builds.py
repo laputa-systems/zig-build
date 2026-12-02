@@ -1,7 +1,6 @@
 import dataclasses
 import os
 import re
-import shlex
 from pathlib import Path
 
 
@@ -50,6 +49,42 @@ def _words(command: str) -> list[str]:
         offset += 1
 
 
+def _response_arguments(path: Path) -> list[str]:
+    command = os.fsdecode(path.read_bytes()).partition('\0')[0]
+    arguments = []
+    offset = 0
+    while offset < len(command):
+        if command[offset] in ' \t\r\n':
+            offset += 1
+            continue
+        if command[offset] == '#':
+            newline = command.find('\n', offset)
+            offset = len(command) if newline == -1 else newline + 1
+            continue
+        quoted = False
+        word = []
+        while offset < len(command):
+            start = offset
+            while offset < len(command) and command[offset] == '\\':
+                offset += 1
+            backslashes = offset - start
+            char = command[offset:offset + 1]
+            if char in ('"', "'"):
+                word.append('\\' * (backslashes // 2))
+                if backslashes % 2:
+                    word.append('"')
+                else:
+                    quoted = not quoted
+            else:
+                word.append('\\' * backslashes)
+                if not char or (not quoted and char in ' \t\r\n'):
+                    break
+                word.append(char)
+            offset += 1
+        arguments.append(''.join(word))
+    return arguments
+
+
 def read_test_invocations(log: str, directory: Path) -> list[TestInvocation]:
     counts = re.findall(r'^ownership-test-count ([0-9]+)$', log, re.MULTILINE)
     if len(counts) != 1 or int(counts[0]) == 0:
@@ -65,7 +100,7 @@ def read_test_invocations(log: str, directory: Path) -> list[TestInvocation]:
         arguments = argv[2:]
         if len(arguments) == 1 and arguments[0].startswith('@'):
             try:
-                arguments = shlex.split((directory / arguments[0][1:]).read_text())
+                arguments = _response_arguments(directory / arguments[0][1:])
             except (OSError, ValueError) as exc:
                 raise PackageBuildError('unreadable Zig response file') from exc
         if arguments[-1:] != ['--listen=-']:

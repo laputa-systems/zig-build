@@ -3466,6 +3466,8 @@ class Checker:
         if len(states) <= 1:
             self.peak_alternatives = max(self.peak_alternatives, len(states))
             return states
+        if len(states) > self.alternatives:
+            discard_unreferenced_rows(states)
         unique = {}
         cache: CanonicalCache = {}
         for state in states:
@@ -3890,7 +3892,7 @@ def frame_stack(frame: str) -> tuple[str, str]:
     return ('stack:' + frame + ':', 'stack:' + frame + '/')
 
 
-def collect_unreachable_stack(state: State, pending: Value) -> None:
+def referenced_regions(state: State, pending: Value) -> set[str]:
     reachable = {region for region, _ in state.memory}
     values = [pending, state.result, *state.env.values(), *state.memory.values()]
     for frame in state.callers:
@@ -3916,6 +3918,31 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
         if summary.entries is not None:
             reachable.update(entry.token.region for entry in summary.entries if entry.token is not None)
     reachable.update(slot[0] for slot in state.arena_slots.values() if slot is not None)
+    return reachable
+
+
+def discard_unreferenced_rows(states: list[State]) -> None:
+    collected_sites: set[str] = set()
+    for state in states:
+        expired = {region for region in state.status if state.kind.get(region) == 'sqlite-row'
+                   and region not in state.uncertain and not region.endswith(SUMMARY)}
+        if expired:
+            for region in expired - referenced_regions(state, state.result):
+                del state.kind[region]
+                del state.status[region]
+                state.owner.pop(region, None)
+                state.suspended = {t: suspension for t, suspension in state.suspended.items() if t.region != region}
+                collected_sites.add(region.rsplit('#', 1)[0])
+    for source in collected_sites:
+        if any(generations(state, source) for state in states):
+            continue
+        latest = max(state.generation.get(source, 0) for state in states)
+        for state in states:
+            state.generation[source] = latest
+
+
+def collect_unreachable_stack(state: State, pending: Value) -> None:
+    reachable = referenced_regions(state, pending)
     unreachable = {region for region, kind in state.kind.items() if kind == 'stack' and region not in reachable}
     if not unreachable:
         return

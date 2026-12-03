@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
@@ -84,6 +84,39 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertTrue(copied.poison)
                 self.assertIsNone(copied.constant)
                 self.assertFalse(copied.fields)
+
+    def test_unreferenced_expired_row_does_not_force_distinct_copy_outcomes_to_merge(self):
+        checker = Checker({}, [], lambda _: '', alternatives=4)
+        site = 'sqlite-row:step'
+        row = site + '#1'
+        absent = State()
+        expired = State(kind={row: 'sqlite-row'}, owner={row: frozenset({'stmt'})},
+                        status={row: (2, 3)}, generation={site: 1})
+        alternatives = []
+        for payload in ('scalar', 'text', 'blob'):
+            for initial in (absent, expired):
+                state = clone_state(initial)
+                state.env['payload'] = Value(constant=payload)
+                alternatives.append(state)
+        kept = checker.select(alternatives, 'after-step')
+        self.assertEqual({state.env['payload'].constant for state in kept}, {'scalar', 'text', 'blob'})
+        self.assertEqual(len(kept), 3)
+        for state in kept:
+            self.assertFalse(state.merges)
+            self.assertNotIn(row, state.kind)
+            self.assertEqual(fresh(state, site), site + '#2')
+
+        for preserved in ('borrowed', 'maybe-live', 'live'):
+            state = clone_state(expired)
+            if preserved == 'borrowed':
+                state.result = Value(frozenset({Token(row, (), (1, 1))}))
+            elif preserved == 'maybe-live':
+                state.uncertain.add(row)
+            else:
+                del state.status[row]
+            checker.select([state, *(clone_state(absent) for _ in range(4))], 'retained-row')
+            self.assertIn(row, state.kind)
+            self.assertNotIn(site, absent.generation)
 
     def test_word_window_loses_facts_on_alias_writes_and_joins(self):
         checker = Checker({}, [], lambda _: '')

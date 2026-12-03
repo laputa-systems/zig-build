@@ -129,12 +129,15 @@ class StructuredCheckerTests(unittest.TestCase):
         finalized.owner['stmt'] = frozenset({'db'})
         finalized.status['stmt'] = (3, 1)
         node = Instruction('0', 'call', '', [])
-        for scenario in ('absent', 'live', 'possibly-finalized'):
-            other = clone_state(initial) if scenario == 'absent' else clone_state(finalized)
+        finalized.env['handle'] = Value(frozenset({Token('stmt', (), (2, 1))}))
+        for scenario in ('absent', 'live', 'possibly-finalized', 'opaque'):
+            other = clone_state(initial if scenario in ('absent', 'opaque') else finalized)
             if scenario == 'live':
                 del other.status['stmt']
             elif scenario == 'possibly-finalized':
                 other.uncertain.add('stmt')
+            elif scenario == 'opaque':
+                other.env['handle'] = Value(poison=True, initialization='partial')
             checker.unproven.clear()
             joined = merge_states([finalized, other], 'error-exit')
             [(result, value)] = checker.sqlite_effect(joined, node, 'root', 'sqlite-close', [address])

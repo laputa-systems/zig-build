@@ -4019,12 +4019,13 @@ def join_status(states: list[State]) -> tuple[dict[str, Location], set[str]]:
     for region in sorted(dead_regions):
         dead = [index for index, state in enumerate(states) if region in state.status]
         if len(dead) < len(states):
+            slots = {slot for aliases, _ in references_by_state for slot in aliases.get(region, ())}
             if (all(states[i].kind.get(region) == 'sqlite-statement' and region not in states[i].uncertain for i in dead)
-                    and all(region in state.status or (region not in state.kind and region not in aliases)
-                            for state, (aliases, _) in zip(states, references_by_state, strict=True))):
+                    and all(region in state.status or (region not in state.kind and region not in aliases
+                                                       and not any(opaque_covers(slot, hidden) for slot in slots for hidden in opaque))
+                            for state, (aliases, opaque) in zip(states, references_by_state, strict=True))):
                 status[region] = min(states[i].status[region] for i in dead)
                 continue
-            slots = {slot for aliases, _ in references_by_state for slot in aliases.get(region, ())}
             reachable = any(
                 region in references_by_state[index][0]
                 or any(opaque_covers(slot, opaque) for slot in slots for opaque in references_by_state[index][1])

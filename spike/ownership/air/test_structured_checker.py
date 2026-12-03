@@ -1380,6 +1380,7 @@ class StructuredCheckerTests(unittest.TestCase):
         state = checker.call(state, call, [table, allocator, key, Value(constant=0)], 'put', 'root')[0][0]
         map_key = frozenset({('stack:pool', (('field', 3),))})
         for handle in (dataclasses.replace(allocator, constant=None),
+                       dataclasses.replace(allocator, fields=(), constant=dataclasses.replace(allocator.constant, callbacks=())),
                        dataclasses.replace(allocator, fields=(allocator.fields[0], Value())),
                        dataclasses.replace(allocator, constant=dataclasses.replace(allocator.constant, constructor='other'))):
             with self.subTest(handle=handle):

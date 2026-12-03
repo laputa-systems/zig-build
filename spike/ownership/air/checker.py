@@ -93,7 +93,11 @@ class NullPointer:
 class AllocatorHandle:
     constructor: str
     marker: str = ''
-    callbacks: tuple[FunctionPointer, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True, order=True, kw_only=True)
+class CallbackAllocatorHandle(AllocatorHandle):
+    callbacks: tuple[FunctionPointer, ...]
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -190,7 +194,9 @@ def allocation_provider(handle: Value) -> AllocationProvider | None:
     if (not isinstance(handle.constant, AllocatorHandle) or handle.poison
             or handle.initialization != 'definite' or len(handle.tokens) != 1):
         return None
-    if handle.fields or handle.constant.callbacks:
+    if handle.fields and not isinstance(handle.constant, CallbackAllocatorHandle):
+        return None
+    if isinstance(handle.constant, CallbackAllocatorHandle):
         if len(handle.fields) != 2 or not handle.constant.callbacks:
             return None
         context, table = handle.fields
@@ -2211,7 +2217,7 @@ class Checker:
                 and state.kind.get(token.region) == 'stack' and token.region not in state.status
                 and token.region not in state.uncertain and not token.region.endswith(SUMMARY)):
             marker = 'debug-allocator'
-        return dataclasses.replace(result, constant=AllocatorHandle(callee.name, marker, table.fields))
+        return dataclasses.replace(result, constant=CallbackAllocatorHandle(callee.name, marker, callbacks=table.fields))
 
     def resume(self, state: State, loc: Location) -> State:
         frame = state.callers.pop() if state.callers else Frame({})

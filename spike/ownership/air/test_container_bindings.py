@@ -2,7 +2,7 @@ import dataclasses
 import unittest
 
 from container_bindings import match_container_binding
-from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, allocation_provider, clone_state, merge_states, rename_state, state_signature
+from checker import AllocatorHandle, CallbackAllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, allocation_provider, clone_state, merge_states, rename_state, state_signature
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
 from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
 
@@ -153,7 +153,7 @@ class ContainerBindingsTests(unittest.TestCase):
         debug = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
         handle_call = Instruction('1', 'call', '', [], operands=(Operand('function', debug_id),), result_type='mem.Allocator')
         allocator = checker.call(state, handle_call, [debug], debug_id, 'root')[0][1]
-        self.assertEqual(allocator.constant, AllocatorHandle(debug_id, 'debug-allocator', allocator.fields[1].constant.fields))
+        self.assertEqual(allocator.constant, CallbackAllocatorHandle(debug_id, 'debug-allocator', callbacks=allocator.fields[1].constant.fields))
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         for _ in range(128):
             checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])

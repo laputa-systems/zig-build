@@ -23,3 +23,12 @@ export fn inspect(second: bool) u32 {
     };
     return @as(u32, @intFromEnum(tag)) * 100 + size;
 }
+
+export fn clearLength() usize {
+    var choice: Choice = .empty;
+    assign(&choice, "abc", false);
+    const length = &choice.first.len;
+    const words: *[2]usize = @ptrCast(&choice.first);
+    @memset(@import("std").mem.asBytes(&words[1]), 0);
+    return length.*;
+}

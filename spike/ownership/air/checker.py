@@ -155,8 +155,7 @@ class ActiveUnionField:
     number: int
     tag_type: str
     field: UnionField
-    group_source: tuple[str, str] | None = None
-    group_labels: tuple[tuple[int, int], ...] = ()
+    capture: tuple[str, str, str] | None = None
 
 
 type Constant = ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
@@ -1457,6 +1456,15 @@ class Checker:
                 pending.extend(arm)
         return False
 
+    def invalidate_union_bytes(self, state: State, destination: Value):
+        regions = {token.region for token in destination.tokens}
+        slots = [(region, path) for (region, path), value in state.memory.items()
+                 if region in regions and isinstance(value.constant, ActiveUnionField)]
+        if slots:
+            self.unknown('union-storage-write')
+            for region, path in slots:
+                write_cell(state.memory, region, path, Value(poison=True))
+
     def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False, store_type: str | None = None):
         forget_written_bytes(state, pointer)
         def embedded_arenas(candidate: Value) -> set[str]:
@@ -2461,8 +2469,13 @@ class Checker:
                             value = seed.env[source]
                             group = value.constant
                             if isinstance(group, ActiveUnionField) and not value.poison and group.number == number:
-                                selected = dataclasses.replace(group, group_source=(frame, source), group_labels=labels)
-                                seed.env[source] = dataclasses.replace(value, constant=selected)
+                                arm = branch.arms[index]
+                                capture = arm[0] if arm else None
+                                if (capture and capture.tag == 'agg_field_val' and capture.operands
+                                        and operand_ref(capture.operands[0]) == source and capture.union_member is not None
+                                        and any(low <= capture.union_member <= high for low, high in labels)):
+                                    selected = dataclasses.replace(group, capture=(frame, source, capture.number))
+                                    seed.env[source] = dataclasses.replace(value, constant=selected)
                             else:
                                 seed.env[source] = group.select(value, labels) if isinstance(group, UnionPayload) else Value(poison=True)
             yield index, seed
@@ -2936,8 +2949,7 @@ class Checker:
                 active = base.constant
                 member = node.union_member
                 same_field = index == active.field.index and member == active.number
-                grouped = (member is not None and active.group_source == (frame, operand_ref(operands[0]))
-                           and any(low <= member <= high for low, high in active.group_labels))
+                grouped = member is not None and active.capture == (frame, operand_ref(operands[0]), node.number)
                 if (not base.poison and node.result_type == active.field.payload_type and (same_field or grouped)
                         and self.source_type(operands[0]) == active.union_type and active.field.index < len(base.fields)):
                     out = base.fields[active.field.index]
@@ -3136,6 +3148,7 @@ class Checker:
             if not zero_length:
                 update = self.word_write(state, destination, get(1)) if (node.operands is not None
                     and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
+                self.invalidate_union_bytes(state, destination)
                 self.use(state, destination, write=True)
                 if update:
                     region, field, words = update
@@ -3808,7 +3821,10 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_t
                 memory[(region, ancestor)] = Value(value.tokens, fields, constant=active, poison=value.poison,
                                                     initialization=value.initialization)
             else:
-                memory[(region, ancestor)] = Value(old.tokens | value.tokens, poison=True)
+                fields = tuple(Value(poison=True) for _ in old.fields)
+                for key in [key for key in memory if key[0] == region and key[1][:depth] == ancestor and len(key[1]) > depth]:
+                    del memory[key]
+                store_tree(memory, region, ancestor, Value(old.tokens | value.tokens, fields, poison=True))
         elif step == ('slice', 'len'):
             memory[(region, ancestor)] = dataclasses.replace(old, length='unknown')
         elif step == ('payload', 0) and old.exit_kind == 'success':

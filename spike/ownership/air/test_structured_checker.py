@@ -60,6 +60,7 @@ class StructuredCheckerTests(unittest.TestCase):
         overwritten = checker.memory_load(state, slot)
         self.assertTrue(overwritten.poison)
         self.assertIsNone(overwritten.constant)
+        self.assertTrue(checker.memory_load(state, field_pointer(2)).poison)
         checker.memory_store(state, slot, first)
         checker.memory_store(state, field_pointer(1), Value(constant=2), store_type='usize')
         self.assertTrue(checker.memory_load(state, slot).poison)

@@ -64,6 +64,37 @@ class StructuredCheckerTests(unittest.TestCase):
                 if reason == 'budget:tokens':
                     self.assertTrue(normal[0][1].poison)
 
+    def test_inferred_field_view_uses_the_callers_receiver(self):
+        def instruction(index: int, tag: str, result: str, *refs: int) -> Instruction:
+            return Instruction(str(index), tag, '', [], operands=tuple(Operand('ref', str(ref)) for ref in refs),
+                               source=SourceLocation('view.zig', index + 1, 1), result_type=result)
+
+        body = [instruction(0, 'arg', '*const Record'), instruction(1, 'alloc', '**const Record'),
+                instruction(2, 'store_safe', 'void', 1, 0), instruction(3, 'ptr_cast', '*const *const Record', 1),
+                instruction(4, 'load', '*const Record', 3), instruction(5, 'struct_field_ptr_index_1', '*const *u8', 4),
+                instruction(6, 'load', '*u8', 5), instruction(7, 'ret_safe', 'noreturn', 6)]
+        view = Function('view', [], body, 'root:view.zig::@0')
+        self.assertIsNotNone(infer_parameter_return(view))
+        checker = Checker({'view': [view]}, [], lambda _: '', strict=True)
+        checker.active = [view.name]
+        field = (('field', 1),)
+        memory = {(name, field): Value(frozenset({Token(name + '-payload', (), (10, 1))}))
+                  for name in ('left', 'right')}
+        for receiver in ('right', 'left'):
+            state = State(memory=dict(memory), status={'left': (11, 1)})
+            address = Value(frozenset({Token(receiver, (), (12, 1))}))
+            normal, errors = checker.function(view, state, [address], 'caller/view')
+            self.assertFalse(errors)
+            [(returned, value)] = normal
+            self.assertEqual(value.tokens, memory[receiver, field].tokens)
+            self.assertEqual(value.origin, (receiver, field))
+            self.assertFalse(any(region.startswith('stack:') for region, _ in returned.memory))
+            self.assertEqual(bool(checker.violations), receiver == 'left')
+        self.assertFalse(checker.unproven)
+
+        other_slot = dataclasses.replace(body[3], operands=(Operand('ref', '0'),))
+        self.assertIsNone(infer_parameter_return(dataclasses.replace(view, _body=[*body[:3], other_slot, *body[4:]])))
+
     def test_loaded_field_origin_follows_its_storage_generation(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'heap:record#1': 'heap', 'payload': 'heap'}, generation={'heap:record': 1})

@@ -39,5 +39,6 @@ noinline fn isReady(value: u8) bool {
 
 export fn operands(pointer: [*]u8, offset: usize, length: usize, left: u8, right: u8, value: u16, flag: bool) usize {
     const bytes = view(pointer, offset, length);
-    return @as(usize, @intCast(widen(left))) +% narrow(value) +% maximum(offset, length) +% either(left, right) +% @intFromBool(invert(flag)) +% sumSlice(bytes) +% @intFromBool(isReady(left));
+    const phase: u8 = if (left == 9) 9 else 3;
+    return @as(usize, @intCast(widen(left))) +% narrow(value) +% maximum(offset, length) +% either(left, right) +% @intFromBool(invert(flag)) +% sumSlice(bytes) +% @intFromBool(isReady(phase));
 }

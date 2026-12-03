@@ -6,7 +6,7 @@ from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -14,7 +14,7 @@ if __package__:
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -93,6 +93,7 @@ class NullPointer:
 class AllocatorHandle:
     constructor: str
     marker: str = ''
+    callbacks: tuple[FunctionPointer, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -181,9 +182,17 @@ class AllocationProvider:
 
 
 def allocation_provider(handle: Value) -> AllocationProvider | None:
-    if (not isinstance(handle.constant, AllocatorHandle) or handle.poison or handle.fields
+    if (not isinstance(handle.constant, AllocatorHandle) or handle.poison
             or handle.initialization != 'definite' or len(handle.tokens) != 1):
         return None
+    if handle.fields or handle.constant.callbacks:
+        if len(handle.fields) != 2 or not handle.constant.callbacks:
+            return None
+        context, table = handle.fields
+        if (context.tokens != handle.tokens or context.poison or context.initialization != 'definite'
+                or not isinstance(table.constant, FunctionTable) or table.constant.pointer_type != '*const mem.Allocator.VTable'
+                or table.constant.fields != handle.constant.callbacks or table.poison or table.initialization != 'definite'):
+            return None
     token, = handle.tokens
     if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
         return None
@@ -1017,7 +1026,7 @@ class Checker:
             return Value(poison=True), False
         receiver = next(iter(args[0].tokens))
         debug_allocator = (isinstance(args[1].constant, AllocatorHandle) and args[1].constant.marker == 'debug-allocator' and len(owners) == 1
-                           and len(args[1].tokens) == 1 and not args[1].fields
+                           and allocation_provider(args[1]) is not None
                            and not next(iter(args[1].tokens)).path
                            and state.kind.get(next(iter(owners))) == 'stack'
                            and next(iter(owners)) not in state.status
@@ -2029,15 +2038,6 @@ class Checker:
                         marker = markers[0]
                     else:
                         state.ambiguous_arenas.update(markers)
-                elif (node.operands is not None and self.corpus is not None and self.corpus.reviewed_fixtures
-                      and callee.declaration == 'std:heap/debug_allocator.zig::@14227'
-                      and tuple(arg.result_type for arg in callee.body if arg.tag == 'arg') == (DEBUG_ALLOCATOR_RECEIVER,)
-                      and not handle.poison and handle.initialization == 'definite' and len(handle.tokens) == 1):
-                    token = next(iter(handle.tokens))
-                    if (state.kind.get(token.region) == 'stack' and not token.path
-                            and token.region not in state.status and token.region not in state.uncertain
-                            and not token.region.endswith(SUMMARY)):
-                        marker = 'debug-allocator'
                 if node.operands is not None:
                     handle = dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker))
                 return done(handle)
@@ -2169,10 +2169,33 @@ class Checker:
         outcomes = [(self.resume(exit_state, before_loc),
                      dataclasses.replace(result, exit_kind='success') if is_fallible else result)
                     for exit_state, result in normal]
+        if (node.operands is not None and node.result_type == 'mem.Allocator'
+                and callee.declaration == 'std:heap/debug_allocator.zig::@14227'
+                and callee.source_digest == DEBUG_ALLOCATOR_SOURCE and len(parameters) == len(args) == 1):
+            outcomes = [(exit_state, self.allocator_handle_result(callee, parameters[0].result_type, args[0], exit_state, result))
+                        for exit_state, result in outcomes]
         for error in errors:
             result = error.result if error.result.exit_kind == 'error' else Value(exit_kind='error')
             outcomes.append((self.resume(error, before_loc), result))
         return outcomes
+
+    def allocator_handle_result(self, callee: Function, receiver_type: str | None, receiver: Value, state: State, result: Value) -> Value:
+        reviewed_fixture = self.corpus is not None and self.corpus.reviewed_fixtures
+        if receiver_type != DEBUG_ALLOCATOR_RECEIVER and not (reviewed_fixture and receiver_type == RETAINED_DEBUG_ALLOCATOR_RECEIVER):
+            return result
+        if (len(result.fields) != 2 or result.poison or result.initialization != 'definite' or len(receiver.tokens) != 1
+                or receiver.poison or receiver.initialization != 'definite' or result.fields[0].tokens != receiver.tokens):
+            return result
+        table = result.fields[1].constant
+        if not isinstance(table, FunctionTable) or receiver_type is None or not reviewed_debug_table(self.functions, table, receiver_type):
+            return result
+        token, = receiver.tokens
+        marker = ''
+        if (reviewed_fixture and receiver_type == DEBUG_ALLOCATOR_RECEIVER and not token.path
+                and state.kind.get(token.region) == 'stack' and token.region not in state.status
+                and token.region not in state.uncertain and not token.region.endswith(SUMMARY)):
+            marker = 'debug-allocator'
+        return dataclasses.replace(result, constant=AllocatorHandle(callee.name, marker, table.fields))
 
     def resume(self, state: State, loc: Location) -> State:
         frame = state.callers.pop() if state.callers else Frame({})

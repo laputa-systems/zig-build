@@ -9,6 +9,7 @@ from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Va
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from test_container_bindings import debug_provider_functions
 from table_dispatch import TableDispatch
 from structured import read_export
 
@@ -308,17 +309,17 @@ class StructuredCheckerTests(unittest.TestCase):
             return inst(index, 'call', (Operand('function', callee), *args), result)
         void = Operand('constant', None, 'void')
         allocator = Operand('ref', '0')
-        body_a = [inst(0, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+        body_a = [inst(0, 'alloc', result_type='*heap.ArenaAllocator'),
                   call(1, helper, 'void'), call(2, helper, 'void'),
                   call(3, trusted, 'mem.Allocator', allocator), inst(4, 'ret', (void,))]
-        body_b = [inst(0, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+        body_b = [inst(0, 'alloc', result_type='*heap.ArenaAllocator'),
                   call(1, trusted, 'mem.Allocator', allocator), inst(2, 'ret', (void,))]
         functions = {
             root_a: [Function(root_a, [], body_a, 'root:coverage.zig::@0', 'coverage.zig')],
             root_b: [Function(root_b, [], body_b, 'root:coverage.zig::@1', 'coverage.zig')],
             helper: [Function(helper, [], [inst(0, 'ret', (void,))], 'root:coverage.zig::@2', 'coverage.zig')],
-            trusted: [Function(trusted, [], [inst(0, 'arg', result_type=DEBUG_ALLOCATOR_RECEIVER), inst(1, 'ret', (void,))],
-                               'std:heap/debug_allocator.zig::@14227', 'heap/debug_allocator.zig', DEBUG_ALLOCATOR_SOURCE)],
+            trusted: [Function(trusted, [], [inst(0, 'arg', result_type='*heap.ArenaAllocator'), inst(1, 'ret', (void,))],
+                               'std:heap/ArenaAllocator.zig::@1050', 'heap/ArenaAllocator.zig', ARENA_SOURCE)],
         }
         checker = Checker(functions, [], lambda _: '')
         for root, interpreted in ((root_a, [root_a, helper]), (root_b, [root_b])):
@@ -769,6 +770,8 @@ class StructuredCheckerTests(unittest.TestCase):
             for operand in node.operands:
                 value = int(operand.value) if operand.kind == 'ref' else operand.value
                 record = {operand.kind: value}
+                if isinstance(value, FunctionTable):
+                    record = {'function_table': [{'function': field.target, 'type': field.pointer_type} for field in value.fields]}
                 if operand.type_name is not None:
                     record['type'] = operand.type_name
                 operands.append(record)
@@ -785,14 +788,11 @@ class StructuredCheckerTests(unittest.TestCase):
         allocator_arg = encode(instruction(0, 'arg', result_type='mem.Allocator'))
         unsupported = encode(instruction(2, 'unparsed', (Operand('unsupported', 'callee body'),)))
         records = [
-            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 4,
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 9,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
-            {'kind': 'func', 'id': CONSTRUCTOR_ID, 'decl': 'std:heap/debug_allocator.zig::@14227',
-             'file': 'heap/debug_allocator.zig', 'source_digest': DEBUG_ALLOCATOR_SOURCE,
-             'body': [encode(instruction(0, 'arg', result_type=DEBUG_ALLOCATOR_RECEIVER)), unsupported]},
             {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::@6009',
              'file': 'mem/Allocator.zig', 'body': [allocator_arg, unsupported], 'source_digest': source_digest},
             {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::@7141',
@@ -811,6 +811,12 @@ class StructuredCheckerTests(unittest.TestCase):
         records.append({'kind': 'func', 'id': 'b' * 64, 'decl': 'std:heap/PageAllocator.zig::@6715',
                         'file': 'heap/PageAllocator.zig', 'source_digest': backing_digest,
                         'body': [unsupported]})
+        for record in records[1:]:
+            record['binding'] = None
+        for name, (function,) in debug_provider_functions(CONSTRUCTOR_ID).items():
+            records.append({'kind': 'func', 'id': name, 'decl': function.declaration, 'file': function.source_file,
+                            'binding': dataclasses.asdict(function.binding) if function.binding else None,
+                            'source_digest': function.source_digest, 'body': [encode(node) for node in function.body]})
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
         footer = {'kind': 'complete', 'functions': len(records) - 1, 'sha256': hashlib.sha256(data).hexdigest()}
         data += (json.dumps(footer) + '\n').encode()
@@ -913,12 +919,12 @@ class StructuredCheckerTests(unittest.TestCase):
     def test_retained_debug_metadata_uses_the_exact_reviewed_fixture_configuration(self):
         from contracts import DEBUG_ALLOCATOR_SOURCE, RETAINED_DEBUG_ALLOCATOR_RECEIVER
         receiver = RETAINED_DEBUG_ALLOCATOR_RECEIVER
-        for offset, result, effect in ((14227, 'mem.Allocator', 'allocator-handle'), (22012, 'heap.Check', 'allocator-deinit')):
-            decl = f'std:heap/debug_allocator.zig::@{offset}'
-            self.assertEqual(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (receiver,), reviewed_fixtures=True)[1], effect)
-            self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (receiver,)))
-            mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
-            self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (mixed,), reviewed_fixtures=True))
+        decl = 'std:heap/debug_allocator.zig::@22012'
+        self.assertEqual(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, 'heap.Check', (receiver,), reviewed_fixtures=True)[1],
+                         'allocator-deinit')
+        self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, 'heap.Check', (receiver,)))
+        mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
+        self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, 'heap.Check', (mixed,), reviewed_fixtures=True))
 
     def test_arena_observe_requires_authorized_target_and_exact_source(self):
         declaration = 'std:mem.zig::@182998'
@@ -1597,7 +1603,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(stale['violations'], [
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline at pair.zig:10:3-10:11, cleanup', 9, 22), (7, 5, 'pair.zig')),
         ])
-        self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID, CONSTRUCTOR_ID])
+        self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID])
 
     def test_inline_expansion_applies_teardown_once(self):
         for stale in (False, True):
@@ -1639,9 +1645,9 @@ class StructuredCheckerTests(unittest.TestCase):
     def test_unreviewed_destroy_specialization_does_not_get_a_contract(self):
         result = self.check_allocation(stale=True, destroy_type='*u16')
         self.assertEqual(result['verdict'], 'unproven')
-        self.assertEqual(result['contract_instances'], [CREATE_ID, CONSTRUCTOR_ID])
+        self.assertEqual(result['contract_instances'], [CREATE_ID])
 
     def test_unreviewed_declaration_does_not_get_a_contract(self):
         result = self.check_allocation(stale=False, source_digest='f' * 64)
         self.assertEqual(result['verdict'], 'unproven')
-        self.assertEqual(result['contract_instances'], [CONSTRUCTOR_ID])
+        self.assertEqual(result['contract_instances'], [])

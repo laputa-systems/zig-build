@@ -3,10 +3,10 @@ from pathlib import Path
 import re
 
 if __package__:
-    from .parser import Function, Operand
+    from .parser import Function, FunctionTable, Operand
     from .container_bindings import match_container_binding
 else:
-    from parser import Function, Operand
+    from parser import Function, FunctionTable, Operand
     from container_bindings import match_container_binding
 
 def contract_set_digest() -> str:
@@ -147,6 +147,28 @@ def has_reviewed_page_table(functions: dict[str, list[Function]]) -> bool:
     return digests == {PAGE_ALLOCATOR_SOURCE}
 
 
+def reviewed_debug_table(functions: dict[str, list[Function]], table: FunctionTable, receiver_type: str) -> bool:
+    methods = (
+        ('alloc', 31987, 'fn (*anyopaque, usize, mem.Alignment, usize) ?[*]u8'),
+        ('resize', 37078, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) bool'),
+        ('remap', 37916, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8'),
+        ('free', 38772, 'fn (*anyopaque, []u8, mem.Alignment, usize) void'),
+    )
+    if table.pointer_type != '*const mem.Allocator.VTable' or len(table.fields) != len(methods):
+        return False
+    for pointer, (method, offset, signature) in zip(table.fields, methods):
+        targets = functions.get(pointer.target, [])
+        if len(targets) != 1:
+            return False
+        target = targets[0]
+        if (target.source_digest != DEBUG_ALLOCATOR_SOURCE or target.binding is None
+                or target.binding.qualified_name != receiver_type.removeprefix('*') + '.' + method
+                or target.declaration != f'std:heap/debug_allocator.zig::@{offset}'
+                or target.binding.signature != signature or pointer.pointer_type != '*const ' + signature):
+            return False
+    return True
+
+
 def initializes_reviewed_backing(value: Operand, slot_type: str | None) -> bool:
     if (slot_type not in (DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER)
             or slot_type != '*' + (value.type_name or '') or value.kind != 'aggregate'
@@ -237,8 +259,6 @@ def match_declaration(declaration: str | None, source_digest: str | None,
                 return declaration, effect, 'reviewed arena allocator lifetime effect'
     if source_digest == DEBUG_ALLOCATOR_SOURCE and (parameters == (DEBUG_ALLOCATOR_RECEIVER,)
             or (reviewed_fixtures and parameters == (RETAINED_DEBUG_ALLOCATOR_RECEIVER,))):
-        if declaration == 'std:heap/debug_allocator.zig::@14227' and result_type == 'mem.Allocator':
-            return declaration, 'allocator-handle', 'reviewed allocator handle construction'
         if declaration == 'std:heap/debug_allocator.zig::@22012' and result_type == 'heap.Check':
             return declaration, 'allocator-deinit', 'reviewed allocator backing teardown'
     return None

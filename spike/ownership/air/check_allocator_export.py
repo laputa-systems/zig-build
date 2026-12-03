@@ -47,6 +47,9 @@ def check_pair(stream: Path, source: Path) -> None:
             raise ValueError(f'{name} lost its inline deallocation site: {release}')
 
         result = Checker(functions, [], lambda _: '', False, alternatives=4).check(root)
+        constructors = {name for name, (fn,) in functions.items() if fn.declaration == 'std:heap/debug_allocator.zig::@14227'}
+        if not constructors.intersection(result['interpreted_instances']) or constructors.intersection(result['contract_instances']):
+            raise ValueError(f'{name}: expected the allocator constructor to be checked from its body')
         if result['verdict'] != verdict or result['unproven']:
             raise ValueError(f'{name}: {result}')
         if name == 'stale':

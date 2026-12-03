@@ -30,7 +30,14 @@ noinline fn sumSlice(values: []const u8) usize {
     return total;
 }
 
+const Phase = enum(u8) { idle = 3, ready = 9 };
+
+noinline fn isReady(value: u8) bool {
+    const phase: Phase = @bitCast(value);
+    return phase == .ready;
+}
+
 export fn operands(pointer: [*]u8, offset: usize, length: usize, left: u8, right: u8, value: u16, flag: bool) usize {
     const bytes = view(pointer, offset, length);
-    return @as(usize, @intCast(widen(left))) +% narrow(value) +% maximum(offset, length) +% either(left, right) +% @intFromBool(invert(flag)) +% sumSlice(bytes);
+    return @as(usize, @intCast(widen(left))) +% narrow(value) +% maximum(offset, length) +% either(left, right) +% @intFromBool(invert(flag)) +% sumSlice(bytes) +% @intFromBool(isReady(left));
 }

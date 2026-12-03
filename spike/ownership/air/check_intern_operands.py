@@ -50,6 +50,12 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
             line = next(i for i, text in enumerate(source.read_text().splitlines(), 1) if text.strip() == 'return !value;')
             if op.source is None or op.source.file != f'root:{source.name}' or op.source.line != line:
                 raise ValueError(f'{name}: incorrect not source: {op.source}')
+    body = function(functions, source, 'isReady')
+    argument, = (node for node in body.body if node.tag == 'arg')
+    enum_type = f'{source.stem}.Phase'
+    phase = instruction(body, 'bit_cast_safe', enum_type, (Operand('ref', argument.number),))
+    ready = instruction(body, 'cmp_eq', 'bool', (Operand('ref', phase.number), Operand('constant', 9, enum_type)))
+    check_return(body, ready)
     body = function(functions, source, 'maximum')
     args = [node for node in body.body if node.tag == 'arg']
     if tuple(arg.result_type for arg in args) != ('usize', 'usize'):
@@ -136,7 +142,7 @@ def main() -> None:
             stream.write_bytes(result.stdout)
             functions, _ = read_export(stream)
             check_functions(functions, source)
-            print(f'strip={strip}: cast, max, bit-or, not, pointer, slice and loop sources verified')
+            print(f'strip={strip}: cast, enum, max, bit-or, not, pointer, slice and loop sources verified')
 
 
 if __name__ == '__main__':

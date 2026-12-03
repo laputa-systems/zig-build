@@ -91,6 +91,7 @@ class Instruction:
     integer_cast: IntegerCast | None = None
     field_origin: FieldOrigin | None = None
     parameter_index: int | None = None
+    payload_fields: int | None = None
 
 
 @dataclasses.dataclass

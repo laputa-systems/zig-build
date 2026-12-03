@@ -329,6 +329,38 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
         self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
 
+    def test_payload_slot_requires_private_storage_and_all_fields_initialized(self):
+        def inst(number, tag, *refs, ty=None, fields=None):
+            return Instruction(str(number), tag, '', [], operands=tuple(Operand('ref', str(i)) for i in refs),
+                               result_type=ty, payload_fields=fields)
+
+        slot = inst(0, 'ret_ptr', ty='*error{Skip}!Pair')
+        setter = inst(1, 'errunion_payload_ptr_set', 0, ty='*Pair', fields=2)
+        load = inst(2, 'ret_load', 0)
+        for alias in (False, True):
+            body = [slot, setter, load]
+            if alias:
+                body.insert(1, inst(3, 'ptr_cast', 0, ty='*Pair'))
+            checker = Checker({'pair': [Function('pair', [], body)]}, [], lambda _: '')
+            checker.active = ['pair']
+            state = State()
+            checker.instruction(state, slot, 'pair', 1)
+            checker.instruction(state, setter, 'pair', 1)
+            if alias:
+                self.assertIn('error-union-payload-slot', checker.unproven)
+                self.assertTrue(state.env['1'].poison)
+                continue
+            payload = state.env['1']
+            pointer = state.env['0']
+            for count in range(3):
+                value = checker.memory_load(state, pointer)
+                self.assertEqual(value.exit_kind, 'success')
+                self.assertEqual(value.poison, count < 2)
+                self.assertEqual([field.constant for field in value.fields], [5 if count else None, 7 if count == 2 else None])
+                if count < 2:
+                    target = checker.field_address(state, setter, payload, count, 'pair')
+                    checker.memory_store(state, target, Value(constant=5 + 2 * count))
+
     def test_nullable_pointer_load_distinguishes_typed_absence_from_missing_provenance(self):
         checker = Checker({}, [], lambda _: '')
         field = Value(frozenset({Token('slot', (('field', 1),), (1, 1))}))

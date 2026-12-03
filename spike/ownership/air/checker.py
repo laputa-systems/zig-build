@@ -2577,6 +2577,24 @@ class Checker:
                 out = Value(poison=True)
             else:
                 out = base
+        elif tag == 'errunion_payload_ptr_set' and node.operands is not None:
+            base = get(0)
+            body = self.dispatch.body(self.active[-1]) if self.active else None
+            slot = body.source(node) if body else None
+            field_count = node.payload_fields
+            if (slot and slot.tag == 'ret_ptr' and field_count is not None and field_count <= REGION_LIMIT
+                    and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1
+                    and all(use is node or (use.tag in ('ret_load', 'is_err_ptr', 'is_non_err_ptr') and index == 0)
+                            for use, index in body.uses[slot.number])):
+                token, = base.tokens
+                if not token.path and not token.region.endswith(SUMMARY) and state.kind.get(token.region) == 'stack':
+                    out = Value(frozenset({dataclasses.replace(token, path=(('payload', 0),))}))
+                    undefined = Value(poison=True, initialization='partial')
+                    self.memory_store(state, base, Value(exit_kind='success', poison=True))
+                    self.memory_store(state, out, aggregate((undefined,) * field_count))
+            if not out.tokens:
+                self.unknown('error-union-payload-slot')
+                out = Value(poison=True)
         elif tag in ('ptr_cast', 'addrspace_cast', 'wrap_optional', 'optional_payload', 'optional_payload_ptr', 'error_cast', 'array_to_slice', 'slice_ptr', 'errunion_payload_ptr_set', 'optional_payload_ptr_set', 'union_init', 'splat'):
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
@@ -2915,6 +2933,12 @@ class Checker:
             if tag == 'legalize_vec_store_elem':
                 pointer = Value(frozenset(element(t) for t in pointer.tokens), poison=pointer.poison)
             self.memory_store(state, pointer, get(2 if tag == 'legalize_vec_store_elem' else 1))
+        elif tag in ('is_err_ptr', 'is_non_err_ptr') and node.operands is not None:
+            pointer = get(0)
+            wrapped = self.memory_load(state, pointer)
+            if (not pointer.poison and pointer.initialization == 'definite' and not wrapped.poison
+                    and wrapped.initialization == 'definite' and wrapped.exit_kind in ('success', 'error')):
+                out = Value(constant=(wrapped.exit_kind == 'error') == (tag == 'is_err_ptr'))
         elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr', 'set_union_tag'):
             self.use(state, get(0), write=tag == 'set_union_tag')
         elif tag == 'int_from_ptr':
@@ -3390,6 +3414,9 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value):
         step = path[depth]
         if step == ('slice', 'len'):
             memory[(region, ancestor)] = dataclasses.replace(old, length='unknown')
+        elif step == ('payload', 0) and old.exit_kind == 'success':
+            payload = read_cell(memory, region, ancestor + (step,))
+            memory[(region, ancestor)] = dataclasses.replace(payload, exit_kind='success')
         elif step[0] == 'field' and isinstance(step[1], int) and step[1] < len(old.fields):
             fields = tuple(read_cell(memory, region, ancestor + (('field', i),)) for i in range(len(old.fields)))
             rebuilt = aggregate(fields)

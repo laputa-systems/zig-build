@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -334,6 +334,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         indexed_arg = version >= 11 and raw.get('tag') == 'arg'
         if indexed_arg:
             fields = INSTRUCTION_FIELDS | {'parameter_index'}
+        payload_slot = version >= 12 and raw.get('tag') == 'errunion_payload_ptr_set'
+        if payload_slot:
+            fields = INSTRUCTION_FIELDS | {'payload_fields'}
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -360,6 +363,14 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
         operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, table=version >= 9)
                          for index, item in enumerate(operands))
+        payload_fields = None
+        if payload_slot:
+            if len(operands) != 1 or arms or not isinstance(raw['result_type'], str):
+                raise ValueError('invalid error union payload slot')
+            if raw['payload_fields'] is not None:
+                payload_fields = _index(raw['payload_fields'], 'error union payload field count')
+                if payload_fields > 0xffffffff or not raw['result_type'].startswith('*'):
+                    raise ValueError('invalid error union payload field count')
         if (origin is not None and tag == 'call_never_tail'
                 and (len(operands) != 1 or operands[0].kind != 'function' or arms or raw['result_type'] != 'void')):
             raise ValueError('invalid compiler error return call')
@@ -382,7 +393,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
                                 integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
-                                parameter_index=parameter_index,
+                                parameter_index=parameter_index, payload_fields=payload_fields,
                                 field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 

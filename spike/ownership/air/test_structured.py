@@ -71,6 +71,24 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_error_union_payload_field_count_is_versioned_and_bounded(self):
+        slot = dict(NODE, tag='ret_ptr', result_type='*error{Skip}!Pair')
+        setter = dict(NODE, index=1, tag='errunion_payload_ptr_set', result_type='*Pair',
+                      operands=[{'ref': 0}], payload_fields=2)
+        def read(version, node):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[slot, node]), FOOTER])
+
+        for count in (None, 0, 2):
+            fn = read(12, dict(setter, payload_fields=count))[FUNCTION_ID][0]
+            self.assertEqual(fn.body[1].payload_fields, count)
+        for invalid in (dict(setter, payload_fields=True), dict(setter, payload_fields=-1),
+                        dict(setter, payload_fields=2**32), dict(setter, operands=[], payload_fields=None),
+                        dict(setter, result_type='Pair'), dict(setter, tag='load')):
+            with self.assertRaises(ValueError):
+                read(12, invalid)
+        with self.assertRaises(ValueError):
+            read(11, setter)
+
     def test_runtime_parameters_skip_elided_arguments(self):
         from checker import Checker, State
 

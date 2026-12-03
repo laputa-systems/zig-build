@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -331,6 +331,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         field_pointer = version >= 10 and raw.get('tag') in FIELD_TAGS
         if field_pointer:
             fields = FIELD_FIELDS
+        indexed_arg = version >= 11 and raw.get('tag') == 'arg'
+        if indexed_arg:
+            fields = INSTRUCTION_FIELDS | {'parameter_index'}
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -349,6 +352,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         arms = raw.get('arms')
         if not isinstance(operands, list) or not isinstance(arms, list):
             raise ValueError('instruction operands and arms must be arrays')
+        parameter_index = _index(raw['parameter_index'], 'parameter index') if indexed_arg else None
+        if indexed_arg and (operands or arms or parameter_index > 0xffffffff):
+            raise ValueError('invalid parameter instruction')
         if (typed_cast or labeled_switch) and len(operands) != 1:
             raise ValueError(f'{tag} requires one operand')
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
@@ -376,6 +382,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
                                 integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
+                                parameter_index=parameter_index,
                                 field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 
@@ -433,6 +440,10 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     body = _body(record.get('body'), indices, references, function_refs, version)
                     if not body:
                         raise ValueError('empty function body')
+                    if version >= 11:
+                        positions = [node.parameter_index for node in body if node.tag == 'arg']
+                        if any(b <= a for a, b in zip(positions, positions[1:])):
+                            raise ValueError('parameter indices must increase')
                     missing = references - indices
                     if missing:
                         raise ValueError(f'unresolved instruction references: {sorted(missing)}')

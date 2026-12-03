@@ -71,6 +71,36 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_runtime_parameters_skip_elided_arguments(self):
+        from checker import Checker, State
+
+        arg = dict(NODE, tag='arg', result_type='u8', parameter_index=2)
+        ret = dict(NODE, index=1, tag='ret_safe', operands=[{'ref': 0}], result_type='noreturn')
+        callee = dict(FUNC, binding=None, body=[arg, ret])
+        call = dict(NODE, tag='call', result_type='u8', operands=[
+            {'function': FUNCTION_ID}, {'constant': 11, 'type': 'u8'},
+            {'aggregate': [], 'type': 'Empty'}, {'constant': 31, 'type': 'u8'}])
+        caller = dict(FUNC, binding=None, id='d' * 64, body=[call, ret])
+        for version, position, expected in ((10, None, None), (11, 2, 31), (11, 3, None)):
+            argument = dict(arg)
+            if position is None:
+                del argument['parameter_index']
+            else:
+                argument['parameter_index'] = position
+            fs = self.parse([dict(HEADER, version=version), dict(callee, body=[argument, ret]), caller,
+                             dict(FOOTER, functions=2)])
+            checker = Checker(fs, [], lambda _: '')
+            checker.active = [caller['id']]
+            normal, errors = checker.function(fs[caller['id']][0], State(), [], caller['id'])
+            self.assertEqual([value.constant for _, value in normal], [expected])
+            self.assertFalse(errors)
+            self.assertEqual('call-argument-position' in checker.unproven, expected is None)
+        for invalid in (None, True, -1, 2**32):
+            with self.assertRaises(ValueError):
+                self.parse([dict(HEADER, version=11), dict(callee, body=[dict(arg, parameter_index=invalid), ret]), FOOTER])
+        with self.assertRaises(ValueError):
+            self.parse([dict(HEADER, version=11), dict(callee, body=[arg, dict(arg, index=1)]), FOOTER])
+
     def test_only_representable_constants_survive_integer_bitcasts(self):
         from checker import Checker, State, Value
 

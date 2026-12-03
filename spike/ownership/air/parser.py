@@ -90,6 +90,7 @@ class Instruction:
     switch_cases: SwitchCases | None = None
     integer_cast: IntegerCast | None = None
     field_origin: FieldOrigin | None = None
+    parameter_index: int | None = None
 
 
 @dataclasses.dataclass

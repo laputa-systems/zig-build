@@ -174,7 +174,7 @@ class TableDispatch:
                         return self.returned_table(functions[0], result_type, field)
                 return None
             if node.tag == 'arg' and depth and node.number in body.parameters:
-                index = body.parameters.index(node.number) + 1
+                index = (node.parameter_index if node.parameter_index is not None else body.parameters.index(node.number)) + 1
                 before = calls[depth - 1]
                 if not before.operands or index >= len(before.operands):
                     return None

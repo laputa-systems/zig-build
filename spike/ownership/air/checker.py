@@ -281,6 +281,13 @@ def operand_type(operand: InputOperand) -> str:
     return operand.type_name or ''
 
 
+def unsigned_width(name: str | None) -> int:
+    if name == 'usize':
+        return 64
+    match = re.fullmatch(r'u([0-9]{1,4})', name or '')
+    return int(match[1]) if match and int(match[1]) <= 4096 else 0
+
+
 def pointer_type(operand: InputOperand) -> bool:
     return bool(re.search(r'(^|[,( <])(?:\*|\[\*|\[\]|\?\*|\?\[)', operand_type(operand)))
 
@@ -687,6 +694,24 @@ class Checker:
                                      and offset < start + lengths[candidate] else '')
                     if certainty:
                         state.suspended[candidate] = (certainty, state.loc)
+
+    def source_type(self, operand: InputOperand) -> str | None:
+        ref = operand_ref(operand)
+        if ref is None:
+            return operand_type(operand)
+        if not self.active:
+            return None
+        name = self.active[-1]
+        if name not in self.result_types:
+            pending = list(self.functions[name][0].body)
+            types = {}
+            while pending:
+                definition = pending.pop()
+                types[definition.number] = definition.result_type
+                for arm in definition.arms:
+                    pending.extend(arm)
+            self.result_types[name] = types
+        return self.result_types[name].get(ref)
 
     def scalar(self, state: State, tag: str, operands: Iterable[InputOperand]) -> Value:
         operands = tuple(operands)
@@ -1982,6 +2007,17 @@ class Checker:
         if name in self.active:
             self.unknown('recursive-summary')
             return done(Value(poison=True))
+        if node.operands is not None:
+            parameters = [arg for arg in callee.body if arg.tag == 'arg']
+            if parameters and parameters[0].parameter_index is not None:
+                positions = [arg.parameter_index for arg in parameters]
+                if any(index is None or index >= len(args) for index in positions):
+                    self.unknown('call-argument-position')
+                    return done(Value(poison=True))
+                args = [args[index] for index in positions]
+            elif parameters and len(parameters) != len(args):
+                self.unknown('call-argument-position')
+                return done(Value(poison=True))
         before_loc = state.loc
         frame_id = frame + '/' + node.number
         state.callers.append(Frame(state.env, state.assumptions))
@@ -2505,18 +2541,7 @@ class Checker:
                 if (self.active and node.result_type in ('u64', 'usize') and type(integer.constant) is int
                         and 0 <= integer.constant < 2**64 and not integer.poison
                         and integer.initialization == 'definite' and not integer.tokens and not integer.fields):
-                    name = self.active[-1]
-                    if name not in self.result_types:
-                        pending = list(self.functions[name][0].body)
-                        types = {}
-                        while pending:
-                            definition = pending.pop()
-                            types[definition.number] = definition.result_type
-                            for arm in definition.arms:
-                                pending.extend(arm)
-                        self.result_types[name] = types
-                    ref = operand_ref(operands[-1])
-                    source_type = self.result_types[name].get(ref) if ref is not None else operand_type(operands[-1])
+                    source_type = self.source_type(operands[-1])
                     if source_type in ('usize', 'u64'):
                         out = Value(constant=integer.constant)
             out = cast_array(out, array_pointer_type(node.result_type))
@@ -2691,7 +2716,7 @@ class Checker:
             previous = None
             exits = []
             site = 'loop:' + frame + ':' + node.number
-            for _ in range(32 if limit is None else min(limit, self.visit_budget + 1)):
+            for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
                 for head_state in head:
@@ -2718,6 +2743,9 @@ class Checker:
                         break
                     if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
                         self.bound_returns(frame)
+                    head = backedges
+                    continue
+                if iteration == 0 and len(produced) == len(backedges) == 1:
                     head = backedges
                     continue
                 widen_loop(head + backedges)
@@ -2900,19 +2928,39 @@ class Checker:
                 self.unknown('unknown-provenance')
             length = 0 if value.length == 'zero' else value.length
             out = Value(constant=length if type(length) is int and not value.poison and value.initialization == 'definite' else None)
-        elif tag == 'shr' and node.operands is not None and node.result_type == 'usize':
-            left, shift = get(0), get(1)
-            if (not left.poison and not shift.poison and left.initialization == shift.initialization == 'definite'
-                    and type(left.constant) is int and type(shift.constant) is int
-                    and 0 <= left.constant < 2**64 and 0 <= shift.constant < 64):
-                out = Value(constant=left.constant >> shift.constant)
-        elif tag in ('add_safe', 'sub_safe') and node.operands is not None and node.result_type == 'usize':
-            left, right = get(0), get(1)
-            if all(type(value.constant) is int and not value.poison and value.initialization == 'definite'
-                   and 0 <= value.constant < 2**64 for value in (left, right)):
-                result = left.constant + right.constant if tag == 'add_safe' else left.constant - right.constant
-                if 0 <= result < 2**64:
-                    out = Value(constant=result)
+        elif (node.operands is not None and node.result_type
+              and (tag == 'clz' or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
+                   and node.result_type.startswith('u'))):
+            widths = [unsigned_width(self.source_type(operand)) for operand in operands]
+            width = widths[0] if widths else 0
+            if tag == 'clz':
+                typed = len(widths) == 1 and node.result_type == f'u{width.bit_length()}'
+            else:
+                typed = (len(widths) == 2 and width == unsigned_width(node.result_type)
+                         and (widths[1] > 0 if tag in ('shl', 'shr') else widths[1] == width))
+            if width and typed:
+                values = [self.value(state, operand) for operand in operands]
+                limit = 1 << width
+                if all(type(v.constant) is int and v.initialization == 'definite' and not v.poison
+                       and not v.tokens and not v.fields and 0 <= v.constant < (1 << bits)
+                       for v, bits in zip(values, widths)):
+                    left = values[0].constant
+                    if tag == 'clz':
+                        out = Value(constant=width - left.bit_length())
+                    else:
+                        right = values[1].constant
+                        if tag == 'shl' and right < width:
+                            out = Value(constant=(left << right) % limit)
+                        elif tag == 'shr' and right < width:
+                            out = Value(constant=left >> right)
+                        elif tag == 'div_trunc' and right:
+                            out = Value(constant=left // right)
+                        elif tag == 'mul_safe' and left * right < limit:
+                            out = Value(constant=left * right)
+                        elif tag == 'add_safe' and left + right < limit:
+                            out = Value(constant=left + right)
+                        elif tag == 'sub_safe' and left >= right:
+                            out = Value(constant=left - right)
         elif tag in SCALAR_TAGS:
             out = self.scalar(state, tag, operands)
         else:

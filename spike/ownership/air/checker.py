@@ -464,6 +464,43 @@ def instruction_location(node: Instruction) -> Location:
     return source.line, source.column, source.file
 
 
+@dataclasses.dataclass(frozen=True)
+class ParameterReturn:
+    parameter: str
+    parameters: tuple[Instruction, ...]
+    reads: tuple[tuple[Location, str], ...]
+    result_ref: str
+    terminator: Instruction
+
+
+def infer_parameter_return(fn: Function) -> ParameterReturn | None:
+    if fn.declaration is None or not fn.body:
+        return None
+    *prefix, terminator = fn.body
+    if terminator.tag not in ('ret', 'ret_safe') or terminator.arms or not terminator.operands or len(terminator.operands) != 1:
+        return None
+    result = operand_ref(terminator.operands[0])
+    if result is None:
+        return None
+    current = result
+    reads: list[tuple[Location, str]] = []
+    while prefix and prefix[-1].tag == 'load':
+        load = prefix.pop()
+        if (load.number != current or load.arms or load.source is None or load.result_type is None
+                or not load.operands or len(load.operands) != 1):
+            return None
+        address = operand_ref(load.operands[0])
+        if address is None:
+            return None
+        reads.append((instruction_location(load), load.result_type))
+        current = address
+    if not all(arg.tag == 'arg' and arg.operands == () and not arg.arms for arg in prefix):
+        return None
+    if not any(arg.number == current for arg in prefix):
+        return None
+    return ParameterReturn(current, tuple(prefix), tuple(reversed(reads)), result, terminator)
+
+
 def source_line(source: str, function: str) -> int:
     tail = function.rsplit('.', 1)[-1]
     tail = re.sub(r'__func_\d+$', '', tail)
@@ -509,6 +546,7 @@ class Checker:
         self.teardown_depth = 0
         self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
+        self.parameter_returns: dict[str, ParameterReturn | None] = {}
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
@@ -1076,6 +1114,12 @@ class Checker:
         if len(pointer.tokens) == 1:
             t = next(iter(pointer.tokens))
             value.origin = (t.region, t.path)
+        return value
+
+    def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
+        value = self.memory_load(state, address)
+        if pointer_type(result_type) and not value.tokens and value.length != 'zero':
+            value.poison = True
         return value
 
     def conditional_pointer_return(self, state: State, node: Instruction) -> bool:
@@ -1881,8 +1925,11 @@ class Checker:
                 self.live_after_cache[fn.name] = None
         if fn.declaration is not None and self.live_after_cache.get(fn.name) is None:
             self.unknown('unsupported-structured-cfg')
+        if fn.name not in self.parameter_returns:
+            self.parameter_returns[fn.name] = infer_parameter_return(fn)
+        summary = self.parameter_returns[fn.name]
         arg_index = 0
-        for node in fn.body:
+        for node in summary.parameters if summary else fn.body:
             if node.tag != 'arg':
                 continue
             argument_type = node.text if node.operands is None else node.result_type or ''
@@ -1893,7 +1940,17 @@ class Checker:
                     state.byte_regions.add(token.region)
             arg_index += 1
         self.exit_stack.append([])
-        leftover = self.walk([state], fn.body, frame, baseline)
+        if summary is None or self.visits + len(fn.body) > self.visit_budget:
+            leftover = self.walk([state], fn.body, frame, baseline)
+        else:
+            self.visits += len(fn.body)
+            self.interpreted_instances.add(fn.name)
+            value = state.env[summary.parameter]
+            for location, result_type in summary.reads:
+                state.loc = location
+                value = self.typed_load(state, value, result_type)
+            state.env[summary.result_ref] = value
+            leftover = self.instruction(state, summary.terminator, frame, baseline)
         exits = self.exit_stack.pop()
         for exit_state, _ in exits:
             discard_frame(exit_state.memory, frame)
@@ -2200,9 +2257,7 @@ class Checker:
         elif tag in ('store', 'store_safe'):
             self.memory_store(state, get(0), get(1))
         elif tag == 'load':
-            out = self.memory_load(state, get(1))
-            if pointer_type(operands[0]) and not out.tokens and out.length != 'zero':
-                out.poison = True
+            out = self.typed_load(state, get(1), operands[0])
         elif tag == 'wrap_errunion_err':
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='error') if operands else Value(exit_kind='error')
         elif tag == 'unwrap_errunion_err':

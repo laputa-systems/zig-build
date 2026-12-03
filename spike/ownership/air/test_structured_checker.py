@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, rename_state, structured_contract, union
+from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
@@ -17,6 +17,31 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_parameter_return_reads_current_storage_at_each_use(self):
+        location = SourceLocation('reads.zig', 1, 1)
+        body = [Instruction('0', 'arg', '', [], operands=(), result_type='**u8'),
+                Instruction('1', 'load', '', [], operands=(Operand('ref', '0'),), source=location, result_type='*u8'),
+                Instruction('2', 'load', '', [], operands=(Operand('ref', '1'),),
+                            source=dataclasses.replace(location, line=2), result_type='u8'),
+                Instruction('3', 'ret_safe', '', [], operands=(Operand('ref', '2'),), source=location)]
+        function = Function('read', [], body, 'root:reads.zig::@0')
+        self.assertIsNotNone(infer_parameter_return(function))
+        checker = Checker({'read': [function]}, [], lambda _: '')
+        checker.active = ['read']
+        address = Value(frozenset({Token('cell', (), (7, 1))}))
+        pointer = Value(frozenset({Token('payload', (), (8, 1))}))
+        for value in (11, 22):
+            state = State(memory={('cell', ()): pointer, ('payload', ()): Value(constant=value)})
+            if value == 22:
+                state.status['payload'] = (9, 1)
+            normal, errors = checker.function(function, state, [address], 'caller/site')
+            self.assertFalse(errors)
+            self.assertEqual([result.constant for _, result in normal], [value])
+            self.assertEqual(checker.violations, {('R1', (8, 1), (9, 1), (2, 1, 'reads.zig'))} if value == 22 else set())
+
+        unused_read = dataclasses.replace(body[-1], operands=(Operand('ref', '0'),))
+        self.assertIsNone(infer_parameter_return(dataclasses.replace(function, _body=[*body[:-1], unused_read])))
+
     def test_loaded_field_origin_follows_its_storage_generation(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'heap:record#1': 'heap', 'payload': 'heap'}, generation={'heap:record': 1})

@@ -155,6 +155,12 @@ class UnionPayload:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class NamedUnionTag:
+    tag_type: str
+    number: int | None
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class ActiveUnionField:
     union_type: str
     number: int
@@ -163,7 +169,7 @@ class ActiveUnionField:
     capture: tuple[str, str, str] | None = None
 
 
-type Constant = ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
+type Constant = NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
 
 
 @dataclasses.dataclass
@@ -940,7 +946,10 @@ class Checker:
                 if operand.value not in state.env:
                     self.unknown('unresolved-ssa-reference')
                     return Value(poison=True)
-                return state.env[operand.value]
+                value = state.env[operand.value]
+                if isinstance(value.constant, NamedUnionTag):
+                    return dataclasses.replace(value, constant=value.constant.number)
+                return value
             if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
             if isinstance(operand.value, FunctionTable):
@@ -3322,14 +3331,22 @@ class Checker:
             if stored.constant is None:
                 self.unknown('unsupported:set_union_tag')
             self.memory_store(state, pointer, stored)
-        elif tag == 'get_union_tag' and isinstance((base := get(0)).constant, ActiveUnionField):
+        elif tag == 'get_union_tag' and isinstance((base := get(0)).constant, (ActiveUnionField, UnionPayload)):
             active = base.constant
             if (active.tag_type == node.result_type and self.source_type(operands[0]) == active.union_type
                     and base.initialization == 'definite' and not base.poison):
-                out = Value(constant=active.number)
+                number = active.number if isinstance(active, ActiveUnionField) else None
+                out = Value(constant=NamedUnionTag(active.tag_type, number))
             else:
                 self.unknown('union-discriminant')
                 out = Value(poison=True)
+        elif tag == 'is_named_enum_value' and node.operands and len(node.operands) == 1 and self.active:
+            source = self.dispatch.body(self.active[-1]).source(node)
+            if source and source.tag == 'get_union_tag' and node.result_type == 'bool':
+                value = state.env.get(source.number)
+                if (value and isinstance(value.constant, NamedUnionTag) and value.constant.tag_type == source.result_type
+                        and not value.poison and value.initialization == 'definite' and not value.tokens and not value.fields):
+                    out = Value(constant=True)
         elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr'):
             self.use(state, get(0))
         elif tag == 'int_from_ptr':

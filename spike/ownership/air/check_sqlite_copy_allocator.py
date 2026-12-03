@@ -36,8 +36,9 @@ def check_reviewed_copy(stream: Path, source: Path) -> None:
                   if functions[key][0].binding is not None}
         if report['verdict'] != 'accepted' or not expected <= bodies:
             raise ValueError(f'owned SQLite copy or release body failed: {report["unproven"]}, {expected - bodies}')
-        if checker.contracts & {'dep/sqlite:root.zig::@22272', 'dep/sqlite:root.zig::@17109', 'std:debug.zig::@8814'}:
-            raise ValueError('copy or release required a wrapper contract or reached the length-mismatch panic')
+        if checker.contracts & {'dep/sqlite:root.zig::@22272', 'dep/sqlite:root.zig::@17109',
+                                'std:debug.zig::@8186', 'std:debug.zig::@8814'}:
+            raise ValueError('copy or release required a wrapper contract or reached a corrupt-tag or length-mismatch panic')
 
 
 def main(compiler: Path, bpoz: Path) -> None:

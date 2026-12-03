@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import UnionPayload, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
@@ -32,6 +32,33 @@ def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_named_tag_check_uses_the_discriminant_observed_before_the_union_dies(self):
+        arg = Instruction('0', 'arg', '', [], result_type='Choice', operands=())
+        extract = Instruction('1', 'get_union_tag', '', [], result_type='Tag', operands=(Operand('ref', '0'),))
+        check = Instruction('2', 'is_named_enum_value', '', [], result_type='bool', operands=(Operand('ref', '1'),))
+        root = Function('root', [], [arg, extract, check])
+        checker = Checker({'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        known = ActiveUnionField('Choice', 91, 'Tag', UnionField(2, 'usize'))
+        domain = UnionPayload('Choice', 'Tag', ((17, 1), (91, 2)))
+        for witness, number in ((known, 91), (domain, None)):
+            state = State(env={'0': Value(constant=witness)})
+            checker.instruction(state, extract, 'root', 1)
+            del state.env['0']
+            self.assertEqual(checker.value(state, check.operands[0]).constant, number)
+            checker.instruction(state, check, 'root', 1)
+            self.assertIs(state.env['2'].constant, True)
+            for invalid in (Value(constant=91), Value(poison=True, constant=state.env['1'].constant),
+                            dataclasses.replace(state.env['1'], initialization='partial')):
+                state.env['1'] = invalid
+                checker.instruction(state, check, 'root', 1)
+                self.assertIsNone(state.env['2'].constant)
+        state = State(env={'0': Value(constant=dataclasses.replace(known, tag_type='Other'))})
+        checker.instruction(state, extract, 'root', 1)
+        checker.instruction(state, check, 'root', 1)
+        self.assertIsNone(state.env['2'].constant)
+        self.assertIn('union-discriminant', checker.unproven)
+
     def test_union_payload_retag_alias_replacement_and_join(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'slot': 'stack'})

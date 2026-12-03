@@ -19,14 +19,14 @@ CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
 CONSTRUCTOR_ID = 'f' * 64
 
-def intern_allocator() -> Value:
+def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
     context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
-    checker = Checker(debug_provider_functions(CONSTRUCTOR_ID), [], lambda _: '',
+    checker = Checker(debug_provider_functions(identity), [], lambda _: '',
                       corpus=CorpusCapability('test', reviewed_fixtures=True))
     checker.active = ['root']
-    node = Instruction('1', 'call', '', [], operands=(Operand('function', CONSTRUCTOR_ID),), result_type='mem.Allocator')
+    node = Instruction('1', 'call', '', [], operands=(Operand('function', identity),), result_type='mem.Allocator')
     state = State(kind={'stack:gpa': 'stack'})
-    return checker.call(state, node, [context], CONSTRUCTOR_ID, 'root')[0][1]
+    return checker.call(state, node, [context], identity, 'root')[0][1]
 
 
 
@@ -1118,7 +1118,7 @@ class StructuredCheckerTests(unittest.TestCase):
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
         names = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
         chunks = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         empty = aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),))))
         checker.memory_store(state, names, empty)
         checker.memory_store(state, chunks, empty)
@@ -1155,7 +1155,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
         outcomes = checker.call(state, call, [receiver, allocator, Value(constant=1)], 'callee', 'root')
@@ -1178,7 +1178,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:bytes': 'heap'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         chunk = aggregate((Value(frozenset({Token('heap:bytes', (), (1, 1))}), length=4), Value(constant=0)))
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
@@ -1193,7 +1193,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         payload = Value(frozenset({Token('heap:payload', (), (2, 1))}), length=8)
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         key = frozenset({('stack:pool', (('field', 2),))})
@@ -1217,7 +1217,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 checker = Checker({}, [], lambda _: '')
                 state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
                 receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-                allocator = intern_allocator()
+                allocator = debug_allocator_handle()
                 checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
                 checker.intern_list_effect(state, 'intern-names-grow', [receiver, allocator, Value(constant=1)])
                 key = frozenset({('stack:pool', (('field', 2),))})
@@ -1257,7 +1257,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         state = State(loc=(1, 1))
         table = Value(frozenset([Token('stack:pool', (('field', 3),), state.loc)]))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         state.kind['stack:gpa'] = 'stack'
         key = Value(frozenset([Token('heap:bytes', (), (2, 1))]), length=6)
         state.kind['heap:bytes'] = 'heap'
@@ -1289,7 +1289,7 @@ class StructuredCheckerTests(unittest.TestCase):
         state = State(loc=(1, 1), kind={'stack:pool': 'stack', 'stack:gpa': 'stack',
                                        'heap:key': 'heap', 'stack:query': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         key = Value(frozenset({Token('heap:key', (), (2, 1))}), length=3)
         query = Value(frozenset({Token('stack:query', (), (2, 1))}), length=3)
         checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
@@ -1356,7 +1356,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
                                                       Value(constant=0), Value(constant=0), aggregate(()))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
@@ -1394,7 +1394,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:key': 'heap'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = intern_allocator()
+        allocator = debug_allocator_handle()
         key = Value(frozenset({Token('heap:key', (), (1, 1))}), length=1)
         state.byte_regions.add('heap:key')
         state.allocation_lengths['heap:key'] = 1
@@ -1446,6 +1446,30 @@ class StructuredCheckerTests(unittest.TestCase):
                     checker.memory_store(probe, table, old)
                 outcomes = checker.call(probe, call, [table, allocator, key, Value(constant=0)], 'put', 'root')
                 self.assertEqual(len(outcomes), 2)
+
+    def test_sqlite_copy_preserves_provider_identity_through_release(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row', 'slot': 'stack'})
+        node = Instruction('1', 'call', '', [], operands=())
+        row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
+        allocator = debug_allocator_handle()
+        [(state, copy)] = checker.sqlite_effect(state, node, 'root', 'sqlite-dupe', [row, allocator, Value(constant=0)])
+        storage, = copy.fields[0].fields[3].tokens
+        slot = Value(frozenset({Token('slot', (), (1, 1))}))
+        checker.memory_store(state, slot, copy)
+        for change in ('none', 'other-constructor', 'missing-provider', 'different-blob'):
+            with self.subTest(change=change):
+                probe = clone_state(state)
+                release = debug_allocator_handle('a' * 64) if change == 'other-constructor' else allocator
+                if change == 'missing-provider':
+                    del probe.allocation_providers[storage.region]
+                elif change == 'different-blob':
+                    fields = copy.fields[0].fields
+                    checker.memory_store(probe, slot, aggregate((aggregate((*fields[:4], Value())),)))
+                checker.unproven.clear()
+                checker.sqlite_effect(probe, node, 'root', 'sqlite-owned-deinit', [slot, release])
+                self.assertEqual(storage.region in probe.status, change == 'none')
+                self.assertEqual(bool(checker.unproven), change != 'none')
 
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (

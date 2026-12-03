@@ -1866,7 +1866,12 @@ class Checker:
         if effect == 'sqlite-owned-deinit':
             if len(receiver.fields) != 1 or len(receiver.fields[0].fields) != 5:
                 return unsupported('owned-value')
-            self.free(state, receiver.fields[0].fields[3], args[1], 'many', state.loc)
+            payload = receiver.fields[0].fields[3]
+            if node.operands is not None and (
+                    receiver.fields[0].fields[4] != payload or payload.poison or payload.initialization != 'definite'
+                    or len(payload.tokens) != 1 or next(iter(payload.tokens)).region not in state.allocation_providers):
+                return unsupported('owned-value')
+            self.free(state, payload, args[1], 'many', state.loc)
             self.memory_store(state, args[0], Value(poison=True))
             return [(state, Value())]
 
@@ -1917,6 +1922,8 @@ class Checker:
                 payload = fresh_value('heap', owners)
                 allocation = next(iter(payload.tokens)).region
                 state.extent[allocation] = 'many'
+                if node.operands is not None:
+                    state.allocation_providers[allocation] = allocation_provider(args[1])
                 state.byte_regions.add(allocation)
             else:
                 payload = Value(frozenset({Token(region, (), state.loc)}))
@@ -1975,6 +1982,13 @@ class Checker:
                                              'allocate-byte-slice', 'free-byte-slice'):
                 handle = args[0] if args else None
                 if handle is None or allocation_provider(handle) is None:
+                    contract = None
+            if contract and contract[1] in ('sqlite-dupe', 'sqlite-owned-deinit'):
+                handle = args[1] if len(args) > 1 else Value()
+                provider = allocation_provider(handle)
+                if (not isinstance(handle.constant, CallbackAllocatorHandle) or provider is None or provider.path
+                        or provider.region not in state.reviewed_backings or provider.region in state.status
+                        or provider.region in state.uncertain):
                     contract = None
             if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
                 caller = self.functions[self.active[-1]][0]

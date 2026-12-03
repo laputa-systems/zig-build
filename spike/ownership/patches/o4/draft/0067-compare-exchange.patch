@@ -1,0 +1,43 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -644,6 +644,14 @@
+         .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
+         .set_err_return_trace, .is_named_enum_value => try writeRef(out, data.un_op, zcu, false, refs),
+         .splat, .array_to_vector, .int_cast, .int_cast_safe, .not, .clz => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .cmpxchg_strong, .cmpxchg_weak => {
++            const cmp = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
++            try writeRef(out, cmp.ptr, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, cmp.expected_value, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, cmp.new_value, zcu, false, refs);
++        },
+         .cmp_vector => {
+             const cmp = air.extraData(Air.VectorCmp, data.ty_pl.payload).data;
+             try writeRef(out, cmp.lhs, zcu, false, refs);
+@@ -764,6 +772,14 @@
+             @tagName(data.reduce.operation);
+         try out.writeAll(",\"vector_operation\":");
+         try std.json.Stringify.value(operation, .{}, out);
++    }
++    if (tag == .cmpxchg_strong or tag == .cmpxchg_weak) {
++        const cmp = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
++        try out.writeAll(",\"atomic_order\":");
++        try std.json.Stringify.value(.{
++            .success = @tagName(cmp.successOrder()),
++            .failure = @tagName(cmp.failureOrder()),
++        }, .{}, out);
+     }
+     if (tag == .alloc) {
+         const pointer_type = air.typeOfIndex(index, &zcu.intern_pool);
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 14),
++        .version = @as(u8, 15),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

@@ -37,6 +37,7 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
     for name, tag, types, result in (
         ('widen', 'int_cast_safe', ('u8',), 'u64'),
         ('narrow', 'int_cast_safe', ('u16',), 'u8'),
+        ('masked', 'bit_and', ('usize', 'usize'), 'usize'),
         ('either', 'bit_or', ('u8', 'u8'), 'u8'),
         ('invert', 'not', ('bool',), 'bool'),
     ):

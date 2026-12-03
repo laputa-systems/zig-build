@@ -322,7 +322,7 @@ def structured(export: Path, roots: list[str], *, strict: bool, alternatives: in
     if len(set(selected)) != len(selected):
         raise ValueError('duplicate structured root')
     implementation = hashlib.sha256()
-    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'ordered_effects.py', 'parser.py', 'runner.py', 'structured.py'):
+    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'ordered_effects.py', 'table_dispatch.py', 'parser.py', 'runner.py', 'structured.py'):
         source = Path(__file__).with_name(filename).read_bytes()
         implementation.update(filename.encode() + b'\0' + hashlib.sha256(source).digest())
     print(json.dumps({

@@ -1,0 +1,198 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -8,16 +8,19 @@
+
+ pub const FunctionIds = std.AutoHashMapUnmanaged(InternPool.Index, [64]u8);
+
++pub const ParentTypes = std.AutoHashMapUnmanaged(InternPool.Index, ?[64]u8);
++
+ pub const References = struct {
++    parent_types: *const ParentTypes,
+     functions: *const FunctionIds,
+     lines: *OwnershipSource.SourceLines,
+     defined: std.DynamicBitSetUnmanaged,
+     used: std.DynamicBitSetUnmanaged,
+
+-    pub fn init(a: std.mem.Allocator, count: usize, functions: *const FunctionIds, lines: *OwnershipSource.SourceLines) !References {
++    pub fn init(a: std.mem.Allocator, count: usize, functions: *const FunctionIds, lines: *OwnershipSource.SourceLines, parent_types: *const ParentTypes) !References {
+         var defined = try std.DynamicBitSetUnmanaged.initEmpty(a, count);
+         errdefer defined.deinit(a);
+-        return .{ .functions = functions, .lines = lines, .defined = defined, .used = try .initEmpty(a, count) };
++        return .{ .functions = functions, .lines = lines, .parent_types = parent_types, .defined = defined, .used = try .initEmpty(a, count) };
+     }
+
+     pub fn deinit(refs: *References, a: std.mem.Allocator) void {
+@@ -536,6 +539,72 @@
+     try out.writeByte(']');
+ }
+
++fn ordinaryPointee(ip: *const InternPool, ty: Type) ?InternPool.Index {
++    const ptr = switch (ip.indexToKey(ty.toIntern())) {
++        .ptr_type => |ptr| ptr,
++        else => return null,
++    };
++    if (ptr.flags.size != .one or ptr.flags.is_volatile or ptr.flags.is_allowzero or
++        ptr.flags.address_space != .generic or ptr.flags.vector_index != .none or
++        ptr.packed_offset.host_size != 0 or ptr.packed_offset.bit_offset != 0)
++        return null;
++    return ptr.child;
++}
++
++pub fn collectParentTypes(air: Air, zcu: *Zcu, snapshot: [32]u8, types: *ParentTypes, allocator: std.mem.Allocator) !void {
++    const ip = &zcu.intern_pool;
++    for (air.instructions.items(.tag), 0..) |tag, i| {
++        if (tag != .field_parent_ptr) continue;
++        const ty = air.typeOfIndex(@fromBackingInt(@intCast(i)), ip);
++        const child = ordinaryPointee(ip, ty) orelse continue;
++        if (ip.indexToKey(child) != .struct_type or Type.fromInterned(child).containerLayout(zcu) == .@"packed") continue;
++        const entry = try types.getOrPut(allocator, child);
++        if (!entry.found_existing) {
++            entry.value_ptr.* = @import("OwnershipInstance.zig").typeDigest(allocator, zcu, child, snapshot) catch |err| switch (err) {
++                error.Unsupported => null,
++                else => |failure| return failure,
++            };
++        }
++    }
++}
++
++const Field = struct { operand: Air.Inst.Ref, index: u32, parent: bool = false };
++
++fn projectedField(air: Air, index: Air.Inst.Index) ?Field {
++    const tag = air.instructions.items(.tag)[@backingInt(index)];
++    const data = air.instructions.items(.data)[@backingInt(index)];
++    return switch (tag) {
++        .field_parent_ptr => f: {
++            const f = air.extraData(Air.FieldParentPtr, data.ty_pl.payload).data;
++            break :f .{ .operand = f.field_ptr, .index = f.field_index, .parent = true };
++        },
++        .struct_field_ptr => f: {
++            const f = air.extraData(Air.StructField, data.ty_pl.payload).data;
++            break :f .{ .operand = f.struct_operand, .index = f.field_index };
++        },
++        .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 =>
++            .{ .operand = data.ty_op.operand, .index = switch (tag) {
++                .struct_field_ptr_index_0 => 0, .struct_field_ptr_index_1 => 1,
++                .struct_field_ptr_index_2 => 2, else => 3,
++            } },
++        else => null,
++    };
++}
++
++fn writeFieldOrigin(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, refs: ?*References, field: Field) !void {
++    const ip = &zcu.intern_pool;
++    const input = air.typeOf(field.operand, ip);
++    const result = air.typeOfIndex(index, ip);
++    const container = ordinaryPointee(ip, if (field.parent) result else input) orelse return out.writeAll("null");
++    const member = ordinaryPointee(ip, if (field.parent) input else result) orelse return out.writeAll("null");
++    const r = refs orelse return out.writeAll("null");
++    const digest = (r.parent_types.get(container) orelse null) orelse return out.writeAll("null");
++    const ty = Type.fromInterned(container);
++    if (field.index >= ty.structFieldCount(zcu) or ty.fieldType(field.index, zcu).toIntern() != member)
++        return out.writeAll("null");
++    try out.print("{{\"container\":\"{s}\",\"index\":{d}}}", .{ digest, field.index });
++}
++
+ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource, refs: ?*References) !void {
+     if (@backingInt(index) >= air.instructions.len) return error.InvalidInstructionIndex;
+     if (refs) |r| {
+@@ -585,6 +654,11 @@
+             try out.writeByte(',');
+             try writeRef(out, data.br.operand, zcu, false, refs);
+         },
++        .struct_field_ptr, .field_parent_ptr => {
++            const field = projectedField(air, index).?;
++            try writeRef(out, field.operand, zcu, false, refs);
++            try out.print(",{{\"constant\":{d},\"type\":\"u32\"}}", .{field.index});
++        },
+         .agg_field_val => {
+             const field = air.extraData(Air.StructField, data.ty_pl.payload).data;
+             try writeRef(out, field.struct_operand, zcu, false, refs);
+@@ -653,6 +727,10 @@
+     } else if (tag == .bit_cast or tag == .bit_cast_safe) {
+         try out.writeAll(",\"integer_cast\":");
+         try writeIntegerCast(air, out, index, zcu);
++    }
++    if (projectedField(air, index)) |field| {
++        try out.writeAll(",\"field_origin\":");
++        try writeFieldOrigin(air, out, index, zcu, refs, field);
+     }
+     try out.writeAll(",\"source\":");
+     if (source.entries.items[@backingInt(index)]) |fact| {
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -125,6 +125,19 @@
+         Sha256.hash(encoded, &digest, .{});
+         ids.putAssumeCapacityNoClobber(index, std.fmt.bytesToHex(digest, .lower));
+     }
++    var parent_types: Ownership.ParentTypes = .empty;
++    var parent_bodies = bodies.valueIterator();
++    while (parent_bodies.next()) |body| try Ownership.collectParentTypes(body.air, zcu, inputs, &parent_types, a);
++    var unique_types: std.AutoHashMapUnmanaged([64]u8, InternPool.Index) = .empty;
++    var type_it = parent_types.iterator();
++    while (type_it.next()) |entry| {
++        const digest = entry.value_ptr.* orelse continue;
++        const prior = try unique_types.getOrPut(a, digest);
++        if (prior.found_existing) {
++            parent_types.getPtr(prior.value_ptr.*).?.* = null;
++            entry.value_ptr.* = null;
++        } else prior.value_ptr.* = entry.key_ptr.*;
++    }
+     const records = try a.alloc(Stream.Record, bodies.count());
+     var definitions: DefinitionFiles = .empty;
+     var lines: @import("OwnershipSource.zig").SourceLines = .{ .arena = a };
+@@ -166,7 +179,7 @@
+         try out.writer.print(",\"source_digest\":\"{s}\",\"body\":", .{std.fmt.bytesToHex(source_digest, .lower)});
+         const main_body = body.air.getMainBody();
+         if (main_body.len == 0) return error.EmptyFunctionBody;
+-        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids, &lines);
++        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids, &lines, &parent_types);
+         defer refs.deinit(a);
+         try Ownership.writeBody(body.air, &out.writer, main_body, zcu, &body.source, &refs);
+         try refs.validate();
+--- a/src/OwnershipIdentity.zig
++++ b/src/OwnershipIdentity.zig
+@@ -114,6 +114,14 @@
+     errdefer encoder.bytes.deinit(allocator);
+     try encoder.bytes.appendSlice(allocator, "zig-ownership-instance\x00\x05");
+     try encoder.instance(instance, 0);
++    return encoder.bytes.toOwnedSlice(allocator);
++}
++
++pub fn encodeType(allocator: std.mem.Allocator, item: Type) error{ OutOfMemory, Unsupported }![]u8 {
++    var encoder: Encoder = .{ .allocator = allocator };
++    errdefer encoder.bytes.deinit(allocator);
++    try encoder.bytes.appendSlice(allocator, "zig-ownership-type\x00\x01");
++    try encoder.ty(item, 0);
+     return encoder.bytes.toOwnedSlice(allocator);
+ }
+
+--- a/src/OwnershipInstance.zig
++++ b/src/OwnershipInstance.zig
+@@ -127,6 +127,16 @@
+     errors.* = .inferred_error_set_self;
+     payload.* = try ty(a, zcu, error_union.payload_type, depth + 1, snapshot);
+     return .{ .error_union = .{ .error_set = errors, .payload = payload } };
++}
++
++pub fn typeDigest(allocator: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, snapshot: [32]u8) ![64]u8 {
++    var arena = std.heap.ArenaAllocator.init(allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const bytes = try Identity.encodeType(a, try ty(a, zcu, index, 0, snapshot));
++    var digest: [32]u8 = undefined;
++    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
++    return std.fmt.bytesToHex(digest, .lower);
+ }
+
+ fn ty(a: std.mem.Allocator, zcu: *Zcu, index: InternPool.Index, depth: u8, snapshot: [32]u8) anyerror!Identity.Type {
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 9),
++        .version = @as(u8, 10),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

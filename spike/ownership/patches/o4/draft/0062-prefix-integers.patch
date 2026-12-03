@@ -1,0 +1,73 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -11,16 +11,17 @@
+ pub const ParentTypes = std.AutoHashMapUnmanaged(InternPool.Index, ?[64]u8);
+
+ pub const References = struct {
++    function: InternPool.Index,
+     parent_types: *const ParentTypes,
+     functions: *const FunctionIds,
+     lines: *OwnershipSource.SourceLines,
+     defined: std.DynamicBitSetUnmanaged,
+     used: std.DynamicBitSetUnmanaged,
+
+-    pub fn init(a: std.mem.Allocator, count: usize, functions: *const FunctionIds, lines: *OwnershipSource.SourceLines, parent_types: *const ParentTypes) !References {
++    pub fn init(a: std.mem.Allocator, count: usize, function: InternPool.Index, functions: *const FunctionIds, lines: *OwnershipSource.SourceLines, parent_types: *const ParentTypes) !References {
+         var defined = try std.DynamicBitSetUnmanaged.initEmpty(a, count);
+         errdefer defined.deinit(a);
+-        return .{ .functions = functions, .lines = lines, .parent_types = parent_types, .defined = defined, .used = try .initEmpty(a, count) };
++        return .{ .function = function, .functions = functions, .lines = lines, .parent_types = parent_types, .defined = defined, .used = try .initEmpty(a, count) };
+     }
+
+     pub fn deinit(refs: *References, a: std.mem.Allocator) void {
+@@ -629,8 +630,8 @@
+         .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr,
+         .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
+         .set_err_return_trace, .is_named_enum_value => try writeRef(out, data.un_op, zcu, false, refs),
+-        .int_cast, .int_cast_safe, .not => try writeRef(out, data.ty_op.operand, zcu, false, refs),
+-        .max, .bit_or => {
++        .int_cast, .int_cast_safe, .not, .clz => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .max, .min, .bit_or, .xor, .div_trunc, .shl => {
+             try writeRef(out, data.bin_op.lhs, zcu, false, refs);
+             try out.writeByte(',');
+             try writeRef(out, data.bin_op.rhs, zcu, false, refs);
+@@ -727,6 +728,17 @@
+     } else if (tag == .bit_cast or tag == .bit_cast_safe) {
+         try out.writeAll(",\"integer_cast\":");
+         try writeIntegerCast(air, out, index, zcu);
++    }
++    if (tag == .arg and refs != null) {
++        const ip = &zcu.intern_pool;
++        const func = ip.indexToKey(refs.?.function).func;
++        const comptime_args = func.comptime_args.get(ip);
++        const source_index = data.arg.zir_param_index;
++        const param_index: usize = if (comptime_args.len == 0) source_index else blk: {
++            if (source_index >= comptime_args.len or comptime_args[source_index] != .none) return error.InvalidArgumentIndex;
++            break :blk std.mem.countScalar(InternPool.Index, comptime_args[0..source_index], .none);
++        };
++        try out.print(",\"parameter_index\":{d}", .{param_index});
+     }
+     if (projectedField(air, index)) |field| {
+         try out.writeAll(",\"field_origin\":");
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -179,7 +179,7 @@
+         try out.writer.print(",\"source_digest\":\"{s}\",\"body\":", .{std.fmt.bytesToHex(source_digest, .lower)});
+         const main_body = body.air.getMainBody();
+         if (main_body.len == 0) return error.EmptyFunctionBody;
+-        var refs = try Ownership.References.init(a, body.air.instructions.len, &ids, &lines, &parent_types);
++        var refs = try Ownership.References.init(a, body.air.instructions.len, index, &ids, &lines, &parent_types);
+         defer refs.deinit(a);
+         try Ownership.writeBody(body.air, &out.writer, main_body, zcu, &body.source, &refs);
+         try refs.validate();
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 10),
++        .version = @as(u8, 11),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

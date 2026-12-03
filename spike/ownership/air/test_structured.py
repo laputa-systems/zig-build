@@ -71,6 +71,104 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_compare_exchange_validates_orders_operands_and_export_version(self):
+        orders = {'success': 'acq_rel', 'failure': 'acquire'}
+        cmp = dict(NODE, tag='cmpxchg_weak', operands=[{'constant': n} for n in (1, 2, 3)], result_type='?u32', atomic_order=orders)
+        def read(version: int, node: dict):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
+        for tag in ('cmpxchg_weak', 'cmpxchg_strong'):
+            node = read(15, dict(cmp, tag=tag))
+            self.assertEqual((node.atomic_order.success, node.atomic_order.failure), ('acq_rel', 'acquire'))
+            self.assertEqual([operand.value for operand in node.operands], [1, 2, 3])
+        paired = read(15, dict(cmp, atomic_order={'success': 'release', 'failure': 'acquire'}))
+        self.assertEqual((paired.atomic_order.success, paired.atomic_order.failure), ('release', 'acquire'))
+        with self.assertRaises(ValueError):
+            read(14, cmp)
+        for bad in (dict(cmp, atomic_order={'success': 'acquire', 'failure': 'release'}),
+                    dict(cmp, atomic_order={'success': 'acquire', 'failure': 'seq_cst'}),
+                    dict(cmp, atomic_order={'success': 'unordered', 'failure': 'monotonic'}),
+                    dict(cmp, operands=[]), dict(cmp, result_type='u32'), dict(cmp, tag='load')):
+            with self.assertRaises(ValueError):
+                read(15, bad)
+
+    def test_stack_alignment_requires_a_power_of_two_on_a_stack_allocation(self):
+        slot = dict(NODE, tag='alloc', result_type='*u64')
+        def read(version: int, node: dict):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
+
+        self.assertIsNone(read(13, slot).alignment_bytes)
+        self.assertEqual(read(14, dict(slot, alignment_bytes=32)).alignment_bytes, 32)
+        for version, invalid in ((14, slot), (13, dict(slot, alignment_bytes=32)),
+                                 (14, dict(NODE, alignment_bytes=8)), (14, dict(slot, result_type='usize', alignment_bytes=8))):
+            with self.assertRaises(ValueError):
+                read(version, invalid)
+        for alignment in (0, 3, -2, True, 1 << 63):
+            with self.assertRaises(ValueError):
+                read(14, dict(slot, alignment_bytes=alignment))
+
+    def test_vector_operations_validate_operator_and_operand_count(self):
+        operand = {'constant': 0, 'type': 'u8'}
+        reduce = dict(NODE, tag='reduce', operands=[operand], result_type='u8', vector_operation='Add')
+        cmp = dict(NODE, tag='cmp_vector', operands=[operand, operand], result_type='@Vector(8, bool)', vector_operation='lt')
+        def read(version, node):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])
+
+        for op in (cmp, reduce):
+            self.assertEqual(read(13, op)[FUNCTION_ID][0].body[0].vector_operation, op['vector_operation'])
+            for invalid in (dict(op, operands=[]), dict(op, vector_operation='unrecognized'), dict(op, vector_operation=None)):
+                with self.assertRaises(ValueError):
+                    read(13, invalid)
+            with self.assertRaises(ValueError):
+                read(12, op)
+
+    def test_error_union_payload_field_count_is_versioned_and_bounded(self):
+        slot = dict(NODE, tag='ret_ptr', result_type='*error{Skip}!Pair')
+        setter = dict(NODE, index=1, tag='errunion_payload_ptr_set', result_type='*Pair',
+                      operands=[{'ref': 0}], payload_fields=2)
+        def read(version, node):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[slot, node]), FOOTER])
+
+        for count in (None, 0, 2):
+            fn = read(12, dict(setter, payload_fields=count))[FUNCTION_ID][0]
+            self.assertEqual(fn.body[1].payload_fields, count)
+        for invalid in (dict(setter, payload_fields=True), dict(setter, payload_fields=-1),
+                        dict(setter, payload_fields=2**32), dict(setter, operands=[], payload_fields=None),
+                        dict(setter, result_type='Pair'), dict(setter, tag='load')):
+            with self.assertRaises(ValueError):
+                read(12, invalid)
+        with self.assertRaises(ValueError):
+            read(11, setter)
+
+    def test_runtime_parameters_skip_elided_arguments(self):
+        from checker import Checker, State
+
+        arg = dict(NODE, tag='arg', result_type='u8', parameter_index=2)
+        ret = dict(NODE, index=1, tag='ret_safe', operands=[{'ref': 0}], result_type='noreturn')
+        callee = dict(FUNC, binding=None, body=[arg, ret])
+        call = dict(NODE, tag='call', result_type='u8', operands=[
+            {'function': FUNCTION_ID}, {'constant': 11, 'type': 'u8'},
+            {'aggregate': [], 'type': 'Empty'}, {'constant': 31, 'type': 'u8'}])
+        caller = dict(FUNC, binding=None, id='d' * 64, body=[call, ret])
+        for version, position, expected in ((10, None, None), (11, 2, 31), (11, 3, None)):
+            argument = dict(arg)
+            if position is None:
+                del argument['parameter_index']
+            else:
+                argument['parameter_index'] = position
+            fs = self.parse([dict(HEADER, version=version), dict(callee, body=[argument, ret]), caller,
+                             dict(FOOTER, functions=2)])
+            checker = Checker(fs, [], lambda _: '')
+            checker.active = [caller['id']]
+            normal, errors = checker.function(fs[caller['id']][0], State(), [], caller['id'])
+            self.assertEqual([value.constant for _, value in normal], [expected])
+            self.assertFalse(errors)
+            self.assertEqual('call-argument-position' in checker.unproven, expected is None)
+        for invalid in (None, True, -1, 2**32):
+            with self.assertRaises(ValueError):
+                self.parse([dict(HEADER, version=11), dict(callee, body=[dict(arg, parameter_index=invalid), ret]), FOOTER])
+        with self.assertRaises(ValueError):
+            self.parse([dict(HEADER, version=11), dict(callee, body=[arg, dict(arg, index=1)]), FOOTER])
+
     def test_only_representable_constants_survive_integer_bitcasts(self):
         from checker import Checker, State, Value
 
@@ -129,6 +227,62 @@ class StructuredTests(unittest.TestCase):
         for malformed in ([], [[True], [42]], [[], [42]], [[1, [5, 2]], [42]], [[1, [2]], [42]]):
             with self.subTest(malformed=malformed), self.assertRaises(ValueError):
                 switch(malformed)
+
+    def test_field_origin_requires_the_exported_projection_index(self):
+        origin = {'container': 'e' * 64, 'index': 1}
+        arg = dict(NODE, tag='arg', result_type='*Header')
+        project = dict(NODE, index=1, tag='field_parent_ptr', result_type='*Packet',
+                       operands=[{'ref': 0}, {'constant': 1, 'type': 'u32'}], field_origin=origin)
+        def records(node, version=10):
+            return [dict(HEADER, version=version), dict(FUNC, binding=None, body=[arg, node]), FOOTER]
+        functions = self.parse(records(project))
+        self.assertEqual(functions[FUNCTION_ID][0].body[1].field_origin.container, origin['container'])
+        for change in ({'field_origin': dict(origin, index=0)}, {'field_origin': dict(origin, index=True)},
+                       {'field_origin': dict(origin, container='invalid')}, {'result_type': 'u32'},
+                       {'operands': [{'ref': 0}]}, {'tag': 'ptr_cast'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.parse(records(dict(project, **change)))
+        with self.assertRaises(ValueError):
+            self.parse(records(project, version=9))
+
+    def test_function_table_requires_complete_target_bodies(self):
+        pointer = '*const fn () void'
+        field = {'function': 'd' * 64, 'type': pointer}
+        table = {'function_table': [field], 'type': '*const root.Actions'}
+        callback = dict(FUNC, id=field['function'], binding=None)
+        def parse(operand, version, callbacks):
+            root = dict(FUNC, binding=None, body=[dict(NODE, operands=[operand])])
+            return self.parse([dict(HEADER, version=version), root, *callbacks,
+                               dict(FOOTER, functions=1 + len(callbacks))])
+        functions = parse(table, 9, [callback])
+        value = functions[FUNCTION_ID][0].body[0].operands[0].value
+        self.assertEqual((value.pointer_type, value.fields[0].target, value.fields[0].pointer_type),
+                         (table['type'], callback['id'], pointer))
+        binding = {'qualified_name': 'root.callback', 'signature': 'noinline fn () void',
+                   'declaration_sha256': 'e' * 64}
+        parse(table, 9, [dict(callback, binding=binding)])
+        with self.assertRaisesRegex(ValueError, 'signature disagrees'):
+            parse(table, 9, [dict(callback, binding=dict(binding, signature='fn (u32) void'))])
+        with self.assertRaisesRegex(ValueError, 'unresolved function'):
+            parse(table, 9, [])
+        named = dict(table, declaration='root:actions.zig::@8')
+        nested = {'aggregate': [named], 'type': 'root.Provider'}
+        value = parse(nested, 16, [callback])[FUNCTION_ID][0].body[0].operands[0].value[0].value
+        self.assertEqual(value.declaration, named['declaration'])
+        with self.assertRaisesRegex(ValueError, 'unresolved function'):
+            parse(nested, 16, [])
+        with self.assertRaisesRegex(ValueError, 'signature disagrees'):
+            parse(nested, 16, [dict(callback, binding=dict(binding, signature='fn (u32) void'))])
+        for operand in (named, nested):
+            with self.assertRaises(ValueError):
+                parse(operand, 15, [callback])
+        for operand, version in ((table, 8), (dict(table, function_table=[]), 9),
+                                 (dict(table, function_table=[{'function': callback['id']}]), 9),
+                                 (dict(table, type='u8'), 9),
+                                 (dict(table, function_table=[dict(field, type='*const u8')]), 9),
+                                 (dict(table, function_table=[dict(field, function='bad')]), 9)):
+            with self.subTest(operand=operand, version=version), self.assertRaises(ValueError):
+                parse(operand, version, [callback])
 
     def test_external_callee_identifies_its_symbol_signature_and_declaration(self):
         external = {'symbol': 'acquire', 'library': 'handles', 'signature': 'fn () callconv(.c) void',

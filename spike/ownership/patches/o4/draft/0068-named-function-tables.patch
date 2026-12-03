@@ -1,0 +1,208 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -81,6 +81,14 @@
+     try out.writeByte('}');
+ }
+
++fn writeGlobalKey(out: *std.Io.Writer, zcu: *Zcu, global: OwnershipDeclaration.Declaration) !void {
++    var key: std.Io.Writer.Allocating = .init(zcu.gpa);
++    defer key.deinit();
++    try writeModuleKey(&key.writer, global.module);
++    try key.writer.print(":{s}::@{d}", .{ global.file, global.byte_offset });
++    try std.json.Stringify.value(key.written(), .{}, out);
++}
++
+ fn writeStaticAddress(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Ptr) !void {
+     if (pointer.base_addr == .int and pointer.byte_offset == 0 and Type.fromInterned(pointer.ty).isCPtr(zcu))
+         return writeNull(out, zcu, pointer.ty);
+@@ -96,12 +104,8 @@
+         else => |failure| return failure,
+     };
+     defer global.deinit(zcu.gpa);
+-    var key: std.Io.Writer.Allocating = .init(zcu.gpa);
+-    defer key.deinit();
+-    try writeModuleKey(&key.writer, global.module);
+-    try key.writer.print(":{s}::@{d}", .{ global.file, global.byte_offset });
+     try out.writeAll("{\"static_address\":");
+-    try std.json.Stringify.value(key.written(), .{}, out);
++    try writeGlobalKey(out, zcu, global);
+     try out.writeAll(",\"type\":");
+     try writeType(out, zcu, .fromInterned(pointer.ty));
+     try out.writeByte('}');
+@@ -183,12 +187,12 @@
+     try out.writeByte('}');
+ }
+
+-fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index) !void {
++fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, refs: ?*References) !void {
+     var remaining: usize = 1024;
+-    try writeAggregateElement(out, zcu, index, 0, &remaining);
+-}
+-
+-fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, depth: usize, remaining: *usize) anyerror!void {
++    try writeAggregateElement(out, zcu, index, 0, &remaining, refs);
++}
++
++fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, depth: usize, remaining: *usize, refs: ?*References) anyerror!void {
+     if (depth >= 64) {
+         try out.writeAll("{\"unsupported\":\"aggregate nesting limit\"}");
+         return;
+@@ -227,7 +231,7 @@
+                 },
+                 .payload => |payload| {
+                     try out.writeAll("\"payload\":");
+-                    try writeAggregateElement(out, zcu, payload, depth + 1, remaining);
++                    try writeAggregateElement(out, zcu, payload, depth + 1, remaining, refs);
+                 },
+             }
+             try out.writeAll("},\"type\":");
+@@ -255,7 +259,7 @@
+                     .repeated_elem => |item| item,
+                     .bytes => unreachable,
+                 };
+-                try writeAggregateElement(out, zcu, element, depth + 1, remaining);
++                try writeAggregateElement(out, zcu, element, depth + 1, remaining, refs);
+             }
+             try out.writeAll("],\"type\":");
+             try writeType(out, zcu, .fromInterned(value.ty));
+@@ -280,7 +284,7 @@
+                 return;
+             }
+             try out.writeAll("{\"void_variant\":");
+-            try writeAggregateElement(out, zcu, value.tag, depth + 1, remaining);
++            try writeAggregateElement(out, zcu, value.tag, depth + 1, remaining, refs);
+             try out.writeAll(",\"type\":");
+             try writeType(out, zcu, .fromInterned(value.ty));
+             try out.writeByte('}');
+@@ -297,7 +301,10 @@
+             }
+         },
+         .slice => |slice| try writeByteSlice(out, zcu, slice),
+-        .ptr => |pointer| try writeStaticAddress(out, zcu, pointer),
++        .ptr => |pointer| {
++            if (refs) |r| if (try writeFunctionTable(out, zcu, pointer, r, remaining)) return;
++            try writeStaticAddress(out, zcu, pointer);
++        },
+         .simple_value => |simple| switch (simple) {
+             .true, .false => try out.print("{{\"constant\":{s},\"type\":\"bool\"}}", .{if (simple == .true) "true" else "false"}),
+             .void => try out.writeAll("{\"constant\":null,\"type\":\"void\"}"),
+@@ -358,21 +365,40 @@
+     return ptr.child;
+ }
+
+-fn writeFunctionTable(out: *std.Io.Writer, zcu: *Zcu, ptr: InternPool.Key.Ptr, refs: *References) !bool {
+-    const ip = &zcu.intern_pool;
+-    if (ptr.byte_offset != 0 or ptr.base_addr != .uav) return false;
+-    const base = ptr.base_addr.uav;
++fn writeFunctionTable(out: *std.Io.Writer, zcu: *Zcu, ptr: InternPool.Key.Ptr, refs: *References, remaining: ?*usize) !bool {
++    const ip = &zcu.intern_pool;
++    if (ptr.byte_offset != 0) return false;
+     const child = ordinaryConstPointer(ip, ptr.ty) orelse return false;
+-    const original = ordinaryConstPointer(ip, base.orig_ty) orelse return false;
+-    if (original != child or ip.indexToKey(child) != .struct_type) return false;
++    if (ip.indexToKey(child) != .struct_type) return false;
++    var declaration: ?OwnershipDeclaration.Declaration = null;
++    defer if (declaration) |global| global.deinit(zcu.gpa);
++    const initializer = switch (ptr.base_addr) {
++        .uav => |base| value: {
++            if (ordinaryConstPointer(ip, base.orig_ty) != child) return false;
++            break :value base.val;
++        },
++        .nav => |index| value: {
++            const resolved = ip.getNav(index).resolved orelse return false;
++            if (!resolved.@"const" or resolved.@"threadlocal" or resolved.is_extern_decl or
++                resolved.@"addrspace" != .generic or resolved.type != child or resolved.value == .none)
++                return false;
++            declaration = OwnershipDeclaration.resolveGlobal(zcu.gpa, zcu, index) catch |err| switch (err) {
++                error.Unsupported => return false,
++                else => |failure| return failure,
++            };
++            break :value resolved.value;
++        },
++        else => return false,
++    };
+     const structure: Type = .fromInterned(child);
+-    const backing = switch (ip.indexToKey(base.val)) {
++    const backing = switch (ip.indexToKey(initializer)) {
+         .aggregate => |value| value,
+         else => return false,
+     };
+     if (backing.ty != child or backing.storage != .elems) return false;
+     const items = backing.storage.elems;
+     if (items.len == 0 or items.len != structure.structFieldCount(zcu)) return false;
++    if (remaining) |budget| if (items.len > budget.*) return false;
+     var targets: std.Io.Writer.Allocating = .init(zcu.gpa);
+     defer targets.deinit();
+     for (items, 0..) |item, i| {
+@@ -395,10 +421,15 @@
+         try writeType(&targets.writer, zcu, field);
+         try targets.writer.writeByte('}');
+     }
++    if (remaining) |budget| budget.* -= items.len;
+     try out.writeAll("{\"function_table\":[");
+     try out.writeAll(targets.written());
+     try out.writeAll("],\"type\":");
+     try writeType(out, zcu, .fromInterned(ptr.ty));
++    if (declaration) |global| {
++        try out.writeAll(",\"declaration\":");
++        try writeGlobalKey(out, zcu, global);
++    }
+     try out.writeByte('}');
+     return true;
+ }
+@@ -415,7 +446,7 @@
+     } else if (ref.toInterned()) |interned| {
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+-            .aggregate, .undef, .un, .err, .error_union, .opt, .enum_tag => try writeAggregateValue(out, zcu, interned),
++            .aggregate, .undef, .un, .err, .error_union, .opt, .enum_tag => try writeAggregateValue(out, zcu, interned, refs),
+             .slice => |slice| try writeByteSlice(out, zcu, slice),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {
+@@ -434,8 +465,8 @@
+                 else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+             },
+             .ptr => |ptr| {
+-                if (!callee and ptr.base_addr == .uav) {
+-                    if (refs) |r| if (try writeFunctionTable(out, zcu, ptr, r)) return;
++                if (!callee and (ptr.base_addr == .uav or ptr.base_addr == .nav)) {
++                    if (refs) |r| if (try writeFunctionTable(out, zcu, ptr, r, null)) return;
+                 }
+                 if (!callee and ptr.base_addr == .int) return writeStaticAddress(out, zcu, ptr);
+                 if (!callee and ptr.base_addr == .nav and ptr.byte_offset == 0) {
+@@ -935,7 +966,7 @@
+     } });
+     var out: std.Io.Writer.Allocating = .init(allocator);
+     defer out.deinit();
+-    try writeAggregateValue(&out.writer, &zcu, item);
++    try writeAggregateValue(&out.writer, &zcu, item, null);
+     try std.testing.expectEqualStrings(
+         "{\"aggregate\":[{\"constant\":true,\"type\":\"bool\"},{\"constant\":false,\"type\":\"bool\"},{\"undefined\":true,\"type\":\"bool\"}],\"type\":\"[3]bool\"}",
+         out.written(),
+@@ -957,12 +988,12 @@
+     const success = try ip.get(allocator, io, .main, .{ .error_union = .{ .ty = .anyerror_void_error_union_type, .val = .{ .payload = .void_value } } });
+     var out: std.Io.Writer.Allocating = .init(allocator);
+     defer out.deinit();
+-    try writeAggregateValue(&out.writer, &zcu, err);
++    try writeAggregateValue(&out.writer, &zcu, err, null);
+     try std.testing.expectEqualStrings("{\"error\":\"Shared\",\"type\":\"anyerror\"}", out.written());
+     out.clearRetainingCapacity();
+-    try writeAggregateValue(&out.writer, &zcu, failed);
++    try writeAggregateValue(&out.writer, &zcu, failed, null);
+     try std.testing.expectEqualStrings("{\"error_union\":{\"error\":\"Shared\"},\"type\":\"anyerror!void\"}", out.written());
+     out.clearRetainingCapacity();
+-    try writeAggregateValue(&out.writer, &zcu, success);
++    try writeAggregateValue(&out.writer, &zcu, success, null);
+     try std.testing.expectEqualStrings("{\"error_union\":{\"payload\":{\"constant\":null,\"type\":\"void\"}},\"type\":\"anyerror!void\"}", out.written());
+ }
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 15),
++        .version = @as(u8, 16),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

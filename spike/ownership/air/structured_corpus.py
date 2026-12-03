@@ -147,7 +147,7 @@ def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: b
     with compiler.open('rb') as binary:
         compiler_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
     implementation = hashlib.sha256()
-    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'ordered_effects.py', 'parser.py', 'runner.py', 'structured.py', 'structured_corpus.py'):
+    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'ordered_effects.py', 'table_dispatch.py', 'parser.py', 'runner.py', 'structured.py', 'structured_corpus.py'):
         data = Path(__file__).with_name(filename).read_bytes()
         implementation.update(filename.encode() + b'\0' + hashlib.sha256(data).digest())
     checker_digest = implementation.hexdigest()

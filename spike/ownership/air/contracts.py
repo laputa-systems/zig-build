@@ -3,8 +3,10 @@ from pathlib import Path
 import re
 
 if __package__:
+    from .parser import Function, FunctionTable, Operand
     from .container_bindings import match_container_binding
 else:
+    from parser import Function, FunctionTable, Operand
     from container_bindings import match_container_binding
 
 def contract_set_digest() -> str:
@@ -135,6 +137,70 @@ DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER = (
 )
 
 
+PAGE_ALLOCATOR_SOURCE = 'fe80ca3b6d575caa6066965b23953b10e469bd06f540ca30eca4d89fd8573f0e'
+PAGE_TABLE = 'std:heap/PageAllocator.zig::@406'
+
+
+def has_reviewed_page_table(functions: dict[str, list[Function]]) -> bool:
+    digests = {fn.source_digest for entries in functions.values() for fn in entries
+               if (fn.declaration or '').startswith('std:heap/PageAllocator.zig::')}
+    return digests == {PAGE_ALLOCATOR_SOURCE}
+
+
+def reviewed_debug_table(functions: dict[str, list[Function]], table: FunctionTable, receiver_type: str) -> bool:
+    methods = (
+        ('alloc', 31987, 'fn (*anyopaque, usize, mem.Alignment, usize) ?[*]u8'),
+        ('resize', 37078, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) bool'),
+        ('remap', 37916, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8'),
+        ('free', 38772, 'fn (*anyopaque, []u8, mem.Alignment, usize) void'),
+    )
+    return reviewed_allocator_table(functions, table, receiver_type.removeprefix('*'), DEBUG_ALLOCATOR_SOURCE,
+                                    'std:heap/debug_allocator.zig', methods)
+
+
+def reviewed_allocator_table(functions: dict[str, list[Function]], table: FunctionTable, owner: str, digest: str,
+                             source: str, methods: tuple[tuple[str, int, str], ...]) -> bool:
+    if table.pointer_type != '*const mem.Allocator.VTable' or len(table.fields) != len(methods):
+        return False
+    for pointer, (method, offset, signature) in zip(table.fields, methods):
+        targets = functions.get(pointer.target, [])
+        if len(targets) != 1:
+            return False
+        target = targets[0]
+        if (target.source_digest != digest or target.binding is None
+                or target.binding.qualified_name != owner + '.' + method
+                or target.declaration != f'{source}::@{offset}'
+                or target.binding.signature != signature or pointer.pointer_type != '*const ' + signature):
+            return False
+    return True
+
+
+def initializes_reviewed_backing(functions: dict[str, list[Function]], value: Operand, slot_type: str | None) -> bool:
+    if (slot_type not in (DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER)
+            or slot_type != '*' + (value.type_name or '') or value.kind != 'aggregate'
+            or not isinstance(value.value, tuple) or not value.value):
+        return False
+    backing = value.value[0]
+    if (backing.kind != 'aggregate' or backing.type_name != 'mem.Allocator' or not isinstance(backing.value, tuple)
+            or len(backing.value) != 2 or backing.value[0] != Operand('undefined', None, '*anyopaque')):
+        return False
+    table = backing.value[1]
+    if table.type_name != '*const mem.Allocator.VTable':
+        return False
+    if isinstance(table.value, FunctionTable):
+        methods = (
+            ('alloc', 6715, 'fn (*anyopaque, usize, mem.Alignment, usize) ?[*]u8'),
+            ('resize', 6878, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) bool'),
+            ('remap', 7098, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8'),
+            ('free', 7310, 'fn (*anyopaque, []u8, mem.Alignment, usize) void'),
+        )
+        return table.value.declaration == PAGE_TABLE and reviewed_allocator_table(
+            functions, table.value, 'heap.PageAllocator', PAGE_ALLOCATOR_SOURCE, 'std:heap/PageAllocator.zig', methods)
+
+    return table.kind == 'static_address' and table.value == PAGE_TABLE
+
+
+
 def match_declaration(declaration: str | None, source_digest: str | None,
                       result_type: str | None, parameters: tuple[str | None, ...], *, sqlite: bool = False, print_safe: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     if declaration is None or result_type is None:
@@ -214,8 +280,6 @@ def match_declaration(declaration: str | None, source_digest: str | None,
                 return declaration, effect, 'reviewed arena allocator lifetime effect'
     if source_digest == DEBUG_ALLOCATOR_SOURCE and (parameters == (DEBUG_ALLOCATOR_RECEIVER,)
             or (reviewed_fixtures and parameters == (RETAINED_DEBUG_ALLOCATOR_RECEIVER,))):
-        if declaration == 'std:heap/debug_allocator.zig::@14227' and result_type == 'mem.Allocator':
-            return declaration, 'allocator-handle', 'reviewed allocator handle construction'
         if declaration == 'std:heap/debug_allocator.zig::@22012' and result_type == 'heap.Check':
             return declaration, 'allocator-deinit', 'reviewed allocator backing teardown'
     return None

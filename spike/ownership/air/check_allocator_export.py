@@ -5,9 +5,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 from check_compiler_export import command
-from checker import Checker, structured_contract
+from checker import Checker, State, structured_contract
 from parser import Instruction
-from structured import read_export
+from structured import read_export, select_roots
 
 
 def instructions(body: Iterable[Instruction]) -> Iterator[Instruction]:
@@ -47,6 +47,9 @@ def check_pair(stream: Path, source: Path) -> None:
             raise ValueError(f'{name} lost its inline deallocation site: {release}')
 
         result = Checker(functions, [], lambda _: '', False, alternatives=4).check(root)
+        constructors = {name for name, (fn,) in functions.items() if fn.declaration == 'std:heap/debug_allocator.zig::@14227'}
+        if not constructors.intersection(result['interpreted_instances']) or constructors.intersection(result['contract_instances']):
+            raise ValueError(f'{name}: expected the allocator constructor to be checked from its body')
         if result['verdict'] != verdict or result['unproven']:
             raise ValueError(f'{name}: {result}')
         if name == 'stale':
@@ -59,20 +62,57 @@ def check_pair(stream: Path, source: Path) -> None:
         print(f'{name}: {verdict}', flush=True)
 
 
+def check_provider(stream: Path, source: Path) -> None:
+    functions, _ = read_export(stream)
+    addresses = [node for bodies in functions.values() for fn in bodies for node in instructions(fn.body)
+                 if node.tag == 'ret_addr']
+    if not addresses or any(node.operands != () or node.result_type != 'usize' for node in addresses):
+        raise ValueError('return address must export its usize result with zero operands')
+    for name, expected in (('checked', 1), ('aligned', 1), ('observed', 1), ('alternate', 2), ('selected', None)):
+        root, = select_roots(functions, source, f'export fn {name}('.encode())
+        for strict in (False, True):
+            checker = Checker(functions, [], lambda _: '', strict)
+            result = checker.check(root)
+            if set(result['contracts']) - {'std:lang.zig::@46745'}:
+                raise ValueError(f'{name}: callback proof trusted a declaration: {result}')
+            if expected is None:
+                if result['verdict'] != 'unproven' or 'unresolved-callee' not in result['unproven']:
+                    raise ValueError(f'{name}: mutable table acquired a fixed target: {result}')
+                continue
+            if result['verdict'] != 'accepted':
+                raise ValueError(f'{name}: failed to check the selected callback: {result}')
+            exits, errors = checker.function(functions[root][0], State(), [], root)
+            if errors or not exits or any(value.poison or type(value.constant) is not int
+                                          or value.constant != expected for _, value in exits):
+                raise ValueError(f'{name}: expected the callback to write {expected} before returning null')
+    for name in ('backingBeforeHandle', 'backingAfterHandle'):
+        root, = select_roots(functions, source, f'export fn {name}('.encode())
+        for strict in (False, True):
+            result = Checker(functions, [], lambda _: '', strict).check(root)
+            if result['verdict'] != 'unproven' or 'allocator-backing' not in result['unproven']:
+                raise ValueError(f'{name}: custom backing effects must remain unproven: {result}')
+            if 'std:mem/Allocator.zig::@6009' in result['contracts']:
+                raise ValueError(f'{name}: applied scalar allocation shortcut to a custom backing allocator')
+    print('aggregate callbacks preserved the selected target and context write', flush=True)
+
+
 def main() -> None:
     compiler = Path(sys.argv[1]).resolve(strict=True)
-    source = Path(__file__).resolve().with_name('regressions') / 'export_pair.zig'
-    scratch = source.parents[4] / '.work/tmp'
+    fixtures = Path(__file__).resolve().with_name('regressions')
+    scratch = fixtures.parents[3] / '.work/tmp'
     scratch.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=scratch, prefix='allocator-export-') as path:
         for strip in (False, True):
             work = Path(path) / str(strip)
             work.mkdir()
-            stream = work / 'facts.jsonl'
-            with stream.open('wb') as output:
-                subprocess.run(command(compiler, source, work, strip=strip), cwd=work, stdout=output, check=True, timeout=120)
             print(f'strip={strip}', flush=True)
-            check_pair(stream, source)
+            for filename, check in (('export_pair.zig', check_pair), ('allocator_provider.zig', check_provider)):
+                source = fixtures / filename
+                stream = work / 'facts.jsonl'
+                with stream.open('wb') as output:
+                    subprocess.run(command(compiler, source, work, strip=strip), cwd=work,
+                                   stdout=output, check=True, timeout=120)
+                check(stream, source)
 
 
 if __name__ == '__main__':

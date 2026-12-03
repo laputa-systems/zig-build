@@ -19,6 +19,17 @@ CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
 CONSTRUCTOR_ID = 'f' * 64
 
+def intern_allocator() -> Value:
+    context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+    checker = Checker(debug_provider_functions(CONSTRUCTOR_ID), [], lambda _: '',
+                      corpus=CorpusCapability('test', reviewed_fixtures=True))
+    checker.active = ['root']
+    node = Instruction('1', 'call', '', [], operands=(Operand('function', CONSTRUCTOR_ID),), result_type='mem.Allocator')
+    state = State(kind={'stack:gpa': 'stack'})
+    return checker.call(state, node, [context], CONSTRUCTOR_ID, 'root')[0][1]
+
+
+
 
 class StructuredCheckerTests(unittest.TestCase):
     def test_word_window_loses_facts_on_alias_writes_and_joins(self):
@@ -1082,7 +1093,7 @@ class StructuredCheckerTests(unittest.TestCase):
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
         names = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
         chunks = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         empty = aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),))))
         checker.memory_store(state, names, empty)
         checker.memory_store(state, chunks, empty)
@@ -1119,7 +1130,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
         outcomes = checker.call(state, call, [receiver, allocator, Value(constant=1)], 'callee', 'root')
@@ -1142,7 +1153,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:bytes': 'heap'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         chunk = aggregate((Value(frozenset({Token('heap:bytes', (), (1, 1))}), length=4), Value(constant=0)))
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
@@ -1157,7 +1168,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         payload = Value(frozenset({Token('heap:payload', (), (2, 1))}), length=8)
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         key = frozenset({('stack:pool', (('field', 2),))})
@@ -1176,12 +1187,12 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('maybe-dead', checker.unproven)
 
     def test_intern_list_rejects_wrong_and_stale_storage(self):
-        for mutation in ('wrong-role', 'replacement', 'interior', 'stale', 'extent', 'owner', 'dead-owner', 'uncertain-owner', 'owner-alias', 'locked'):
+        for mutation in ('wrong-role', 'replacement', 'interior', 'stale', 'extent', 'owner', 'dead-owner', 'uncertain-owner', 'owner-alias', 'callbacks', 'constructor', 'unstamped', 'locked'):
             with self.subTest(mutation=mutation):
                 checker = Checker({}, [], lambda _: '')
                 state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
                 receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-                allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+                allocator = intern_allocator()
                 checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
                 checker.intern_list_effect(state, 'intern-names-grow', [receiver, allocator, Value(constant=1)])
                 key = frozenset({('stack:pool', (('field', 2),))})
@@ -1203,6 +1214,12 @@ class StructuredCheckerTests(unittest.TestCase):
                     state.status['stack:gpa'] = (2, 1)
                 elif mutation == 'uncertain-owner':
                     state.uncertain.add('stack:gpa')
+                elif mutation == 'callbacks':
+                    allocator = dataclasses.replace(allocator, fields=(allocator.fields[0], Value()))
+                elif mutation == 'constructor':
+                    allocator = dataclasses.replace(allocator, constant=dataclasses.replace(allocator.constant, constructor='other'))
+                elif mutation == 'unstamped':
+                    allocator = dataclasses.replace(allocator, constant=None)
                 elif mutation == 'owner-alias':
                     allocator = Value(frozenset({Token('stack:gpa', (('field', 0),), (1, 1))}))
                 else:
@@ -1215,7 +1232,8 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         state = State(loc=(1, 1))
         table = Value(frozenset([Token('stack:pool', (('field', 3),), state.loc)]))
-        allocator = Value(frozenset([Token('stack:gpa', (), state.loc)]))
+        allocator = intern_allocator()
+        state.kind['stack:gpa'] = 'stack'
         key = Value(frozenset([Token('heap:bytes', (), (2, 1))]), length=6)
         state.kind['heap:bytes'] = 'heap'
         node = Instruction('3', 'call', '', [], operands=())
@@ -1246,7 +1264,7 @@ class StructuredCheckerTests(unittest.TestCase):
         state = State(loc=(1, 1), kind={'stack:pool': 'stack', 'stack:gpa': 'stack',
                                        'heap:key': 'heap', 'stack:query': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         key = Value(frozenset({Token('heap:key', (), (2, 1))}), length=3)
         query = Value(frozenset({Token('stack:query', (), (2, 1))}), length=3)
         checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
@@ -1313,7 +1331,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
                                                       Value(constant=0), Value(constant=0), aggregate(()))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
@@ -1351,7 +1369,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:key': 'heap'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = intern_allocator()
         key = Value(frozenset({Token('heap:key', (), (1, 1))}), length=1)
         state.byte_regions.add('heap:key')
         state.allocation_lengths['heap:key'] = 1
@@ -1361,6 +1379,17 @@ class StructuredCheckerTests(unittest.TestCase):
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
         state = checker.call(state, call, [table, allocator, key, Value(constant=0)], 'put', 'root')[0][0]
         map_key = frozenset({('stack:pool', (('field', 3),))})
+        for handle in (dataclasses.replace(allocator, constant=None),
+                       dataclasses.replace(allocator, fields=(allocator.fields[0], Value())),
+                       dataclasses.replace(allocator, constant=dataclasses.replace(allocator.constant, constructor='other'))):
+            with self.subTest(handle=handle):
+                probe = clone_state(state)
+                self.assertFalse(checker.intern_put_no_allocation(probe, [table, handle, key]))
+                result = checker.intern_table_effect(probe, call, 'root', 'swiss-deinit', [table, handle])
+                self.assertTrue(result.poison)
+                self.assertIn('intern-table-allocator', checker.unproven)
+                self.assertFalse(probe.status)
+                checker.unproven.clear()
         ambiguous = clone_state(state)
         ambiguous.byte_contents.clear()
         first = checker.call(ambiguous, call, [table, allocator, key, Value(constant=1)], 'put', 'root')

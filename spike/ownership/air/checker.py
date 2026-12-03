@@ -1147,16 +1147,16 @@ class Checker:
             if (state.kind.get(owner) not in ('stack', 'heap', 'global')
                     or owner in state.status or owner in state.uncertain or owner.endswith(SUMMARY)):
                 return unsupported('allocator')
+        provider = None
         if operation in ('grow', 'append', 'deinit'):
-            if len(args) < 2 or args[1].poison or args[1].initialization != 'definite':
+            provider = allocation_provider(args[1]) if len(args) > 1 else None
+            if provider is None or provider.path:
                 return unsupported('allocator')
-            supplied = handle_regions(args[1])
-            if (len(supplied) != 1 or len(args[1].tokens) != 1 or args[1].fields
-                    or next(iter(args[1].tokens)).path or (capacity and supplied != owners)):
-                return unsupported('allocator')
-            allocator = next(iter(supplied))
+            allocator = provider.region
+            supplied = frozenset({allocator})
             if (state.kind.get(allocator) not in ('stack', 'heap', 'global')
-                    or allocator in state.status or allocator in state.uncertain or allocator.endswith(SUMMARY)):
+                    or allocator in state.status or allocator in state.uncertain
+                    or (capacity and (supplied != owners or state.allocation_providers.get(storage) != provider))):
                 return unsupported('allocator')
             owners = supplied
         required = count
@@ -1198,6 +1198,7 @@ class Checker:
                 return unsupported('capacity')
             new_storage = fresh(state, heap_site('list', key))
             state.kind[new_storage] = 'heap'
+            state.allocation_providers[new_storage] = provider
             state.owner[new_storage] = owners
             state.extent[new_storage] = 'many'
             state.allocation_lengths[new_storage] = new_capacity * width
@@ -1568,14 +1569,11 @@ class Checker:
                 or state.kind.get(table) != 'heap' or state.extent.get(table) != 'many' or table.endswith(SUMMARY)
                 or table in state.status or table in state.uncertain):
             return False
-        handle = args[1]
-        owners = handle_regions(handle)
-        if (handle.poison or handle.initialization != 'definite' or len(handle.tokens) != 1 or handle.fields
-                or next(iter(handle.tokens)).path or len(owners) != 1 or state.owner.get(table) != owners):
-            return False
-        owner = next(iter(owners))
-        if (state.kind.get(owner) not in ('stack', 'heap', 'global') or owner in state.status
-                or owner in state.uncertain or owner.endswith(SUMMARY)):
+        provider = allocation_provider(args[1])
+        if (provider is None or provider.path or state.allocation_providers.get(table) != provider
+                or state.owner.get(table) != frozenset({provider.region})
+                or state.kind.get(provider.region) not in ('stack', 'heap', 'global')
+                or provider.region in state.status or provider.region in state.uncertain):
             return False
         if summary.table_shape is None:
             return False
@@ -1615,9 +1613,11 @@ class Checker:
             self.unknown('intern-table-storage')
             return Value(poison=True)
         if effect != 'swiss-get':
-            owners = handle_regions(args[1])
-            if (args[1].poison or len(owners) != 1 or
-                    (summary and any(state.owner.get(r) != owners for r in summary.tables))):
+            provider = allocation_provider(args[1]) if len(args) > 1 else None
+            if (provider is None or provider.path or state.kind.get(provider.region) not in ('stack', 'heap', 'global')
+                    or provider.region in state.status or provider.region in state.uncertain
+                    or (summary and any(state.owner.get(r) != frozenset({provider.region})
+                                        or state.allocation_providers.get(r) != provider for r in summary.tables))):
                 self.unknown('intern-table-allocator')
                 return Value(poison=True)
         if effect != 'swiss-deinit':
@@ -1639,6 +1639,9 @@ class Checker:
                 return Value(constant=found)
         if effect == 'swiss-put':
             current = state.maps[map_key]
+            if summary is None:
+                for table in current.tables:
+                    state.allocation_providers[table] = provider
             match, _, matched_index, query_bytes = comparison
             buckets, used = ((0, 0) if summary is None else
                              summary.table_shape if summary.table_shape is not None else (None, None))

@@ -1165,6 +1165,42 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertTrue(unknown.poison)
         self.assertIn('unsupported-structured-operand', checker.unproven)
 
+    def test_named_error_survives_forwarding_and_catch(self):
+        location = SourceLocation('errors.zig', 1, 1)
+        fault = 'error{Keep,Drop}'
+        failure = fault + '!void'
+        ref = Operand('ref', '0')
+        keep = Operand('error', 'Keep', fault)
+
+        def node(index, tag, operands=(), result_type='void'):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=location, result_type=result_type)
+
+        def function(name, body):
+            return Function(name, [], body, 'root:errors.zig::' + name)
+
+        leaf = function('leaf', [node(0, 'arg', result_type=fault),
+                                 node(1, 'wrap_errunion_err', (ref,), failure),
+                                 node(2, 'ret_safe', (Operand('ref', '1'),))])
+        forward = function('forward', [node(0, 'arg', result_type=fault),
+                                       node(1, 'call', (Operand('function', 'leaf'), ref), failure),
+                                       node(2, 'ret_safe', (Operand('ref', '1'),))])
+        for comparison, same, different in [('cmp_eq', True, False), ('cmp_neq', False, True)]:
+            caller = function('caller', [node(0, 'arg', result_type=fault),
+                                         node(1, 'call', (Operand('function', 'forward'), ref), failure),
+                                         node(2, 'unwrap_errunion_err', (Operand('ref', '1'),), fault),
+                                         node(3, comparison, (Operand('ref', '2'), keep), 'bool'),
+                                         node(4, 'ret_safe', (Operand('ref', '3'),))])
+            checker = Checker({f.name: [f] for f in (leaf, forward, caller)}, [], lambda _: '')
+            for operand, expected in [(keep, same), (Operand('error', 'Drop', fault), different), (None, None)]:
+                with self.subTest(comparison=comparison, operand=operand):
+                    checker.active = [caller.name]
+                    state = State()
+                    argument = checker.value(state, operand) if operand else Value()
+                    normal, errors = checker.function(caller, state, [argument], caller.name)
+                    self.assertFalse(errors)
+                    self.assertFalse(checker.unproven)
+                    self.assertEqual([value.constant for _, value in normal], [expected])
+
     def test_unsupported_aggregate_leaf_is_unproven(self):
         source = SourceLocation('pair.zig', 1, 1)
         literal = Operand('aggregate', (Operand('unsupported', 'pointer'),), 'Outer')

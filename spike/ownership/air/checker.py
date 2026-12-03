@@ -76,11 +76,11 @@ class Token:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
-class AllocationLength:
+class ObservedByteCount:
     region: str
 
 
-type SliceLength = int | AllocationLength | Literal['zero', 'unknown']
+type SliceLength = int | ObservedByteCount | Literal['zero', 'unknown']
 type Initialization = Literal['definite', 'partial']
 
 
@@ -163,7 +163,7 @@ class ActiveUnionField:
     capture: tuple[str, str, str] | None = None
 
 
-type Constant = ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
+type Constant = ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
 
 
 @dataclasses.dataclass
@@ -282,7 +282,7 @@ class State:
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     allocation_providers: dict[str, AllocationProvider | None] = dataclasses.field(default_factory=dict)
-    allocation_lengths: dict[str, int | AllocationLength] = dataclasses.field(default_factory=dict)
+    allocation_lengths: dict[str, int | ObservedByteCount] = dataclasses.field(default_factory=dict)
     reviewed_backings: set[str] = dataclasses.field(default_factory=set)
     word_contents: dict[str, tuple[Path, tuple[int | None, ...]]] = dataclasses.field(default_factory=dict)
     byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
@@ -916,6 +916,11 @@ class Checker:
         }
         if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and isinstance(constants[0], ObservedByteCount)
+                and all(self.source_type(operand) == 'usize' for operand in operands)
+                and constants[0] == constants[1] and state.kind.get(constants[0].region) == 'byte-count'
+                and not constants[0].region.endswith(SUMMARY)):
+            return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, NullPointer) for c in constants):
             return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
@@ -1408,6 +1413,8 @@ class Checker:
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
         value = self.memory_load(state, address)
         view = address.constant
+        if isinstance(value.constant, ObservedByteCount) and operand_type(result_type) != 'usize':
+            return Value(poison=True)
         if isinstance(value.constant, ActiveUnionField) and value.constant.union_type != operand_type(result_type):
             self.unknown('union-storage-type')
             return Value(value.tokens, poison=True)
@@ -1461,14 +1468,18 @@ class Checker:
                 pending.extend(arm)
         return False
 
-    def invalidate_union_bytes(self, state: State, destination: Value):
+    def invalidate_raw_storage(self, state: State, destination: Value):
         regions = {token.region for token in destination.tokens}
-        slots = [(region, path) for (region, path), value in state.memory.items()
-                 if region in regions and isinstance(value.constant, (ActiveUnionField, UnionPayload))]
-        if slots:
-            self.unknown('union-storage-write')
-            for region, path in slots:
-                write_cell(state.memory, region, path, Value(poison=True))
+        slots = []
+        for (region, path), stored in state.memory.items():
+            if region in regions:
+                if isinstance(stored.constant, (ActiveUnionField, UnionPayload)):
+                    slots.append((region, path, 'union-storage-write'))
+                elif isinstance(stored.length, ObservedByteCount) or isinstance(stored.constant, ObservedByteCount):
+                    slots.append((region, path, 'byte-count-storage-write'))
+        for region, path, reason in slots:
+            self.unknown(reason)
+            write_cell(state.memory, region, path, Value(poison=True))
 
     def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False, store_type: str | None = None):
         forget_written_bytes(state, pointer)
@@ -1902,7 +1913,7 @@ class Checker:
             return [(state, aggregate((fresh_value('sqlite-connection'), Value(constant=False))))]
 
         receiver = args[0]
-        if effect not in ('sqlite-column', 'sqlite-dupe'):
+        if effect != 'sqlite-column':
             if len(receiver.tokens) != 1 or receiver.poison:
                 return unsupported('receiver')
             address = next(iter(receiver.tokens))
@@ -1915,7 +1926,7 @@ class Checker:
             receiver = self.memory_load(state, receiver)
         if effect in ('sqlite-prepare', 'sqlite-close'):
             kind, field = 'sqlite-connection', 0
-        elif effect in ('sqlite-column', 'sqlite-dupe'):
+        elif effect == 'sqlite-column':
             kind, field = 'sqlite-row', 0
         else:
             kind, field = 'sqlite-statement', 1
@@ -1952,24 +1963,14 @@ class Checker:
         if effect == 'sqlite-parameter-name':
             borrow = Value(frozenset({Token(region, (), state.loc)}))
             return [(clone_state(state), Value(constant=False)), (state, borrow)]
-        if effect in ('sqlite-column', 'sqlite-dupe'):
-            if effect == 'sqlite-dupe':
-                owners = handle_regions(args[1])
-                if not owners or args[1].poison:
-                    return unsupported('allocator')
-                payload = fresh_value('heap', owners)
-                allocation = next(iter(payload.tokens)).region
-                payload.length = AllocationLength(allocation)
-                state.allocation_lengths[allocation] = payload.length
-                state.extent[allocation] = 'many'
-                state.allocation_providers[allocation] = allocation_provider(args[1])
-                state.byte_regions.add(allocation)
-            else:
-                payload = Value(frozenset({Token(region, (), state.loc)}))
+        if effect == 'sqlite-column':
+            observation = fresh(state, 'byte-count:' + frame + ':' + node.number)
+            state.kind[observation] = 'byte-count'
+            payload = Value(frozenset({Token(region, (), state.loc)}), length=ObservedByteCount(observation))
             value = dataclasses.replace(aggregate((Value(), Value(), Value(), payload, payload)),
                                         constant=UnionPayload('root.Value', '@typeInfo(root.Value).@"union".tag_type.?',
                                                               tuple((n, n) for n in range(5))))
-            return [(state, aggregate((value,)) if effect == 'sqlite-dupe' else value)]
+            return [(state, value)]
 
         self.use(state, receiver.fields[0])
         for child, child_kind in state.kind.items():
@@ -2033,13 +2034,6 @@ class Checker:
                     if contract is None:
                         contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
                                                         callee.source_digest, node.result_type, parameters)
-        if contract and contract[1] == 'sqlite-dupe':
-            handle = args[1] if len(args) > 1 else Value()
-            provider = allocation_provider(handle)
-            if (not isinstance(handle.constant, CallbackAllocatorHandle) or provider is None or provider.path
-                    or provider.region not in state.reviewed_backings or provider.region in state.status
-                    or provider.region in state.uncertain):
-                contract = None
         if contract and node.operands is not None:
             receiver = args[0] if args else Value()
             if contract[1] == 'allocator-deinit' and callee.source_digest == DEBUG_ALLOCATOR_SOURCE:
@@ -2068,7 +2062,10 @@ class Checker:
                 if type(size) is int and size == 0:
                     failure = None
                     return done(Value(length='zero'))
-                if type(size) is not int or size < 0:
+                observed = (isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
+                            and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
+                            and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
+                if not observed and (type(size) is not int or size < 0):
                     self.unknown('allocation-length')
                     size = None
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
@@ -2094,11 +2091,12 @@ class Checker:
                     return done(Value())
                 length = memory.length
                 exact_size = type(length) is int
-                if isinstance(length, AllocationLength):
-                    provider = state.allocation_providers.get(length.region)
-                    exact_size = (len(memory.tokens) == 1 and next(iter(memory.tokens)).region == length.region
-                                  and not length.region.endswith(SUMMARY) and provider is not None
-                                  and provider == allocation_provider(args[0]))
+                if isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
+                    storage, = memory.tokens
+                    provider = state.allocation_providers.get(storage.region)
+                    exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
+                                  and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
+                                  and not length.region.endswith(SUMMARY))
                 if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
                         or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
                     self.unknown('free-extent')
@@ -2107,10 +2105,14 @@ class Checker:
                 if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
                     self.unknown('allocator-handle')
                     return done(Value())
-                conditional = isinstance(length, AllocationLength) and length.region not in state.status
+                conditional = None
+                if isinstance(length, ObservedByteCount):
+                    storage, = memory.tokens
+                    if storage.region not in state.status:
+                        conditional = storage.region
                 self.free(state, memory, args[0], 'many', state.loc)
-                if conditional and length.region in state.status:
-                    state.uncertain.add(length.region)
+                if conditional is not None and conditional in state.status:
+                    state.uncertain.add(conditional)
                 return done(Value())
             if effect in ('allocate-one', 'allocate-many'):
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
@@ -3168,7 +3170,7 @@ class Checker:
             if not zero_length:
                 update = self.word_write(state, destination, get(1)) if (node.operands is not None
                     and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
-                self.invalidate_union_bytes(state, destination)
+                self.invalidate_raw_storage(state, destination)
                 self.use(state, destination, write=True)
                 if update:
                     region, field, words = update
@@ -3195,6 +3197,10 @@ class Checker:
                     part = pending.pop()
                     if isinstance(part.constant, (ActiveUnionField, UnionPayload)):
                         self.unknown('union-storage-copy')
+                        content = Value(content.tokens, poison=True)
+                        break
+                    if isinstance(part.constant, ObservedByteCount) or isinstance(part.length, ObservedByteCount):
+                        self.unknown('byte-count-storage-copy')
                         content = Value(content.tokens, poison=True)
                         break
                     pending.extend(part.fields)
@@ -3353,7 +3359,7 @@ class Checker:
             if value.poison:
                 self.unknown('unknown-provenance')
             length = 0 if value.length == 'zero' else value.length
-            out = Value(constant=length if type(length) is int and not value.poison and value.initialization == 'definite' else None)
+            out = Value(constant=length if (type(length) is int or isinstance(length, ObservedByteCount)) and not value.poison and value.initialization == 'definite' else None)
         elif (node.operands is not None and node.result_type
               and (tag == 'clz' or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
                    and node.result_type.startswith('u'))):
@@ -3609,15 +3615,17 @@ def rename_token(token: Token, old: str, new: str) -> Token:
 
 
 def rename_value(value: Value, old: str, new: str) -> Value:
-    if not value.fields and not (value.origin and value.origin[0] == old) and not any(t.region == old for t in value.tokens):
+    count_changes = isinstance(value.constant, ObservedByteCount) and value.constant.region in (old, new)
+    length_changes = isinstance(value.length, ObservedByteCount) and value.length.region in (old, new)
+    if not value.fields and not (value.origin and value.origin[0] == old) and not any(t.region == old for t in value.tokens) and not count_changes and not length_changes:
         return value
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)
     origin = (new, value.origin[1]) if value.origin and value.origin[0] == old else value.origin
     length = value.length
-    if isinstance(length, AllocationLength) and length.region == old:
+    if length_changes:
         length = 'unknown'
-    return Value(tokens, fields, origin, value.poison, value.exit_kind, length, value.constant, value.initialization, value.array)
+    return Value(tokens, fields, origin, value.poison, value.exit_kind, length, None if count_changes else value.constant, value.initialization, value.array)
 
 
 def rename_region(state: State, old: str, new: str):
@@ -3693,8 +3701,11 @@ def rename_region(state: State, old: str, new: str):
         if existed and state.allocation_providers.get(new) != provider:
             provider = None
         state.allocation_providers[new] = provider
+    for allocation, count in tuple(state.allocation_lengths.items()):
+        if isinstance(count, ObservedByteCount) and count.region in (old, new):
+            del state.allocation_lengths[allocation]
     old_length = state.allocation_lengths.pop(old, None)
-    if isinstance(old_length, AllocationLength):
+    if isinstance(old_length, ObservedByteCount):
         old_length = None
     if not existed:
         if old_length is not None:
@@ -3802,7 +3813,7 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
         parent = load_cell(memory, region, path[:-1])
         length = 0 if parent.length == 'zero' else parent.length
         return Value(poison=parent.poison, initialization=parent.initialization,
-                     constant=length if type(length) is int and not parent.poison and parent.initialization == 'definite' else None)
+                     constant=length if (type(length) is int or isinstance(length, ObservedByteCount)) and not parent.poison and parent.initialization == 'definite' else None)
     if any(kind == 'elem' for kind, _ in path):
         cells = [value for (cell_region, cell_path), value in memory.items()
                  if cell_region == region and len(cell_path) == len(path)
@@ -4181,7 +4192,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
 
 FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
                               'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
-                              'sqlite-column', 'sqlite-dupe'))
+                              'sqlite-column'))
 
 
 def error_union_call(node: Instruction) -> bool:

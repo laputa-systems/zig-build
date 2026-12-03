@@ -24,6 +24,22 @@ def check(stream: Path, source: Path) -> None:
             raise ValueError('the checked exits omitted the native allocator callback result')
 
 
+def check_reviewed_copy(stream: Path, source: Path) -> None:
+    functions, digest = read_export(stream)
+    root, = select_roots(functions, source, b'pub fn main(')
+    expected = {'root.Row.dupe', 'mem.Allocator.dupe', 'root.OwnedValue.deinit'}
+    for strict in (False, True):
+        checker = Checker(functions, [], lambda _: '', strict, 200000, 4,
+                          corpus=CorpusCapability(digest, sqlite=True, default_panic=True, print_safe=True))
+        report = checker.check(root)
+        bodies = {functions[key][0].binding.qualified_name for key in checker.interpreted_instances
+                  if functions[key][0].binding is not None}
+        if report['verdict'] != 'accepted' or not expected <= bodies:
+            raise ValueError(f'owned SQLite copy or release body failed: {report["unproven"]}, {expected - bodies}')
+        if checker.contracts & {'dep/sqlite:root.zig::@22272', 'dep/sqlite:root.zig::@17109', 'std:debug.zig::@8814'}:
+            raise ValueError('copy or release required a wrapper contract or reached the length-mismatch panic')
+
+
 def main(compiler: Path, bpoz: Path) -> None:
     validate_bpoz_checkout(bpoz)
     source = Path(__file__).with_name('regressions').resolve() / 'sqlite_copy_allocator.zig'
@@ -32,7 +48,11 @@ def main(compiler: Path, bpoz: Path) -> None:
             stream, _, _ = compile_export(compiler, source, client_modules(source, bpoz),
                                           Path(directory), strip)
             check(stream, source)
-        print(f'strip={strip}: custom allocator copy and release checked', flush=True)
+        client = source.parents[2] / 'bpoz/sqlite_dupe_valid.zig'
+        with TemporaryDirectory(dir=Path('.work/tmp').resolve()) as directory:
+            stream, _, _ = compile_export(compiler, client, client_modules(client, bpoz), Path(directory), strip, client=True)
+            check_reviewed_copy(stream, client)
+        print(f'strip={strip}: reviewed copy and release bodies and refusing allocator checked', flush=True)
 
 
 if __name__ == '__main__':

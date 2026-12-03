@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
@@ -1564,6 +1564,38 @@ class StructuredCheckerTests(unittest.TestCase):
                 outcomes = checker.call(probe, call, [table, allocator, key, Value(constant=0)], 'put', 'root')
                 self.assertEqual(len(outcomes), 2)
 
+    def test_column_byte_count_is_one_observation_and_loses_identity_on_raw_writes_or_aging(self):
+        args = [Instruction(str(i), 'arg', '', [], operands=(), result_type='usize') for i in range(2)]
+        root = Function('root', [], args)
+        checker = Checker({'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        state = State(kind={'row': 'sqlite-row', 'slot': 'stack'})
+        token = Token('row', (), (1, 1))
+        row = aggregate((Value(frozenset({token})),))
+        node = Instruction('3', 'call', '', [])
+        def observe():
+            [(_, column)] = checker.sqlite_effect(state, node, 'root', 'sqlite-column', [row, Value(constant=0)])
+            return column.fields[3].length
+        first = observe()
+        second = observe()
+        self.assertIsInstance(first, ObservedByteCount)
+        self.assertNotEqual(first, second)
+        left, right = (Operand('ref', arg.number) for arg in args)
+        state.env['0'] = state.env['1'] = Value(constant=first)
+        self.assertIs(checker.scalar(state, 'cmp_eq', (left, right)).constant, True)
+        state.env['1'] = Value(constant=second)
+        self.assertIsNone(checker.scalar(state, 'cmp_eq', (left, right)).constant)
+        address = Value(frozenset({Token('slot', (), (1, 1))}))
+        checker.memory_store(state, address, Value(length=first))
+        checker.invalidate_raw_storage(state, address)
+        self.assertIn('byte-count-storage-write', checker.unproven)
+        self.assertTrue(checker.memory_load(state, address).poison)
+        state.allocation_lengths['heap'] = first
+        rename_state(state, first.region, first.region + '#0')
+        self.assertIsNone(state.env['0'].constant)
+        self.assertEqual(state.env['1'].constant, second)
+        self.assertNotIn('heap', state.allocation_lengths)
+
     def test_sqlite_copy_preserves_provider_identity_through_release(self):
         args = [Instruction(str(i), 'arg', '', [], result_type=t, operands=())
                 for i, t in enumerate(('mem.Allocator', '[]const u8'))]
@@ -1572,21 +1604,29 @@ class StructuredCheckerTests(unittest.TestCase):
         selector = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),),
                           result_type='@typeInfo(root.Value).@"union".tag_type.?')
         branch = Instruction('2', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),), switch_cases=(((3, 3), (4, 4)),))
-        root = Function('root', [], [source, selector, branch])
-        checker = Checker({'free': [free], 'root': [root]}, [], lambda _: '')
+        count = Instruction('4', 'arg', '', [], operands=(), result_type='usize')
+        root = Function('root', [], [source, selector, branch, count])
+        alloc = Function('alloc', [], [args[0], count], 'std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR_SOURCE)
+        checker = Checker({'alloc': [alloc], 'free': [free], 'root': [root]}, [], lambda _: '')
         checker.active = ['root']
         state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row'})
         node = Instruction('3', 'call', '', [], operands=(Operand('function', 'free'),), result_type='void')
         row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
         allocator = debug_allocator_handle()
-        [(state, copy)] = checker.sqlite_effect(state, node, 'root', 'sqlite-dupe', [row, allocator, Value(constant=0)])
-        storage, = copy.fields[0].fields[3].tokens
+        [(state, column)] = checker.sqlite_effect(state, node, 'root', 'sqlite-column', [row, Value(constant=0)])
+        count_value = Value(constant=column.fields[3].length)
+        allocate = Instruction('5', 'call', '', [], operands=(Operand('function', 'alloc'), Operand('ref', '3'),
+                               Operand('ref', '4')), result_type='error{OutOfMemory}![]u8')
+        (state, copied), (_, failure) = checker.call(state, allocate, [allocator, count_value], 'alloc', 'root')
+        self.assertEqual(failure.exit_kind, 'error')
+        storage, = copied.tokens
+        copy = dataclasses.replace(column, fields=(*column.fields[:3], copied, copied), tokens=copied.tokens)
         for change in ('none', 'other-constructor', 'missing-provider', 'different-blob', 'overwritten-union',
                        'shortened', 'unknown-extent', 'aged'):
             with self.subTest(change=change):
                 probe = clone_state(state)
                 release = debug_allocator_handle('a' * 64) if change == 'other-constructor' else allocator
-                value = copy.fields[0]
+                value = copy
                 if change == 'missing-provider':
                     del probe.allocation_providers[storage.region]
                 elif change == 'different-blob':
@@ -1661,7 +1701,6 @@ class StructuredCheckerTests(unittest.TestCase):
             (20081, ('*root.Statement',), 'void', 'sqlite-reset'),
             (20388, ('*root.Statement',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!?root.Row', 'sqlite-step'),
             (21559, ('root.Row', 'usize'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.Value', 'sqlite-column'),
-            (22272, ('root.Row', 'mem.Allocator', 'usize'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.OwnedValue', 'sqlite-dupe'),
         )
         for offset, parameters, result, effect in cases:
             with self.subTest(effect=effect):

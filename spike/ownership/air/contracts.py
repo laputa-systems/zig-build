@@ -64,7 +64,6 @@ SQLITE_CONTRACTS = (
     (r'root\.Statement\.finalize', 'sqlite-finalize', 'invalidates the statement and its current row'),
     (r'root\.Statement\.parameterName', 'sqlite-parameter-name', 'borrows parameter metadata from the statement'),
     (r'root\.Row\.column', 'sqlite-column', 'borrows the payload in the text and blob cases'),
-    (r'root\.Row\.dupe', 'sqlite-dupe', 'copies text and blob into independently allocated storage'),
 )
 
 
@@ -241,7 +240,6 @@ def match_declaration(declaration: str | None, source_digest: str | None,
             20081: (('*root.Statement',), 'void', 'sqlite-reset'),
             20388: (('*root.Statement',), error + '!?root.Row', 'sqlite-step'),
             21559: (('root.Row', 'usize'), error + '!root.Value', 'sqlite-column'),
-            22272: (('root.Row', 'mem.Allocator', 'usize'), error + '!root.OwnedValue', 'sqlite-dupe'),
         }
         for offset, (expected_parameters, expected_result, effect) in bindings.items():
             if (declaration == f'dep/sqlite:root.zig::@{offset}' and parameters == expected_parameters

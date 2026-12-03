@@ -2086,7 +2086,18 @@ class Checker:
         if isinstance(known.constant, bool):
             truth = known.constant
         conditional = branch.tag == 'cond_br' and len(branch.arms) == 2
-        for index in range(len(branch.arms)):
+        indices: Iterable[int] = range(len(branch.arms))
+        cases = branch.switch_cases
+        number = known.constant
+        if (cases is not None and type(number) is int and known.initialization == 'definite'
+                and not known.poison and not known.tokens and not known.fields):
+            matches = [index for index, labels in enumerate(cases)
+                       if any(low <= number <= high for low, high in labels)]
+            if matches:
+                indices = matches
+            elif len(cases) < len(branch.arms):
+                indices = (len(cases),)
+        for index in indices:
             if conditional and truth is not None and (index == 0) != truth:
                 continue
             seed = clone_state(state)
@@ -2422,6 +2433,12 @@ class Checker:
                             number -= 1 << width
                     if minimum <= number <= maximum:
                         out = Value(constant=number)
+        elif node.integer_cast is not None:
+            integer = get(len(operands) - 1)
+            if (type(integer.constant) is int and integer.initialization == 'definite'
+                    and not integer.poison and not integer.tokens and not integer.fields
+                    and node.integer_cast.contains(integer.constant)):
+                out = Value(constant=integer.constant)
         elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
             out = get(len(operands) - 1)
             if tag == 'bit_cast' and not pointer_type(operands[0]):

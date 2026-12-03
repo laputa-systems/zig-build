@@ -37,6 +37,19 @@ def observe(compiler: Path, source: Path, work: Path, strip: bool) -> None:
                 field.pointer_type != '*const fn (u32) u32' for field in table.fields):
             raise ValueError(f'{name}: incorrect function table types')
 
+    for name, target in (('known', 'keep'), ('reordered', 'increment'), ('unknown', None),
+                         ('incompatible', None), ('reinterpreted', None), ('selected', None)):
+        root, = select_roots(functions, source, f'export fn {name}('.encode())
+        for strict in (False, True):
+            result = Checker(functions, [], lambda _: '', strict=strict).check(root)
+            reached = {functions[key][0].binding.qualified_name for key in result['interpreted_instances']}
+            callbacks = reached & {'function_table.keep', 'function_table.increment', 'function_table.wide'}
+            if target:
+                if result['verdict'] != 'accepted' or callbacks != {'function_table.' + target}:
+                    raise ValueError(f'{name}: callback interpretation disagrees with provider: {result}')
+            elif callbacks or 'unresolved-callee' not in result['unproven']:
+                raise ValueError(f'{name}: unproven provider acquired a target: {result}')
+
 
 def main(compiler: Path) -> None:
     source = Path(__file__).resolve().with_name('regressions') / 'function_table.zig'

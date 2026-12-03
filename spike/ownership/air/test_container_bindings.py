@@ -1,7 +1,7 @@
 import unittest
 
 from container_bindings import match_container_binding
-from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, state_signature
+from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, rename_state, state_signature
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
 from parser import Function, Instruction, Operand, SourceLocation
 
@@ -122,7 +122,7 @@ class ContainerBindingsTests(unittest.TestCase):
         debug = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
         handle_call = Instruction('1', 'call', '', [], operands=(Operand('function', debug_id),), result_type='mem.Allocator')
         allocator = checker.call(state, handle_call, [debug], debug_id, 'root')[0][1]
-        self.assertEqual(allocator.constant, AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
+        self.assertEqual(allocator.constant, AllocatorHandle(debug_id, 'debug-allocator'))
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         for _ in range(128):
             checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
@@ -247,10 +247,10 @@ class ContainerBindingsTests(unittest.TestCase):
         pointer = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
         for state in (State(kind={'stack:allocator': 'stack'}, status={'stack:allocator': (2, 1)}),
                       State(kind={'stack:allocator': 'param'})):
-            self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, state, pointer).constant, AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
+            self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, state, pointer).constant, AllocatorHandle(identity, 'debug-allocator'))
         interior = Value(frozenset({Token('stack:allocator', (('field', 0),), (1, 1))}))
         self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, State(kind={'stack:allocator': 'stack'}), interior).constant,
-                            AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
+                            AllocatorHandle(identity, 'debug-allocator'))
 
     def test_byte_list_deinit_frees_only_known_allocation(self):
         checker = Checker({}, [], lambda _: '')
@@ -400,6 +400,29 @@ class ContainerBindingsTests(unittest.TestCase):
 
         checker.unproven.clear()
         state, allocated = allocate(4)
+        renamed = clone_state(state)
+        rename_state(renamed, 'stack:allocator', 'stack:moved')
+        moved_handle = Value(frozenset({Token('stack:moved', (), (2, 2))}), constant=handle.constant)
+        checker.free(renamed, allocated, moved_handle, 'many', (3, 3))
+        self.assertFalse(checker.unproven)
+        self.assertIn(region, renamed.status)
+
+        replaced = Value(handle.tokens, constant=AllocatorHandle('std:heap/ArenaAllocator.zig::@1050'))
+        subobject = Value(frozenset({Token('stack:allocator', (('field', 1),), (1, 1))}), constant=handle.constant)
+        for wrong_handle in (replaced, subobject):
+            checker.free(state, allocated, wrong_handle, 'many', (3, 3))
+            self.assertIn('unproven-allocation-provider', checker.unproven)
+            self.assertNotIn(region, state.status)
+            checker.unproven.clear()
+
+        unknown = clone_state(state)
+        del unknown.allocation_providers[region]
+        for joined in (merge_states([state, unknown], 'provider'), merge_states([unknown, state], 'provider')):
+            checker.free(joined, allocated, handle, 'many', (3, 3))
+            self.assertIn('unproven-allocation-provider', checker.unproven)
+            self.assertNotIn(region, joined.status)
+            checker.unproven.clear()
+
         missing_handle = Value()
         call = Instruction('2', 'call', '', [], operands=(Operand('function', free_id),), result_type='void')
         checker.call(state, call, [missing_handle, allocated], free_id, 'root')

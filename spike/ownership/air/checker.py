@@ -150,6 +150,23 @@ def union(values: Iterable[Value]) -> Value:
                  arrays.pop() if len(arrays) == 1 and not absent else None)
 
 
+@dataclasses.dataclass(frozen=True)
+class AllocationProvider:
+    constructor: str
+    region: str
+    path: Path
+
+
+def allocation_provider(handle: Value) -> AllocationProvider | None:
+    if (not isinstance(handle.constant, AllocatorHandle) or handle.poison or handle.fields
+            or handle.initialization != 'definite' or len(handle.tokens) != 1):
+        return None
+    token, = handle.tokens
+    if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
+        return None
+    return AllocationProvider(handle.constant.constructor, token.region, token.path)
+
+
 @dataclasses.dataclass
 class MapSummary:
     keys: frozenset[Token] = frozenset()
@@ -176,6 +193,7 @@ class State:
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
+    allocation_providers: dict[str, AllocationProvider | None] = dataclasses.field(default_factory=dict)
     allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
     byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
@@ -211,7 +229,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), generation=dict(state.generation), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
@@ -1292,11 +1310,17 @@ class Checker:
                 self.unknown('unknown-provenance')
             elif not handle_regions(handle) or token.region not in state.owner:
                 self.unknown('allocator-handle')
+            elif token.region in state.allocation_providers and state.allocation_providers[token.region] is None:
+                self.unknown('unproven-allocation-provider')
+                continue
             elif not (state.owner[token.region] & handle_regions(handle)):
                 invalid(token.borrow, loc)
                 continue
             elif len(state.owner[token.region]) != 1 or len(handle_regions(handle)) != 1:
                 self.unknown('possible-allocator-mismatch')
+            elif token.region in state.allocation_providers and state.allocation_providers[token.region] != allocation_provider(handle):
+                self.unknown('unproven-allocation-provider')
+                continue
             elif state.extent.get(token.region) != extent:
                 self.unknown('free-extent')
             if ambiguous and token.region not in state.status:
@@ -1823,8 +1847,7 @@ class Checker:
             if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
                                              'allocate-byte-slice', 'free-byte-slice'):
                 handle = args[0] if args else None
-                if (handle is None or not isinstance(handle.constant, AllocatorHandle) or handle.fields
-                        or handle.poison or handle.initialization != 'definite'):
+                if handle is None or allocation_provider(handle) is None:
                     contract = None
             if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
                 caller = self.functions[self.active[-1]][0]
@@ -1853,6 +1876,7 @@ class Checker:
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
                 state.byte_regions.add(region)
+                state.allocation_providers[region] = allocation_provider(args[0])
                 state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
                                        and args[0].initialization == 'definite' else frozenset())
                 if not state.owner[region]:
@@ -1885,6 +1909,8 @@ class Checker:
                 state.kind[region] = 'heap'
                 if byte_type(node.text if node.operands is None else node.result_type or ''):
                     state.byte_regions.add(region)
+                if node.operands is not None:
+                    state.allocation_providers[region] = allocation_provider(args[0])
                 state.owner[region] = handle_regions(args[0]) if args else frozenset()
                 if not state.owner[region]:
                     self.unknown('allocator-handle')
@@ -1919,7 +1945,7 @@ class Checker:
                             and not token.region.endswith(SUMMARY)):
                         marker = 'debug-allocator'
                 if node.operands is not None:
-                    handle = dataclasses.replace(handle, constant=AllocatorHandle(identity, marker))
+                    handle = dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker))
                 return done(handle)
             if effect == 'arena-init':
                 marker = 'arena:' + frame + ':' + node.number
@@ -3188,6 +3214,14 @@ def rename_region(state: State, old: str, new: str):
     if old in state.extent:
         extent = state.extent.pop(old)
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
+    for region, provider in tuple(state.allocation_providers.items()):
+        if provider is not None and provider.region == old:
+            state.allocation_providers[region] = dataclasses.replace(provider, region=new)
+    if old in state.allocation_providers or (existed and new in state.allocation_providers):
+        provider = state.allocation_providers.pop(old, None)
+        if existed and state.allocation_providers.get(new) != provider:
+            provider = None
+        state.allocation_providers[new] = provider
     old_length = state.allocation_lengths.pop(old, None)
     if not existed:
         if old_length is not None:
@@ -3406,6 +3440,7 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
         state.owner.pop(region, None)
         state.extent.pop(region, None)
         state.allocation_lengths.pop(region, None)
+        state.allocation_providers.pop(region, None)
     state.byte_regions.difference_update(unreachable)
     state.uncertain.difference_update(unreachable)
     state.suspended = {token: at for token, at in state.suspended.items() if token.region not in unreachable}
@@ -3511,6 +3546,12 @@ def merge_into(target: State, other: State):
             present = left if left is not None else right
             assert present is not None
             target.memory[key] = dataclasses.replace(present, initialization='partial', constant=None)
+    for region in target.allocation_providers.keys() | other.allocation_providers.keys():
+        if region not in target.kind:
+            target.allocation_providers[region] = other.allocation_providers[region]
+        elif region in other.kind and (region not in target.allocation_providers or region not in other.allocation_providers
+                                       or target.allocation_providers[region] != other.allocation_providers[region]):
+            target.allocation_providers[region] = None
     target.kind.update(other.kind)
     target.owner.update(other.owner)
     target.extent.update(other.extent)
@@ -3605,7 +3646,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
                          tuple(sorted(summary.tables)), summary.empty, repr(summary.entries),
                          repr(summary.table_shape)) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
-            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_lengths.items())),
+            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_providers.items())), tuple(sorted(state.allocation_lengths.items())),
             tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
             tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),

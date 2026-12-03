@@ -65,7 +65,6 @@ SQLITE_CONTRACTS = (
     (r'root\.Statement\.parameterName', 'sqlite-parameter-name', 'borrows parameter metadata from the statement'),
     (r'root\.Row\.column', 'sqlite-column', 'borrows the payload in the text and blob cases'),
     (r'root\.Row\.dupe', 'sqlite-dupe', 'copies text and blob into independently allocated storage'),
-    (r'root\.OwnedValue\.deinit', 'sqlite-owned-deinit', 'frees the text or blob allocation with the supplied allocator'),
 )
 
 
@@ -237,7 +236,6 @@ def match_declaration(declaration: str | None, source_digest: str | None,
             6554: (('root.OpenOptions',), open_error + '!root.Connection', 'sqlite-open'),
             8816: (('*root.Connection',), 'error{StatementsOutstanding}!void', 'sqlite-close'),
             10563: (('*root.Connection', '[]const u8'), prepare_error + '!root.Statement', 'sqlite-prepare'),
-            17109: (('*root.OwnedValue', 'mem.Allocator'), 'void', 'sqlite-owned-deinit'),
             17928: (('*root.Statement',), 'void', 'sqlite-finalize'),
             18320: (('*const root.Statement', 'usize'), '?[]const u8', 'sqlite-parameter-name'),
             20081: (('*root.Statement',), 'void', 'sqlite-reset'),

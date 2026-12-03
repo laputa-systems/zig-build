@@ -1448,28 +1448,52 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertEqual(len(outcomes), 2)
 
     def test_sqlite_copy_preserves_provider_identity_through_release(self):
-        checker = Checker({}, [], lambda _: '')
-        state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row', 'slot': 'stack'})
-        node = Instruction('1', 'call', '', [], operands=())
+        args = [Instruction(str(i), 'arg', '', [], result_type=t, operands=())
+                for i, t in enumerate(('mem.Allocator', '[]const u8'))]
+        free = Function('free', [], args, 'std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR_SOURCE)
+        selector = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),))
+        branch = Instruction('2', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),), switch_cases=(((3, 3), (4, 4)),))
+        root = Function('root', [], [selector, branch])
+        checker = Checker({'free': [free], 'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row'})
+        node = Instruction('3', 'call', '', [], operands=(Operand('function', 'free'),), result_type='void')
         row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
         allocator = debug_allocator_handle()
         [(state, copy)] = checker.sqlite_effect(state, node, 'root', 'sqlite-dupe', [row, allocator, Value(constant=0)])
         storage, = copy.fields[0].fields[3].tokens
-        slot = Value(frozenset({Token('slot', (), (1, 1))}))
-        checker.memory_store(state, slot, copy)
-        for change in ('none', 'other-constructor', 'missing-provider', 'different-blob'):
+        for change in ('none', 'other-constructor', 'missing-provider', 'different-blob', 'overwritten-union',
+                       'shortened', 'unknown-extent', 'aged'):
             with self.subTest(change=change):
                 probe = clone_state(state)
                 release = debug_allocator_handle('a' * 64) if change == 'other-constructor' else allocator
+                value = copy.fields[0]
                 if change == 'missing-provider':
                     del probe.allocation_providers[storage.region]
                 elif change == 'different-blob':
-                    fields = copy.fields[0].fields
-                    checker.memory_store(probe, slot, aggregate((aggregate((*fields[:4], Value())),)))
+                    value = dataclasses.replace(value, fields=(*value.fields[:4], Value()))
+                elif change == 'overwritten-union':
+                    value = aggregate(value.fields)
+                elif change == 'unknown-extent':
+                    del probe.allocation_lengths[storage.region]
+                probe.env['0'] = value
+                if change == 'aged':
+                    rename_state(probe, storage.region, storage.region + '#summary')
+                (_, selected), _ = checker.branch_states(probe, branch, branch.operands[0])
+                selected_union = selected.env['0']
                 checker.unproven.clear()
-                checker.sqlite_effect(probe, node, 'root', 'sqlite-owned-deinit', [slot, release])
-                self.assertEqual(storage.region in probe.status, change == 'none')
+                if selected_union.poison:
+                    self.assertIn(change, ('different-blob', 'overwritten-union'))
+                    continue
+                payload = selected_union.fields[3]
+                if change == 'shortened':
+                    payload = dataclasses.replace(payload, length=1)
+                checker.call(selected, node, [release, payload], 'free', 'root')
+                self.assertEqual(bool(selected.status), change == 'none')
                 self.assertEqual(bool(checker.unproven), change != 'none')
+                if change == 'none':
+                    self.assertIn(storage.region, selected.uncertain)
+
 
     def test_text_sqlite_wrappers_require_a_verified_allocator(self):
         for name in ('root.Row.dupe', 'root.OwnedValue.deinit'):
@@ -1489,7 +1513,6 @@ class StructuredCheckerTests(unittest.TestCase):
             (6554, ('root.OpenOptions',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection', 'sqlite-open'),
             (8816, ('*root.Connection',), 'error{StatementsOutstanding}!void', 'sqlite-close'),
             (10563, ('*root.Connection', '[]const u8'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,EmptyStatement,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,MultipleStatements,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,StatementTooLong,TooBig,Unexpected}!root.Statement', 'sqlite-prepare'),
-            (17109, ('*root.OwnedValue', 'mem.Allocator'), 'void', 'sqlite-owned-deinit'),
             (17928, ('*root.Statement',), 'void', 'sqlite-finalize'),
             (18320, ('*const root.Statement', 'usize'), '?[]const u8', 'sqlite-parameter-name'),
             (20081, ('*root.Statement',), 'void', 'sqlite-reset'),

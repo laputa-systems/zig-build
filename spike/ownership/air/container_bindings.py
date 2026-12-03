@@ -9,6 +9,8 @@ def match_container_binding(declaration: str, source_digest: str | None, result_
          'error{OutOfMemory}![]u8'): ('allocate-byte-slice', 'reviewed u8 slice allocation'),
         ('std:mem/Allocator.zig::@17875', ALLOCATOR_SOURCE, ('mem.Allocator', '[]u8'),
          'void'): ('free-byte-slice', 'reviewed u8 slice deallocation'),
+        ('std:mem/Allocator.zig::@17875', ALLOCATOR_SOURCE, ('mem.Allocator', '[]const u8'),
+         'void'): ('free-byte-slice', 'reviewed u8 slice deallocation'),
     }
     if array_list_u8:
         bindings.update({

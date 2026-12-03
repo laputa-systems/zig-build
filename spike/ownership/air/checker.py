@@ -75,7 +75,12 @@ class Token:
     identity: str = ''
 
 
-type SliceLength = int | Literal['zero', 'unknown']
+@dataclasses.dataclass(frozen=True, order=True)
+class AllocationLength:
+    region: str
+
+
+type SliceLength = int | AllocationLength | Literal['zero', 'unknown']
 type Initialization = Literal['definite', 'partial']
 
 
@@ -127,7 +132,24 @@ class AddressAlignment:
     bytes: int
 
 
-type Constant = AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | None
+@dataclasses.dataclass(frozen=True, order=True)
+class UnionPayload:
+    members: tuple[tuple[int, int], ...]
+
+    def select(self, value: Value, labels: tuple[tuple[int, int], ...]) -> Value:
+        fields = []
+        for low, high in labels:
+            indices = [index for tag, index in self.members if low <= tag <= high]
+            if len(indices) != high - low + 1 or any(index >= len(value.fields) for index in indices):
+                return Value(poison=True)
+            fields.extend(indices)
+        if not fields or any(value.fields[index] != value.fields[fields[0]] for index in fields):
+            return Value(poison=True)
+        return dataclasses.replace(value, fields=tuple(field if index in fields else Value(poison=True)
+                                                       for index, field in enumerate(value.fields)))
+
+
+type Constant = AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
 
 
 @dataclasses.dataclass
@@ -244,7 +266,7 @@ class State:
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     allocation_providers: dict[str, AllocationProvider | None] = dataclasses.field(default_factory=dict)
-    allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
+    allocation_lengths: dict[str, int | AllocationLength] = dataclasses.field(default_factory=dict)
     reviewed_backings: set[str] = dataclasses.field(default_factory=set)
     word_contents: dict[str, tuple[Path, tuple[int | None, ...]]] = dataclasses.field(default_factory=dict)
     byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
@@ -390,7 +412,7 @@ def live_byte_span(state: State, value: Value) -> tuple[str, int, int] | None:
         extent = state.allocation_lengths.get(token.region)
     else:
         return None
-    if extent is None or start + length > extent:
+    if type(extent) is not int or start + length > extent:
         return None
     return token.region, start, length
 
@@ -1863,17 +1885,6 @@ class Checker:
                 if cell is None or cell.initialization != 'definite':
                     return unsupported('receiver')
             receiver = self.memory_load(state, receiver)
-        if effect == 'sqlite-owned-deinit':
-            if len(receiver.fields) != 1 or len(receiver.fields[0].fields) != 5:
-                return unsupported('owned-value')
-            payload = receiver.fields[0].fields[3]
-            if (receiver.fields[0].fields[4] != payload or payload.poison or payload.initialization != 'definite'
-                    or len(payload.tokens) != 1 or next(iter(payload.tokens)).region not in state.allocation_providers):
-                return unsupported('owned-value')
-            self.free(state, payload, args[1], 'many', state.loc)
-            self.memory_store(state, args[0], Value(poison=True))
-            return [(state, Value())]
-
         if effect in ('sqlite-prepare', 'sqlite-close'):
             kind, field = 'sqlite-connection', 0
         elif effect in ('sqlite-column', 'sqlite-dupe'):
@@ -1920,12 +1931,15 @@ class Checker:
                     return unsupported('allocator')
                 payload = fresh_value('heap', owners)
                 allocation = next(iter(payload.tokens)).region
+                payload.length = AllocationLength(allocation)
+                state.allocation_lengths[allocation] = payload.length
                 state.extent[allocation] = 'many'
                 state.allocation_providers[allocation] = allocation_provider(args[1])
                 state.byte_regions.add(allocation)
             else:
                 payload = Value(frozenset({Token(region, (), state.loc)}))
-            value = aggregate((Value(), Value(), Value(), payload, payload))
+            value = dataclasses.replace(aggregate((Value(), Value(), Value(), payload, payload)),
+                                        constant=UnionPayload(((3, 3), (4, 4))))
             return [(state, aggregate((value,)) if effect == 'sqlite-dupe' else value)]
 
         self.use(state, receiver.fields[0])
@@ -1990,7 +2004,7 @@ class Checker:
                     if contract is None:
                         contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
                                                         callee.source_digest, node.result_type, parameters)
-        if contract and contract[1] in ('sqlite-dupe', 'sqlite-owned-deinit'):
+        if contract and contract[1] == 'sqlite-dupe':
             handle = args[1] if len(args) > 1 else Value()
             provider = allocation_provider(handle)
             if (not isinstance(handle.constant, CallbackAllocatorHandle) or provider is None or provider.path
@@ -2049,15 +2063,25 @@ class Checker:
                 memory = args[1]
                 if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
                     return done(Value())
-                if (memory.poison or memory.initialization != 'definite' or type(memory.length) is not int or not memory.tokens
-                        or any(state.allocation_lengths.get(token.region) != memory.length for token in memory.tokens)):
+                length = memory.length
+                exact_size = type(length) is int
+                if isinstance(length, AllocationLength):
+                    provider = state.allocation_providers.get(length.region)
+                    exact_size = (len(memory.tokens) == 1 and next(iter(memory.tokens)).region == length.region
+                                  and not length.region.endswith(SUMMARY) and provider is not None
+                                  and provider == allocation_provider(args[0]))
+                if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
+                        or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
                     self.unknown('free-extent')
                     return done(Value())
                 owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
                 if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
                     self.unknown('allocator-handle')
                     return done(Value())
+                conditional = isinstance(length, AllocationLength) and length.region not in state.status
                 self.free(state, memory, args[0], 'many', state.loc)
+                if conditional and length.region in state.status:
+                    state.uncertain.add(length.region)
                 return done(Value())
             if effect in ('allocate-one', 'allocate-many'):
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
@@ -2412,6 +2436,16 @@ class Checker:
             seed.result = Value()
             if conditional and ref and truth is None:
                 self.assume(seed, ref, index == 0)
+            if cases is not None and index < len(cases) and self.active:
+                labels = cases[index]
+                if len(labels) > 1 or any(low != high for low, high in labels):
+                    selector = self.dispatch.body(self.active[-1]).source(branch)
+                    if selector and selector.tag == 'get_union_tag' and selector.operands:
+                        source = operand_ref(selector.operands[0])
+                        if source is not None and source in seed.env:
+                            value = seed.env[source]
+                            group = value.constant
+                            seed.env[source] = group.select(value, labels) if isinstance(group, UnionPayload) else Value(poison=True)
             yield index, seed
 
     def visit(self) -> bool:
@@ -3475,7 +3509,10 @@ def rename_value(value: Value, old: str, new: str) -> Value:
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)
     origin = (new, value.origin[1]) if value.origin and value.origin[0] == old else value.origin
-    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization, value.array)
+    length = value.length
+    if isinstance(length, AllocationLength) and length.region == old:
+        length = 'unknown'
+    return Value(tokens, fields, origin, value.poison, value.exit_kind, length, value.constant, value.initialization, value.array)
 
 
 def rename_region(state: State, old: str, new: str):
@@ -3552,6 +3589,8 @@ def rename_region(state: State, old: str, new: str):
             provider = None
         state.allocation_providers[new] = provider
     old_length = state.allocation_lengths.pop(old, None)
+    if isinstance(old_length, AllocationLength):
+        old_length = None
     if not existed:
         if old_length is not None:
             state.allocation_lengths[new] = old_length

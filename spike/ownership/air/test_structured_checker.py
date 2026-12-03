@@ -791,12 +791,13 @@ class StructuredCheckerTests(unittest.TestCase):
         tree = BTREE_RECEIVER
         put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'
         bindings = (
-            (12844, ('*' + tree,), 'void', 'btree-lock'),
-            (12997, ('*' + tree,), 'void', 'btree-unlock'),
             (13535, ('*const ' + tree, 'u32'), '?*u32', 'btree-get'),
             (17098, ('*' + tree, 'mem.Allocator', 'u32', 'u32'), put_result, 'btree-put'),
             (19603, ('*' + tree, 'mem.Allocator'), 'void', 'btree-clear'),
         )
+        for offset in (12844, 12997):
+            self.assertIsNone(match_declaration(f'dep/stdx:btree/map.zig::@{offset}', BTREE_SOURCE,
+                                                'void', ('*' + tree,)))
         for offset, parameters, result, effect in bindings:
             declaration = f'dep/stdx:btree/map.zig::@{offset}'
             with self.subTest(effect=effect):

@@ -6,9 +6,14 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import DefinitionBinding, ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
+    from .parser import DefinitionBinding, ExternalFunction, Function, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 else:
-    from parser import DefinitionBinding, ExternalFunction, Function, Instruction, Operand, SourceLocation, SourceSpan
+    from parser import DefinitionBinding, ExternalFunction, Function, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+
+
+INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
+SWITCH_FIELDS = INSTRUCTION_FIELDS | {'switch_cases'}
+CAST_FIELDS = INSTRUCTION_FIELDS | {'integer_cast'}
 
 
 TRACE_BOOKKEEPING_TAGS = frozenset({
@@ -72,7 +77,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -221,13 +226,58 @@ def _source(value: object) -> SourceLocation | None:
                           tuple(_span(site) for site in inline_calls), cleanup)
 
 
+def _integer_cast(value: object) -> IntegerCast | None:
+    if value is None:
+        return None
+    fields = _object(value, 'integer cast')
+    if fields.keys() != {'bits', 'signed'} or type(fields['signed']) is not bool:
+        raise ValueError('invalid integer cast representation')
+    bits = _index(fields['bits'], 'integer cast width')
+    if bits > 65535:
+        raise ValueError('integer cast width exceeds Zig integer type limit')
+    return IntegerCast(bits, fields['signed'])
+
+
+def _switch_cases(value: object, arms: int) -> SwitchCases | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or arms - len(value) not in (0, 1):
+        raise ValueError('switch case count disagrees with arms')
+    cases = []
+    complete = True
+    for labels in value:
+        if not isinstance(labels, list) or not labels:
+            raise ValueError('expected a nonempty switch case')
+        intervals = []
+        for label in labels:
+            if isinstance(label, list):
+                if len(label) != 2:
+                    raise ValueError('expected two switch range endpoints')
+                low, high = label
+            else:
+                low = high = label
+            if any(endpoint is not None and type(endpoint) is not int for endpoint in (low, high)):
+                raise ValueError('invalid switch label')
+            if low is None or high is None:
+                complete = False
+            elif low > high:
+                raise ValueError('descending switch range')
+            else:
+                intervals.append((low, high))
+        cases.append(tuple(intervals))
+    return tuple(cases) if complete else None
+
+
 def _body(value: object, indices: set[str], references: set[str], functions: set[str], version: int) -> list[Instruction]:
     if not isinstance(value, list):
         raise ValueError('body must be an array')
     body = []
     for raw in value:
         raw = _object(raw, 'instruction')
-        if raw.keys() != {'index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'}:
+        labeled_switch = version >= 8 and raw.get('tag') == 'switch_br'
+        typed_cast = version >= 8 and raw.get('tag') in ('bit_cast', 'bit_cast_safe')
+        fields = SWITCH_FIELDS if labeled_switch else CAST_FIELDS if typed_cast else INSTRUCTION_FIELDS
+        if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
         if index in indices:
@@ -245,6 +295,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         arms = raw.get('arms')
         if not isinstance(operands, list) or not isinstance(arms, list):
             raise ValueError('instruction operands and arms must be arrays')
+        if (typed_cast or labeled_switch) and len(operands) != 1:
+            raise ValueError(f'{tag} requires one operand')
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
         operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0)
                          for index, item in enumerate(operands))
@@ -263,7 +315,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         body.append(Instruction(index, tag, '',
                                 [_body(arm, indices, references, functions, version) for arm in arms],
                                 operands=operands, source=_source(raw['source']),
-                                result_type=_optional_string(raw['result_type'], 'result type'), origin=origin))
+                                result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
+                                switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
+                                integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None))
     return body
 
 

@@ -1531,9 +1531,8 @@ class Checker:
         if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
             return unsupported('receiver')
 
-        def store_tree_fields(used: Value, root: Value, locks: int, prefix: Value, lowest: Value, highest: Value):
-            guard = aggregate((Value(constant=locks),))
-            self.memory_store(state, receiver, aggregate((used, root, guard, prefix, lowest, highest, tree.fields[6])))
+        def store_tree_fields(used: Value, root: Value, prefix: Value, lowest: Value, highest: Value):
+            self.memory_store(state, receiver, aggregate((used, root, stability, prefix, lowest, highest, tree.fields[6])))
 
         if len(stability.fields) != 1:
             return unsupported('lock-depth')
@@ -1541,12 +1540,6 @@ class Checker:
         locks = 0 if lock_state == '.unlocked' else lock_state
         if type(locks) is not int or locks < 0:
             return unsupported('lock-depth')
-        if effect in ('btree-lock', 'btree-unlock'):
-            if effect == 'btree-unlock' and locks == 0:
-                return unsupported('unbalanced-unlock')
-            next_depth = locks + (1 if effect == 'btree-lock' else -1)
-            store_tree_fields(used, root, next_depth, tree.fields[3], tree.fields[4], tree.fields[5])
-            return Value()
         if effect != 'btree-get' and locks:
             return unsupported('locked-mutation')
 
@@ -1564,7 +1557,7 @@ class Checker:
             write_cell(state.memory, region, (('field', 0),), Value(constant=key))
             write_cell(state.memory, region, (('field', 1),), args[3])
             leaf = Value(frozenset({Token(region, (), state.loc)}))
-            store_tree_fields(Value(constant=1), leaf, 0, Value(), Value(constant=key), Value(constant=key))
+            store_tree_fields(Value(constant=1), leaf, Value(), Value(constant=key), Value(constant=key))
             return Value()
 
         if used.constant != 1 or root.poison or len(root.tokens) != 1:
@@ -1586,7 +1579,7 @@ class Checker:
         if effect != 'btree-clear':
             return unsupported('multi-entry-mutation')
         self.free(state, root, args[1], 'one', state.loc)
-        store_tree_fields(Value(constant=0), Value(constant=False), 0, Value(constant=0),
+        store_tree_fields(Value(constant=0), Value(constant=False), Value(constant=0),
                           Value(constant=False), Value(constant=False))
         return Value()
 
@@ -2086,7 +2079,18 @@ class Checker:
         if isinstance(known.constant, bool):
             truth = known.constant
         conditional = branch.tag == 'cond_br' and len(branch.arms) == 2
-        for index in range(len(branch.arms)):
+        indices: Iterable[int] = range(len(branch.arms))
+        cases = branch.switch_cases
+        number = known.constant
+        if (cases is not None and type(number) is int and known.initialization == 'definite'
+                and not known.poison and not known.tokens and not known.fields):
+            matches = [index for index, labels in enumerate(cases)
+                       if any(low <= number <= high for low, high in labels)]
+            if matches:
+                indices = matches
+            elif len(cases) < len(branch.arms):
+                indices = (len(cases),)
+        for index in indices:
             if conditional and truth is not None and (index == 0) != truth:
                 continue
             seed = clone_state(state)
@@ -2422,6 +2426,12 @@ class Checker:
                             number -= 1 << width
                     if minimum <= number <= maximum:
                         out = Value(constant=number)
+        elif node.integer_cast is not None:
+            integer = get(len(operands) - 1)
+            if (type(integer.constant) is int and integer.initialization == 'definite'
+                    and not integer.poison and not integer.tokens and not integer.fields
+                    and node.integer_cast.contains(integer.constant)):
+                out = Value(constant=integer.constant)
         elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
             out = get(len(operands) - 1)
             if tag == 'bit_cast' and not pointer_type(operands[0]):

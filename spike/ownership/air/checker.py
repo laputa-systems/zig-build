@@ -21,6 +21,7 @@ type InputOperand = str | Operand
 
 
 type Count = int | Literal['many']
+REGION_LIMIT = 4096
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1940,7 +1941,7 @@ class Checker:
                     state.byte_regions.add(token.region)
             arg_index += 1
         self.exit_stack.append([])
-        if summary is None or self.visits + len(fn.body) > self.visit_budget:
+        if summary is None or self.visits + len(fn.body) > self.visit_budget or len(state.kind) > REGION_LIMIT:
             leftover = self.walk([state], fn.body, frame, baseline)
         else:
             self.visits += len(fn.body)
@@ -1948,7 +1949,7 @@ class Checker:
             value = state.env[summary.parameter]
             for location, result_type in summary.reads:
                 state.loc = location
-                value = self.typed_load(state, value, result_type)
+                value = self.bound_tokens(self.typed_load(state, value, result_type))
             state.env[summary.result_ref] = value
             leftover = self.instruction(state, summary.terminator, frame, baseline)
         exits = self.exit_stack.pop()
@@ -2717,15 +2718,18 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
-        if len(state.kind) > 4096:
+        if len(state.kind) > REGION_LIMIT:
             collect_unreachable_stack(state, out)
-            if len(state.kind) > 4096:
+            if len(state.kind) > REGION_LIMIT:
                 self.unknown('budget:regions')
-        if len(out.tokens) > 64 or any(len(token.path) > 64 for token in out.tokens):
-            self.unknown('budget:tokens')
-            out = Value(poison=True)
-        state.env[node.number] = out
+        state.env[node.number] = self.bound_tokens(out)
         return [state]
+
+    def bound_tokens(self, value: Value) -> Value:
+        if len(value.tokens) > 64 or any(len(token.path) > 64 for token in value.tokens):
+            self.unknown('budget:tokens')
+            return Value(poison=True)
+        return value
 
     def bound_returns(self, frame: str):
         by_exit = {}

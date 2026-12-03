@@ -42,6 +42,28 @@ class StructuredCheckerTests(unittest.TestCase):
         unused_read = dataclasses.replace(body[-1], operands=(Operand('ref', '0'),))
         self.assertIsNone(infer_parameter_return(dataclasses.replace(function, _body=[*body[:-1], unused_read])))
 
+    def test_summarized_load_enforces_ownership_limits(self):
+        location = SourceLocation('reads.zig', 1, 1)
+        function = Function('read', [], [
+            Instruction('0', 'arg', '', [], operands=(), result_type='**u8'),
+            Instruction('1', 'load', '', [], operands=(Operand('ref', '0'),), source=location, result_type='*u8'),
+            Instruction('2', 'ret', '', [], operands=(Operand('ref', '1'),), source=location),
+        ], 'root:reads.zig::@0')
+        pointer = Value(frozenset({Token('slot', (), (1, 1))}))
+        many = Value(frozenset(Token(str(index), (), (2, 1)) for index in range(65)))
+        for state, reason in [
+            (State(memory={('slot', ()): many}), 'budget:tokens'),
+            (State(memory={('slot', ()): pointer}, kind={str(i): 'heap' for i in range(4097)}), 'budget:regions'),
+        ]:
+            with self.subTest(reason=reason):
+                checker = Checker({'read': [function]}, [], lambda _: '')
+                checker.active = ['read']
+                normal, errors = checker.function(function, state, [pointer], 'caller/read')
+                self.assertFalse(errors)
+                self.assertIn(reason, checker.unproven)
+                if reason == 'budget:tokens':
+                    self.assertTrue(normal[0][1].poison)
+
     def test_loaded_field_origin_follows_its_storage_generation(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'heap:record#1': 'heap', 'payload': 'heap'}, generation={'heap:record': 1})

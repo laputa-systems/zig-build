@@ -69,7 +69,14 @@ class Token:
 
 type SliceLength = int | Literal['zero', 'unknown']
 type Initialization = Literal['definite', 'partial']
-type Constant = bool | int | str | None
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class ErrorName:
+    name: str
+
+
+type Constant = bool | int | str | ErrorName | None
 
 
 @dataclasses.dataclass
@@ -610,6 +617,8 @@ class Checker:
         }
         if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
+            return Value(constant=(constants[0] == constants[1]) == (tag == 'cmp_eq'))
         return Value()
 
     def assume(self, state: State, ref: str, value: bool) -> bool:
@@ -629,9 +638,9 @@ class Checker:
             if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
             if operand.kind == 'error' and isinstance(operand.value, str):
-                return Value(constant=operand.value)
+                return Value(constant=ErrorName(operand.value))
             if operand.kind == 'error_union_error' and isinstance(operand.value, str):
-                return Value(exit_kind='error', constant=operand.value)
+                return Value(exit_kind='error', constant=ErrorName(operand.value))
             if operand.kind == 'error_union_payload' and isinstance(operand.value, tuple) and len(operand.value) == 1:
                 return dataclasses.replace(self.value(state, operand.value[0]), exit_kind='success')
             if operand.kind == 'undefined':
@@ -1848,7 +1857,9 @@ class Checker:
         outcomes = [(self.resume(exit_state, before_loc),
                      dataclasses.replace(result, exit_kind='success') if is_fallible else result)
                     for exit_state, result in normal]
-        outcomes.extend((self.resume(error, before_loc), Value(exit_kind='error')) for error in errors)
+        for error in errors:
+            result = error.result if error.result.exit_kind == 'error' else Value(exit_kind='error')
+            outcomes.append((self.resume(error, before_loc), result))
         return outcomes
 
     def resume(self, state: State, loc: Location) -> State:
@@ -2193,9 +2204,11 @@ class Checker:
             if pointer_type(operands[0]) and not out.tokens and out.length != 'zero':
                 out.poison = True
         elif tag == 'wrap_errunion_err':
-            out = Value(exit_kind='error')
+            out = dataclasses.replace(get(len(operands) - 1), exit_kind='error') if operands else Value(exit_kind='error')
         elif tag == 'unwrap_errunion_err':
-            out = Value()
+            wrapped = get(len(operands) - 1) if operands else Value()
+            if wrapped.exit_kind == 'error':
+                out = dataclasses.replace(wrapped, exit_kind='normal')
         elif tag in ('is_err', 'is_non_err'):
             source = get(0)
             if source.exit_kind in ('success', 'error'):

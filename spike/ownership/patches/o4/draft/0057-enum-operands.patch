@@ -1,0 +1,20 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -354,7 +354,7 @@
+     } else if (ref.toInterned()) |interned| {
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+-            .aggregate, .undef, .un, .err, .error_union, .opt => try writeAggregateValue(out, zcu, interned),
++            .aggregate, .undef, .un, .err, .error_union, .opt, .enum_tag => try writeAggregateValue(out, zcu, interned),
+             .slice => |slice| try writeByteSlice(out, zcu, slice),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {
+@@ -431,7 +431,7 @@
+         .arg, .alloc, .ret_ptr, .block, .dbg_inline_block, .loop,
+         .trap, .unreach, .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val,
+         .dbg_arg_inline, .save_err_return_trace_index, .err_return_trace => {},
+-        .load, .ptr_cast, .bit_cast, .error_cast, .trunc, .int_from_ptr, .ptr_from_int, .array_to_slice,
++        .load, .ptr_cast, .bit_cast, .bit_cast_safe, .error_cast, .trunc, .int_from_ptr, .ptr_from_int, .array_to_slice,
+         .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
+         .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
+         .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,

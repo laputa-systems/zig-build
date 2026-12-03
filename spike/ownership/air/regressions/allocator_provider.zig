@@ -19,6 +19,12 @@ export fn checked() u8 {
     return 2;
 }
 
+export fn aligned() u8 {
+    var calls: u8 = 0;
+    _ = counting(&calls).create(u64) catch return calls;
+    return 2;
+}
+
 export fn observed() u8 {
     var calls: u8 = 0;
     const handle = counting(&calls);

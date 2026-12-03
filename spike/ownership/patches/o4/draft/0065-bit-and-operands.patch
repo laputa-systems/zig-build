@@ -1,0 +1,11 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -659,7 +659,7 @@
+             try writeRef(out, values.rhs, zcu, false, refs);
+         },
+         .reduce => try writeRef(out, data.reduce.operand, zcu, false, refs),
+-        .max, .min, .bit_or, .xor, .div_trunc, .shl => {
++        .max, .min, .bit_and, .bit_or, .xor, .div_trunc, .shl => {
+             try writeRef(out, data.bin_op.lhs, zcu, false, refs);
+             try out.writeByte(',');
+             try writeRef(out, data.bin_op.rhs, zcu, false, refs);

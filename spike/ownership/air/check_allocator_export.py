@@ -65,7 +65,7 @@ def check_provider(stream: Path, source: Path) -> None:
                  if node.tag == 'ret_addr']
     if not addresses or any(node.operands != () or node.result_type != 'usize' for node in addresses):
         raise ValueError('return address must export its usize result with zero operands')
-    for name, expected in (('checked', 1), ('observed', 1), ('alternate', 2), ('selected', None)):
+    for name, expected in (('checked', 1), ('aligned', 1), ('observed', 1), ('alternate', 2), ('selected', None)):
         root, = select_roots(functions, source, f'export fn {name}('.encode())
         for strict in (False, True):
             checker = Checker(functions, [], lambda _: '', strict)

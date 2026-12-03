@@ -81,7 +81,13 @@ class ErrorName:
     name: str
 
 
-type Constant = bool | int | str | ErrorName | FunctionPointer | FunctionTable | None
+@dataclasses.dataclass(frozen=True, order=True)
+class AllocatorHandle:
+    constructor: str
+    marker: str = ''
+
+
+type Constant = bool | int | str | AllocatorHandle | ErrorName | FunctionPointer | FunctionTable | None
 
 
 @dataclasses.dataclass
@@ -864,7 +870,7 @@ class Checker:
             self.unknown('missing-effect')
             return Value(poison=True), False
         receiver = next(iter(args[0].tokens))
-        debug_allocator = (args[1].constant == 'debug-allocator' and len(owners) == 1
+        debug_allocator = (isinstance(args[1].constant, AllocatorHandle) and args[1].constant.marker == 'debug-allocator' and len(owners) == 1
                            and len(args[1].tokens) == 1 and not args[1].fields
                            and not next(iter(args[1].tokens)).path
                            and state.kind.get(next(iter(owners))) == 'stack'
@@ -1219,7 +1225,7 @@ class Checker:
                     state.ambiguous_arenas.add(marker)
         for arena_marker, slot in state.arena_slots.items():
             if slot is not None and any(token.region == slot[0] for token in value.tokens):
-                is_handle = value.constant == 'arena-handle:' + arena_marker
+                is_handle = isinstance(value.constant, AllocatorHandle) and value.constant.marker == arena_marker
                 local = all(token.region.startswith('stack:') and not token.path for token in pointer.tokens)
                 if not is_handle or not local or pointer.poison or len(pointer.tokens) != 1:
                     state.ambiguous_arenas.add(arena_marker)
@@ -1814,6 +1820,12 @@ class Checker:
                 default_panic=self.corpus is not None and self.corpus.default_panic,
                 generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
             )
+            if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
+                                             'allocate-byte-slice', 'free-byte-slice'):
+                handle = args[0] if args else None
+                if (handle is None or not isinstance(handle.constant, AllocatorHandle) or handle.fields
+                        or handle.poison or handle.initialization != 'definite'):
+                    contract = None
             if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
                 caller = self.functions[self.active[-1]][0]
                 parameters = tuple(arg.result_type for arg in callee.body if arg.tag == 'arg')
@@ -1888,12 +1900,13 @@ class Checker:
                 return done(Value())
             if effect == 'allocator-handle':
                 handle = args[0] if args else Value(poison=True)
+                marker = ''
                 if callee.declaration == 'std:heap/ArenaAllocator.zig::@1050':
                     slots = {token.region for token in handle.tokens}
                     markers = [marker for marker, slot in state.arena_slots.items() if slot is not None and slot[0] in slots]
                     if (len(markers) == 1 and not handle.poison and len(handle.tokens) == 1
                             and (next(iter(handle.tokens)).region, next(iter(handle.tokens)).path) == state.arena_slots[markers[0]]):
-                        handle = dataclasses.replace(handle, constant='arena-handle:' + markers[0])
+                        marker = markers[0]
                     else:
                         state.ambiguous_arenas.update(markers)
                 elif (node.operands is not None and self.corpus is not None and self.corpus.reviewed_fixtures
@@ -1904,7 +1917,9 @@ class Checker:
                     if (state.kind.get(token.region) == 'stack' and not token.path
                             and token.region not in state.status and token.region not in state.uncertain
                             and not token.region.endswith(SUMMARY)):
-                        handle = dataclasses.replace(handle, constant='debug-allocator')
+                        marker = 'debug-allocator'
+                if node.operands is not None:
+                    handle = dataclasses.replace(handle, constant=AllocatorHandle(identity, marker))
                 return done(handle)
             if effect == 'arena-init':
                 marker = 'arena:' + frame + ':' + node.number

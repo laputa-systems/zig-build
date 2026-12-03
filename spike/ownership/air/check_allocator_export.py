@@ -5,9 +5,9 @@ import sys
 from tempfile import TemporaryDirectory
 
 from check_compiler_export import command
-from checker import Checker, structured_contract
+from checker import Checker, State, structured_contract
 from parser import Instruction
-from structured import read_export
+from structured import read_export, select_roots
 
 
 def instructions(body: Iterable[Instruction]) -> Iterator[Instruction]:
@@ -59,20 +59,39 @@ def check_pair(stream: Path, source: Path) -> None:
         print(f'{name}: {verdict}', flush=True)
 
 
+def check_provider(stream: Path, source: Path) -> None:
+    functions, _ = read_export(stream)
+    for name in ('checked', 'observed'):
+        root, = select_roots(functions, source, f'export fn {name}('.encode())
+        for strict in (False, True):
+            checker = Checker(functions, [], lambda _: '', strict)
+            result = checker.check(root)
+            if 'std:mem/Allocator.zig::@6009' in result['contracts'] or result['verdict'] == 'rejected':
+                raise ValueError(f'{name}: unchecked allocation promise or spurious diagnostic: {result}')
+            if result['verdict'] == 'accepted':
+                exits, errors = checker.function(functions[root][0], State(), [], root)
+                if errors or not exits or any(value.poison or value.constant != 1 for _, value in exits):
+                    raise ValueError(f'{name}: callback must write one before returning null')
+    print('custom allocation callback requires its own effect proof', flush=True)
+
+
 def main() -> None:
     compiler = Path(sys.argv[1]).resolve(strict=True)
-    source = Path(__file__).resolve().with_name('regressions') / 'export_pair.zig'
-    scratch = source.parents[4] / '.work/tmp'
+    fixtures = Path(__file__).resolve().with_name('regressions')
+    scratch = fixtures.parents[3] / '.work/tmp'
     scratch.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=scratch, prefix='allocator-export-') as path:
         for strip in (False, True):
             work = Path(path) / str(strip)
             work.mkdir()
-            stream = work / 'facts.jsonl'
-            with stream.open('wb') as output:
-                subprocess.run(command(compiler, source, work, strip=strip), cwd=work, stdout=output, check=True, timeout=120)
             print(f'strip={strip}', flush=True)
-            check_pair(stream, source)
+            for filename, check in (('export_pair.zig', check_pair), ('allocator_provider.zig', check_provider)):
+                source = fixtures / filename
+                stream = work / 'facts.jsonl'
+                with stream.open('wb') as output:
+                    subprocess.run(command(compiler, source, work, strip=strip), cwd=work,
+                                   stdout=output, check=True, timeout=120)
+                check(stream, source)
 
 
 if __name__ == '__main__':

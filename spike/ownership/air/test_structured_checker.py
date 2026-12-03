@@ -5,8 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
-from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
 from structured import read_export
@@ -15,6 +15,7 @@ from structured import read_export
 ROOT_ID = 'c' * 64
 CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
+CONSTRUCTOR_ID = 'f' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
@@ -234,17 +235,17 @@ class StructuredCheckerTests(unittest.TestCase):
             return inst(index, 'call', (Operand('function', callee), *args), result)
         void = Operand('constant', None, 'void')
         allocator = Operand('ref', '0')
-        body_a = [inst(0, 'alloc', result_type='*mem.Allocator'),
+        body_a = [inst(0, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
                   call(1, helper, 'void'), call(2, helper, 'void'),
-                  call(3, trusted, 'error{OutOfMemory}!*u8', allocator), inst(4, 'ret', (void,))]
-        body_b = [inst(0, 'alloc', result_type='*mem.Allocator'),
-                  call(1, trusted, 'error{OutOfMemory}!*u8', allocator), inst(2, 'ret', (void,))]
+                  call(3, trusted, 'mem.Allocator', allocator), inst(4, 'ret', (void,))]
+        body_b = [inst(0, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+                  call(1, trusted, 'mem.Allocator', allocator), inst(2, 'ret', (void,))]
         functions = {
             root_a: [Function(root_a, [], body_a, 'root:coverage.zig::@0', 'coverage.zig')],
             root_b: [Function(root_b, [], body_b, 'root:coverage.zig::@1', 'coverage.zig')],
             helper: [Function(helper, [], [inst(0, 'ret', (void,))], 'root:coverage.zig::@2', 'coverage.zig')],
-            trusted: [Function(trusted, [], [inst(0, 'arg', result_type='mem.Allocator'), inst(1, 'ret', (void,))],
-                               'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR_SOURCE)],
+            trusted: [Function(trusted, [], [inst(0, 'arg', result_type=DEBUG_ALLOCATOR_RECEIVER), inst(1, 'ret', (void,))],
+                               'std:heap/debug_allocator.zig::@14227', 'heap/debug_allocator.zig', DEBUG_ALLOCATOR_SOURCE)],
         }
         checker = Checker(functions, [], lambda _: '')
         for root, interpreted in ((root_a, [root_a, helper]), (root_b, [root_b])):
@@ -415,7 +416,8 @@ class StructuredCheckerTests(unittest.TestCase):
                     payload = Value(frozenset({Token(region, (), (1, 1))}), length=allocations[region])
                     checker.memory_store(state, slot, aggregate((payload, Value(constant=0))))
                 chunks = Value(frozenset({Token('heap:chunks', (), (1, 1))}), length=2)
-                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}),
+                                  constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227'))
                 normal, errors = checker.function(function, state, [chunks, allocator], 'pool')
                 self.assertFalse(errors)
                 self.assertEqual(len(normal), 1)
@@ -608,7 +610,8 @@ class StructuredCheckerTests(unittest.TestCase):
                 release, instruction(12, 'br', (ref(11), void)),
             ]], result_type='void')
         body = [
-            instruction(0, 'alloc', result_type='*mem.Allocator'),
+            instruction(13, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+            instruction(0, 'call', (Operand('function', CONSTRUCTOR_ID), ref(13)), result_type='mem.Allocator'),
             instruction(1, 'call', (Operand('function', CREATE_ID), ref(0)), result_type=allocation_type),
             instruction(3, 'try', (ref(1),), arms=[[instruction(2, 'ret_safe', (zero,))]], result_type='*u8'),
             instruction(4, 'store', (ref(3), zero)),
@@ -644,6 +647,9 @@ class StructuredCheckerTests(unittest.TestCase):
              'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
+            {'kind': 'func', 'id': CONSTRUCTOR_ID, 'decl': 'std:heap/debug_allocator.zig::@14227',
+             'file': 'heap/debug_allocator.zig', 'source_digest': DEBUG_ALLOCATOR_SOURCE,
+             'body': [encode(instruction(0, 'arg', result_type=DEBUG_ALLOCATOR_RECEIVER)), unsupported]},
             {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::@6009',
              'file': 'mem/Allocator.zig', 'body': [allocator_arg, unsupported], 'source_digest': source_digest},
             {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::@7141',
@@ -652,7 +658,7 @@ class StructuredCheckerTests(unittest.TestCase):
              ], 'source_digest': source_digest},
         ]
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
-        footer = {'kind': 'complete', 'functions': 3, 'sha256': hashlib.sha256(data).hexdigest()}
+        footer = {'kind': 'complete', 'functions': len(records) - 1, 'sha256': hashlib.sha256(data).hexdigest()}
         data += (json.dumps(footer) + '\n').encode()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'ownership.jsonl'
@@ -1437,7 +1443,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(stale['violations'], [
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline at pair.zig:10:3-10:11, cleanup', 9, 22), (7, 5, 'pair.zig')),
         ])
-        self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID])
+        self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID, CONSTRUCTOR_ID])
 
     def test_inline_expansion_applies_teardown_once(self):
         for stale in (False, True):
@@ -1472,9 +1478,9 @@ class StructuredCheckerTests(unittest.TestCase):
     def test_unreviewed_destroy_specialization_does_not_get_a_contract(self):
         result = self.check_allocation(stale=True, destroy_type='*u16')
         self.assertEqual(result['verdict'], 'unproven')
-        self.assertEqual(result['contract_instances'], [CREATE_ID])
+        self.assertEqual(result['contract_instances'], [CREATE_ID, CONSTRUCTOR_ID])
 
     def test_unreviewed_declaration_does_not_get_a_contract(self):
         result = self.check_allocation(stale=False, source_digest='f' * 64)
         self.assertEqual(result['verdict'], 'unproven')
-        self.assertFalse(result['contract_instances'])
+        self.assertEqual(result['contract_instances'], [CONSTRUCTOR_ID])

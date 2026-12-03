@@ -1,7 +1,7 @@
 import unittest
 
 from container_bindings import match_container_binding
-from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, state_signature
+from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, merge_states, state_signature
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
 from parser import Function, Instruction, Operand, SourceLocation
 
@@ -122,7 +122,7 @@ class ContainerBindingsTests(unittest.TestCase):
         debug = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
         handle_call = Instruction('1', 'call', '', [], operands=(Operand('function', debug_id),), result_type='mem.Allocator')
         allocator = checker.call(state, handle_call, [debug], debug_id, 'root')[0][1]
-        self.assertEqual(allocator.constant, 'debug-allocator')
+        self.assertEqual(allocator.constant, AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         for _ in range(128):
             checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
@@ -174,7 +174,7 @@ class ContainerBindingsTests(unittest.TestCase):
                 checker.active = ['root']
                 state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
                 receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
-                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}), constant='debug-allocator')
+                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}), constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
                 checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
                 checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
                 key = frozenset({('stack:list', ())})
@@ -216,7 +216,7 @@ class ContainerBindingsTests(unittest.TestCase):
                 state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
                 receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
                 plain = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
-                debug = Value(plain.tokens, constant='debug-allocator')
+                debug = Value(plain.tokens, constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
                 checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
                 checker.byte_list_effect(state, 'list-byte-append', [receiver, plain if mutation == 'other-allocation' else debug, Value(constant=7)])
                 key = frozenset({('stack:list', ())})
@@ -247,10 +247,10 @@ class ContainerBindingsTests(unittest.TestCase):
         pointer = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
         for state in (State(kind={'stack:allocator': 'stack'}, status={'stack:allocator': (2, 1)}),
                       State(kind={'stack:allocator': 'param'})):
-            self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, state, pointer).constant, 'debug-allocator')
+            self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, state, pointer).constant, AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
         interior = Value(frozenset({Token('stack:allocator', (('field', 0),), (1, 1))}))
         self.assertNotEqual(call(DEBUG_ALLOCATOR_SOURCE, State(kind={'stack:allocator': 'stack'}), interior).constant,
-                            'debug-allocator')
+                            AllocatorHandle('std:heap/debug_allocator.zig::@14227', 'debug-allocator'))
 
     def test_byte_list_deinit_frees_only_known_allocation(self):
         checker = Checker({}, [], lambda _: '')
@@ -347,7 +347,7 @@ class ContainerBindingsTests(unittest.TestCase):
     def test_byte_slice_allocation_and_free_require_full_known_extent(self):
         alloc_id, free_id = 'a' * 64, 'b' * 64
         def function(identity, declaration, types):
-            args = [Instruction(str(i), 'arg', '', [], result_type=ty) for i, ty in enumerate(types)]
+            args = [Instruction(str(i), 'arg', '', [], result_type=ty, operands=()) for i, ty in enumerate(types)]
             return Function(identity, [], args, declaration=declaration, source_digest=ALLOCATOR)
         functions = {
             alloc_id: [function(alloc_id, 'std:mem/Allocator.zig::@7994', ('mem.Allocator', 'usize'))],
@@ -355,7 +355,8 @@ class ContainerBindingsTests(unittest.TestCase):
         }
         checker = Checker(functions, [], lambda _: '')
         checker.active = ['root']
-        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}),
+                       constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227'))
         def allocate(size):
             state = State(kind={'stack:allocator': 'stack'})
             call = Instruction('1', 'call', '', [], operands=(Operand('function', alloc_id),), result_type='error{OutOfMemory}![]u8')
@@ -402,11 +403,11 @@ class ContainerBindingsTests(unittest.TestCase):
         missing_handle = Value()
         call = Instruction('2', 'call', '', [], operands=(Operand('function', free_id),), result_type='void')
         checker.call(state, call, [missing_handle, allocated], free_id, 'root')
-        self.assertIn('allocator-handle', checker.unproven)
+        self.assertIn('missing-return', checker.unproven)
         self.assertFalse(state.status)
 
         checker.unproven.clear()
-        other_handle = Value(frozenset({Token('stack:other', (), (1, 1))}))
+        other_handle = Value(frozenset({Token('stack:other', (), (1, 1))}), constant=handle.constant)
         checker.call(state, call, [other_handle, allocated], free_id, 'root')
         self.assertTrue(checker.violations)
         self.assertFalse(state.status)

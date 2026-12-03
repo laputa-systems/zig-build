@@ -17,7 +17,7 @@ def main(compiler: Path) -> None:
         provider = work / 'provider.zig'
         obj = work / 'number.o'
         stream, errors = work / 'facts', work / 'errors'
-        observations = []
+        observations: list[tuple[bytes, str]] = []
         for index, value in enumerate((41, 41, 42)):
             provider.write_text(f'export fn number() c_int {{ return {value}; }}\n')
             status, _, _ = run_measured([str(compiler), 'build-obj', str(provider), '-target', 'x86_64-linux',

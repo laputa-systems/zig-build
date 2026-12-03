@@ -93,6 +93,7 @@ class Instruction:
     parameter_index: int | None = None
     payload_fields: int | None = None
     vector_operation: str | None = None
+    alignment_bytes: int | None = None
 
 
 @dataclasses.dataclass

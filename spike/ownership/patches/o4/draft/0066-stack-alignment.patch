@@ -1,0 +1,25 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -765,6 +765,11 @@
+         try out.writeAll(",\"vector_operation\":");
+         try std.json.Stringify.value(operation, .{}, out);
+     }
++    if (tag == .alloc) {
++        const pointer_type = air.typeOfIndex(index, &zcu.intern_pool);
++        try out.writeAll(",\"alignment_bytes\":");
++        try std.json.Stringify.value(pointer_type.ptrAlignment(zcu).toByteUnits().?, .{}, out);
++    }
+     if (tag == .errunion_payload_ptr_set) {
+         try out.writeAll(",\"payload_fields\":");
+         try std.json.Stringify.value(payloadFields(air, index, zcu), .{}, out);
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 13),
++        .version = @as(u8, 14),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

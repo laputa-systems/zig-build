@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -340,6 +340,14 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         vector_op = version >= 13 and raw.get('tag') in ('cmp_vector', 'reduce')
         if vector_op:
             fields = INSTRUCTION_FIELDS | {'vector_operation'}
+        alignment_bytes = None
+        if version >= 14 and raw.get('tag') == 'alloc':
+            fields = INSTRUCTION_FIELDS | {'alignment_bytes'}
+            alignment_bytes = raw.get('alignment_bytes')
+            if (type(alignment_bytes) is not int or not 1 <= alignment_bytes <= 1 << 62
+                    or alignment_bytes & (alignment_bytes - 1) or raw.get('operands') != [] or raw.get('arms') != []
+                    or not isinstance(raw.get('result_type'), str) or not raw['result_type'].startswith('*')):
+                raise ValueError('invalid stack allocation alignment')
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -402,7 +410,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
                                 integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
-                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation,
+                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation, alignment_bytes=alignment_bytes,
                                 field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 

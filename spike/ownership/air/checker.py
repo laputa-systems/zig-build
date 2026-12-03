@@ -111,7 +111,12 @@ class WordRange:
     length: int
 
 
-type Constant = WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
+@dataclasses.dataclass(frozen=True, order=True)
+class AddressAlignment:
+    bytes: int
+
+
+type Constant = AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
 
 
 @dataclasses.dataclass
@@ -591,10 +596,11 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
     return ParameterReturn(current, tuple(prefix), tuple(reversed(path)), result, terminator)
 
 
-def stack_address(state: State, frame: str, site: str, array: ArrayPointer | None) -> Value:
-    region = fresh(state, 'stack:' + frame + ':' + site)
+def stack_address(state: State, frame: str, site: Instruction, array: ArrayPointer | None) -> Value:
+    region = fresh(state, 'stack:' + frame + ':' + site.number)
     state.kind[region] = 'stack'
-    return Value(frozenset({Token(region, (), state.loc)}), array=array)
+    alignment = AddressAlignment(site.alignment_bytes) if site.alignment_bytes is not None else None
+    return Value(frozenset({Token(region, (), state.loc)}), array=array, constant=alignment)
 
 
 def cast_array(value: Value, node: Instruction, array: ArrayPointer | None) -> Value:
@@ -842,6 +848,13 @@ class Checker:
             'bit_and': lambda a, b: a & b, 'bit_or': lambda a, b: a | b, 'xor': lambda a, b: a ^ b,
             'min': min, 'max': max,
         }
+        if tag == 'bit_and' and len(constants) == 2:
+            for address, mask in ((0, 1), (1, 0)):
+                alignment = constants[address]
+                bits = constants[mask]
+                if (isinstance(alignment, AddressAlignment) and not values[address].tokens
+                        and type(bits) is int and 0 <= bits < alignment.bytes):
+                    return Value(constant=0)
         if tag in binary and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
             result = binary[tag](constants[0], constants[1])
             return Value() if result is None else Value(constant=result)
@@ -2295,7 +2308,7 @@ class Checker:
                     elif isinstance(effect, FieldPointer):
                         result = self.field_address(current, site, self.value(current, effect.base), effect.field, frame)
                     elif isinstance(effect, LocalSlot):
-                        result = stack_address(current, frame, site.number, effect.array)
+                        result = stack_address(current, frame, site, effect.array)
                     else:
                         result = cast_array(self.value(current, effect.source), site, effect.array)
                     self.bind_result(current, site.number, result)
@@ -2653,7 +2666,7 @@ class Checker:
             state.kind['internal:trace'] = 'internal'
             out = Value(frozenset([Token('internal:trace', (), state.loc)]))
         elif tag in ('alloc', 'ret_ptr'):
-            out = stack_address(state, frame, node.number, array_pointer_type(node.result_type) if tag == 'alloc' else None)
+            out = stack_address(state, frame, node, array_pointer_type(node.result_type) if tag == 'alloc' else None)
         elif tag in ('store', 'store_safe'):
             address, value = get(0), get(1)
             update = self.word_write(state, address, value) if (node.operands is not None
@@ -3137,7 +3150,10 @@ class Checker:
         elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr', 'set_union_tag'):
             self.use(state, get(0), write=tag == 'set_union_tag')
         elif tag == 'int_from_ptr':
-            out = Value()
+            pointer = get(0)
+            if (isinstance(pointer.constant, AddressAlignment) and pointer.tokens and not pointer.poison
+                    and pointer.initialization == 'definite' and all(not token.path for token in pointer.tokens)):
+                out = Value(constant=pointer.constant)
         elif tag == 'field_parent_ptr' and node.field_origin is not None:
             field = get(0)
             witness = field.constant
@@ -3199,6 +3215,10 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
+        if (isinstance(out.constant, AddressAlignment)
+                and tag not in ('alloc', 'int_from_ptr', 'ptr_cast', 'load', 'struct_field_val', 'agg_field_val',
+                                'wrap_optional', 'optional_payload', 'wrap_errunion_payload', 'unwrap_errunion_payload')):
+            out = dataclasses.replace(out, constant=None)
         if (isinstance(out.constant, WordRange) and not tag.startswith('struct_field_ptr')
                 and tag not in ('load', 'ptr_cast', 'ptr_add', 'ptr_elem_ptr', 'slice_elem_ptr', 'slice')):
             out = dataclasses.replace(out, constant=None)

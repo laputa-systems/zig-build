@@ -71,6 +71,21 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_stack_alignment_requires_a_power_of_two_on_a_stack_allocation(self):
+        slot = dict(NODE, tag='alloc', result_type='*u64')
+        def read(version: int, node: dict):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
+
+        self.assertIsNone(read(13, slot).alignment_bytes)
+        self.assertEqual(read(14, dict(slot, alignment_bytes=32)).alignment_bytes, 32)
+        for version, invalid in ((14, slot), (13, dict(slot, alignment_bytes=32)),
+                                 (14, dict(NODE, alignment_bytes=8)), (14, dict(slot, result_type='usize', alignment_bytes=8))):
+            with self.assertRaises(ValueError):
+                read(version, invalid)
+        for alignment in (0, 3, -2, True, 1 << 63):
+            with self.assertRaises(ValueError):
+                read(14, dict(slot, alignment_bytes=alignment))
+
     def test_vector_operations_validate_operator_and_operand_count(self):
         operand = {'constant': 0, 'type': 'u8'}
         reduce = dict(NODE, tag='reduce', operands=[operand], result_type='u8', vector_operation='Add')

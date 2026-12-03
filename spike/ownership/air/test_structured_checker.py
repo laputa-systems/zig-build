@@ -386,6 +386,44 @@ class StructuredCheckerTests(unittest.TestCase):
                 if reason == 'budget:tokens':
                     self.assertTrue(normal[0][1].poison)
 
+    def test_empty_slice_reconstruction_requires_untouched_descriptor_and_two_zeroes(self):
+        def evaluate(offset: int, length: int, *, overwrite: bool = False, dereference: bool = False,
+                     descriptor: Value | None = None):
+            def node(number: int, tag: str, result: str, *operands: Operand) -> Instruction:
+                return Instruction(str(number), tag, '', [], operands=operands, result_type=result,
+                                   source=SourceLocation('empty.zig', number + 1, 1))
+
+            ref = lambda number: Operand('ref', str(number))
+            body = [node(0, 'arg', '*const []u8'),
+                    node(1, 'ptr_slice_ptr_ptr', '*const [*]u8', ref(0))]
+            if overwrite:
+                body.append(node(2, 'store_safe', 'void', ref(1), Operand('undefined', None, '[*]u8')))
+            body.extend([node(3, 'load', '[*]u8', ref(1)),
+                         node(4, 'ptr_add', '[*]u8', ref(3), Operand('constant', offset, 'usize'))])
+            if dereference:
+                body.append(node(5, 'load', 'u8', ref(4)))
+            else:
+                body.append(node(5, 'slice', '[]u8', ref(4), Operand('constant', length, 'usize')))
+            body.append(node(6, 'ret_safe', 'noreturn', ref(5)))
+            fn = Function('reslice', [], body)
+            checker = Checker({fn.name: [fn]}, [], lambda _: '')
+            checker.active = [fn.name]
+            state = State(kind={'storage': 'stack'},
+                          memory={('storage', ()): descriptor if descriptor is not None else Value(length='zero')})
+            address = Value(frozenset({Token('storage', (), (1, 1))}))
+            exits, _ = checker.function(fn, state, [address], fn.name)
+            return exits[0][1], checker.unproven
+
+        value, reasons = evaluate(0, 0)
+        self.assertFalse(reasons)
+        self.assertEqual(value, Value(length='zero'))
+        for offset, length, options in ((1, 0, {}), (0, 1, {}), (0, 0, {'overwrite': True}),
+                                       (0, 0, {'dereference': True}),
+                                       (0, 0, {'descriptor': Value(length='zero', initialization='partial')})):
+            with self.subTest(offset=offset, length=length, options=options):
+                _, reasons = evaluate(offset, length, **options)
+                self.assertIn('unknown-provenance', reasons)
+
     def test_inferred_field_view_uses_the_callers_receiver(self):
         def instruction(index: int, tag: str, result: str, *refs: int) -> Instruction:
             return Instruction(str(index), tag, '', [], operands=tuple(Operand('ref', str(ref)) for ref in refs),

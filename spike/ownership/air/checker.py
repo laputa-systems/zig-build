@@ -84,6 +84,11 @@ class ErrorName:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class NullPointer:
+    type_name: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class AllocatorHandle:
     constructor: str
     marker: str = ''
@@ -96,7 +101,7 @@ class ProjectedField:
     parent_identity: str
 
 
-type Constant = bool | int | str | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
+type Constant = bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
 
 
 @dataclasses.dataclass
@@ -723,7 +728,7 @@ class Checker:
             value = values[-1]
             if value.poison or value.initialization == 'partial':
                 return Value()
-            if value.constant is False:
+            if value.constant is False or isinstance(value.constant, NullPointer):
                 known = False
             elif value.tokens or value.constant is True or type(value.constant) is int:
                 known = True
@@ -760,6 +765,8 @@ class Checker:
         }
         if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, NullPointer) for c in constants):
+            return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
             return Value(constant=(constants[0] == constants[1]) == (tag == 'cmp_eq'))
         return Value()
@@ -808,7 +815,9 @@ class Checker:
                 self.unknown('unsupported-structured-operand')
                 return Value(poison=True)
             if operand.kind == 'constant':
-                if operand.value is None and operand_type(operand).startswith(('?', '[*c]')):
+                if operand.value is None and operand_type(operand).startswith(('?*', '?[*', '[*c]')):
+                    return Value(constant=NullPointer(operand_type(operand)))
+                if operand.value is None and operand_type(operand).startswith('?'):
                     return Value(constant=False)
                 return Value(constant=operand.value)
             return Value(poison=True)
@@ -1227,6 +1236,10 @@ class Checker:
         value = self.memory_load(state, address)
         if isinstance(value.constant, FunctionTable) and value.constant.pointer_type == operand_type(result_type):
             return value
+        if isinstance(value.constant, NullPointer):
+            if value.constant.type_name == operand_type(result_type):
+                return value
+            return dataclasses.replace(value, poison=True, constant=None)
         if pointer_type(result_type) and not value.tokens and value.length != 'zero':
             value.poison = True
         return value
@@ -1619,7 +1632,7 @@ class Checker:
         if effect != 'btree-get' and locks:
             return unsupported('locked-mutation')
 
-        if used.constant == 0 and root.constant is False:
+        if used.constant == 0 and (root.constant is False or isinstance(root.constant, NullPointer)):
             if effect in ('btree-get', 'btree-clear'):
                 return Value(constant=False) if effect == 'btree-get' else Value()
             key = args[2].constant
@@ -1678,7 +1691,8 @@ class Checker:
             return unsupported('contract-scope')
         if effect == 'sqlite-open':
             if (args[0].poison or args[0].tokens or len(args[0].fields) != 5
-                    or args[0].fields[4].constant is not False
+                    or (args[0].fields[4].constant is not False
+                        and args[0].fields[4].constant != NullPointer('?*root.Diagnostic'))
                     or args[0].fields[4].initialization != 'definite'):
                 return unsupported('open-options')
             return [(state, aggregate((fresh_value('sqlite-connection'), Value(constant=False))))]

@@ -329,6 +329,23 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
         self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
 
+    def test_nullable_pointer_load_distinguishes_typed_absence_from_missing_provenance(self):
+        checker = Checker({}, [], lambda _: '')
+        field = Value(frozenset({Token('slot', (('field', 1),), (1, 1))}))
+        for stored, load_type, expected in (
+            (Operand('constant', None, '?*u8'), '?*u8', True),
+            (Operand('constant', None, '[*c]u8'), '[*c]u8', True),
+            (Operand('constant', False, 'bool'), '?*u8', None),
+            (Operand('constant', None, '?*u8'), '*u8', None),
+            (Operand('constant', None, '?*u8'), '?bool', None),
+            (Operand('undefined', None, '?*u8'), '?*u8', None),
+        ):
+            with self.subTest(stored=stored, load_type=load_type):
+                state = State()
+                checker.memory_store(state, field, checker.value(state, stored))
+                state.env['0'] = checker.typed_load(state, field, Operand('type', load_type))
+                self.assertIs(checker.scalar(state, 'is_null', (Operand('ref', '0'),)).constant, expected)
+
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')

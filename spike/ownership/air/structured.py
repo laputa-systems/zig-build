@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from .parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 else:
-    from parser import DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 
 
 INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -348,6 +348,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                     or alignment_bytes & (alignment_bytes - 1) or raw.get('operands') != [] or raw.get('arms') != []
                     or not isinstance(raw.get('result_type'), str) or not raw['result_type'].startswith('*')):
                 raise ValueError('invalid stack allocation alignment')
+        compare_exchange = version >= 15 and raw.get('tag') in ('cmpxchg_strong', 'cmpxchg_weak')
+        if compare_exchange:
+            fields = INSTRUCTION_FIELDS | {'atomic_order'}
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -374,6 +377,19 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
         operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, table=version >= 9)
                          for index, item in enumerate(operands))
+        atomic_order = None
+        if compare_exchange:
+            orders = _object(raw['atomic_order'], 'compare-exchange order')
+            if (orders.keys() != {'success', 'failure'} or len(operands) != 3 or arms
+                    or not isinstance(raw['result_type'], str) or not raw['result_type'].startswith('?')):
+                raise ValueError('invalid compare-exchange instruction')
+            success = _string(orders['success'], 'compare-exchange success order')
+            failure = _string(orders['failure'], 'compare-exchange failure order')
+            # Zig Sema compares AtomicOrder discriminants before excluding release and acq_rel on failure.
+            order = ('monotonic', 'acquire', 'release', 'acq_rel', 'seq_cst')
+            if success not in order or failure not in ('monotonic', 'acquire', 'seq_cst') or order.index(failure) > order.index(success):
+                raise ValueError('invalid compare-exchange order')
+            atomic_order = CompareExchangeOrder(success, failure)
         operation = None
         if vector_op:
             operation = _string(raw['vector_operation'], 'vector operation')
@@ -410,7 +426,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
                                 integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
-                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation, alignment_bytes=alignment_bytes,
+                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation, alignment_bytes=alignment_bytes, atomic_order=atomic_order,
                                 field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 

@@ -71,6 +71,26 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_compare_exchange_validates_orders_operands_and_export_version(self):
+        orders = {'success': 'acq_rel', 'failure': 'acquire'}
+        cmp = dict(NODE, tag='cmpxchg_weak', operands=[{'constant': n} for n in (1, 2, 3)], result_type='?u32', atomic_order=orders)
+        def read(version: int, node: dict):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
+        for tag in ('cmpxchg_weak', 'cmpxchg_strong'):
+            node = read(15, dict(cmp, tag=tag))
+            self.assertEqual((node.atomic_order.success, node.atomic_order.failure), ('acq_rel', 'acquire'))
+            self.assertEqual([operand.value for operand in node.operands], [1, 2, 3])
+        paired = read(15, dict(cmp, atomic_order={'success': 'release', 'failure': 'acquire'}))
+        self.assertEqual((paired.atomic_order.success, paired.atomic_order.failure), ('release', 'acquire'))
+        with self.assertRaises(ValueError):
+            read(14, cmp)
+        for bad in (dict(cmp, atomic_order={'success': 'acquire', 'failure': 'release'}),
+                    dict(cmp, atomic_order={'success': 'acquire', 'failure': 'seq_cst'}),
+                    dict(cmp, atomic_order={'success': 'unordered', 'failure': 'monotonic'}),
+                    dict(cmp, operands=[]), dict(cmp, result_type='u32'), dict(cmp, tag='load')):
+            with self.assertRaises(ValueError):
+                read(15, bad)
+
     def test_stack_alignment_requires_a_power_of_two_on_a_stack_allocation(self):
         slot = dict(NODE, tag='alloc', result_type='*u64')
         def read(version: int, node: dict):

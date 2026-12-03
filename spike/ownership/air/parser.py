@@ -76,6 +76,12 @@ class FieldOrigin:
     index: int
 
 
+@dataclasses.dataclass(frozen=True)
+class CompareExchangeOrder:
+    success: str
+    failure: str
+
+
 @dataclasses.dataclass
 class Instruction:
     number: str
@@ -94,6 +100,7 @@ class Instruction:
     payload_fields: int | None = None
     vector_operation: str | None = None
     alignment_bytes: int | None = None
+    atomic_order: CompareExchangeOrder | None = None
 
 
 @dataclasses.dataclass

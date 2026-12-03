@@ -2,3 +2,9 @@ dist/
 zig-out/
 .zig-cache/
 zig-cache/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.tox/
+.venv/
+__pycache__/

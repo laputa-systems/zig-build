@@ -34,4 +34,7 @@ def observe(air: Path, export: Path, roots: list[str]) -> None:
 
 
 if __name__ == '__main__':
-    observe(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]), sys.argv[3:])
+    try:
+        observe(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]), sys.argv[3:])
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(f'summary observations: {error}')

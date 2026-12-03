@@ -88,7 +88,11 @@ if __name__ == '__main__':
     parser.add_argument('--reference-air', type=Path, help='compare both modes against the body checker in this air directory')
     def run() -> int:
         args = parser.parse_args()
-        main(args.compiler.resolve(strict=True), args.reference_air)
+        try:
+            main(args.compiler.resolve(strict=True), args.reference_air)
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f'ordered views: {error}', file=sys.stderr)
+            return 1
         return 0
 
     raise SystemExit(run_cli(run, usage=parser.format_help()))

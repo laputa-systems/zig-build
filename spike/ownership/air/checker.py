@@ -3170,6 +3170,14 @@ class Checker:
                     self.unknown('unknown-provenance')
                 self.use(state, source)
                 content = copied_content(state, source)
+                pending = [content]
+                while pending:
+                    part = pending.pop()
+                    if isinstance(part.constant, ActiveUnionField):
+                        self.unknown('union-storage-copy')
+                        content = Value(content.tokens, poison=True)
+                        break
+                    pending.extend(part.fields)
                 if ((content.poison or content.initialization == 'partial')
                         and not all(token.region in state.byte_regions for token in destination.tokens)):
                     self.unknown('memory-copy')

@@ -65,6 +65,26 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.memory_store(state, field_pointer(1), Value(constant=2), store_type='usize')
         self.assertTrue(checker.memory_load(state, slot).poison)
 
+    def test_partial_byte_copy_cannot_establish_a_union_discriminant(self):
+        src = Token('src', (), (1, 1))
+        dst = Token('dst', (), (1, 1))
+        field = ActiveUnionField('Choice', 17, 'Tag', UnionField(1, '[]const u8'))
+        tagged = Value(fields=(Value(poison=True), Value(length=3)), constant=field)
+        for op in ('memcpy', 'memmove'):
+            for content in (tagged, aggregate((tagged,))):
+                checker = Checker({}, [], lambda _: '')
+                state = State(kind={'src': 'stack', 'dst': 'stack'})
+                state.env.update(src=Value(frozenset({src})), dst=Value(frozenset({dst}), length=16))
+                checker.memory_store(state, state.env['src'], content)
+                copy = Instruction('2', op, '', [], operands=(Operand('ref', 'dst'), Operand('ref', 'src')),
+                                   source=SourceLocation('copy.zig', 1, 1), result_type='void')
+                checker.instruction(state, copy, 'caller', 1)
+                self.assertIn('union-storage-copy', checker.unproven)
+                copied = checker.memory_load(state, state.env['dst'])
+                self.assertTrue(copied.poison)
+                self.assertIsNone(copied.constant)
+                self.assertFalse(copied.fields)
+
     def test_word_window_loses_facts_on_alias_writes_and_joins(self):
         checker = Checker({}, [], lambda _: '')
         field = (('field', 2),)

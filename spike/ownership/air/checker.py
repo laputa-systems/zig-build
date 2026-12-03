@@ -11,7 +11,7 @@ if __package__:
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, UnionField
+    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
@@ -19,7 +19,7 @@ else:
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, UnionField
+    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -134,19 +134,24 @@ class AddressAlignment:
 
 @dataclasses.dataclass(frozen=True, order=True)
 class UnionPayload:
+    union_type: str
+    tag_type: str
     members: tuple[tuple[int, int], ...]
 
-    def select(self, value: Value, labels: tuple[tuple[int, int], ...]) -> Value:
-        fields = []
-        for low, high in labels:
-            indices = [index for tag, index in self.members if low <= tag <= high]
-            if len(indices) != high - low + 1 or any(index >= len(value.fields) for index in indices):
-                return Value(poison=True)
-            fields.extend(indices)
-        if not fields or any(value.fields[index] != value.fields[fields[0]] for index in fields):
+    def in_arm(self, cases: SwitchCases, arm: int) -> UnionPayload:
+        def arm_for(tag: int) -> int:
+            return next((i for i, labels in enumerate(cases) if any(lo <= tag <= hi for lo, hi in labels)), len(cases))
+        return UnionPayload(self.union_type, self.tag_type, tuple(pair for pair in self.members if arm_for(pair[0]) == arm))
+
+    def restrict(self, value: Value, *, grouped: bool) -> Value:
+        live = {index for _, index in self.members}
+        if not live or max(live) >= len(value.fields):
             return Value(poison=True)
-        return dataclasses.replace(value, fields=tuple(field if index in fields else Value(poison=True)
-                                                       for index, field in enumerate(value.fields)))
+        if grouped and any(value.fields[i] != value.fields[self.members[0][1]] for i in live):
+            return Value(poison=True)
+        fields = tuple(field if index in live else Value(poison=True) for index, field in enumerate(value.fields))
+        tokens = frozenset(token for index, field in enumerate(fields) if index in live for token in field.tokens)
+        return dataclasses.replace(value, fields=fields, tokens=tokens, constant=self)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -1459,7 +1464,7 @@ class Checker:
     def invalidate_union_bytes(self, state: State, destination: Value):
         regions = {token.region for token in destination.tokens}
         slots = [(region, path) for (region, path), value in state.memory.items()
-                 if region in regions and isinstance(value.constant, ActiveUnionField)]
+                 if region in regions and isinstance(value.constant, (ActiveUnionField, UnionPayload))]
         if slots:
             self.unknown('union-storage-write')
             for region, path in slots:
@@ -1962,7 +1967,8 @@ class Checker:
             else:
                 payload = Value(frozenset({Token(region, (), state.loc)}))
             value = dataclasses.replace(aggregate((Value(), Value(), Value(), payload, payload)),
-                                        constant=UnionPayload(((3, 3), (4, 4))))
+                                        constant=UnionPayload('root.Value', '@typeInfo(root.Value).@"union".tag_type.?',
+                                                              tuple((n, n) for n in range(5))))
             return [(state, aggregate((value,)) if effect == 'sqlite-dupe' else value)]
 
         self.use(state, receiver.fields[0])
@@ -2451,6 +2457,13 @@ class Checker:
                 indices = matches
             elif len(cases) < len(branch.arms):
                 indices = (len(cases),)
+        source = None
+        selector = None
+        if cases is not None and self.active:
+            selector = self.dispatch.body(self.active[-1]).source(branch)
+            if selector and selector.tag == 'get_union_tag' and selector.operands:
+                source = operand_ref(selector.operands[0])
+        value = state.env.get(source) if source is not None else None
         for index in indices:
             if conditional and truth is not None and (index == 0) != truth:
                 continue
@@ -2459,25 +2472,32 @@ class Checker:
             seed.result = Value()
             if conditional and ref and truth is None:
                 self.assume(seed, ref, index == 0)
-            if cases is not None and index < len(cases) and self.active:
-                labels = cases[index]
-                if len(labels) > 1 or any(low != high for low, high in labels):
-                    selector = self.dispatch.body(self.active[-1]).source(branch)
-                    if selector and selector.tag == 'get_union_tag' and selector.operands:
-                        source = operand_ref(selector.operands[0])
-                        if source is not None and source in seed.env:
-                            value = seed.env[source]
-                            group = value.constant
-                            if isinstance(group, ActiveUnionField) and not value.poison and group.number == number:
-                                arm = branch.arms[index]
-                                capture = arm[0] if arm else None
-                                if (capture and capture.tag == 'agg_field_val' and capture.operands
-                                        and operand_ref(capture.operands[0]) == source and capture.union_member is not None
-                                        and any(low <= capture.union_member <= high for low, high in labels)):
-                                    selected = dataclasses.replace(group, capture=(frame, source, capture.number))
-                                    seed.env[source] = dataclasses.replace(value, constant=selected)
-                            else:
-                                seed.env[source] = group.select(value, labels) if isinstance(group, UnionPayload) else Value(poison=True)
+            if source is not None and value is not None and cases is not None:
+                group = value.constant
+                labels = cases[index] if index < len(cases) else ()
+                grouped = len(labels) > 1 or any(low != high for low, high in labels)
+                if isinstance(group, UnionPayload) and not value.poison and value.initialization == 'definite':
+                    if (selector is None or selector.result_type != group.tag_type
+                            or self.source_type(selector.operands[0]) != group.union_type):
+                        self.unknown('union-discriminant')
+                        seed.env[source] = Value(poison=True)
+                        yield index, seed
+                        continue
+                    remaining = group.in_arm(cases, index)
+                    if not remaining.members:
+                        continue
+                    seed.env[source] = remaining.restrict(value, grouped=grouped)
+                elif grouped:
+                    if isinstance(group, ActiveUnionField) and not value.poison and group.number == number:
+                        arm = branch.arms[index]
+                        capture = arm[0] if arm else None
+                        if (capture and capture.tag == 'agg_field_val' and capture.operands
+                                and operand_ref(capture.operands[0]) == source and capture.union_member is not None
+                                and any(low <= capture.union_member <= high for low, high in labels)):
+                            selected = dataclasses.replace(group, capture=(frame, source, capture.number))
+                            seed.env[source] = dataclasses.replace(value, constant=selected)
+                    else:
+                        seed.env[source] = Value(poison=True)
             yield index, seed
 
     def visit(self) -> bool:
@@ -3173,7 +3193,7 @@ class Checker:
                 pending = [content]
                 while pending:
                     part = pending.pop()
-                    if isinstance(part.constant, ActiveUnionField):
+                    if isinstance(part.constant, (ActiveUnionField, UnionPayload)):
                         self.unknown('union-storage-copy')
                         content = Value(content.tokens, poison=True)
                         break

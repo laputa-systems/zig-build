@@ -1504,9 +1504,11 @@ class StructuredCheckerTests(unittest.TestCase):
         args = [Instruction(str(i), 'arg', '', [], result_type=t, operands=())
                 for i, t in enumerate(('mem.Allocator', '[]const u8'))]
         free = Function('free', [], args, 'std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR_SOURCE)
-        selector = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),))
+        source = Instruction('0', 'arg', '', [], operands=(), result_type='root.Value')
+        selector = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),),
+                          result_type='@typeInfo(root.Value).@"union".tag_type.?')
         branch = Instruction('2', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),), switch_cases=(((3, 3), (4, 4)),))
-        root = Function('root', [], [selector, branch])
+        root = Function('root', [], [source, selector, branch])
         checker = Checker({'free': [free], 'root': [root]}, [], lambda _: '')
         checker.active = ['root']
         state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row'})
@@ -1547,6 +1549,30 @@ class StructuredCheckerTests(unittest.TestCase):
                 if change == 'none':
                     self.assertIn(storage.region, selected.uncertain)
 
+
+    def test_sqlite_column_default_arm_cannot_reenter_a_byte_payload_case(self):
+        source = Instruction('0', 'arg', '', [], operands=(), result_type='root.Value')
+        tag = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),),
+                          result_type='@typeInfo(root.Value).@"union".tag_type.?')
+        split = Instruction('2', 'switch_br', '', [[], [], []], operands=(Operand('ref', '1'),),
+                            switch_cases=(((3, 3),), ((4, 4),)))
+        release = Instruction('3', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),),
+                              switch_cases=(((3, 3), (4, 4)),))
+        checker = Checker({'root': [Function('root', [], [source, tag, split, release])]}, [], lambda _: '')
+        checker.active = ['root']
+        state = State(kind={'row': 'sqlite-row'})
+        row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
+        [(state, column)] = checker.sqlite_effect(state, tag, 'root', 'sqlite-column', [row, Value(constant=0)])
+        state.env['0'] = column
+        text, blob, scalar = checker.branch_states(state, split, split.operands[0], 'root')
+        for expected, (_, arm) in ((3, text), (4, blob)):
+            selected = arm.env['0']
+            self.assertEqual(selected.constant.members, ((expected, expected),))
+            self.assertEqual(selected.tokens, column.fields[expected].tokens)
+        other = scalar[1]
+        self.assertEqual(other.env['0'].constant.members, ((0, 0), (1, 1), (2, 2)))
+        self.assertFalse(other.env['0'].tokens)
+        self.assertEqual([i for i, _ in checker.branch_states(other, release, release.operands[0], 'root')], [1])
 
     def test_text_sqlite_wrappers_require_a_verified_allocator(self):
         for name in ('root.Row.dupe', 'root.OwnedValue.deinit'):

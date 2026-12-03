@@ -130,6 +130,27 @@ class StructuredTests(unittest.TestCase):
             with self.subTest(malformed=malformed), self.assertRaises(ValueError):
                 switch(malformed)
 
+    def test_function_table_requires_complete_target_bodies(self):
+        pointer = '*const fn () void'
+        field = {'function': 'd' * 64, 'type': pointer}
+        table = {'function_table': [field], 'type': '*const root.Actions'}
+        callback = dict(FUNC, id=field['function'], binding=None)
+        def parse(operand, version, callbacks):
+            root = dict(FUNC, binding=None, body=[dict(NODE, operands=[operand])])
+            return self.parse([dict(HEADER, version=version), root, *callbacks,
+                               dict(FOOTER, functions=1 + len(callbacks))])
+        functions = parse(table, 9, [callback])
+        value = functions[FUNCTION_ID][0].body[0].operands[0].value
+        self.assertEqual((value.pointer_type, value.fields[0].target, value.fields[0].pointer_type),
+                         (table['type'], callback['id'], pointer))
+        with self.assertRaisesRegex(ValueError, 'unresolved function'):
+            parse(table, 9, [])
+        for operand, version in ((table, 8), (dict(table, function_table=[]), 9),
+                                 (dict(table, function_table=[{'function': callback['id']}]), 9),
+                                 (dict(table, function_table=[dict(field, function='bad')]), 9)):
+            with self.subTest(operand=operand, version=version), self.assertRaises(ValueError):
+                parse(operand, version, [callback])
+
     def test_external_callee_identifies_its_symbol_signature_and_declaration(self):
         external = {'symbol': 'acquire', 'library': 'handles', 'signature': 'fn () callconv(.c) void',
                     'declaration_sha256': 'e' * 64}

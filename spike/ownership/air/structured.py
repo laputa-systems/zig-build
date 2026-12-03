@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import DefinitionBinding, ExternalFunction, Function, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from .parser import DefinitionBinding, ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 else:
-    from parser import DefinitionBinding, ExternalFunction, Function, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from parser import DefinitionBinding, ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 
 
 INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
@@ -77,7 +77,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -95,10 +95,29 @@ ERROR_SET_TYPE = re.compile(ERROR_SET, re.DOTALL)
 ERROR_UNION_PREFIX = re.compile(ERROR_SET + '!', re.DOTALL)
 
 
-def _operand(value: object, depth: int = 0, *, external_callee: bool = False) -> Operand:
+def _function_table(value: dict[str, object]) -> Operand:
+    if value.keys() != {'function_table', 'type'}:
+        raise ValueError('invalid function table fields')
+    entries = value['function_table']
+    if not isinstance(entries, list) or not entries:
+        raise ValueError('expected a nonempty function table')
+    fields = []
+    for entry in entries:
+        field = _object(entry, 'function table field')
+        if field.keys() != {'function', 'type'}:
+            raise ValueError('invalid function table field')
+        fields.append(FunctionPointer(_sha256(field['function'], 'function table target'),
+                                      _string(field['type'], 'function pointer type')))
+    pointer_type = _string(value['type'], 'function table pointer type')
+    return Operand('function_table', FunctionTable(pointer_type, tuple(fields)), pointer_type)
+
+
+def _operand(value: object, depth: int = 0, *, external_callee: bool = False, table: bool = False) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
+    if table and 'function_table' in value:
+        return _function_table(value)
     if external_callee and set(value) == {'external'}:
         target = _object(value['external'], 'external callee')
         if set(target) != {'symbol', 'library', 'signature', 'declaration_sha256'}:
@@ -298,7 +317,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         if (typed_cast or labeled_switch) and len(operands) != 1:
             raise ValueError(f'{tag} requires one operand')
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
-        operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0)
+        operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, table=version >= 9)
                          for index, item in enumerate(operands))
         if (origin is not None and tag == 'call_never_tail'
                 and (len(operands) != 1 or operands[0].kind != 'function' or arms or raw['result_type'] != 'void')):
@@ -312,6 +331,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                 references.add(operand.value)
             elif operand.kind == 'function':
                 functions.add(operand.value)
+            elif isinstance(operand.value, FunctionTable):
+                functions.update(field.target for field in operand.value.fields)
         body.append(Instruction(index, tag, '',
                                 [_body(arm, indices, references, functions, version) for arm in arms],
                                 operands=operands, source=_source(raw['source']),

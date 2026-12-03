@@ -20,10 +20,22 @@ class ExternalFunction:
     declaration_sha256: str
 
 
+@dataclasses.dataclass(frozen=True, order=True)
+class FunctionPointer:
+    target: str
+    pointer_type: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class FunctionTable:
+    pointer_type: str
+    fields: tuple[FunctionPointer, ...]
+
+
 @dataclasses.dataclass(frozen=True)
 class Operand:
     kind: str
-    value: str | int | bool | None | ExternalFunction | tuple[Operand, ...]
+    value: str | int | bool | None | ExternalFunction | FunctionTable | tuple[Operand, ...]
     type_name: str | None = None
 
 

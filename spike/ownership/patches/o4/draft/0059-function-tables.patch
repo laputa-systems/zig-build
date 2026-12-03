@@ -1,0 +1,88 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -340,6 +340,63 @@
+     const declaration_type = ip.indexToFuncType(declaration) orelse return false;
+     pointer_type.is_noinline = declaration_type.is_noinline;
+     return pointer_type.eql(declaration_type, ip);
++}
++
++fn ordinaryConstPointer(ip: *const InternPool, ty: InternPool.Index) ?InternPool.Index {
++    const ptr = switch (ip.indexToKey(ty)) {
++        .ptr_type => |ptr| ptr,
++        else => return null,
++    };
++    if (ptr.flags.size != .one or !ptr.flags.is_const or ptr.flags.is_volatile or ptr.flags.is_allowzero or
++        ptr.flags.address_space != .generic or ptr.flags.vector_index != .none or
++        ptr.packed_offset.host_size != 0 or ptr.packed_offset.bit_offset != 0)
++        return null;
++    return ptr.child;
++}
++
++fn writeFunctionTable(out: *std.Io.Writer, zcu: *Zcu, ptr: InternPool.Key.Ptr, refs: *References) !bool {
++    const ip = &zcu.intern_pool;
++    if (ptr.byte_offset != 0 or ptr.base_addr != .uav) return false;
++    const base = ptr.base_addr.uav;
++    const child = ordinaryConstPointer(ip, ptr.ty) orelse return false;
++    const original = ordinaryConstPointer(ip, base.orig_ty) orelse return false;
++    if (original != child or ip.indexToKey(child) != .struct_type) return false;
++    const structure: Type = .fromInterned(child);
++    const backing = switch (ip.indexToKey(base.val)) {
++        .aggregate => |value| value,
++        else => return false,
++    };
++    if (backing.ty != child or backing.storage != .elems) return false;
++    const items = backing.storage.elems;
++    if (items.len == 0 or items.len != structure.structFieldCount(zcu)) return false;
++    var targets: std.Io.Writer.Allocating = .init(zcu.gpa);
++    defer targets.deinit();
++    for (items, 0..) |item, i| {
++        if (structure.structFieldIsComptime(i, zcu)) return false;
++        const field = structure.fieldType(i, zcu);
++        const callback = switch (ip.indexToKey(item)) {
++            .ptr => |value| value,
++            else => return false,
++        };
++        if (callback.ty != field.toIntern() or callback.byte_offset != 0 or callback.base_addr != .nav) return false;
++        const signature = ordinaryConstPointer(ip, callback.ty) orelse return false;
++        if (ip.indexToFuncType(signature) == null) return false;
++        const nav = ip.getNav(callback.base_addr.nav);
++        const resolved = nav.resolved orelse return false;
++        if (resolved.value == .none or ip.indexToKey(resolved.value) != .func or
++            !sameCalleeSignature(ip, signature, resolved.type)) return false;
++        const target = refs.functions.get(ip.unwrapCoercedFunc(resolved.value)) orelse return false;
++        if (i != 0) try targets.writer.writeByte(',');
++        try targets.writer.print("{{\"function\":\"{s}\",\"type\":", .{target});
++        try writeType(&targets.writer, zcu, field);
++        try targets.writer.writeByte('}');
++    }
++    try out.writeAll("{\"function_table\":[");
++    try out.writeAll(targets.written());
++    try out.writeAll("],\"type\":");
++    try writeType(out, zcu, .fromInterned(ptr.ty));
++    try out.writeByte('}');
++    return true;
+ }
+-
++
+ fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, refs: ?*References) !void {
+@@ -373,6 +430,9 @@
+                 else try out.writeAll("{\"unsupported\":\"interned operand\"}");
+             },
+             .ptr => |ptr| {
++                if (!callee and ptr.base_addr == .uav) {
++                    if (refs) |r| if (try writeFunctionTable(out, zcu, ptr, r)) return;
++                }
+                 if (!callee and ptr.base_addr == .int) return writeStaticAddress(out, zcu, ptr);
+                 if (!callee and ptr.base_addr == .nav and ptr.byte_offset == 0) {
+                     const pointer_type = ip.indexToKey(ptr.ty).ptr_type;
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 8),
++        .version = @as(u8, 9),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

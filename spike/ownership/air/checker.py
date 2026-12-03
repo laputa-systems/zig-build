@@ -9,14 +9,14 @@ if __package__:
     from .liveness import live_after
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, Function, Instruction, Operand
+    from .parser import ExternalFunction, Function, FunctionTable, Instruction, Operand
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, Function, Instruction, Operand
+    from parser import ExternalFunction, Function, FunctionTable, Instruction, Operand
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -81,7 +81,7 @@ class ErrorName:
     name: str
 
 
-type Constant = bool | int | str | ErrorName | None
+type Constant = bool | int | str | ErrorName | FunctionTable | None
 
 
 @dataclasses.dataclass
@@ -714,6 +714,8 @@ class Checker:
                 return state.env[operand.value]
             if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
+            if isinstance(operand.value, FunctionTable):
+                return Value(constant=operand.value)
             if operand.kind == 'error' and isinstance(operand.value, str):
                 return Value(constant=ErrorName(operand.value))
             if operand.kind == 'error_union_error' and isinstance(operand.value, str):
@@ -1157,6 +1159,8 @@ class Checker:
 
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
         value = self.memory_load(state, address)
+        if isinstance(value.constant, FunctionTable) and value.constant.pointer_type == operand_type(result_type):
+            return value
         if pointer_type(result_type) and not value.tokens and value.length != 'zero':
             value.poison = True
         return value

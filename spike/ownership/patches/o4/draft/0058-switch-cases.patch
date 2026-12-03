@@ -1,0 +1,96 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -418,6 +418,64 @@
+     }
+ }
+-
++
++fn writeIntegerCast(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu) !void {
++    const ip = &zcu.intern_pool;
++    const operand = air.instructions.items(.data)[@backingInt(index)].ty_op.operand;
++    const from = air.typeOf(operand, ip);
++    const to = air.typeOfIndex(index, ip);
++    switch (from.zigTypeTag(zcu)) {
++        .int, .@"enum" => {},
++        else => return out.writeAll("null"),
++    }
++    switch (to.zigTypeTag(zcu)) {
++        .int => {},
++        .@"enum" => if (!to.isNonexhaustiveEnum(zcu)) return out.writeAll("null"),
++        else => return out.writeAll("null"),
++    }
++    const source = from.intInfo(zcu);
++    const target = to.intInfo(zcu);
++    if (source.bits != target.bits or source.signedness != target.signedness) return out.writeAll("null");
++    try std.json.Stringify.value(.{ .bits = target.bits, .signed = target.signedness == .signed }, .{}, out);
++}
++
++fn switchInteger(ip: *const InternPool, ref: Air.Inst.Ref) ?i128 {
++    const index = ref.toInterned() orelse return null;
++    const integer = switch (ip.indexToKey(index)) {
++        .int => |integer| integer,
++        .enum_tag => |tag| ip.indexToKey(tag.int).int,
++        else => return null,
++    };
++    return switch (integer.storage) {
++        inline .u64, .i64 => |value| value,
++        .big_int => null,
++    };
++}
++
++fn writeSwitchCases(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu) !void {
++    const branch = air.unwrapSwitch(index);
++    const ip = &zcu.intern_pool;
++    switch (air.typeOf(branch.operand, ip).zigTypeTag(zcu)) {
++        .int, .@"enum" => {},
++        else => return out.writeAll("null"),
++    }
++    try out.writeByte('[');
++    var cases = branch.iterateCases();
++    while (cases.next()) |case| {
++        if (case.idx != 0) try out.writeByte(',');
++        try out.writeByte('[');
++        for (case.items, 0..) |item, i| {
++            if (i != 0) try out.writeByte(',');
++            try std.json.Stringify.value(switchInteger(ip, item), .{}, out);
++        }
++        for (case.ranges, 0..) |range, i| {
++            if (case.items.len != 0 or i != 0) try out.writeByte(',');
++            try std.json.Stringify.value(.{ switchInteger(ip, range[0]), switchInteger(ip, range[1]) }, .{}, out);
++        }
++        try out.writeByte(']');
++    }
++    try out.writeByte(']');
++}
++
+ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, source: *const OwnershipSource, refs: ?*References) !void {
+     if (@backingInt(index) >= air.instructions.len) return error.InvalidInstructionIndex;
+     if (refs) |r| {
+@@ -528,7 +586,15 @@
+         .try_ptr, .try_ptr_cold => try writeBody(air, out, air.unwrapTryPtr(index).else_body, zcu, source, refs),
+         else => {},
+     }
+-    try out.writeAll("],\"source\":");
++    try out.writeByte(']');
++    if (tag == .switch_br) {
++        try out.writeAll(",\"switch_cases\":");
++        try writeSwitchCases(air, out, index, zcu);
++    } else if (tag == .bit_cast or tag == .bit_cast_safe) {
++        try out.writeAll(",\"integer_cast\":");
++        try writeIntegerCast(air, out, index, zcu);
++    }
++    try out.writeAll(",\"source\":");
+     if (source.entries.items[@backingInt(index)]) |fact| {
+         const lines = if (refs) |r| r.lines else null;
+         if (try OwnershipSource.resolveFact(zcu, fact, lines)) |resolved| {
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 7),
++        .version = @as(u8, 8),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

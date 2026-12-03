@@ -71,6 +71,65 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_only_representable_constants_survive_integer_bitcasts(self):
+        from checker import Checker, State, Value
+
+        def cast(bits, signed, value):
+            operand = {'ref': 0}
+            source = dict(NODE, tag='arg', result_type='i16')
+            node = dict(NODE, index=1, tag='bit_cast_safe', operands=[operand], result_type='root.Code',
+                        integer_cast={'bits': bits, 'signed': signed})
+            function = self.parse([dict(HEADER, version=8), dict(FUNC, binding=None, body=[source, node]),
+                                   FOOTER])[FUNCTION_ID][0]
+            state = State(env={'0': value})
+            checker = Checker({}, [], lambda _: '')
+            checker.instruction(state, function.body[1], 'root', 1)
+            return state.env['1'].constant
+
+        for bits, signed, values in ((3, True, (-5, -4, 3, 4)), (3, False, (-1, 0, 7, 8)),
+                                     (0, False, (-1, 0, 0, 1))):
+            low, minimum, maximum, high = values
+            for argument, expected in ((low, None), (minimum, minimum), (maximum, maximum), (high, None)):
+                self.assertEqual(cast(bits, signed, Value(constant=argument)), expected)
+        for value in (Value(constant=True), Value(constant=1, poison=True), Value(constant=1, initialization='partial')):
+            self.assertIsNone(cast(8, False, value))
+        for bits, signed in ((True, False), (-1, False), (65536, False), (1, 1)):
+            with self.assertRaises(ValueError):
+                cast(bits, signed, Value())
+
+    def test_switch_labels_select_only_proven_integer_arms(self):
+        from checker import Checker, State, Value
+        from parser import Operand
+
+        checker = Checker({}, [], lambda _: '')
+        predicate = Operand('ref', 'arg')
+        def switch(labels, arms=3, version=8):
+            node = dict(NODE, tag='switch_br', operands=[{'constant': 0, 'type': 'i16'}],
+                        arms=[[] for _ in range(arms)])
+            if version >= 8:
+                node['switch_cases'] = labels
+            records = [dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER]
+            return self.parse(records)[FUNCTION_ID][0].body[0]
+
+        def selected(branch, value):
+            state = State(env={'arg': value})
+            return [index for index, _ in checker.branch_states(state, branch, predicate)]
+
+        labels = [[-3, 3, [6, 9]], [42]]
+        branch = switch(labels)
+        for number, index in ((-3, 0), (3, 0), (5, 2), (6, 0), (9, 0), (10, 2), (42, 1)):
+            self.assertEqual(selected(branch, Value(constant=number)), [index])
+        for unknown in (Value(), Value(constant=True), Value(constant=6, poison=True),
+                        Value(constant=42, initialization='partial')):
+            self.assertEqual(selected(branch, unknown), [0, 1, 2])
+        for opaque in (switch(None), switch([[1, None], [42]]), switch([[1, [2, None]], [42]]),
+                       switch(None, version=7)):
+            self.assertEqual(selected(opaque, Value(constant=42)), [0, 1, 2])
+        self.assertEqual(selected(switch(labels, arms=2), Value(constant=11)), [0, 1])
+        for malformed in ([], [[True], [42]], [[], [42]], [[1, [5, 2]], [42]], [[1, [2]], [42]]):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                switch(malformed)
+
     def test_external_callee_identifies_its_symbol_signature_and_declaration(self):
         external = {'symbol': 'acquire', 'library': 'handles', 'signature': 'fn () callconv(.c) void',
                     'declaration_sha256': 'e' * 64}

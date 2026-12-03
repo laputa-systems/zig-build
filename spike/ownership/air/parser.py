@@ -42,6 +42,22 @@ class SourceLocation(SourceSpan):
     cleanup: bool = False
 
 
+@dataclasses.dataclass(frozen=True)
+class IntegerCast:
+    bits: int
+    signed: bool
+
+    def contains(self, number: int) -> bool:
+        if self.bits == 0:
+            return number == 0
+        if self.signed:
+            return -(1 << (self.bits - 1)) <= number < (1 << (self.bits - 1))
+        return 0 <= number < (1 << self.bits)
+
+
+type SwitchCases = tuple[tuple[tuple[int, int], ...], ...]
+
+
 @dataclasses.dataclass
 class Instruction:
     number: str
@@ -53,6 +69,8 @@ class Instruction:
     source: SourceLocation | None = None
     result_type: str | None = None
     origin: str | None = None
+    switch_cases: SwitchCases | None = None
+    integer_cast: IntegerCast | None = None
 
 
 @dataclasses.dataclass

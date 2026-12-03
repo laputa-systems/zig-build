@@ -49,8 +49,6 @@ CONTRACTS = (
     (r'swiss\.map\.Custom\(.*StringContext.*\)\.deinit', 'swiss-deinit', 'frees table storage without reading or freeing key payloads'),
     (BTREE_U32_MAP + r'\.put', 'btree-put', 'creates the first leaf in an empty tree'),
     (BTREE_U32_MAP + r'\.getPtr', 'btree-get', 'returns an interior pointer to the matching value in the single leaf'),
-    (BTREE_U32_MAP + r'\.lockPointers', 'btree-lock', 'adds a shared pointer stability guard'),
-    (BTREE_U32_MAP + r'\.unlockPointers', 'btree-unlock', 'releases one shared pointer stability guard'),
     (BTREE_U32_MAP + r'\.clearAndFree', 'btree-clear', 'frees the single leaf when no stability guard remains'),
 )
 
@@ -149,8 +147,6 @@ def match_declaration(declaration: str | None, source_digest: str | None,
         tree = BTREE_RECEIVER
         put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'
         bindings = {
-            12844: (('*' + tree,), 'void', 'btree-lock'),
-            12997: (('*' + tree,), 'void', 'btree-unlock'),
             13535: (('*const ' + tree, 'u32'), '?*u32', 'btree-get'),
             17098: (('*' + tree, 'mem.Allocator', 'u32', 'u32'), put_result, 'btree-put'),
             19603: (('*' + tree, 'mem.Allocator'), 'void', 'btree-clear'),

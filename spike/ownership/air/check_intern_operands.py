@@ -4,7 +4,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from check_compiler_export import command
-from checker import Checker, State
+from checker import Checker, State, Value
 from parser import Function, Instruction, Operand
 from structured import read_export
 
@@ -56,6 +56,24 @@ def check_functions(functions: dict[str, list[Function]], source: Path) -> None:
     phase = instruction(body, 'bit_cast_safe', enum_type, (Operand('ref', argument.number),))
     ready = instruction(body, 'cmp_eq', 'bool', (Operand('ref', phase.number), Operand('constant', 9, enum_type)))
     check_return(body, ready)
+    if phase.integer_cast is not None:
+        raise ValueError('isReady: exhaustive enum conversion requires a validity check')
+    body = function(functions, source, 'roundTrip')
+    for argument in (-32768, -1, 0, 32767):
+        checker = Checker(functions, [], lambda _: '')
+        checker.active = [body.name]
+        returns, errors = checker.function(body, State(), [Value(constant=argument)], body.name)
+        if [value.constant for _, value in returns] != [argument] or errors or checker.unproven or checker.violations:
+            raise ValueError(f'roundTrip({argument}): signed enum backing value was lost')
+    body = function(functions, source, 'classify')
+    for argument, expected in ((-3, {17}), (3, {17}), (5, {33}), (6, {17}), (9, {17}),
+                               (10, {33}), (42, {21}), (None, {17, 21, 33})):
+        checker = Checker(functions, [], lambda _: '')
+        checker.active = [body.name]
+        returns, errors = checker.function(body, State(), [Value(constant=argument)], body.name)
+        actual = {value.constant for _, value in returns}
+        if actual != expected or errors or checker.unproven or checker.violations:
+            raise ValueError(f'classify({argument}): expected {expected}, got {actual}, {checker.unproven}')
     body = function(functions, source, 'maximum')
     args = [node for node in body.body if node.tag == 'arg']
     if tuple(arg.result_type for arg in args) != ('usize', 'usize'):
@@ -142,7 +160,7 @@ def main() -> None:
             stream.write_bytes(result.stdout)
             functions, _ = read_export(stream)
             check_functions(functions, source)
-            print(f'strip={strip}: cast, enum, max, bit-or, not, pointer, slice and loop sources verified')
+            print(f'strip={strip}: cast, enum, switch, max, bit-or, not, pointer, slice and loop sources verified')
 
 
 if __name__ == '__main__':

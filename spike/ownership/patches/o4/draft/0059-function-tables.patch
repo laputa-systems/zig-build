@@ -1,6 +1,6 @@
 --- a/src/Ownership.zig
 +++ b/src/Ownership.zig
-@@ -340,6 +340,63 @@
+@@ -340,8 +340,65 @@
      const declaration_type = ip.indexToFuncType(declaration) orelse return false;
      pointer_type.is_noinline = declaration_type.is_noinline;
      return pointer_type.eql(declaration_type, ip);
@@ -65,6 +65,8 @@
 -
 +
  fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, refs: ?*References) !void {
+     if (ref == .none) {
+         try out.writeAll("{\"unsupported\":\"absent operand\"}");
 @@ -373,6 +430,9 @@
                  else try out.writeAll("{\"unsupported\":\"interned operand\"}");
              },

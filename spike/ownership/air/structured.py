@@ -95,6 +95,9 @@ ERROR_SET_TYPE = re.compile(ERROR_SET, re.DOTALL)
 ERROR_UNION_PREFIX = re.compile(ERROR_SET + '!', re.DOTALL)
 
 
+CONST_POINTER_PREFIX = re.compile(r'^\*(?:align\([0-9]+\) )?const ')
+
+
 def _function_table(value: dict[str, object]) -> Operand:
     if value.keys() != {'function_table', 'type'}:
         raise ValueError('invalid function table fields')
@@ -106,9 +109,15 @@ def _function_table(value: dict[str, object]) -> Operand:
         field = _object(entry, 'function table field')
         if field.keys() != {'function', 'type'}:
             raise ValueError('invalid function table field')
-        fields.append(FunctionPointer(_sha256(field['function'], 'function table target'),
-                                      _string(field['type'], 'function pointer type')))
+        pointer = _string(field['type'], 'function pointer type')
+        prefix = CONST_POINTER_PREFIX.match(pointer)
+        if prefix is None or not pointer[prefix.end():].removeprefix('noinline ').startswith('fn ('):
+            raise ValueError('expected a const function pointer')
+        fields.append(FunctionPointer(_sha256(field['function'], 'function table target'), pointer))
     pointer_type = _string(value['type'], 'function table pointer type')
+    prefix = CONST_POINTER_PREFIX.match(pointer_type)
+    if prefix is None or not pointer_type[prefix.end():]:
+        raise ValueError('expected a const table pointer')
     return Operand('function_table', FunctionTable(pointer_type, tuple(fields)), pointer_type)
 
 
@@ -287,7 +296,7 @@ def _switch_cases(value: object, arms: int) -> SwitchCases | None:
     return tuple(cases) if complete else None
 
 
-def _body(value: object, indices: set[str], references: set[str], functions: set[str], version: int) -> list[Instruction]:
+def _body(value: object, indices: set[str], references: set[str], functions: set[tuple[str, str | None]], version: int) -> list[Instruction]:
     if not isinstance(value, list):
         raise ValueError('body must be an array')
     body = []
@@ -330,9 +339,11 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
             if operand.kind == 'ref':
                 references.add(operand.value)
             elif operand.kind == 'function':
-                functions.add(operand.value)
+                functions.add((operand.value, None))
             elif isinstance(operand.value, FunctionTable):
-                functions.update(field.target for field in operand.value.fields)
+                for field in operand.value.fields:
+                    signature = CONST_POINTER_PREFIX.sub('', field.pointer_type, count=1)
+                    functions.add((field.target, signature.removeprefix('noinline ')))
         body.append(Instruction(index, tag, '',
                                 [_body(arm, indices, references, functions, version) for arm in arms],
                                 operands=operands, source=_source(raw['source']),
@@ -429,9 +440,13 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 raise InvalidExport(f'{path}:{line_number}: {exc}') from exc
     if not complete:
         raise InvalidExport(f'{path}: incomplete export')
-    missing = function_refs - result.keys()
+    missing = {target for target, _ in function_refs} - result.keys()
     if missing:
         raise InvalidExport(f'{path}: unresolved function references: {sorted(missing)}')
+    for target, signature in function_refs:
+        binding = result[target][0].binding
+        if signature is not None and binding is not None and binding.signature.removeprefix('noinline ') != signature:
+            raise InvalidExport(f'{path}: function table signature disagrees with target {target}')
     return result, digest.hexdigest()
 
 

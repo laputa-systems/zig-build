@@ -143,10 +143,17 @@ class StructuredTests(unittest.TestCase):
         value = functions[FUNCTION_ID][0].body[0].operands[0].value
         self.assertEqual((value.pointer_type, value.fields[0].target, value.fields[0].pointer_type),
                          (table['type'], callback['id'], pointer))
+        binding = {'qualified_name': 'root.callback', 'signature': 'noinline fn () void',
+                   'declaration_sha256': 'e' * 64}
+        parse(table, 9, [dict(callback, binding=binding)])
+        with self.assertRaisesRegex(ValueError, 'signature disagrees'):
+            parse(table, 9, [dict(callback, binding=dict(binding, signature='fn (u32) void'))])
         with self.assertRaisesRegex(ValueError, 'unresolved function'):
             parse(table, 9, [])
         for operand, version in ((table, 8), (dict(table, function_table=[]), 9),
                                  (dict(table, function_table=[{'function': callback['id']}]), 9),
+                                 (dict(table, type='u8'), 9),
+                                 (dict(table, function_table=[dict(field, type='*const u8')]), 9),
                                  (dict(table, function_table=[dict(field, function='bad')]), 9)):
             with self.subTest(operand=operand, version=version), self.assertRaises(ValueError):
                 parse(operand, version, [callback])

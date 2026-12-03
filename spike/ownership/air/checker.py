@@ -7,13 +7,15 @@ if __package__:
     from .contracts import match as contract_match
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
-    from .ordered_effects import CallEffect, OrderedEffects, infer_ordered_effects
+    from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
+                                  ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, Function, Instruction, Operand
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
-    from ordered_effects import CallEffect, OrderedEffects, infer_ordered_effects
+    from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
+                                  ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from parser import ExternalFunction, Function, Instruction, Operand
 
 
@@ -481,38 +483,12 @@ class FieldAddress:
 
 
 @dataclasses.dataclass(frozen=True)
-class ParameterSlot:
-    site: str
-    allocated: Location
-    stored: Location
-    read: ReadThrough
-
-
-@dataclasses.dataclass(frozen=True)
 class ParameterReturn:
     parameter: str
     parameters: tuple[Instruction, ...]
-    slot: ParameterSlot | None
     path: tuple[ReadThrough | FieldAddress, ...]
     result_ref: str
     terminator: Instruction
-
-
-def parameter_slot(nodes: list[Instruction], address: str, read: ReadThrough) -> tuple[str, ParameterSlot] | None:
-    if len(nodes) < 3 or not read.result_type.startswith('*'):
-        return None
-    alloc, store, cast = nodes[-3:]
-    if (alloc.tag != 'alloc' or alloc.operands != () or alloc.result_type != '*' + read.result_type
-            or alloc.source is None or store.source is None or any(node.arms for node in (alloc, store, cast))
-            or store.tag not in ('store', 'store_safe') or not store.operands or len(store.operands) != 2
-            or operand_ref(store.operands[0]) != alloc.number or cast.tag != 'ptr_cast'
-            or cast.result_type != '*const ' + read.result_type or not cast.operands or len(cast.operands) != 1
-            or operand_ref(cast.operands[0]) != alloc.number or address != cast.number):
-        return None
-    parameter = operand_ref(store.operands[1])
-    if parameter is None:
-        return None
-    return parameter, ParameterSlot(alloc.number, instruction_location(alloc), instruction_location(store), read)
 
 
 def infer_parameter_return(fn: Function) -> ParameterReturn | None:
@@ -526,7 +502,6 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
         return None
     current = result
     path: list[ReadThrough | FieldAddress] = []
-    slot = None
     while prefix and prefix[-1].tag != 'arg':
         node = prefix.pop()
         if (node.number != current or node.arms or node.source is None or node.result_type is None
@@ -537,13 +512,7 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
             return None
         location = instruction_location(node)
         if node.tag == 'load':
-            read = ReadThrough(location, node.result_type)
-            saved = parameter_slot(prefix, address, read)
-            if saved is not None:
-                current, slot = saved
-                del prefix[-3:]
-                break
-            path.append(read)
+            path.append(ReadThrough(location, node.result_type))
         elif match := re.fullmatch(r'struct_field_ptr_index_([0-9]+)', node.tag):
             path.append(FieldAddress(location, int(match[1]), node.number))
         else:
@@ -553,9 +522,17 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
         return None
     if not any(arg.number == current for arg in prefix):
         return None
-    if slot and (len(prefix) != 1 or prefix[0].result_type != slot.read.result_type):
-        return None
-    return ParameterReturn(current, tuple(prefix), slot, tuple(reversed(path)), result, terminator)
+    return ParameterReturn(current, tuple(prefix), tuple(reversed(path)), result, terminator)
+
+
+def stack_address(state: State, frame: str, site: str, array: ArrayPointer | None) -> Value:
+    region = fresh(state, 'stack:' + frame + ':' + site)
+    state.kind[region] = 'stack'
+    return Value(frozenset({Token(region, (), state.loc)}), array=array)
+
+
+def cast_array(value: Value, array: ArrayPointer | None) -> Value:
+    return dataclasses.replace(value, array=None) if value.array is not None and value.array != array else value
 
 
 def project_field(base: Value, field: int, location: Location, identity: str) -> Value:
@@ -2006,21 +1983,12 @@ class Checker:
             leftover = self.walk([state], fn.body, frame, baseline)
         elif isinstance(summary, OrderedEffects):
             leftover = self.apply_effects(state, summary, frame, baseline)
-        elif len(state.kind) + int(summary.slot is not None) > REGION_LIMIT:
+        elif len(state.kind) > REGION_LIMIT:
             leftover = self.walk([state], fn.body, frame, baseline)
         else:
             self.visits += len(fn.body)
             self.interpreted_instances.add(fn.name)
             value = state.env[summary.parameter]
-            if slot := summary.slot:
-                region = fresh(state, 'stack:' + frame + ':' + slot.site)
-                state.kind[region] = 'stack'
-                address = Value(frozenset({Token(region, (), slot.allocated)}))
-                state.env[slot.site] = address
-                state.loc = slot.stored
-                self.memory_store(state, address, value)
-                state.loc = slot.read.location
-                value = self.bound_tokens(self.typed_load(state, address, slot.read.result_type))
             for step in summary.path:
                 state.loc = step.location
                 if isinstance(step, ReadThrough):
@@ -2050,6 +2018,9 @@ class Checker:
             self.drop_dead_ssa(state, summary.parameters[-1])
         states = [state]
         for effect in summary.effects:
+            if isinstance(effect, GuardedExit):
+                states = self.apply_guard(states, effect, frame, baseline)
+                continue
             site = effect.site
             outputs: list[State] = []
             for current in states:
@@ -2061,8 +2032,18 @@ class Checker:
                     arguments = [self.value(current, operand) for operand in effect.arguments]
                     outcomes = self.call_outputs(current, site, arguments, effect.target, frame)
                 else:
-                    self.memory_store(current, self.value(current, effect.address), self.value(current, effect.value))
-                    self.bind_result(current, site.number, Value())
+                    if isinstance(effect, WriteEffect):
+                        self.memory_store(current, self.value(current, effect.address), self.value(current, effect.value))
+                        result = Value()
+                    elif isinstance(effect, ReadEffect):
+                        result = self.typed_load(current, self.value(current, effect.address), effect.result_type)
+                    elif isinstance(effect, FieldPointer):
+                        result = self.field_address(current, site, self.value(current, effect.base), effect.field, frame)
+                    elif isinstance(effect, LocalSlot):
+                        result = stack_address(current, frame, site.number, effect.array)
+                    else:
+                        result = cast_array(self.value(current, effect.source), effect.array)
+                    self.bind_result(current, site.number, result)
                     outcomes = [current]
                 for output in outcomes:
                     self.drop_dead_ssa(output, site)
@@ -2073,6 +2054,47 @@ class Checker:
                 break
             self.instruction(current, summary.terminator, frame, baseline)
         return []
+
+    def apply_guard(self, states: list[State], guard: GuardedExit, frame: str, baseline: int) -> list[State]:
+        outputs: list[State] = []
+        for state in states:
+            if not self.visit():
+                continue
+            state.assumptions.pop(guard.branch.number, None)
+            state.loc = instruction_location(guard.branch)
+            for index, seed in self.branch_states(state, guard.branch, guard.predicate):
+                if not self.visit():
+                    continue
+                if (index == 0) == guard.returns_on_true:
+                    self.instruction(seed, guard.returned, frame, baseline)
+                else:
+                    self.instruction(seed, guard.continued, frame, baseline)
+                    self.drop_dead_ssa(seed, guard.continued)
+                    seed.flow = ''
+                    seed.env[guard.site.number] = seed.result
+                    seed.result = Value()
+                    outputs.append(seed)
+        outputs = self.join(outputs, 'block:' + frame + ':' + guard.site.number)
+        for output in outputs:
+            self.drop_dead_ssa(output, guard.site)
+        return outputs
+
+    def branch_states(self, state: State, branch: Instruction, predicate: InputOperand | None) -> Iterable[tuple[int, State]]:
+        ref = operand_ref(predicate) if predicate is not None else None
+        known = self.value(state, predicate) if predicate is not None else Value()
+        truth = state.assumptions.get(ref) if ref is not None else None
+        if isinstance(known.constant, bool):
+            truth = known.constant
+        conditional = branch.tag == 'cond_br' and len(branch.arms) == 2
+        for index in range(len(branch.arms)):
+            if conditional and truth is not None and (index == 0) != truth:
+                continue
+            seed = clone_state(state)
+            seed.flow = ''
+            seed.result = Value()
+            if conditional and ref and truth is None:
+                self.assume(seed, ref, index == 0)
+            yield index, seed
 
     def visit(self) -> bool:
         self.visits += 1
@@ -2365,11 +2387,7 @@ class Checker:
             state.kind['internal:trace'] = 'internal'
             out = Value(frozenset([Token('internal:trace', (), state.loc)]))
         elif tag in ('alloc', 'ret_ptr'):
-            region = fresh(state, 'stack:' + frame + ':' + node.number)
-            state.kind[region] = 'stack'
-            array = re.fullmatch(r'\*(?:const )?\[([0-9]+)\](.+)', node.result_type or '') if tag == 'alloc' else None
-            array_type = (int(array[1]), array[2], 'pointer') if array else None
-            out = Value(frozenset([Token(region, (), state.loc)]), array=array_type)
+            out = stack_address(state, frame, node.number, array_pointer_type(node.result_type) if tag == 'alloc' else None)
         elif tag in ('store', 'store_safe'):
             self.memory_store(state, get(0), get(1))
         elif tag == 'load':
@@ -2426,9 +2444,7 @@ class Checker:
                     source_type = self.result_types[name].get(ref) if ref is not None else operand_type(operands[-1])
                     if source_type in ('usize', 'u64'):
                         out = Value(constant=integer.constant)
-            array = re.fullmatch(r'\*(?:const )?\[([0-9]+)\](.+)', node.result_type or '')
-            if out.array is not None and (array is None or out.array != (int(array[1]), array[2], 'pointer')):
-                out = dataclasses.replace(out, array=None)
+            out = cast_array(out, array_pointer_type(node.result_type))
         elif tag == 'bit_cast':
             if pointer_type(operands[0]):
                 out = get(len(operands) - 1)
@@ -2450,11 +2466,7 @@ class Checker:
         elif tag in ('ptr_cast', 'addrspace_cast', 'wrap_optional', 'optional_payload', 'optional_payload_ptr', 'error_cast', 'array_to_slice', 'slice_ptr', 'errunion_payload_ptr_set', 'optional_payload_ptr_set', 'union_init', 'splat'):
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
-            if self.strict and node.number in state.env:
-                self.unknown('loop-borrow-reuse')
-            base = get(1)
-            field = int(tag.rsplit('_', 1)[1])
-            out = project_field(base, field, state.loc, frame + ':' + node.number)
+            out = self.field_address(state, node, get(1), int(tag.rsplit('_', 1)[1]), frame)
         elif tag in ('struct_field_ptr', 'ptr_elem_ptr', 'slice_elem_ptr'):
             if self.strict and node.number in state.env:
                 self.unknown('loop-borrow-reuse')
@@ -2555,24 +2567,9 @@ class Checker:
             if not node.arms:
                 self.unknown('unsupported:' + tag)
                 return [state]
-            ref = operand_ref(operands[0]) if operands else None
-            known = get(0) if operands else Value()
-            if isinstance(known.constant, bool):
-                truth = known.constant
-            elif ref:
-                truth = state.assumptions.get(ref)
-            else:
-                truth = None
             branches = []
-            for index, arm in enumerate(node.arms):
-                if tag == 'cond_br' and len(node.arms) == 2 and truth is not None and (index == 0) != truth:
-                    continue
-                seed = clone_state(state)
-                seed.flow = ''
-                seed.result = Value()
-                if tag == 'cond_br' and len(node.arms) == 2 and ref and truth is None:
-                    self.assume(seed, ref, index == 0)
-                for output in self.walk([seed], arm, frame, baseline):
+            for index, seed in self.branch_states(state, node, operands[0] if operands else None):
+                for output in self.walk([seed], node.arms[index], frame, baseline):
                     if not output.flow:
                         output.env[node.number] = Value()
                     branches.append(output)
@@ -2838,6 +2835,11 @@ class Checker:
         for outcome, result in outcomes:
             outcome.env[node.number] = result
         return [outcome for outcome, _ in outcomes]
+
+    def field_address(self, state: State, node: Instruction, base: Value, field: int, frame: str) -> Value:
+        if self.strict and node.number in state.env:
+            self.unknown('loop-borrow-reuse')
+        return project_field(base, field, state.loc, frame + ':' + node.number)
 
     def bind_result(self, state: State, number: str, out: Value) -> None:
         if len(state.kind) > REGION_LIMIT:

@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+import re
+from typing import Literal
 
 if __package__:
     from .parser import Function, Instruction, Operand
@@ -20,10 +22,76 @@ class WriteEffect:
     value: Operand
 
 
+type ArrayPointer = tuple[int, str, Literal['pointer']]
+
+
+def array_pointer_type(name: str | None) -> ArrayPointer | None:
+    match = re.fullmatch(r'\*(?:const )?\[([0-9]+)\](.+)', name or '')
+    return (int(match[1]), match[2], 'pointer') if match else None
+
+
+@dataclass(frozen=True)
+class LocalSlot:
+    site: Instruction
+    array: ArrayPointer | None
+
+
+@dataclass(frozen=True)
+class PointerCast:
+    site: Instruction
+    source: Operand
+    array: ArrayPointer | None
+
+
+@dataclass(frozen=True)
+class FieldPointer:
+    site: Instruction
+    base: Operand
+    field: int
+
+
+@dataclass(frozen=True)
+class ReadEffect:
+    site: Instruction
+    address: Operand
+    result_type: str
+
+
+@dataclass(frozen=True)
+class GuardedExit:
+    site: Instruction
+    branch: Instruction
+    predicate: Operand
+    returns_on_true: bool
+    returned: Instruction
+    continued: Instruction
+
+
+def guarded_exit(block: Instruction) -> GuardedExit | None:
+    if block.tag != 'block' or block.operands != () or len(block.arms) != 1 or len(block.arms[0]) != 1:
+        return None
+    branch, = block.arms[0]
+    if (branch.tag != 'cond_br' or not branch.operands or len(branch.operands) != 1
+            or branch.operands[0].kind == 'unsupported' or len(branch.arms) != 2
+            or any(len(arm) != 1 for arm in branch.arms)):
+        return None
+    first, second = (arm[0] for arm in branch.arms)
+    for returned, continued in ((first, second), (second, first)):
+        if (returned.tag in ('ret', 'ret_safe') and not returned.arms
+                and returned.operands and len(returned.operands) == 1
+                and continued.tag == 'br' and not continued.arms and continued.operands
+                and len(continued.operands) == 2 and continued.operands[0] == Operand('ref', block.number)):
+            return GuardedExit(block, branch, branch.operands[0], returned is first, returned, continued)
+    return None
+
+
+type Effect = CallEffect | WriteEffect | LocalSlot | PointerCast | FieldPointer | ReadEffect | GuardedExit
+
+
 @dataclass(frozen=True)
 class OrderedEffects:
     parameters: tuple[Instruction, ...]
-    effects: tuple[CallEffect | WriteEffect, ...]
+    effects: tuple[Effect, ...]
     terminator: Instruction
 
 
@@ -35,9 +103,17 @@ def infer_ordered_effects(function: Function) -> OrderedEffects | None:
             or not terminator.operands or len(terminator.operands) != 1):
         return None
     parameters: list[Instruction] = []
-    effects: list[CallEffect | WriteEffect] = []
+    effects: list[Effect] = []
+    types: dict[str, str | None] = {}
     for node in prefix:
-        if node.arms or node.operands is None:
+        types[node.number] = node.result_type
+        if node.arms:
+            guard = guarded_exit(node)
+            if guard is None:
+                return None
+            effects.append(guard)
+            continue
+        if node.operands is None:
             return None
         if not effects and node.tag == 'arg' and not node.operands:
             parameters.append(node)
@@ -46,6 +122,19 @@ def infer_ordered_effects(function: Function) -> OrderedEffects | None:
             return None
         if node.tag in ('store', 'store_safe') and len(node.operands) == 2:
             effects.append(WriteEffect(node, *node.operands))
+        elif node.tag == 'alloc' and not node.operands and node.result_type is not None:
+            effects.append(LocalSlot(node, array_pointer_type(node.result_type)))
+        elif node.tag == 'load' and len(node.operands) == 1 and node.operands[0].kind != 'type' and node.result_type is not None:
+            effects.append(ReadEffect(node, node.operands[0], node.result_type))
+        elif node.tag == 'ptr_cast' and len(node.operands) == 1 and node.result_type is not None:
+            operand = node.operands[0]
+            prior = types.get(operand.value) if operand.kind == 'ref' and isinstance(operand.value, str) else None
+            if prior is None or not prior.startswith('*') or node.result_type not in (prior, '*const ' + prior[1:]):
+                return None
+            effects.append(PointerCast(node, operand, array_pointer_type(node.result_type)))
+        elif (len(node.operands) == 1 and node.operands[0].kind != 'type' and node.result_type is not None
+              and (field := re.fullmatch(r'struct_field_ptr_index_([0-9]+)', node.tag))):
+            effects.append(FieldPointer(node, node.operands[0], int(field[1])))
         elif node.tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline') and node.operands:
             target = node.operands[0]
             if target.kind != 'function' or not isinstance(target.value, str) or node.result_type is None:

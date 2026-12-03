@@ -18,6 +18,39 @@ DESTROY_ID = 'e' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_guarded_summary_preserves_caller_storage_only_on_early_exit(self):
+        def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
+            return Instruction(str(index), tag, '', [], source=SourceLocation('guard.zig', index + 1, 1),
+                               result_type=result, operands=operands)
+
+        ref = Operand('ref', '0')
+        condition = Operand('ref', '1')
+        void = Operand('constant', None, 'void')
+        fail = node(3, 'ret_safe', 'noreturn', Operand('error_union_error', 'Preserved'))
+        proceed = node(4, 'br', 'noreturn', Operand('ref', '2'), void)
+        target = Value(frozenset({Token('output', (), (1, 1))}))
+        for early in (False, True):
+            branch = node(5, 'cond_br', 'noreturn', condition)
+            branch.arms = [[fail], [proceed]] if early else [[proceed], [fail]]
+            block = dataclasses.replace(node(2, 'block', 'void'), arms=[[branch]])
+            function = Function('guard', [], [
+                node(0, 'arg', '*u8'), node(1, 'arg', 'bool'), block,
+                node(6, 'store_safe', 'void', ref, Operand('constant', 22, 'u8')),
+                node(7, 'ret_safe', 'noreturn', Operand('error_union_payload', (void,))),
+            ], 'root:guard.zig::@0')
+            self.assertIsNotNone(infer_ordered_effects(function))
+            checker = Checker({'guard': [function]}, [], lambda _: '')
+            checker.active = ['guard']
+            for predicate in (True, False, None):
+                with self.subTest(early=early, predicate=predicate):
+                    state = State(memory={('output', ()): Value(constant=11)})
+                    normal, errors = checker.function(function, state, [target, Value(constant=predicate)], 'guard')
+                    self.assertEqual([checker.memory_load(s, target).constant for s, _ in normal],
+                                     [22] if predicate != early else [])
+                    self.assertEqual([checker.memory_load(s, target).constant for s in errors],
+                                     [11] if predicate is None or predicate == early else [])
+                    self.assertFalse(checker.unproven)
+
     def test_ordered_summary_substitutes_aliased_call_arguments_before_writing(self):
         def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
             return Instruction(str(index), tag, '', [], operands=operands,
@@ -108,7 +141,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 instruction(4, 'load', '*const Record', 3), instruction(5, 'struct_field_ptr_index_1', '*const *u8', 4),
                 instruction(6, 'load', '*u8', 5), instruction(7, 'ret_safe', 'noreturn', 6)]
         view = Function('view', [], body, 'root:view.zig::@0')
-        self.assertIsNotNone(infer_parameter_return(view))
+        self.assertIsNotNone(infer_ordered_effects(view))
         checker = Checker({'view': [view]}, [], lambda _: '', strict=True)
         checker.active = [view.name]
         field = (('field', 1),)
@@ -127,7 +160,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertFalse(checker.unproven)
 
         other_slot = dataclasses.replace(body[3], operands=(Operand('ref', '0'),))
-        self.assertIsNone(infer_parameter_return(dataclasses.replace(view, _body=[*body[:3], other_slot, *body[4:]])))
+        self.assertIsNone(infer_ordered_effects(dataclasses.replace(view, _body=[*body[:3], other_slot, *body[4:]])))
 
     def test_loaded_field_origin_follows_its_storage_generation(self):
         checker = Checker({}, [], lambda _: '')

@@ -6,9 +6,9 @@ import unittest
 from pathlib import Path
 
 from checker import UnionPayload, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
-from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
-from parser import UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from parser import DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from test_container_bindings import debug_provider_functions
 from table_dispatch import TableDispatch
 from structured import read_export
@@ -1106,16 +1106,28 @@ class StructuredCheckerTests(unittest.TestCase):
         mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
         self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, 'heap.Check', (mixed,), reviewed_fixtures=True))
 
-    def test_arena_observe_requires_authorized_target_and_exact_source(self):
-        declaration = 'std:mem.zig::@182998'
-        parameters = ('*heap.ArenaAllocator',)
-        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', parameters, reviewed_fixtures=True)[1], 'observe')
-        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', ('**u8',), reviewed_fixtures=True)[1], 'observe')
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('**u8',)))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', parameters))
-        self.assertIsNone(match_declaration(declaration, 'a' * 64, 'void', parameters, reviewed_fixtures=True))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('*u8',), reviewed_fixtures=True))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'u8', parameters, reviewed_fixtures=True))
+    def test_pointer_barrier_follows_reviewed_declaration_across_source_edits(self):
+        digest = '9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e'
+        for parameter in ('*heap.ArenaAllocator', '**u8'):
+            binding = DefinitionBinding('mem.doNotOptimizeAway', f'fn ({parameter}) void', digest)
+            arg = Instruction('0', 'arg', '', [], operands=(), result_type=parameter)
+            body = [arg, Instruction('1', 'alloc', '', [], result_type='*' + parameter),
+                    Instruction('2', 'store_safe', '', [], operands=(Operand('ref', '1'), Operand('ref', '0'))),
+                    Instruction('3', 'ptr_cast', '', [], operands=(Operand('ref', '1'),)),
+                    Instruction('4', 'assembly', '', []),
+                    Instruction('5', 'ret_safe', '', [], operands=(Operand('constant', None, 'void'),))]
+            fn = Function('barrier', [], body, declaration='std:mem.zig::@182998',
+                          binding=binding, target='x86_64-linux.5.10...7.2-musl')
+            moved = dataclasses.replace(fn, declaration='std:mem.zig::@183002', source_digest='a' * 64)
+            for candidate in (fn, moved):
+                self.assertEqual(structured_contract(candidate, 'void', {})[:2], (candidate.declaration, 'observe'))
+            for change in (dict(target=None), dict(declaration='root:mem.zig::@182998'),
+                           dict(binding=None), dict(_body=[*body[:-1], body[2], body[-1]]),
+                           dict(binding=dataclasses.replace(binding, declaration_sha256='0' * 64)),
+                           dict(binding=dataclasses.replace(binding, qualified_name='other')),
+                           dict(binding=dataclasses.replace(binding, signature='fn (*u8) void'))):
+                self.assertIsNone(structured_contract(dataclasses.replace(fn, **change), 'void', {}))
+            self.assertIsNone(structured_contract(fn, 'u8', {}))
 
     def test_arena_contracts_require_exact_source_and_signature(self):
         bindings = (

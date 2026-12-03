@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -9,9 +10,38 @@ else:
     from parser import Function, FunctionTable, Operand
     from container_bindings import match_container_binding
 
+DECLARED_BARRIER = Path(__file__).resolve().parents[1] / 'contracts' / 'pointer-barrier.json'
+POINTER_BARRIER = json.loads(DECLARED_BARRIER.read_bytes())
+
+
+def declared_contract(function: Function, result_type: str | None,
+                      parameters: tuple[str | None, ...]) -> tuple[str, str, str] | None:
+    contract = POINTER_BARRIER
+    binding = function.binding
+    if (binding is None or function.declaration is None or function.unsupported_identity
+            or function.declaration.rpartition('::')[0] != contract['source']
+            or function.target != contract['target'] or binding.qualified_name != contract['qualified_name']
+            or binding.declaration_sha256 != contract['declaration_sha256']
+            or binding.signature not in contract['signatures'] or len(parameters) != 1
+            or binding.signature != f'fn ({parameters[0]}) {result_type}'):
+        return None
+    if any(node.arms for node in function.body):
+        return None
+    body = [node for node in function.body if node.tag not in ('dbg_stmt', 'save_err_return_trace_index')]
+    if [node.tag for node in body] != ['arg', 'alloc', 'store_safe', 'ptr_cast', 'assembly', 'ret_safe']:
+        return None
+    argument, slot, store, cast, _, ret = body
+    if (argument.result_type is None or slot.result_type != '*' + argument.result_type
+            or store.operands != (Operand('ref', slot.number), Operand('ref', argument.number))
+            or cast.operands != (Operand('ref', slot.number),)
+            or ret.operands != (Operand('constant', None, 'void'),)):
+        return None
+    return function.declaration, contract['effect'], contract['reason']
+
+
 def contract_set_digest() -> str:
     directory = Path(__file__).parent
-    sources = [directory / 'contracts.py', *sorted(path for path in directory.glob('*_bindings.py') if not path.name.startswith('test_'))]
+    sources = [directory / 'contracts.py', DECLARED_BARRIER, *sorted(path for path in directory.glob('*_bindings.py') if not path.name.startswith('test_'))]
     digest = hashlib.sha256()
     for source in sources:
         digest.update(source.name.encode() + b'\0' + hashlib.sha256(source.read_bytes()).digest())
@@ -75,7 +105,6 @@ def match(name: str, *, sqlite: bool = False) -> tuple[str, str, str] | None:
 
 
 ALLOCATOR_SOURCE = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
-MEM_SOURCE = 'db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e'
 ARENA_SOURCE = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
 DEBUG_SOURCE = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 PANIC_MESSAGE_LENGTHS = {'std:debug.zig::@8186': len('switch on corrupt value'),
@@ -260,9 +289,6 @@ def match_declaration(declaration: str | None, source_digest: str | None,
         if (declaration == 'std:mem/Allocator.zig::@7141' and parameters == ('mem.Allocator', '*u8')
                 and result_type == 'void'):
             return declaration, 'free-one', 'reviewed allocator vtable destruction for u8'
-    if (reviewed_fixtures and source_digest == MEM_SOURCE and declaration == 'std:mem.zig::@182998'
-            and parameters in (('*heap.ArenaAllocator',), ('**u8',)) and result_type == 'void'):
-        return declaration, 'observe', 'reviewed x86_64 pointer compiler barrier'
     if source_digest == ARENA_SOURCE:
         bindings = {
             1050: (('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),

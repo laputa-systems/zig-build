@@ -122,6 +122,7 @@ class Function:
     source_digest: str | None = None
     unsupported_identity: bool = False
     binding: DefinitionBinding | None = None
+    target: str | None = None
 
     @property
     def body(self) -> list[Instruction]:

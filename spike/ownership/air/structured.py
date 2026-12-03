@@ -502,6 +502,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                 if version is None:
                     _header(record)
                     version = record['version']
+                    target_triple = record['target']
                 elif complete:
                     raise ValueError('record after complete footer')
                 elif kind == 'func':
@@ -531,7 +532,7 @@ def read_export(path: str | Path) -> tuple[dict[str, list[Function]], str]:
                     if source_digest is not None:
                         source_digest = _sha256(source_digest, 'source digest')
                     result[name] = [Function(name, [], body, _declaration(record.get('decl'), file), file, source_digest,
-                                             binding=binding)]
+                                             binding=binding, target=target_triple)]
                 elif kind == 'unsupported_identity' and version >= 5:
                     if record.keys() != {'kind', 'decl', 'file', 'source_digest'}:
                         raise ValueError('invalid unsupported identity record')

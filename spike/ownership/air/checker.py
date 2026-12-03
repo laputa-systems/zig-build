@@ -7,11 +7,13 @@ if __package__:
     from .contracts import match as contract_match
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
+    from .ordered_effects import CallEffect, OrderedEffects, infer_ordered_effects
     from .parser import ExternalFunction, Function, Instruction, Operand
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
+    from ordered_effects import CallEffect, OrderedEffects, infer_ordered_effects
     from parser import ExternalFunction, Function, Instruction, Operand
 
 
@@ -606,7 +608,7 @@ class Checker:
         self.teardown_depth = 0
         self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
-        self.parameter_returns: dict[str, ParameterReturn | None] = {}
+        self.summaries: dict[str, ParameterReturn | OrderedEffects | None] = {}
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
@@ -1985,9 +1987,9 @@ class Checker:
                 self.live_after_cache[fn.name] = None
         if fn.declaration is not None and self.live_after_cache.get(fn.name) is None:
             self.unknown('unsupported-structured-cfg')
-        if fn.name not in self.parameter_returns:
-            self.parameter_returns[fn.name] = infer_parameter_return(fn)
-        summary = self.parameter_returns[fn.name]
+        if fn.name not in self.summaries:
+            self.summaries[fn.name] = infer_parameter_return(fn) or infer_ordered_effects(fn)
+        summary = self.summaries[fn.name]
         arg_index = 0
         for node in summary.parameters if summary else fn.body:
             if node.tag != 'arg':
@@ -2000,8 +2002,11 @@ class Checker:
                     state.byte_regions.add(token.region)
             arg_index += 1
         self.exit_stack.append([])
-        if (summary is None or self.visits + len(fn.body) > self.visit_budget
-                or len(state.kind) + int(summary.slot is not None) > REGION_LIMIT):
+        if summary is None or self.visits + len(fn.body) > self.visit_budget:
+            leftover = self.walk([state], fn.body, frame, baseline)
+        elif isinstance(summary, OrderedEffects):
+            leftover = self.apply_effects(state, summary, frame, baseline)
+        elif len(state.kind) + int(summary.slot is not None) > REGION_LIMIT:
             leftover = self.walk([state], fn.body, frame, baseline)
         else:
             self.visits += len(fn.body)
@@ -2037,6 +2042,47 @@ class Checker:
         normal = self.select([exit_state for exit_state, value in exits if value.exit_kind != 'error'], 'return:' + fn.name)
         return [(exit_state, exit_state.result) for exit_state in normal], errors
 
+    def apply_effects(self, state: State, summary: OrderedEffects, frame: str, baseline: int) -> list[State]:
+        if summary.parameters:
+            self.visits += len(summary.parameters)
+            for parameter in summary.parameters:
+                state.assumptions.pop(parameter.number, None)
+            self.drop_dead_ssa(state, summary.parameters[-1])
+        states = [state]
+        for effect in summary.effects:
+            site = effect.site
+            outputs: list[State] = []
+            for current in states:
+                if not self.visit():
+                    return []
+                current.loc = instruction_location(site)
+                current.assumptions.pop(site.number, None)
+                if isinstance(effect, CallEffect):
+                    arguments = [self.value(current, operand) for operand in effect.arguments]
+                    outcomes = self.call_outputs(current, site, arguments, effect.target, frame)
+                else:
+                    self.memory_store(current, self.value(current, effect.address), self.value(current, effect.value))
+                    self.bind_result(current, site.number, Value())
+                    outcomes = [current]
+                for output in outcomes:
+                    self.drop_dead_ssa(output, site)
+                outputs.extend(outcomes)
+            states = outputs
+        for current in states:
+            if not self.visit():
+                break
+            self.instruction(current, summary.terminator, frame, baseline)
+        return []
+
+    def visit(self) -> bool:
+        self.visits += 1
+        if self.visits > self.visit_budget:
+            self.unknown('budget:visits')
+            return False
+        if self.active:
+            self.interpreted_instances.add(self.active[-1])
+        return True
+
     def walk(self, states: list[State], body: list[Instruction], frame: str, baseline: int) -> list[State]:
         current = states
         for node in body:
@@ -2051,12 +2097,8 @@ class Checker:
                     if state.flow:
                         produced.append(state)
                         continue
-                    self.visits += 1
-                    if self.visits > self.visit_budget:
-                        self.unknown('budget:visits')
+                    if not self.visit():
                         return []
-                    if self.active:
-                        self.interpreted_instances.add(self.active[-1])
                     outputs = self.instruction(state, node, frame, baseline)
                     for output in outputs:
                         if not output.flow or node.tag in ('br', 'repeat') or node.operands is None:
@@ -2494,12 +2536,7 @@ class Checker:
                 else:
                     raw = operands[1][1:-1]
                     args = [self.value(state, part) for part in parts(raw)] if raw else []
-            outcomes = self.call(state, node, args, name, frame)
-            if ' noreturn,' in text or node.result_type == 'noreturn':
-                return []
-            for outcome, result in outcomes:
-                outcome.env[node.number] = result
-            return [outcome for outcome, _ in outcomes]
+            return self.call_outputs(state, node, args, name, frame)
         elif tag in ('try', 'try_cold', 'try_ptr'):
             value = get(0)
             outputs = []
@@ -2791,12 +2828,23 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
+        self.bind_result(state, node.number, out)
+        return [state]
+
+    def call_outputs(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[State]:
+        outcomes = self.call(state, node, args, name, frame)
+        if ' noreturn,' in node.text or node.result_type == 'noreturn':
+            return []
+        for outcome, result in outcomes:
+            outcome.env[node.number] = result
+        return [outcome for outcome, _ in outcomes]
+
+    def bind_result(self, state: State, number: str, out: Value) -> None:
         if len(state.kind) > REGION_LIMIT:
             collect_unreachable_stack(state, out)
             if len(state.kind) > REGION_LIMIT:
                 self.unknown('budget:regions')
-        state.env[node.number] = self.bound_tokens(out)
-        return [state]
+        state.env[number] = self.bound_tokens(out)
 
     def bound_tokens(self, value: Value) -> Value:
         if len(value.tokens) > 64 or any(len(token.path) > 64 for token in value.tokens):

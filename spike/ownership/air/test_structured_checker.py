@@ -85,6 +85,34 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIsNone(copied.constant)
                 self.assertFalse(copied.fields)
 
+    def test_joining_failed_prepare_and_finalized_statement_keeps_connection_closable(self):
+        db = Value(frozenset({Token('db', (), (1, 1))}))
+        address = Value(frozenset({Token('slot', (), (1, 1))}))
+        initial = State(kind={'db': 'sqlite-connection', 'slot': 'stack'})
+        checker = Checker({}, [], lambda _: '')
+        checker.memory_store(initial, address, aggregate((db, Value(constant=False))))
+        finalized = clone_state(initial)
+        finalized.kind['stmt'] = 'sqlite-statement'
+        finalized.owner['stmt'] = frozenset({'db'})
+        finalized.status['stmt'] = (3, 1)
+        node = Instruction('0', 'call', '', [])
+        for scenario in ('absent', 'live', 'possibly-finalized'):
+            other = clone_state(initial) if scenario == 'absent' else clone_state(finalized)
+            if scenario == 'live':
+                del other.status['stmt']
+            elif scenario == 'possibly-finalized':
+                other.uncertain.add('stmt')
+            checker.unproven.clear()
+            joined = merge_states([finalized, other], 'error-exit')
+            [(result, value)] = checker.sqlite_effect(joined, node, 'root', 'sqlite-close', [address])
+            if scenario == 'absent':
+                self.assertFalse(checker.unproven)
+                self.assertEqual(value.exit_kind, 'success')
+                self.assertIn('db', result.status)
+            else:
+                self.assertIn('sqlite-outstanding-statements', checker.unproven)
+                self.assertNotIn('db', result.status)
+
     def test_word_window_loses_facts_on_alias_writes_and_joins(self):
         checker = Checker({}, [], lambda _: '')
         field = (('field', 2),)

@@ -198,6 +198,8 @@ sh bootstrap/buildlib-run -- -B spike/ownership/air/check_slice_descriptor.py "$
 sh bootstrap/buildlib-run -- -B spike/ownership/air/check_intern_operands.py "$O4_DIR/out/bin/zig"
 ```
 
+For the summary migration, run `check_ordered_views.py "$OWNERSHIP_ZIG" --reference-air "$BODY_CHECKOUT/spike/ownership/air"` with the body interpreter from `773355da98`. Both checkers read the same native export in separate capped processes. The control compares normal and error returns, verdicts, violation spans, unresolved calls, requirements, reached instances, and transitive trust on all 18 roots in default and strict modes.
+
 The smoke test compiles two specializations of the same declaration and checks their distinct call targets. It runs the shared checker at `k = 4` and checks R3 source locations, repeated bytes with fresh caches, the compiler binary digest, and empty stdout on a Sema failure. It checks for trace bookkeeping origins in unstripped Debug and in stripped Debug with `-ferror-tracing`. The default stripped run checks that those origins are absent. The allocator gate checks that the live root is accepted and that the stale root has exactly one R1 violation. It verifies the inline deallocation, deferred cleanup and the dereference span with and without stripping.
 
 On x86-64 Linux, run `python3.15 -B spike/ownership/air/check_mixed_inputs.py /path/to/llvm-linked/zig` to verify that changing an included C header changes the ownership input digest and that a failed C compilation emits no stream.

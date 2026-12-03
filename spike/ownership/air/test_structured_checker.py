@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
@@ -20,6 +20,34 @@ CONSTRUCTOR_ID = 'f' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_word_window_loses_facts_on_alias_writes_and_joins(self):
+        checker = Checker({}, [], lambda _: '')
+        field = (('field', 2),)
+        token = Token('stack:table', field, (4, 1))
+        pointer = Value(frozenset({token}), constant=WordRange(field, 4, 1, 2))
+        state = State(kind={token.region: 'stack'}, word_contents={token.region: (field, (1, 3, 5, 7))})
+        def load(current: State) -> Value:
+            return checker.typed_load(current, pointer, '[2]u16')
+        self.assertEqual(tuple(word.constant for word in load(state).fields), (3, 5))
+        state.env['0'] = pointer
+        for result_type in ('*const [3]u16', '*const [4]u8'):
+            cast = Instruction('1', 'ptr_cast', '', [], operands=(Operand('ref', '0'),), result_type=result_type)
+            checker.instruction(state, cast, 'frame', 1)
+            self.assertIsNone(state.env['1'].constant)
+        for index in (-1, 3):
+            add = Instruction('1', 'ptr_add', '', [], operands=(Operand('ref', '0'), Operand('constant', index, 'usize')),
+                              result_type='[*]u16')
+            checker.instruction(state, add, 'frame', 1)
+            self.assertIsNone(state.env['1'].constant)
+        alias = dataclasses.replace(token, path=field + (('elem', '?'),))
+        changed = clone_state(state)
+        checker.memory_store(changed, Value(frozenset({alias})), Value(constant=8))
+        self.assertTrue(load(changed).poison)
+        self.assertTrue(load(merge_states([state, changed], 'branch')).poison)
+        state.status[token.region] = (6, 3)
+        self.assertTrue(load(state).poison)
+        self.assertIn(('R1', token.borrow, (6, 3), state.loc), checker.violations)
+
     def test_recovered_parent_retains_lifetime_and_borrow_identity(self):
         origin = FieldOrigin('e' * 64, 1)
         field = Instruction('1', 'struct_field_ptr_index_1', '', [], operands=(Operand('ref', '0'),),

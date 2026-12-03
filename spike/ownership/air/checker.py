@@ -102,7 +102,15 @@ class ProjectedField:
     parent_identity: str
 
 
-type Constant = bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
+@dataclasses.dataclass(frozen=True, order=True)
+class WordRange:
+    field: tuple[tuple[str, int | str], ...]
+    capacity: int
+    start: int
+    length: int
+
+
+type Constant = WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
 
 
 @dataclasses.dataclass
@@ -210,6 +218,7 @@ class State:
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     allocation_providers: dict[str, AllocationProvider | None] = dataclasses.field(default_factory=dict)
     allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
+    word_contents: dict[str, tuple[Path, tuple[int | None, ...]]] = dataclasses.field(default_factory=dict)
     byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, Location]] = dataclasses.field(default_factory=dict)
@@ -244,7 +253,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), generation=dict(state.generation), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), word_contents=dict(state.word_contents), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
@@ -578,8 +587,18 @@ def stack_address(state: State, frame: str, site: str, array: ArrayPointer | Non
     return Value(frozenset({Token(region, (), state.loc)}), array=array)
 
 
-def cast_array(value: Value, array: ArrayPointer | None) -> Value:
-    return dataclasses.replace(value, array=None) if value.array is not None and value.array != array else value
+def cast_array(value: Value, node: Instruction, array: ArrayPointer | None) -> Value:
+    if value.array is not None and value.array != array:
+        value = dataclasses.replace(value, array=None)
+    view = value.constant
+    if not isinstance(view, WordRange):
+        return value
+    if node.tag == 'ptr_cast':
+        if array and array[1] == 'u16' and array[0] <= view.length:
+            return dataclasses.replace(value, constant=dataclasses.replace(view, length=array[0]))
+        if node.result_type in ('[*]u16', '[*]const u16'):
+            return value
+    return dataclasses.replace(value, constant=None)
 
 
 def project_field(base: Value, field: int, location: Location, identity: str, origin: FieldOrigin | None) -> Value:
@@ -653,6 +672,12 @@ class Checker:
     def use(self, state: State, value: Value, write: bool = False):
         if value.poison or value.initialization == 'partial':
             self.unknown('unknown-provenance')
+        if write and state.word_contents:
+            if value.poison or not value.tokens or value.initialization != 'definite':
+                state.word_contents.clear()
+            else:
+                for token in value.tokens:
+                    state.word_contents.pop(token.region, None)
         if write:
             regions = {token.region for token in value.tokens}
             for key, summary in state.maps.items():
@@ -1278,8 +1303,35 @@ class Checker:
             value.origin = (t.region, t.path)
         return value
 
+    def word_write(self, state: State, address: Value, value: Value) -> tuple[str, Path, tuple[int | None, ...]] | None:
+        view = address.constant
+        if (not isinstance(view, WordRange) or address.poison or address.initialization != 'definite'
+                or len(address.tokens) != 1 or type(value.constant) is not int
+                or value.poison or value.initialization != 'definite' or value.tokens or value.fields
+                or not 0 <= value.constant <= 65535):
+            return None
+        token, = address.tokens
+        if (token.region.endswith(SUMMARY) or state.kind.get(token.region) not in ('stack', 'heap')
+                or token.region in state.status or token.region in state.uncertain):
+            return None
+        old = state.word_contents.get(token.region)
+        words = old[1] if old and old[0] == view.field and len(old[1]) == view.capacity else (None,) * view.capacity
+        end = view.start + view.length
+        return token.region, view.field, words[:view.start] + (value.constant,) * view.length + words[end:]
+
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
         value = self.memory_load(state, address)
+        view = address.constant
+        if (isinstance(view, WordRange) and operand_type(result_type) == f'[{view.length}]u16'
+                and not address.poison and address.initialization == 'definite' and len(address.tokens) == 1):
+            token, = address.tokens
+            saved = state.word_contents.get(token.region)
+            if (saved and saved[0] == view.field and len(saved[1]) == view.capacity
+                    and token.region not in state.status and token.region not in state.uncertain):
+                words = saved[1][view.start:view.start + view.length]
+                if all(word is not None for word in words):
+                    return aggregate(tuple(Value(constant=word) for word in words))
+            return Value(poison=True)
         if isinstance(value.constant, FunctionTable) and value.constant.pointer_type == operand_type(result_type):
             return value
         if isinstance(value.constant, NullPointer):
@@ -1838,6 +1890,7 @@ class Checker:
                 return [(state, value)]
             return [(state, dataclasses.replace(value, exit_kind='success')), (failure, Value(exit_kind='error'))]
         if not name or len(self.functions.get(name, [])) != 1:
+            state.word_contents.clear()
             for argument in args:
                 for marker, slot in state.arena_slots.items():
                     if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
@@ -1877,6 +1930,7 @@ class Checker:
                         contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
                                                         callee.source_digest, node.result_type, parameters)
         if contract:
+            state.word_contents.clear()
             identity, effect, _reason = contract
             self.contracts.add(identity)
             self.contract_instances.add(name)
@@ -2154,6 +2208,9 @@ class Checker:
         exits = self.exit_stack.pop()
         for exit_state, _ in exits:
             discard_frame(exit_state.memory, frame)
+            for region in tuple(exit_state.word_contents):
+                if region.startswith(frame_stack(frame)):
+                    del exit_state.word_contents[region]
             exit_state.env.clear()
             exit_state.assumptions.clear()
         for remaining in leftover:
@@ -2195,7 +2252,7 @@ class Checker:
                     elif isinstance(effect, LocalSlot):
                         result = stack_address(current, frame, site.number, effect.array)
                     else:
-                        result = cast_array(self.value(current, effect.source), effect.array)
+                        result = cast_array(self.value(current, effect.source), site, effect.array)
                     self.bind_result(current, site.number, result)
                     outcomes = [current]
                 for output in outcomes:
@@ -2553,7 +2610,14 @@ class Checker:
         elif tag in ('alloc', 'ret_ptr'):
             out = stack_address(state, frame, node.number, array_pointer_type(node.result_type) if tag == 'alloc' else None)
         elif tag in ('store', 'store_safe'):
-            self.memory_store(state, get(0), get(1))
+            address, value = get(0), get(1)
+            update = self.word_write(state, address, value) if (node.operands is not None
+                and self.source_type(operands[0]) == '*u16' and isinstance(address.constant, WordRange)
+                and address.constant.length == 1) else None
+            self.memory_store(state, address, value)
+            if update:
+                region, field, words = update
+                state.word_contents[region] = field, words
         elif tag == 'load':
             callback = self.dispatch.callback(self.active, self.call_sites, node)
             out = Value(constant=callback) if callback else self.typed_load(state, get(1), operands[0])
@@ -2604,7 +2668,7 @@ class Checker:
                     source_type = self.source_type(operands[-1])
                     if source_type in ('usize', 'u64'):
                         out = Value(constant=integer.constant)
-            out = cast_array(out, array_pointer_type(node.result_type))
+            out = cast_array(out, node, array_pointer_type(node.result_type))
         elif tag == 'bit_cast':
             if pointer_type(operands[0]):
                 out = get(len(operands) - 1)
@@ -2682,6 +2746,9 @@ class Checker:
                 field = 'field'
                 base = dataclasses.replace(base, poison=base.poison or not valid)
             out = Value(frozenset(Token(t.region, t.path + ((field, index),), state.loc, frame + ':' + node.number) for t in base.tokens), poison=base.poison)
+            if (isinstance(base.constant, WordRange) and type(index) is int and 0 <= index < base.constant.length
+                    and node.result_type in ('*u16', '*const u16')):
+                out.constant = dataclasses.replace(base.constant, start=base.constant.start + index, length=1)
             if tag == 'slice_elem_ptr' and node.operands is not None and base.length == 'zero' and not base.tokens:
                 self.unknown('unknown-provenance')
                 out.poison = True
@@ -2892,7 +2959,18 @@ class Checker:
             if not zero_length and not destination.tokens:
                 self.unknown('unknown-provenance')
             if not zero_length:
+                update = self.word_write(state, destination, get(1)) if (node.operands is not None
+                    and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
                 self.use(state, destination, write=True)
+                if update:
+                    region, field, words = update
+                    view = destination.constant
+                    assert isinstance(view, WordRange)
+                    for index in range(view.start, view.start + view.length):
+                        cell = field + (('elem', index),)
+                        if (region, cell) in state.memory:
+                            write_cell(state.memory, region, cell, Value())
+                    state.word_contents[region] = field, words
             if tag in ('memset', 'memset_safe') and not zero_length:
                 for token in destination.tokens:
                     if token.region in state.byte_regions:
@@ -2922,13 +3000,26 @@ class Checker:
                 length = 'zero' if length == 0 else length
             else:
                 length = 'unknown' if node.operands is not None else out.length
-            out = Value(out.tokens, poison=out.poison, length=length)
+            view = out.constant
+            if (not isinstance(view, WordRange) or type(size.constant) is not int or size.poison
+                    or size.initialization != 'definite' or not 0 <= size.constant <= view.length
+                    or node.result_type not in ('[]u16', '[]const u16')):
+                view = None
+            else:
+                view = dataclasses.replace(view, length=size.constant)
+            out = Value(out.tokens, poison=out.poison, length=length, constant=view)
             if byte_type(operands[0]):
                 for token in out.tokens:
                     state.byte_regions.add(token.region)
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+            if tag == 'ptr_add' and isinstance(base.constant, WordRange) and node.result_type in ('[*]u16', '[*]const u16'):
+                index = get(2)
+                view = base.constant
+                if (type(index.constant) is int and not index.poison and index.initialization == 'definite'
+                        and 0 <= index.constant <= view.length):
+                    out.constant = dataclasses.replace(view, start=view.start + index.constant, length=view.length - index.constant)
             if (tag == 'ptr_add' and node.operands is not None and node.result_type in ('[*]u8', '[*]const u8')
                     and len(base.tokens) == 1):
                 index = get(2)
@@ -3055,6 +3146,9 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
+        if (isinstance(out.constant, WordRange) and not tag.startswith('struct_field_ptr')
+                and tag not in ('load', 'ptr_cast', 'ptr_add', 'ptr_elem_ptr', 'slice_elem_ptr', 'slice')):
+            out = dataclasses.replace(out, constant=None)
         if (isinstance(out.constant, ProjectedField) and not tag.startswith('struct_field_ptr')
                 and tag not in ('load', 'ptr_cast', 'wrap_optional', 'optional_payload', 'wrap_errunion_payload',
                                 'unwrap_errunion_payload', 'struct_field_val', 'agg_field_val')):
@@ -3073,7 +3167,17 @@ class Checker:
     def field_address(self, state: State, node: Instruction, base: Value, field: int, frame: str) -> Value:
         if self.strict and node.number in state.env:
             self.unknown('loop-borrow-reuse')
-        return project_field(base, field, state.loc, frame + ':' + node.number, node.field_origin)
+        projected = project_field(base, field, state.loc, frame + ':' + node.number, node.field_origin)
+        array = array_pointer_type(node.result_type)
+        if (array and array[1] == 'u16' and array[0] <= 64 and self.active
+                and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
+            source = self.dispatch.body(self.active[-1]).source(node)
+            parent, = base.tokens
+            if (source and source.tag == 'alloc' and not parent.path and state.kind.get(parent.region) == 'stack'
+                    and projected.constant is None):
+                token, = projected.tokens
+                projected.constant = WordRange(token.path, array[0], 0, array[0])
+        return projected
 
     def bind_result(self, state: State, number: str, out: Value) -> None:
         if len(state.kind) > REGION_LIMIT:
@@ -3200,6 +3304,8 @@ def widen_min(left: Count, right: Count) -> Count:
 
 
 def widen_loop(states: list[State]):
+    for state in states:
+        state.word_contents.clear()
     cache: CanonicalCache = {}
     keys = {key for state in states for key in state.lists}
     for key in keys:
@@ -3295,6 +3401,8 @@ def rename_region(state: State, old: str, new: str):
         state.uncertain.add(new)
     state.status.pop(old, None)
     state.uncertain.discard(old)
+    state.word_contents.pop(old, None)
+    state.word_contents.pop(new, None)
     if old in state.kind:
         state.kind[new] = state.kind.pop(old)
     state.owner = {(new if region == old else region): frozenset(new if handle == old else handle for handle in handles)
@@ -3530,6 +3638,7 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
     if not unreachable:
         return
     for region in unreachable:
+        state.word_contents.pop(region, None)
         del state.kind[region]
         state.status.pop(region, None)
         state.owner.pop(region, None)
@@ -3651,6 +3760,7 @@ def merge_into(target: State, other: State):
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     intersect_facts(target.allocation_lengths, other.allocation_lengths)
+    intersect_facts(target.word_contents, other.word_contents)
     intersect_facts(target.byte_contents, other.byte_contents)
     intersect_facts(target.list_storage, other.list_storage)
     for site, count in other.generation.items():
@@ -3742,7 +3852,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
                          repr(summary.table_shape)) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_providers.items())), tuple(sorted(state.allocation_lengths.items())),
-            tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
+            tuple(sorted(state.word_contents.items())), tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
             tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),
             tuple(sorted(state.ambiguous_arenas)), state.flow, canonical(state.result, cache),

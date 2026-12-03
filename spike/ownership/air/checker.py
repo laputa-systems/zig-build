@@ -7,6 +7,7 @@ if __package__:
     from .contracts import match as contract_match
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
+    from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, Operand
@@ -14,6 +15,7 @@ else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
+    from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from parser import ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, Operand
@@ -581,6 +583,7 @@ def source_line(source: str, function: str) -> int:
 class Checker:
     def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None):
         self.functions = functions
+        self.dispatch = TableDispatch(functions)
         self.sqlite = sqlite
         if corpus is not None and not isinstance(corpus, CorpusCapability):
             raise ValueError('invalid structured corpus capability')
@@ -1729,89 +1732,6 @@ class Checker:
                 (state, dataclasses.replace(aggregate((row,)), exit_kind='success')),
                 (error, Value(exit_kind='error'))]
 
-    def caller_table(self, parameter_index: int, pointer_type: str) -> FunctionTable | None:
-        call = self.call_sites[-1]
-        index = parameter_index + 1
-        if not call.operands or index >= len(call.operands):
-            return None
-        actual = call.operands[index]
-        table = actual.value
-        if actual.kind == 'ref':
-            caller = self.functions[self.active[-2]][0].body
-            if any(n.arms for n in caller) or call not in caller:
-                return None
-            provider = next((n for n in caller[:caller.index(call)] if n.number == actual.value), None)
-            if (provider is None or provider.tag != 'call' or provider.result_type != pointer_type
-                    or not provider.operands or provider.operands[0].kind != 'function'):
-                return None
-            target = provider.operands[0].value
-            funcs = self.functions.get(target, []) if isinstance(target, str) else []
-            if len(funcs) != 1 or not funcs[0].body:
-                return None
-            *prefix, ret = funcs[0].body
-            if any(n.tag not in ('dbg_stmt', 'save_err_return_trace_index') or n.arms or n.operands != ()
-                   for n in prefix):
-                return None
-            if ret.tag not in ('ret', 'ret_safe') or not ret.operands or len(ret.operands) != 1:
-                return None
-            table = ret.operands[0].value
-        return table if isinstance(table, FunctionTable) and table.pointer_type == pointer_type else None
-
-    def table_callback(self, load: Instruction) -> FunctionPointer | None:
-        if not self.active or not load.result_type or not load.result_type.startswith('*const fn '):
-            return None
-        body = self.functions[self.active[-1]][0].body
-        if any(n.arms or n.operands is None or any(isinstance(op.value, tuple) for op in n.operands)
-               for n in body):
-            return None
-        prior: dict[str, Instruction] = {}
-        for n in body:
-            if n is load:
-                break
-            prior[n.number] = n
-        else:
-            return None
-
-        def source(n: Instruction | None) -> Instruction | None:
-            if n is None or n.operands is None or len(n.operands) != 1:
-                return None
-            return prior.get(operand_ref(n.operands[0]))
-
-        def uses(n: Instruction):
-            return [(user, index) for user in body for index, op in enumerate(user.operands)
-                    if operand_ref(op) == n.number]
-
-        field = source(load)
-        if field is None or not re.fullmatch(r'struct_field_ptr_index_[0-9]+', field.tag):
-            return None
-        read = source(field)
-        cast = source(read)
-        slot = source(cast)
-        if (read is None or read.tag != 'load' or cast is None or cast.tag != 'ptr_cast'
-                or slot is None or slot.tag != 'alloc' or not read.result_type
-                or slot.result_type != '*' + read.result_type or cast.result_type != '*const ' + read.result_type):
-            return None
-        stores = [user for user, index in uses(slot) if user.tag in ('store', 'store_safe') and index == 0]
-        if len(stores) != 1 or len(uses(slot)) != 2 or uses(cast) != [(read, 0)]:
-            return None
-        store = stores[0]
-        if body.index(store) >= body.index(read) or len(store.operands) != 2:
-            return None
-        arg = prior.get(operand_ref(store.operands[1]))
-        if arg is None or arg.tag != 'arg' or arg.result_type != read.result_type or not self.call_sites:
-            return None
-        params = [n for n in body if n.tag == 'arg']
-        table = self.caller_table(params.index(arg), read.result_type)
-        index = int(field.tag.rsplit('_', 1)[1])
-        if table is None or index >= len(table.fields):
-            return None
-        callback = table.fields[index]
-        consumers = uses(load)
-        if (callback.pointer_type != load.result_type or field.result_type != '*const ' + load.result_type
-                or not consumers or any(n.tag != 'call' or i != 0 for n, i in consumers)):
-            return None
-        return callback
-
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[tuple[State, Value]]:
         failure = None
 
@@ -2526,7 +2446,7 @@ class Checker:
         elif tag in ('store', 'store_safe'):
             self.memory_store(state, get(0), get(1))
         elif tag == 'load':
-            callback = self.table_callback(node)
+            callback = self.dispatch.callback(self.active, self.call_sites, node)
             out = Value(constant=callback) if callback else self.typed_load(state, get(1), operands[0])
         elif tag == 'wrap_errunion_err':
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='error') if operands else Value(exit_kind='error')

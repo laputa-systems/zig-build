@@ -65,18 +65,24 @@ def check_provider(stream: Path, source: Path) -> None:
                  if node.tag == 'ret_addr']
     if not addresses or any(node.operands != () or node.result_type != 'usize' for node in addresses):
         raise ValueError('return address must export its usize result with zero operands')
-    for name in ('checked', 'observed'):
+    for name, expected in (('checked', 1), ('observed', 1), ('alternate', 2), ('selected', None)):
         root, = select_roots(functions, source, f'export fn {name}('.encode())
         for strict in (False, True):
             checker = Checker(functions, [], lambda _: '', strict)
             result = checker.check(root)
-            if 'std:mem/Allocator.zig::@6009' in result['contracts'] or result['verdict'] == 'rejected':
-                raise ValueError(f'{name}: unchecked allocation promise or spurious diagnostic: {result}')
-            if result['verdict'] == 'accepted':
-                exits, errors = checker.function(functions[root][0], State(), [], root)
-                if errors or not exits or any(value.poison or value.constant != 1 for _, value in exits):
-                    raise ValueError(f'{name}: callback must write one before returning null')
-    print('custom allocation callback requires its own effect proof', flush=True)
+            if set(result['contracts']) - {'std:lang.zig::@46745'}:
+                raise ValueError(f'{name}: callback proof trusted a declaration: {result}')
+            if expected is None:
+                if result['verdict'] != 'unproven' or 'unresolved-callee' not in result['unproven']:
+                    raise ValueError(f'{name}: mutable table acquired a fixed target: {result}')
+                continue
+            if result['verdict'] != 'accepted':
+                raise ValueError(f'{name}: failed to check the selected callback: {result}')
+            exits, errors = checker.function(functions[root][0], State(), [], root)
+            if errors or not exits or any(value.poison or type(value.constant) is not int
+                                          or value.constant != expected for _, value in exits):
+                raise ValueError(f'{name}: expected the callback to write {expected} before returning null')
+    print('aggregate callbacks preserved the selected target and context write', flush=True)
 
 
 def main() -> None:

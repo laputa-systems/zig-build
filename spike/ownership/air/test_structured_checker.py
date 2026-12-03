@@ -329,6 +329,26 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
         self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
 
+    def test_vector_reduction_keeps_uncertain_or_mismatched_lanes_unproven(self):
+        for lanes, expected in (
+            ((Value(constant=255), Value(constant=2)), 1),
+            ((Value(constant=True), Value(constant=2)), None),
+            ((Value(constant=256), Value(constant=2)), None),
+            ((Value(constant=1, poison=True), Value(constant=2)), None),
+            ((Value(constant=1, initialization='partial'), Value(constant=2)), None),
+            ((Value(constant=1),), None),
+            ((Value(frozenset({Token('p', (), (1, 1))}), constant=1), Value(constant=2)), None),
+        ):
+            arg = Instruction('0', 'arg', '', [], operands=(), result_type='@Vector(2, u8)')
+            op = Instruction('1', 'reduce', '', [], operands=(Operand('ref', '0'),), result_type='u8',
+                             vector_operation='Add')
+            checker = Checker({'example': [Function('example', [], [arg, op])]}, [], lambda _: '')
+            checker.active = ['example']
+            state = State(env={'0': aggregate(lanes)})
+            checker.instruction(state, op, 'example', 1)
+            self.assertEqual(state.env['1'].constant, expected)
+            self.assertEqual('vector-operands' in checker.unproven, expected is None)
+
     def test_payload_slot_requires_private_storage_and_all_fields_initialized(self):
         def inst(number, tag, *refs, ty=None, fields=None):
             return Instruction(str(number), tag, '', [], operands=tuple(Operand('ref', str(i)) for i in refs),

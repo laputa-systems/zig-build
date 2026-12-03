@@ -71,6 +71,21 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_vector_operations_validate_operator_and_operand_count(self):
+        operand = {'constant': 0, 'type': 'u8'}
+        reduce = dict(NODE, tag='reduce', operands=[operand], result_type='u8', vector_operation='Add')
+        cmp = dict(NODE, tag='cmp_vector', operands=[operand, operand], result_type='@Vector(8, bool)', vector_operation='lt')
+        def read(version, node):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])
+
+        for op in (cmp, reduce):
+            self.assertEqual(read(13, op)[FUNCTION_ID][0].body[0].vector_operation, op['vector_operation'])
+            for invalid in (dict(op, operands=[]), dict(op, vector_operation='unrecognized'), dict(op, vector_operation=None)):
+                with self.assertRaises(ValueError):
+                    read(13, invalid)
+            with self.assertRaises(ValueError):
+                read(12, op)
+
     def test_error_union_payload_field_count_is_versioned_and_bounded(self):
         slot = dict(NODE, tag='ret_ptr', result_type='*error{Skip}!Pair')
         setter = dict(NODE, index=1, tag='errunion_payload_ptr_set', result_type='*Pair',

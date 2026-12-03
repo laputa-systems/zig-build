@@ -1,0 +1,52 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -643,7 +643,22 @@
+         .ret, .ret_safe, .ret_load, .is_null, .is_non_null, .is_null_ptr,
+         .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
+         .set_err_return_trace, .is_named_enum_value => try writeRef(out, data.un_op, zcu, false, refs),
+-        .int_cast, .int_cast_safe, .not, .clz => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .splat, .array_to_vector, .int_cast, .int_cast_safe, .not, .clz => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .cmp_vector => {
++            const cmp = air.extraData(Air.VectorCmp, data.ty_pl.payload).data;
++            try writeRef(out, cmp.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, cmp.rhs, zcu, false, refs);
++        },
++        .select => {
++            const values = air.extraData(Air.Bin, data.pl_op.payload).data;
++            try writeRef(out, data.pl_op.operand, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, values.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, values.rhs, zcu, false, refs);
++        },
++        .reduce => try writeRef(out, data.reduce.operand, zcu, false, refs),
+         .max, .min, .bit_or, .xor, .div_trunc, .shl => {
+             try writeRef(out, data.bin_op.lhs, zcu, false, refs);
+             try out.writeByte(',');
+@@ -741,6 +756,14 @@
+     } else if (tag == .bit_cast or tag == .bit_cast_safe) {
+         try out.writeAll(",\"integer_cast\":");
+         try writeIntegerCast(air, out, index, zcu);
++    }
++    if (tag == .cmp_vector or tag == .reduce) {
++        const operation = if (tag == .cmp_vector)
++            @tagName(air.extraData(Air.VectorCmp, data.ty_pl.payload).data.compareOperator())
++        else
++            @tagName(data.reduce.operation);
++        try out.writeAll(",\"vector_operation\":");
++        try std.json.Stringify.value(operation, .{}, out);
+     }
+     if (tag == .errunion_payload_ptr_set) {
+         try out.writeAll(",\"payload_fields\":");
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 12),
++        .version = @as(u8, 13),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

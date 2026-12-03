@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -337,6 +337,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         payload_slot = version >= 12 and raw.get('tag') == 'errunion_payload_ptr_set'
         if payload_slot:
             fields = INSTRUCTION_FIELDS | {'payload_fields'}
+        vector_op = version >= 13 and raw.get('tag') in ('cmp_vector', 'reduce')
+        if vector_op:
+            fields = INSTRUCTION_FIELDS | {'vector_operation'}
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -363,6 +366,12 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
         operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, table=version >= 9)
                          for index, item in enumerate(operands))
+        operation = None
+        if vector_op:
+            operation = _string(raw['vector_operation'], 'vector operation')
+            valid = ('eq', 'neq', 'lt', 'lte', 'gt', 'gte') if tag == 'cmp_vector' else ('And', 'Or', 'Xor', 'Min', 'Max', 'Add', 'Mul')
+            if operation not in valid or arms or len(operands) != (2 if tag == 'cmp_vector' else 1):
+                raise ValueError('invalid vector operation')
         payload_fields = None
         if payload_slot:
             if len(operands) != 1 or arms or not isinstance(raw['result_type'], str):
@@ -393,7 +402,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
                                 integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
-                                parameter_index=parameter_index, payload_fields=payload_fields,
+                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation,
                                 field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 

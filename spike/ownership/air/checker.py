@@ -1,4 +1,5 @@
 import dataclasses
+import operator
 import re
 from collections.abc import Callable, Iterable
 from typing import Literal, NotRequired, TypedDict
@@ -717,6 +718,51 @@ class Checker:
                     pending.extend(arm)
             self.result_types[name] = types
         return self.result_types[name].get(ref)
+
+    def vector(self, state: State, node: Instruction, operands: tuple[InputOperand, ...]) -> Value:
+        types = [self.source_type(op) for op in operands]
+        values = [self.value(state, op) for op in operands]
+        tag = node.tag
+        vector_type = types[0] if tag in ('reduce', 'cmp_vector') and types else node.result_type
+        shape = re.fullmatch(r'@Vector\(([1-9][0-9]{0,3}), (u[0-9]{1,4})\)', vector_type or '')
+        if not shape:
+            return Value(poison=True)
+        count, element_type = int(shape[1]), shape[2]
+        bits = unsigned_width(element_type)
+        if not bits or count > REGION_LIMIT:
+            return Value(poison=True)
+        limit = 1 << bits
+        mask_type = f'@Vector({count}, bool)'
+
+        def scalar_lane(value: Value, boolean: bool) -> bool:
+            return (value.exit_kind == 'normal' and value.initialization == 'definite' and not value.poison and not value.tokens and not value.fields
+                    and (type(value.constant) is bool if boolean else type(value.constant) is int and 0 <= value.constant < limit))
+
+        def vector_lanes(value: Value, boolean: bool = False) -> bool:
+            return (value.exit_kind == 'normal' and value.initialization == 'definite' and not value.poison and not value.tokens
+                    and len(value.fields) == count and all(scalar_lane(field, boolean) for field in value.fields))
+
+        if tag == 'splat' and types == [element_type] and scalar_lane(values[0], False):
+            return aggregate((values[0],) * count)
+        if tag == 'array_to_vector' and types == [f'[{count}]{element_type}'] and vector_lanes(values[0]):
+            return aggregate(values[0].fields)
+        if tag == 'select' and types == [mask_type, vector_type, vector_type]:
+            mask, left, right = values
+            if vector_lanes(mask, True) and vector_lanes(left) and vector_lanes(right):
+                return aggregate(tuple(a if bit.constant else b for bit, a, b in zip(mask.fields, left.fields, right.fields)))
+        if tag == 'reduce' and types == [vector_type] and node.result_type == element_type and vector_lanes(values[0]):
+            if node.vector_operation == 'Add':
+                return Value(constant=sum(field.constant for field in values[0].fields) % limit)
+        if types == [vector_type, vector_type] and all(vector_lanes(value) for value in values):
+            pairs = zip(values[0].fields, values[1].fields)
+            if tag == 'sub_wrap':
+                return aggregate(tuple(Value(constant=(a.constant - b.constant) % limit) for a, b in pairs))
+            if tag == 'cmp_vector' and node.result_type == mask_type:
+                compare = {'lt': operator.lt, 'lte': operator.le, 'eq': operator.eq, 'neq': operator.ne,
+                           'gt': operator.gt, 'gte': operator.ge}.get(node.vector_operation)
+                if compare:
+                    return aggregate(tuple(Value(constant=compare(a.constant, b.constant)) for a, b in pairs))
+        return Value(poison=True)
 
     def scalar(self, state: State, tag: str, operands: Iterable[InputOperand]) -> Value:
         operands = tuple(operands)
@@ -2577,6 +2623,11 @@ class Checker:
                 out = Value(poison=True)
             else:
                 out = base
+        elif node.operands is not None and (tag in ('cmp_vector', 'select', 'reduce', 'array_to_vector', 'splat')
+                                            or tag == 'sub_wrap' and (node.result_type or '').startswith('@Vector(')):
+            out = self.vector(state, node, operands)
+            if out.poison:
+                self.unknown('vector-operands')
         elif tag == 'errunion_payload_ptr_set' and node.operands is not None:
             base = get(0)
             body = self.dispatch.body(self.active[-1]) if self.active else None

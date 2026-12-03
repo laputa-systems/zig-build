@@ -3215,7 +3215,11 @@ def rename_region(state: State, old: str, new: str):
         extent = state.extent.pop(old)
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
     for region, provider in tuple(state.allocation_providers.items()):
-        if provider is not None and provider.region == old:
+        if provider is None:
+            continue
+        if existed and provider.region in (old, new):
+            state.allocation_providers[region] = None
+        elif provider.region == old:
             state.allocation_providers[region] = dataclasses.replace(provider, region=new)
     if old in state.allocation_providers or (existed and new in state.allocation_providers):
         provider = state.allocation_providers.pop(old, None)

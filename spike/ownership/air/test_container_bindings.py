@@ -407,6 +407,16 @@ class ContainerBindingsTests(unittest.TestCase):
         self.assertFalse(checker.unproven)
         self.assertIn(region, renamed.status)
 
+        for original, destination in (('stack:allocator', 'stack:moved'), ('stack:moved', 'stack:allocator')):
+            collision = clone_state(state)
+            collision.kind['stack:moved'] = 'stack'
+            rename_state(collision, original, destination)
+            merged_handle = Value(frozenset({Token(destination, (), (2, 2))}), constant=handle.constant)
+            checker.free(collision, allocated, merged_handle, 'many', (3, 3))
+            self.assertIn('unproven-allocation-provider', checker.unproven)
+            self.assertNotIn(region, collision.status)
+            checker.unproven.clear()
+
         replaced = Value(handle.tokens, constant=AllocatorHandle('std:heap/ArenaAllocator.zig::@1050'))
         subobject = Value(frozenset({Token('stack:allocator', (('field', 1),), (1, 1))}), constant=handle.constant)
         for wrong_handle in (replaced, subobject):

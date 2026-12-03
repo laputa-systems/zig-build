@@ -8,7 +8,7 @@ from pathlib import Path
 from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
-from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from parser import FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from table_dispatch import TableDispatch
 from structured import read_export
 
@@ -20,6 +20,32 @@ CONSTRUCTOR_ID = 'f' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_recovered_parent_retains_lifetime_and_borrow_identity(self):
+        origin = FieldOrigin('e' * 64, 1)
+        field = Instruction('1', 'struct_field_ptr_index_1', '', [], operands=(Operand('ref', '0'),),
+                            source=SourceLocation('parent.zig', 2, 1), result_type='*u32', field_origin=origin)
+        recover = Instruction('2', 'field_parent_ptr', '', [], operands=(Operand('ref', '1'), Operand('constant', 1, 'u32')),
+                              source=SourceLocation('parent.zig', 3, 1), result_type='*Packet', field_origin=origin)
+        parent = Token('heap:node', (), (1, 4), 'parent-loan')
+        for strict in (False, True):
+            checker = Checker({}, [], lambda _: '', strict)
+            state = State(env={'0': Value(frozenset({parent}))}, kind={'heap:node': 'heap'})
+            checker.instruction(state, field, 'frame', 1)
+            checker.instruction(state, recover, 'frame', 1)
+            recovered = state.env['2']
+            self.assertEqual(recovered.tokens, frozenset({parent}))
+            self.assertFalse(checker.unproven)
+            state.status[parent.region] = (4, 2)
+            state.loc = (5, 3)
+            checker.use(state, recovered)
+            self.assertIn(('R1', parent.borrow, (4, 2), state.loc), checker.violations)
+            if strict:
+                child, = state.env['1'].tokens
+                state.suspended[child] = ('definite', (4, 1))
+                checker.instruction(state, recover, 'frame', 1)
+                self.assertIn('field-parent-provenance', checker.unproven)
+                self.assertFalse(state.env['2'].tokens)
+
     def test_return_slot_rejects_an_unaccounted_write(self):
         def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
             return Instruction(str(index), tag, '', [], result_type=result, operands=operands)

@@ -130,6 +130,23 @@ class StructuredTests(unittest.TestCase):
             with self.subTest(malformed=malformed), self.assertRaises(ValueError):
                 switch(malformed)
 
+    def test_field_origin_requires_the_exported_projection_index(self):
+        origin = {'container': 'e' * 64, 'index': 1}
+        arg = dict(NODE, tag='arg', result_type='*Header')
+        project = dict(NODE, index=1, tag='field_parent_ptr', result_type='*Packet',
+                       operands=[{'ref': 0}, {'constant': 1, 'type': 'u32'}], field_origin=origin)
+        def records(node, version=10):
+            return [dict(HEADER, version=version), dict(FUNC, binding=None, body=[arg, node]), FOOTER]
+        functions = self.parse(records(project))
+        self.assertEqual(functions[FUNCTION_ID][0].body[1].field_origin.container, origin['container'])
+        for change in ({'field_origin': dict(origin, index=0)}, {'field_origin': dict(origin, index=True)},
+                       {'field_origin': dict(origin, container='invalid')}, {'result_type': 'u32'},
+                       {'operands': [{'ref': 0}]}, {'tag': 'ptr_cast'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.parse(records(dict(project, **change)))
+        with self.assertRaises(ValueError):
+            self.parse(records(project, version=9))
+
     def test_function_table_requires_complete_target_bodies(self):
         pointer = '*const fn () void'
         field = {'function': 'd' * 64, 'type': pointer}

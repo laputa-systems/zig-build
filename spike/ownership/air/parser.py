@@ -70,6 +70,12 @@ class IntegerCast:
 type SwitchCases = tuple[tuple[tuple[int, int], ...], ...]
 
 
+@dataclasses.dataclass(frozen=True, order=True)
+class FieldOrigin:
+    container: str
+    index: int
+
+
 @dataclasses.dataclass
 class Instruction:
     number: str
@@ -83,6 +89,7 @@ class Instruction:
     origin: str | None = None
     switch_cases: SwitchCases | None = None
     integer_cast: IntegerCast | None = None
+    field_origin: FieldOrigin | None = None
 
 
 @dataclasses.dataclass

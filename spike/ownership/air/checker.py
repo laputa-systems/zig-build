@@ -10,7 +10,7 @@ if __package__:
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, Operand
+    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
@@ -18,7 +18,7 @@ else:
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, Operand
+    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -89,7 +89,14 @@ class AllocatorHandle:
     marker: str = ''
 
 
-type Constant = bool | int | str | AllocatorHandle | ErrorName | FunctionPointer | FunctionTable | None
+@dataclasses.dataclass(frozen=True, order=True)
+class ProjectedField:
+    origin: FieldOrigin
+    parent_borrow: Location
+    parent_identity: str
+
+
+type Constant = bool | int | str | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
 
 
 @dataclasses.dataclass
@@ -506,6 +513,7 @@ class FieldAddress:
     location: Location
     field: int
     site: str
+    origin: FieldOrigin | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -540,7 +548,7 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
         if node.tag == 'load':
             path.append(ReadThrough(location, node.result_type))
         elif match := re.fullmatch(r'struct_field_ptr_index_([0-9]+)', node.tag):
-            path.append(FieldAddress(location, int(match[1]), node.number))
+            path.append(FieldAddress(location, int(match[1]), node.number, node.field_origin))
         else:
             return None
         current = address
@@ -561,9 +569,14 @@ def cast_array(value: Value, array: ArrayPointer | None) -> Value:
     return dataclasses.replace(value, array=None) if value.array is not None and value.array != array else value
 
 
-def project_field(base: Value, field: int, location: Location, identity: str) -> Value:
+def project_field(base: Value, field: int, location: Location, identity: str, origin: FieldOrigin | None) -> Value:
+    witness = None
+    if origin is not None and origin.index == field and len(base.tokens) == 1 and not base.poison and base.initialization == 'definite':
+        parent, = base.tokens
+        if not parent.region.endswith(SUMMARY) and all(step[1] != '?' for step in parent.path):
+            witness = ProjectedField(origin, parent.borrow, parent.identity)
     return Value(frozenset(Token(t.region, t.path + (('field', field),), location, identity)
-                           for t in base.tokens), poison=base.poison)
+                           for t in base.tokens), poison=base.poison, initialization=base.initialization, constant=witness)
 
 
 def source_line(source: str, function: str) -> int:
@@ -2038,7 +2051,7 @@ class Checker:
                 if isinstance(step, ReadThrough):
                     value = self.typed_load(state, value, step.result_type)
                 else:
-                    value = project_field(value, step.field, step.location, frame + ':' + step.site)
+                    value = project_field(value, step.field, step.location, frame + ':' + step.site, step.origin)
                 value = self.bound_tokens(value)
             state.env[summary.result_ref] = value
             leftover = self.instruction(state, summary.terminator, frame, baseline)
@@ -2529,6 +2542,8 @@ class Checker:
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
             out = self.field_address(state, node, get(1), int(tag.rsplit('_', 1)[1]), frame)
+        elif tag == 'struct_field_ptr' and node.field_origin is not None:
+            out = self.field_address(state, node, get(1), node.field_origin.index, frame)
         elif tag in ('struct_field_ptr', 'ptr_elem_ptr', 'slice_elem_ptr'):
             if self.strict and node.number in state.env:
                 self.unknown('loop-borrow-reuse')
@@ -2862,6 +2877,18 @@ class Checker:
             self.use(state, get(0), write=tag == 'set_union_tag')
         elif tag == 'int_from_ptr':
             out = Value()
+        elif tag == 'field_parent_ptr' and node.field_origin is not None:
+            field = get(0)
+            witness = field.constant
+            if (isinstance(witness, ProjectedField) and witness.origin == node.field_origin and len(field.tokens) == 1
+                    and not field.poison and field.initialization == 'definite'):
+                token, = field.tokens
+                if (token.path[-1:] == (('field', witness.origin.index),) and not token.region.endswith(SUMMARY)
+                        and token not in state.suspended):
+                    out = Value(frozenset({Token(token.region, token.path[:-1], witness.parent_borrow, witness.parent_identity)}))
+            if not out.tokens:
+                self.unknown('field-parent-provenance')
+                out.poison = True
         elif tag in ('ptr_from_int', 'assembly', 'field_parent_ptr', 'atomic_rmw', 'cmpxchg_strong', 'cmpxchg_weak'):
             self.unknown('unsupported:' + tag)
             out.poison = True
@@ -2891,6 +2918,10 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
+        if (isinstance(out.constant, ProjectedField) and not tag.startswith('struct_field_ptr')
+                and tag not in ('load', 'ptr_cast', 'wrap_optional', 'optional_payload', 'wrap_errunion_payload',
+                                'unwrap_errunion_payload', 'struct_field_val', 'agg_field_val')):
+            out = dataclasses.replace(out, constant=None)
         self.bind_result(state, node.number, out)
         return [state]
 
@@ -2905,7 +2936,7 @@ class Checker:
     def field_address(self, state: State, node: Instruction, base: Value, field: int, frame: str) -> Value:
         if self.strict and node.number in state.env:
             self.unknown('loop-borrow-reuse')
-        return project_field(base, field, state.loc, frame + ':' + node.number)
+        return project_field(base, field, state.loc, frame + ':' + node.number, node.field_origin)
 
     def bind_result(self, state: State, number: str, out: Value) -> None:
         if len(state.kind) > REGION_LIMIT:

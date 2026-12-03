@@ -6,13 +6,15 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import DefinitionBinding, ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from .parser import DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 else:
-    from parser import DefinitionBinding, ExternalFunction, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from parser import DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
 
 
 INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
 SWITCH_FIELDS = INSTRUCTION_FIELDS | {'switch_cases'}
+FIELD_TAGS = {'struct_field_ptr', 'field_parent_ptr', *(f'struct_field_ptr_index_{i}' for i in range(4))}
+FIELD_FIELDS = INSTRUCTION_FIELDS | {'field_origin'}
 CAST_FIELDS = INSTRUCTION_FIELDS | {'integer_cast'}
 
 
@@ -77,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -296,6 +298,27 @@ def _switch_cases(value: object, arms: int) -> SwitchCases | None:
     return tuple(cases) if complete else None
 
 
+def _field_origin(value: object, tag: str, operands: tuple[Operand, ...], result_type: object) -> FieldOrigin | None:
+    direct = tag.startswith('struct_field_ptr_index_')
+    if len(operands) != (1 if direct else 2):
+        raise ValueError('invalid field pointer operands')
+    if direct:
+        index = int(tag[-1])
+    else:
+        field = operands[1]
+        if field.kind != 'constant' or field.type_name != 'u32' or type(field.value) is not int or not 0 <= field.value < 2**32:
+            raise ValueError('invalid field pointer index')
+        index = field.value
+    if value is None:
+        return None
+    if not isinstance(result_type, str) or not result_type.startswith('*'):
+        raise ValueError('field origin requires a pointer result')
+    origin = _object(value, 'field origin')
+    if origin.keys() != {'container', 'index'} or type(origin['index']) is not int or origin['index'] != index:
+        raise ValueError('invalid field origin index')
+    return FieldOrigin(_sha256(origin['container'], 'field container identity'), index)
+
+
 def _body(value: object, indices: set[str], references: set[str], functions: set[tuple[str, str | None]], version: int) -> list[Instruction]:
     if not isinstance(value, list):
         raise ValueError('body must be an array')
@@ -305,6 +328,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         labeled_switch = version >= 8 and raw.get('tag') == 'switch_br'
         typed_cast = version >= 8 and raw.get('tag') in ('bit_cast', 'bit_cast_safe')
         fields = SWITCH_FIELDS if labeled_switch else CAST_FIELDS if typed_cast else INSTRUCTION_FIELDS
+        field_pointer = version >= 10 and raw.get('tag') in FIELD_TAGS
+        if field_pointer:
+            fields = FIELD_FIELDS
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -349,7 +375,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 operands=operands, source=_source(raw['source']),
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
-                                integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None))
+                                integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
+                                field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 
 

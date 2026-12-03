@@ -61,6 +61,10 @@ def check_pair(stream: Path, source: Path) -> None:
 
 def check_provider(stream: Path, source: Path) -> None:
     functions, _ = read_export(stream)
+    addresses = [node for bodies in functions.values() for fn in bodies for node in instructions(fn.body)
+                 if node.tag == 'ret_addr']
+    if not addresses or any(node.operands != () or node.result_type != 'usize' for node in addresses):
+        raise ValueError('return address must export its usize result with zero operands')
     for name in ('checked', 'observed'):
         root, = select_roots(functions, source, f'export fn {name}('.encode())
         for strict in (False, True):

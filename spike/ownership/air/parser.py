@@ -83,6 +83,12 @@ class CompareExchangeOrder:
     failure: str
 
 
+@dataclasses.dataclass(frozen=True, order=True)
+class UnionField:
+    index: int
+    payload_type: str
+
+
 @dataclasses.dataclass
 class Instruction:
     number: str
@@ -102,6 +108,8 @@ class Instruction:
     vector_operation: str | None = None
     alignment_bytes: int | None = None
     atomic_order: CompareExchangeOrder | None = None
+    union_field: UnionField | None = None
+    union_member: int | None = None
 
 
 @dataclasses.dataclass

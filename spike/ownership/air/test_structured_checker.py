@@ -5,10 +5,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
-from parser import FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from parser import UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from test_container_bindings import debug_provider_functions
 from table_dispatch import TableDispatch
 from structured import read_export
@@ -32,6 +32,38 @@ def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_union_payload_retag_alias_replacement_and_join(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'slot': 'stack'})
+        token = Token('slot', (), (1, 1))
+        slot = Value(frozenset({token}))
+        def field_pointer(index):
+            return Value(frozenset({dataclasses.replace(token, path=(('field', index),))}))
+
+        def tag(number, index):
+            field = ActiveUnionField('Choice', number, 'Tag', UnionField(index, '[]const u8'))
+            return Value(fields=(Value(poison=True),) * (index + 1), constant=field, poison=True)
+
+        first, second = tag(17, 1), tag(91, 2)
+        checker.memory_store(state, slot, first)
+        checker.memory_store(state, field_pointer(1), Value(length=3), store_type='[]const u8')
+        original = checker.memory_load(state, slot)
+        self.assertFalse(original.poison)
+        self.assertEqual(original.fields[1].length, 3)
+        checker.memory_store(state, slot, second)
+        self.assertTrue(checker.memory_load(state, field_pointer(1)).poison)
+        checker.memory_store(state, field_pointer(2), Value(length=8), store_type='[]const u8')
+        current = checker.memory_load(state, slot)
+        self.assertEqual(current.fields[2].length, 8)
+        self.assertTrue(union((original, current)).poison)
+        checker.memory_store(state, field_pointer(1), Value(length=19), store_type='[]const u8')
+        overwritten = checker.memory_load(state, slot)
+        self.assertTrue(overwritten.poison)
+        self.assertIsNone(overwritten.constant)
+        checker.memory_store(state, slot, first)
+        checker.memory_store(state, field_pointer(1), Value(constant=2), store_type='usize')
+        self.assertTrue(checker.memory_load(state, slot).poison)
+
     def test_word_window_loses_facts_on_alias_writes_and_joins(self):
         checker = Checker({}, [], lambda _: '')
         field = (('field', 2),)
@@ -1479,7 +1511,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 probe.env['0'] = value
                 if change == 'aged':
                     rename_state(probe, storage.region, storage.region + '#summary')
-                (_, selected), _ = checker.branch_states(probe, branch, branch.operands[0])
+                (_, selected), _ = checker.branch_states(probe, branch, branch.operands[0], 'probe')
                 selected_union = selected.env['0']
                 checker.unproven.clear()
                 if selected_union.poison:

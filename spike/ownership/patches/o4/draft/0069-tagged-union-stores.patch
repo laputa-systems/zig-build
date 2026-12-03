@@ -1,0 +1,63 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -709,7 +709,7 @@
+             try out.writeByte(',');
+             try writeRef(out, operands.rhs, zcu, false, refs);
+         },
+-        .store, .store_safe, .add, .add_safe, .add_wrap, .sub, .sub_safe,
++        .store, .store_safe, .set_union_tag, .add, .add_safe, .add_wrap, .sub, .sub_safe,
+         .sub_wrap, .mul, .mul_safe, .mul_wrap, .cmp_eq, .cmp_neq, .cmp_lt,
+         .cmp_lte, .cmp_gt, .cmp_gte, .shr, .array_elem_val, .slice_elem_val,
+         .ptr_elem_val, .memcpy, .memmove, .memset, .memset_safe => {
+@@ -803,6 +803,40 @@
+             @tagName(data.reduce.operation);
+         try out.writeAll(",\"vector_operation\":");
+         try std.json.Stringify.value(operation, .{}, out);
++    }
++    if (tag == .agg_field_val) {
++        const field = air.extraData(Air.StructField, data.ty_pl.payload).data;
++        const ip = &zcu.intern_pool;
++        const aggregate = air.typeOf(field.struct_operand, ip);
++        const number: ?i128 = number: {
++            if (aggregate.zigTypeTag(zcu) != .@"union") break :number null;
++            const tag_type = aggregate.unionTagType(zcu) orelse break :number null;
++            const values = ip.loadEnumType(tag_type.toIntern()).field_values;
++            if (values.len == 0) break :number field.field_index;
++            const integer = ip.indexToKey(values.get(ip)[field.field_index]).int;
++            break :number switch (integer.storage) {
++                inline .u64, .i64 => |value| value,
++                .big_int => null,
++            };
++        };
++        try out.writeAll(",\"union_member\":");
++        try std.json.Stringify.value(number, .{}, out);
++    }
++    if (tag == .set_union_tag) {
++        const ip = &zcu.intern_pool;
++        const union_type = air.typeOf(data.bin_op.lhs, ip).childType(zcu);
++        const field = field: {
++            const value = data.bin_op.rhs.toInterned() orelse break :field null;
++            const tag_type = union_type.unionTagType(zcu) orelse break :field null;
++            if (ip.indexToKey(value) != .enum_tag or ip.typeOf(value) != tag_type.toIntern()) break :field null;
++            break :field union_type.unionTagFieldIndex(.fromInterned(value), zcu);
++        };
++        try out.writeAll(",\"union_field\":");
++        if (field) |field_index| {
++            try out.print("{{\"index\":{d},\"type\":", .{field_index});
++            try writeType(out, zcu, union_type.unionFieldTypeByIndex(field_index, zcu));
++            try out.writeByte('}');
++        } else try out.writeAll("null");
+     }
+     if (tag == .cmpxchg_strong or tag == .cmpxchg_weak) {
+         const cmp = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 16),
++        .version = @as(u8, 17),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

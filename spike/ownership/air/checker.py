@@ -11,7 +11,7 @@ if __package__:
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand
+    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, UnionField
 else:
     from contracts import match as contract_match
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
@@ -19,7 +19,7 @@ else:
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand
+    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, UnionField
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -149,7 +149,17 @@ class UnionPayload:
                                                        for index, field in enumerate(value.fields)))
 
 
-type Constant = AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
+@dataclasses.dataclass(frozen=True, order=True)
+class ActiveUnionField:
+    union_type: str
+    number: int
+    tag_type: str
+    field: UnionField
+    group_source: tuple[str, str] | None = None
+    group_labels: tuple[tuple[int, int], ...] = ()
+
+
+type Constant = ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
 
 
 @dataclasses.dataclass
@@ -202,6 +212,8 @@ def union(values: Iterable[Value]) -> Value:
     kinds = {v.exit_kind for v in values}
     slice_lengths = {v.length for v in values}
     constants = {(type(v.constant).__name__, v.constant) for v in values}
+    if (absent or len(constants) != 1) and any(isinstance(v.constant, ActiveUnionField) for v in values):
+        return Value(frozenset(t for v in values for t in v.tokens), poison=True)
     initializations = {v.initialization for v in values}
     arrays = {v.array for v in values}
     exit_kind = kinds.pop() if len(kinds) == 1 and not absent else 'unknown' if kinds - {'normal'} else 'normal'
@@ -1392,6 +1404,9 @@ class Checker:
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
         value = self.memory_load(state, address)
         view = address.constant
+        if isinstance(value.constant, ActiveUnionField) and value.constant.union_type != operand_type(result_type):
+            self.unknown('union-storage-type')
+            return Value(value.tokens, poison=True)
         if (isinstance(view, NamedCallbackSlot) and len(address.tokens) == 1 and not address.poison
                 and address.initialization == 'definite' and operand_type(result_type) == view.callback.pointer_type):
             token, = address.tokens
@@ -1442,7 +1457,7 @@ class Checker:
                 pending.extend(arm)
         return False
 
-    def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
+    def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False, store_type: str | None = None):
         forget_written_bytes(state, pointer)
         def embedded_arenas(candidate: Value) -> set[str]:
             markers = {candidate.constant} if isinstance(candidate.constant, str) and candidate.constant in state.arena_slots else set()
@@ -1488,7 +1503,7 @@ class Checker:
             if (unknown_index and not definite) or len(pointer.tokens) != 1 or token.region.endswith(SUMMARY):
                 stored = dataclasses.replace(value, initialization='partial')
             if strong:
-                write_cell(state.memory, token.region, token.path, stored)
+                write_cell(state.memory, token.region, token.path, stored, store_type=store_type)
             else:
                 write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), stored]))
         if pointer.poison or not pointer.tokens:
@@ -2393,7 +2408,7 @@ class Checker:
                 continue
             state.assumptions.pop(guard.branch.number, None)
             state.loc = instruction_location(guard.branch)
-            for index, seed in self.branch_states(state, guard.branch, guard.predicate):
+            for index, seed in self.branch_states(state, guard.branch, guard.predicate, frame):
                 if not self.visit():
                     continue
                 if (index == 0) == guard.returns_on_true:
@@ -2410,7 +2425,7 @@ class Checker:
             self.drop_dead_ssa(output, guard.site)
         return outputs
 
-    def branch_states(self, state: State, branch: Instruction, predicate: InputOperand | None) -> Iterable[tuple[int, State]]:
+    def branch_states(self, state: State, branch: Instruction, predicate: InputOperand | None, frame: str) -> Iterable[tuple[int, State]]:
         ref = operand_ref(predicate) if predicate is not None else None
         known = self.value(state, predicate) if predicate is not None else Value()
         truth = state.assumptions.get(ref) if ref is not None else None
@@ -2445,7 +2460,11 @@ class Checker:
                         if source is not None and source in seed.env:
                             value = seed.env[source]
                             group = value.constant
-                            seed.env[source] = group.select(value, labels) if isinstance(group, UnionPayload) else Value(poison=True)
+                            if isinstance(group, ActiveUnionField) and not value.poison and group.number == number:
+                                selected = dataclasses.replace(group, group_source=(frame, source), group_labels=labels)
+                                seed.env[source] = dataclasses.replace(value, constant=selected)
+                            else:
+                                seed.env[source] = group.select(value, labels) if isinstance(group, UnionPayload) else Value(poison=True)
             yield index, seed
 
     def visit(self) -> bool:
@@ -2745,7 +2764,10 @@ class Checker:
             update = self.word_write(state, address, value) if (node.operands is not None
                 and self.source_type(operands[0]) == '*u16' and isinstance(address.constant, WordRange)
                 and address.constant.length == 1) else None
-            self.memory_store(state, address, value)
+            store_type = self.source_type(operands[1]) if node.operands and len(operands) == 2 else None
+            if store_type and self.source_type(operands[0]) != '*' + store_type:
+                store_type = None
+            self.memory_store(state, address, value, store_type=store_type)
             if (node.operands is not None and len(node.operands) == 2 and self.active and self.page_source_reviewed
                     and node.operands[1].kind == 'aggregate'
                     and len(address.tokens) == 1 and not address.poison and address.initialization == 'definite'):
@@ -2910,7 +2932,20 @@ class Checker:
             else:
                 digits = re.findall(r'\d+', field)
                 index = int(digits[-1]) if digits else -1
-            out = base.fields[index] if 0 <= index < len(base.fields) else Value(poison=base.poison)
+            if isinstance(base.constant, ActiveUnionField):
+                active = base.constant
+                member = node.union_member
+                same_field = index == active.field.index and member == active.number
+                grouped = (member is not None and active.group_source == (frame, operand_ref(operands[0]))
+                           and any(low <= member <= high for low, high in active.group_labels))
+                if (not base.poison and node.result_type == active.field.payload_type and (same_field or grouped)
+                        and self.source_type(operands[0]) == active.union_type and active.field.index < len(base.fields)):
+                    out = base.fields[active.field.index]
+                else:
+                    self.unknown('union-payload')
+                    out = Value(poison=True)
+            else:
+                out = base.fields[index] if 0 <= index < len(base.fields) else Value(poison=base.poison)
             if base.initialization == 'partial':
                 out = dataclasses.replace(out, initialization='partial', poison=True, constant=None)
             if not base.fields:
@@ -2964,7 +2999,7 @@ class Checker:
                 self.unknown('unsupported:' + tag)
                 return [state]
             branches = []
-            for index, seed in self.branch_states(state, node, operands[0] if operands else None):
+            for index, seed in self.branch_states(state, node, operands[0] if operands else None, frame):
                 for output in self.walk([seed], node.arms[index], frame, baseline):
                     if not output.flow:
                         output.env[node.number] = Value()
@@ -3221,8 +3256,35 @@ class Checker:
             if (not pointer.poison and pointer.initialization == 'definite' and not wrapped.poison
                     and wrapped.initialization == 'definite' and wrapped.exit_kind in ('success', 'error')):
                 out = Value(constant=(wrapped.exit_kind == 'error') == (tag == 'is_err_ptr'))
-        elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr', 'set_union_tag'):
-            self.use(state, get(0), write=tag == 'set_union_tag')
+        elif tag == 'set_union_tag':
+            pointer = get(0)
+            field = node.union_field
+            stored = Value(poison=True)
+            if (field and field.index < REGION_LIMIT and len(pointer.tokens) == 1 and not pointer.poison
+                    and pointer.initialization == 'definite' and node.operands and node.operands[1].kind == 'constant'):
+                token, = pointer.tokens
+                literal = node.operands[1]
+                pointer_type_name = self.source_type(node.operands[0]) or ''
+                if (state.kind.get(token.region) == 'stack' and token.region not in state.status
+                        and token.region not in state.uncertain and not token.region.endswith(SUMMARY)
+                        and all(kind in ('field', 'payload') and type(index) is int for kind, index in token.path)
+                        and pointer_type_name.startswith('*') and type(literal.value) is int and literal.type_name):
+                    active = ActiveUnionField(pointer_type_name[1:], literal.value, literal.type_name, field)
+                    fields = (Value(poison=True),) * (field.index + 1)
+                    stored = Value(fields=fields, constant=active, poison=field.payload_type != 'void')
+            if stored.constant is None:
+                self.unknown('unsupported:set_union_tag')
+            self.memory_store(state, pointer, stored)
+        elif tag == 'get_union_tag' and isinstance((base := get(0)).constant, ActiveUnionField):
+            active = base.constant
+            if (active.tag_type == node.result_type and self.source_type(operands[0]) == active.union_type
+                    and base.initialization == 'definite' and not base.poison):
+                out = Value(constant=active.number)
+            else:
+                self.unknown('union-discriminant')
+                out = Value(poison=True)
+        elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr'):
+            self.use(state, get(0))
         elif tag == 'int_from_ptr':
             pointer = get(0)
             if (isinstance(pointer.constant, AddressAlignment) and pointer.tokens and not pointer.poison
@@ -3729,7 +3791,7 @@ def read_cell(memory: Memory, region: str, path: Path) -> Value:
     return aggregate(fields)
 
 
-def write_cell(memory: Memory, region: str, path: Path, value: Value):
+def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_type: str | None = None):
     for key in [key for key in memory if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path]:
         del memory[key]
     store_tree(memory, region, path, value)
@@ -3739,7 +3801,15 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value):
         if old is None:
             continue
         step = path[depth]
-        if step == ('slice', 'len'):
+        if isinstance(old.constant, ActiveUnionField):
+            active = old.constant
+            if depth == len(path) - 1 and step == ('field', active.field.index) and store_type == active.field.payload_type:
+                fields = (*old.fields[:-1], value)
+                memory[(region, ancestor)] = Value(value.tokens, fields, constant=active, poison=value.poison,
+                                                    initialization=value.initialization)
+            else:
+                memory[(region, ancestor)] = Value(old.tokens | value.tokens, poison=True)
+        elif step == ('slice', 'len'):
             memory[(region, ancestor)] = dataclasses.replace(old, length='unknown')
         elif step == ('payload', 0) and old.exit_kind == 'success':
             payload = read_cell(memory, region, ancestor + (step,))

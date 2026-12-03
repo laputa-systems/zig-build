@@ -71,6 +71,28 @@ class StructuredTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse([dict(HEADER, version=6), dict(FUNC, binding=binding), FOOTER])
 
+    def test_tagged_union_store_and_projection_validate_numeric_tags_separately_from_field_indices(self):
+        def read(version, node):
+            args = dict(NODE, index=0, tag='arg', parameter_index=0, result_type='*Choice')
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[args, node]), FOOTER])[FUNCTION_ID][0].body[1]
+
+        store = dict(NODE, index=1, tag='set_union_tag', result_type='void',
+                     operands=[{'ref': 0}, {'constant': 91, 'type': 'Tag'}], union_field={'index': 2, 'type': '[]const u8'})
+        proj = dict(NODE, index=1, tag='agg_field_val', result_type='[]const u8',
+                    operands=[{'ref': 0}, {'constant': 1, 'type': 'u32'}], union_member=17)
+        self.assertEqual(read(17, store).union_field.index, 2)
+        self.assertIsNone(read(17, dict(store, union_field=None, operands=[{'ref': 0}] * 2)).union_field)
+        self.assertEqual(read(17, proj).union_member, 17)
+        for bad in (dict(store, union_field={'index': True, 'type': 'void'}),
+                    dict(store, union_field={'index': 2, 'type': ''}),
+                    dict(store, operands=[{'ref': 0}] * 2), dict(store, result_type='u32'),
+                    dict(store, operands=[]), dict(proj, union_member=True), dict(proj, operands=[])):
+            with self.assertRaises(ValueError):
+                read(17, bad)
+        for node in (store, proj):
+            with self.assertRaises(ValueError):
+                read(16, node)
+
     def test_compare_exchange_validates_orders_operands_and_export_version(self):
         orders = {'success': 'acq_rel', 'failure': 'acquire'}
         cmp = dict(NODE, tag='cmpxchg_weak', operands=[{'constant': n} for n in (1, 2, 3)], result_type='?u32', atomic_order=orders)
@@ -211,7 +233,7 @@ class StructuredTests(unittest.TestCase):
 
         def selected(branch, value):
             state = State(env={'arg': value})
-            return [index for index, _ in checker.branch_states(state, branch, predicate)]
+            return [index for index, _ in checker.branch_states(state, branch, predicate, 'probe')]
 
         labels = [[-3, 3, [6, 9]], [42]]
         branch = switch(labels)

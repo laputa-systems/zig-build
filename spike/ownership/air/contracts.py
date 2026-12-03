@@ -3,8 +3,10 @@ from pathlib import Path
 import re
 
 if __package__:
+    from .parser import Function, Operand
     from .container_bindings import match_container_binding
 else:
+    from parser import Function, Operand
     from container_bindings import match_container_binding
 
 def contract_set_digest() -> str:
@@ -133,6 +135,27 @@ DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER = (
     '.canary = 10534666094765928719, .page_size = 131072 })'
     for retain in ('false', 'true')
 )
+
+
+PAGE_ALLOCATOR_SOURCE = 'fe80ca3b6d575caa6066965b23953b10e469bd06f540ca30eca4d89fd8573f0e'
+PAGE_TABLE = 'std:heap/PageAllocator.zig::@406'
+
+
+def has_reviewed_page_table(functions: dict[str, list[Function]]) -> bool:
+    digests = {fn.source_digest for entries in functions.values() for fn in entries
+               if (fn.declaration or '').startswith('std:heap/PageAllocator.zig::')}
+    return digests == {PAGE_ALLOCATOR_SOURCE}
+
+
+def initializes_reviewed_backing(value: Operand, slot_type: str | None) -> bool:
+    if (slot_type not in (DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER)
+            or slot_type != '*' + (value.type_name or '') or value.kind != 'aggregate'
+            or not isinstance(value.value, tuple) or not value.value):
+        return False
+    backing = value.value[0]
+    return (backing.kind == 'aggregate' and backing.type_name == 'mem.Allocator'
+            and backing.value == (Operand('undefined', None, '*anyopaque'),
+                                  Operand('static_address', PAGE_TABLE, '*const mem.Allocator.VTable')))
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,

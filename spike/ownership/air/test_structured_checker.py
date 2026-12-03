@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
-from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
 from parser import FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from table_dispatch import TableDispatch
@@ -725,7 +725,8 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('unknown-provenance', checker.unproven)
 
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
-                         inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE, destroy_type: str = '*u8'):
+                         inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE, destroy_type: str = '*u8',
+                         backing_digest: str = PAGE_ALLOCATOR_SOURCE, backing_table: str = PAGE_TABLE):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -799,6 +800,17 @@ class StructuredCheckerTests(unittest.TestCase):
                  allocator_arg, encode(instruction(1, 'arg', result_type=destroy_type)), unsupported,
              ], 'source_digest': source_digest},
         ]
+        records[1]['body'].insert(1, {
+            'index': 14, 'tag': 'store_safe', 'operands': [
+                {'ref': 13},
+                {'type': DEBUG_ALLOCATOR_RECEIVER[1:], 'aggregate': [
+                    {'type': 'mem.Allocator', 'aggregate': [
+                        {'type': '*anyopaque', 'undefined': True},
+                        {'type': '*const mem.Allocator.VTable', 'static_address': backing_table}]}]}],
+            'arms': [], 'result_type': 'void', 'source': {'file': 'pair.zig', 'line': 1, 'column': 1}, 'origin': None})
+        records.append({'kind': 'func', 'id': 'b' * 64, 'decl': 'std:heap/PageAllocator.zig::@6715',
+                        'file': 'heap/PageAllocator.zig', 'source_digest': backing_digest,
+                        'body': [unsupported]})
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
         footer = {'kind': 'complete', 'functions': len(records) - 1, 'sha256': hashlib.sha256(data).hexdigest()}
         data += (json.dumps(footer) + '\n').encode()
@@ -1616,6 +1628,13 @@ class StructuredCheckerTests(unittest.TestCase):
         result = Checker({fn.name: [fn]}, [], lambda _: '').check(fn.name)
         self.assertEqual(result['verdict'], 'accepted')
         self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
+
+    def test_allocation_requires_the_bound_backing_table_and_source(self):
+        for result in (self.check_allocation(stale=False, backing_digest='0' * 64),
+                       self.check_allocation(stale=False, backing_table='root:other.zig::@406')):
+            self.assertEqual(result['verdict'], 'unproven')
+            self.assertIn('allocator-backing', result['unproven'])
+            self.assertNotIn(CREATE_ID, result['contract_instances'])
 
     def test_unreviewed_destroy_specialization_does_not_get_a_contract(self):
         result = self.check_allocation(stale=True, destroy_type='*u16')

@@ -6,7 +6,7 @@ from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -14,7 +14,7 @@ if __package__:
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -218,6 +218,7 @@ class State:
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
     allocation_providers: dict[str, AllocationProvider | None] = dataclasses.field(default_factory=dict)
     allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
+    reviewed_backings: set[str] = dataclasses.field(default_factory=set)
     word_contents: dict[str, tuple[Path, tuple[int | None, ...]]] = dataclasses.field(default_factory=dict)
     byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
@@ -253,7 +254,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), word_contents=dict(state.word_contents), generation=dict(state.generation), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), word_contents=dict(state.word_contents), reviewed_backings=set(state.reviewed_backings), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
@@ -628,6 +629,7 @@ def source_line(source: str, function: str) -> int:
 class Checker:
     def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None):
         self.functions = functions
+        self.page_source_reviewed = has_reviewed_page_table(functions)
         self.dispatch = TableDispatch(functions)
         self.sqlite = sqlite
         if corpus is not None and not isinstance(corpus, CorpusCapability):
@@ -672,6 +674,11 @@ class Checker:
     def use(self, state: State, value: Value, write: bool = False):
         if value.poison or value.initialization == 'partial':
             self.unknown('unknown-provenance')
+        if write and state.reviewed_backings:
+            if not value.tokens or value.poison or value.initialization != 'definite':
+                state.reviewed_backings.clear()
+            else:
+                state.reviewed_backings.difference_update(token.region for token in value.tokens)
         if write and state.word_contents:
             if value.poison or not value.tokens or value.initialization != 'definite':
                 state.word_contents.clear()
@@ -1929,6 +1936,21 @@ class Checker:
                     if contract is None:
                         contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
                                                         callee.source_digest, node.result_type, parameters)
+        if contract and node.operands is not None:
+            receiver = args[0] if args else Value()
+            if contract[1] == 'allocator-deinit' and callee.source_digest == DEBUG_ALLOCATOR_SOURCE:
+                if (not receiver.tokens or receiver.poison or receiver.initialization != 'definite'
+                        or any(token.path or token.region not in state.reviewed_backings for token in receiver.tokens)):
+                    self.unknown('allocator-backing')
+                    return done(Value(poison=True))
+            for argument in args:
+                if isinstance(argument.constant, AllocatorHandle):
+                    bodies = self.functions.get(argument.constant.constructor, ())
+                    if (len(bodies) == 1 and bodies[0].source_digest == DEBUG_ALLOCATOR_SOURCE
+                            and (not argument.tokens or any(token.path or token.region not in state.reviewed_backings
+                                                           for token in argument.tokens))):
+                        self.unknown('allocator-backing')
+                        return done(Value(poison=True))
         if contract:
             state.word_contents.clear()
             identity, effect, _reason = contract
@@ -2615,6 +2637,14 @@ class Checker:
                 and self.source_type(operands[0]) == '*u16' and isinstance(address.constant, WordRange)
                 and address.constant.length == 1) else None
             self.memory_store(state, address, value)
+            if (node.operands is not None and len(node.operands) == 2 and self.active and self.page_source_reviewed
+                    and node.operands[1].kind == 'aggregate'
+                    and len(address.tokens) == 1 and not address.poison and address.initialization == 'definite'):
+                slot = self.dispatch.body(self.active[-1]).source(node)
+                token, = address.tokens
+                if (slot and slot.tag == 'alloc' and not token.path and not token.region.endswith(SUMMARY)
+                        and state.kind.get(token.region) == 'stack' and initializes_reviewed_backing(node.operands[1], slot.result_type)):
+                    state.reviewed_backings.add(token.region)
             if update:
                 region, field, words = update
                 state.word_contents[region] = field, words
@@ -3401,6 +3431,12 @@ def rename_region(state: State, old: str, new: str):
         state.uncertain.add(new)
     state.status.pop(old, None)
     state.uncertain.discard(old)
+    reviewed = old in state.reviewed_backings
+    state.reviewed_backings.discard(old)
+    if existed or new.endswith(SUMMARY):
+        state.reviewed_backings.discard(new)
+    elif reviewed:
+        state.reviewed_backings.add(new)
     state.word_contents.pop(old, None)
     state.word_contents.pop(new, None)
     if old in state.kind:
@@ -3638,6 +3674,7 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
     if not unreachable:
         return
     for region in unreachable:
+        state.reviewed_backings.discard(region)
         state.word_contents.pop(region, None)
         del state.kind[region]
         state.status.pop(region, None)
@@ -3760,6 +3797,7 @@ def merge_into(target: State, other: State):
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     intersect_facts(target.allocation_lengths, other.allocation_lengths)
+    target.reviewed_backings.intersection_update(other.reviewed_backings)
     intersect_facts(target.word_contents, other.word_contents)
     intersect_facts(target.byte_contents, other.byte_contents)
     intersect_facts(target.list_storage, other.list_storage)
@@ -3852,7 +3890,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
                          repr(summary.table_shape)) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
             tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_providers.items())), tuple(sorted(state.allocation_lengths.items())),
-            tuple(sorted(state.word_contents.items())), tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
+            tuple(sorted(state.reviewed_backings)), tuple(sorted(state.word_contents.items())), tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
             tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),
             tuple(sorted(state.ambiguous_arenas)), state.flow, canonical(state.result, cache),

@@ -57,3 +57,21 @@ export fn selected(change: bool) u8 {
     _ = handle.vtable.alloc(handle.ptr, 1, .@"1", 0);
     return calls;
 }
+
+noinline fn customBacking(comptime replace_after: bool) u8 {
+    var calls: u8 = 0;
+    var debug: std.heap.DebugAllocator(.{}) = .init;
+    if (!replace_after) debug.backing_allocator = counting(&calls);
+    const handle = debug.allocator();
+    if (replace_after) debug.backing_allocator = counting(&calls);
+    _ = handle.create(u8) catch return calls;
+    return 2;
+}
+
+export fn backingBeforeHandle() u8 {
+    return customBacking(false);
+}
+
+export fn backingAfterHandle() u8 {
+    return customBacking(true);
+}

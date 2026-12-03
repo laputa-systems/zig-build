@@ -82,6 +82,14 @@ def check_provider(stream: Path, source: Path) -> None:
             if errors or not exits or any(value.poison or type(value.constant) is not int
                                           or value.constant != expected for _, value in exits):
                 raise ValueError(f'{name}: expected the callback to write {expected} before returning null')
+    for name in ('backingBeforeHandle', 'backingAfterHandle'):
+        root, = select_roots(functions, source, f'export fn {name}('.encode())
+        for strict in (False, True):
+            result = Checker(functions, [], lambda _: '', strict).check(root)
+            if result['verdict'] != 'unproven' or 'allocator-backing' not in result['unproven']:
+                raise ValueError(f'{name}: custom backing effects must remain unproven: {result}')
+            if 'std:mem/Allocator.zig::@6009' in result['contracts']:
+                raise ValueError(f'{name}: applied scalar allocation shortcut to a custom backing allocator')
     print('aggregate callbacks preserved the selected target and context write', flush=True)
 
 

@@ -117,7 +117,7 @@ class ContainerBindingsTests(unittest.TestCase):
         }
         checker = Checker(functions, [], lambda _: '', corpus=CorpusCapability('test', reviewed_fixtures=True))
         checker.active = ['root']
-        state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
+        state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'}, reviewed_backings={'stack:allocator'})
         receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
         debug = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
         handle_call = Instruction('1', 'call', '', [], operands=(Operand('function', debug_id),), result_type='mem.Allocator')

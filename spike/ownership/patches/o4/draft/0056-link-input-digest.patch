@@ -1,0 +1,22 @@
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -89,6 +89,19 @@
+             input_hash.update(&try fileDigest(comp.io, file));
+         }
+     }
++    if (comp.link_inputs.len != 0) {
++        input_hash.update("zig-ownership-link-inputs-v1");
++        for (comp.link_inputs) |input| {
++            input_hash.update(@tagName(input));
++            switch (input) {
++                .object, .archive => |obj| input_hash.update(&.{ @intFromBool(obj.must_link), @intFromBool(obj.hidden) }),
++                .res => {},
++                .dso => |dso| input_hash.update(&.{ @intFromBool(dso.needed), @intFromBool(dso.weak), @intFromBool(dso.reexport), @intFromEnum(dso.fallback_soname) }),
++                .tbd => |tbd| input_hash.update(&.{ @intFromBool(tbd.needed), @intFromBool(tbd.weak), @intFromBool(tbd.reexport) }),
++            }
++            input_hash.update(&try fileDigest(comp.io, input.pathAndFile()[1]));
++        }
++    }
+     const inputs = input_hash.finalResult();
+ 
+     var arena = std.heap.ArenaAllocator.init(comp.gpa);

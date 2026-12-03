@@ -1867,8 +1867,7 @@ class Checker:
             if len(receiver.fields) != 1 or len(receiver.fields[0].fields) != 5:
                 return unsupported('owned-value')
             payload = receiver.fields[0].fields[3]
-            if node.operands is not None and (
-                    receiver.fields[0].fields[4] != payload or payload.poison or payload.initialization != 'definite'
+            if (receiver.fields[0].fields[4] != payload or payload.poison or payload.initialization != 'definite'
                     or len(payload.tokens) != 1 or next(iter(payload.tokens)).region not in state.allocation_providers):
                 return unsupported('owned-value')
             self.free(state, payload, args[1], 'many', state.loc)
@@ -1922,8 +1921,7 @@ class Checker:
                 payload = fresh_value('heap', owners)
                 allocation = next(iter(payload.tokens)).region
                 state.extent[allocation] = 'many'
-                if node.operands is not None:
-                    state.allocation_providers[allocation] = allocation_provider(args[1])
+                state.allocation_providers[allocation] = allocation_provider(args[1])
                 state.byte_regions.add(allocation)
             else:
                 payload = Value(frozenset({Token(region, (), state.loc)}))
@@ -1983,13 +1981,6 @@ class Checker:
                 handle = args[0] if args else None
                 if handle is None or allocation_provider(handle) is None:
                     contract = None
-            if contract and contract[1] in ('sqlite-dupe', 'sqlite-owned-deinit'):
-                handle = args[1] if len(args) > 1 else Value()
-                provider = allocation_provider(handle)
-                if (not isinstance(handle.constant, CallbackAllocatorHandle) or provider is None or provider.path
-                        or provider.region not in state.reviewed_backings or provider.region in state.status
-                        or provider.region in state.uncertain):
-                    contract = None
             if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
                 caller = self.functions[self.active[-1]][0]
                 parameters = tuple(arg.result_type for arg in callee.body if arg.tag == 'arg')
@@ -1999,6 +1990,13 @@ class Checker:
                     if contract is None:
                         contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
                                                         callee.source_digest, node.result_type, parameters)
+        if contract and contract[1] in ('sqlite-dupe', 'sqlite-owned-deinit'):
+            handle = args[1] if len(args) > 1 else Value()
+            provider = allocation_provider(handle)
+            if (not isinstance(handle.constant, CallbackAllocatorHandle) or provider is None or provider.path
+                    or provider.region not in state.reviewed_backings or provider.region in state.status
+                    or provider.region in state.uncertain):
+                contract = None
         if contract and node.operands is not None:
             receiver = args[0] if args else Value()
             if contract[1] == 'allocator-deinit' and callee.source_digest == DEBUG_ALLOCATOR_SOURCE:

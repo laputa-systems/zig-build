@@ -1471,6 +1471,19 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertEqual(storage.region in probe.status, change == 'none')
                 self.assertEqual(bool(checker.unproven), change != 'none')
 
+    def test_text_sqlite_wrappers_require_a_verified_allocator(self):
+        for name in ('root.Row.dupe', 'root.OwnedValue.deinit'):
+            with self.subTest(name=name):
+                ret = Instruction('1', 'ret', '@void_value', [])
+                fn = Function(name, [], [ret])
+                checker = Checker({name: [fn]}, ['root.'], lambda _: '', sqlite=True)
+                checker.active = ['root']
+                context = Value(frozenset({Token('stack:context', (), (1, 1))}))
+                node = Instruction('0', 'call', name, [])
+                checker.call(State(), node, [Value(), context], name, 'root')
+                self.assertNotIn(name, checker.contract_instances)
+                self.assertIn(name, checker.interpreted_instances)
+
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (
             (6554, ('root.OpenOptions',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection', 'sqlite-open'),

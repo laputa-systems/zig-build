@@ -30,6 +30,7 @@ class FunctionPointer:
 class FunctionTable:
     pointer_type: str
     fields: tuple[FunctionPointer, ...]
+    declaration: str = ''
 
 
 @dataclasses.dataclass(frozen=True)

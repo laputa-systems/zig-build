@@ -154,6 +154,12 @@ def reviewed_debug_table(functions: dict[str, list[Function]], table: FunctionTa
         ('remap', 37916, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8'),
         ('free', 38772, 'fn (*anyopaque, []u8, mem.Alignment, usize) void'),
     )
+    return reviewed_allocator_table(functions, table, receiver_type.removeprefix('*'), DEBUG_ALLOCATOR_SOURCE,
+                                    'std:heap/debug_allocator.zig', methods)
+
+
+def reviewed_allocator_table(functions: dict[str, list[Function]], table: FunctionTable, owner: str, digest: str,
+                             source: str, methods: tuple[tuple[str, int, str], ...]) -> bool:
     if table.pointer_type != '*const mem.Allocator.VTable' or len(table.fields) != len(methods):
         return False
     for pointer, (method, offset, signature) in zip(table.fields, methods):
@@ -161,23 +167,38 @@ def reviewed_debug_table(functions: dict[str, list[Function]], table: FunctionTa
         if len(targets) != 1:
             return False
         target = targets[0]
-        if (target.source_digest != DEBUG_ALLOCATOR_SOURCE or target.binding is None
-                or target.binding.qualified_name != receiver_type.removeprefix('*') + '.' + method
-                or target.declaration != f'std:heap/debug_allocator.zig::@{offset}'
+        if (target.source_digest != digest or target.binding is None
+                or target.binding.qualified_name != owner + '.' + method
+                or target.declaration != f'{source}::@{offset}'
                 or target.binding.signature != signature or pointer.pointer_type != '*const ' + signature):
             return False
     return True
 
 
-def initializes_reviewed_backing(value: Operand, slot_type: str | None) -> bool:
+def initializes_reviewed_backing(functions: dict[str, list[Function]], value: Operand, slot_type: str | None) -> bool:
     if (slot_type not in (DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER)
             or slot_type != '*' + (value.type_name or '') or value.kind != 'aggregate'
             or not isinstance(value.value, tuple) or not value.value):
         return False
     backing = value.value[0]
-    return (backing.kind == 'aggregate' and backing.type_name == 'mem.Allocator'
-            and backing.value == (Operand('undefined', None, '*anyopaque'),
-                                  Operand('static_address', PAGE_TABLE, '*const mem.Allocator.VTable')))
+    if (backing.kind != 'aggregate' or backing.type_name != 'mem.Allocator' or not isinstance(backing.value, tuple)
+            or len(backing.value) != 2 or backing.value[0] != Operand('undefined', None, '*anyopaque')):
+        return False
+    table = backing.value[1]
+    if table.type_name != '*const mem.Allocator.VTable':
+        return False
+    if isinstance(table.value, FunctionTable):
+        methods = (
+            ('alloc', 6715, 'fn (*anyopaque, usize, mem.Alignment, usize) ?[*]u8'),
+            ('resize', 6878, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) bool'),
+            ('remap', 7098, 'fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8'),
+            ('free', 7310, 'fn (*anyopaque, []u8, mem.Alignment, usize) void'),
+        )
+        return table.value.declaration == PAGE_TABLE and reviewed_allocator_table(
+            functions, table.value, 'heap.PageAllocator', PAGE_ALLOCATOR_SOURCE, 'std:heap/PageAllocator.zig', methods)
+
+    return table.kind == 'static_address' and table.value == PAGE_TABLE
+
 
 
 def match_declaration(declaration: str | None, source_digest: str | None,

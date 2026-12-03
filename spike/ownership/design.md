@@ -149,6 +149,8 @@ Version 14 adds `alignment_bytes` to each `alloc`. The value is the power-of-two
 
 Version 15 records the pointer, expected value and replacement value for `cmpxchg_strong` and `cmpxchg_weak`, in that order. The `atomic_order` object carries the Zig `success` and `failure` orders. A successful operation returns null and writes the replacement. A failed operation returns the observed value and preserves the cell. Weak compare-exchange permits a spurious failure when the values match.
 
+Version 16 can include a `declaration` on an immutable function table, including a table referenced by an aggregate initializer. Its value identifies the global by module, file and declaration offset. Each slot binds a function body at its declared signature. A mutable global still exports its storage address.
+
 ### 3.2 Stable identities
 
 An instance ID is the lowercase SHA-256 digest of a versioned encoding of the module, source declaration and complete function specialization, including function type and coercion. An unnamed constant pointer carries its original pointer type, the pointed-to value, its current pointer type and byte offset. Literal enum names are length-prefixed. Byte arrays and repeated aggregate elements use the canonical forms from the pinned InternPool. A declaration key uses a root, std or dependency import-alias path, a module-relative file, and a lexical declaration path or a byte offset within the source snapshot. Examples are `std:mem/Allocator.zig::create` and `dep/outer/inner:lib.zig::@377`. Module identity and declaration paths must not depend on raw InternPool indices, thread IDs, scheduling, generated counters or unstable printed names. An anonymous declaration may use its source location within the pinned source snapshot.

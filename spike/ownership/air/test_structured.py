@@ -265,6 +265,17 @@ class StructuredTests(unittest.TestCase):
             parse(table, 9, [dict(callback, binding=dict(binding, signature='fn (u32) void'))])
         with self.assertRaisesRegex(ValueError, 'unresolved function'):
             parse(table, 9, [])
+        named = dict(table, declaration='root:actions.zig::@8')
+        nested = {'aggregate': [named], 'type': 'root.Provider'}
+        value = parse(nested, 16, [callback])[FUNCTION_ID][0].body[0].operands[0].value[0].value
+        self.assertEqual(value.declaration, named['declaration'])
+        with self.assertRaisesRegex(ValueError, 'unresolved function'):
+            parse(nested, 16, [])
+        with self.assertRaisesRegex(ValueError, 'signature disagrees'):
+            parse(nested, 16, [dict(callback, binding=dict(binding, signature='fn (u32) void'))])
+        for operand in (named, nested):
+            with self.assertRaises(ValueError):
+                parse(operand, 15, [callback])
         for operand, version in ((table, 8), (dict(table, function_table=[]), 9),
                                  (dict(table, function_table=[{'function': callback['id']}]), 9),
                                  (dict(table, type='u8'), 9),

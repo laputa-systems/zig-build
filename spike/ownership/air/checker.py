@@ -101,6 +101,13 @@ class CallbackAllocatorHandle(AllocatorHandle):
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class NamedCallbackSlot:
+    declaration: str
+    field: int
+    callback: FunctionPointer
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class ProjectedField:
     origin: FieldOrigin
     parent_borrow: Location
@@ -120,7 +127,7 @@ class AddressAlignment:
     bytes: int
 
 
-type Constant = AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | None
+type Constant = AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | None
 
 
 @dataclasses.dataclass
@@ -894,7 +901,12 @@ class Checker:
             if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
             if isinstance(operand.value, FunctionTable):
-                return Value(constant=operand.value)
+                table = operand.value
+                if table.declaration:
+                    region = 'global:decl:' + table.declaration
+                    state.kind[region] = 'const'
+                    return Value(frozenset({Token(region, (), state.loc)}), constant=table)
+                return Value(constant=table)
             if operand.kind == 'error' and isinstance(operand.value, str):
                 return Value(constant=ErrorName(operand.value))
             if operand.kind == 'error_union_error' and isinstance(operand.value, str):
@@ -915,7 +927,7 @@ class Checker:
                 return Value(length='zero')
             if operand.kind == 'static_address' and isinstance(operand.value, str):
                 region = 'global:decl:' + operand.value
-                state.kind[region] = 'global'
+                state.kind.setdefault(region, 'global')
                 return Value(frozenset([Token(region, (), state.loc)]))
             if operand.kind == 'unsupported':
                 self.unknown('unsupported-structured-operand')
@@ -1358,6 +1370,12 @@ class Checker:
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
         value = self.memory_load(state, address)
         view = address.constant
+        if (isinstance(view, NamedCallbackSlot) and len(address.tokens) == 1 and not address.poison
+                and address.initialization == 'definite' and operand_type(result_type) == view.callback.pointer_type):
+            token, = address.tokens
+            if (token.region == 'global:decl:' + view.declaration and state.kind.get(token.region) == 'const'
+                    and token.path == (('field', view.field),) and (token.region, token.path) not in state.memory):
+                return Value(constant=view.callback)
         if (isinstance(view, WordRange) and operand_type(result_type) == f'[{view.length}]u16'
                 and not address.poison and address.initialization == 'definite' and len(address.tokens) == 1):
             token, = address.tokens
@@ -2688,7 +2706,7 @@ class Checker:
                 slot = self.dispatch.body(self.active[-1]).source(node)
                 token, = address.tokens
                 if (slot and slot.tag == 'alloc' and not token.path and not token.region.endswith(SUMMARY)
-                        and state.kind.get(token.region) == 'stack' and initializes_reviewed_backing(node.operands[1], slot.result_type)):
+                        and state.kind.get(token.region) == 'stack' and initializes_reviewed_backing(self.functions, node.operands[1], slot.result_type)):
                     state.reviewed_backings.add(token.region)
             if update:
                 region, field, words = update
@@ -2857,7 +2875,8 @@ class Checker:
                 name = callee.value if callee and callee.kind == 'function' and isinstance(callee.value, str) else None
                 if callee and callee.kind == 'ref':
                     target = self.value(state, callee)
-                    if isinstance(target.constant, FunctionPointer) and not target.poison:
+                    if (isinstance(target.constant, FunctionPointer) and not target.poison
+                            and target.initialization == 'definite' and self.source_type(callee) == target.constant.pointer_type):
                         name = target.constant.target
                 args = [self.value(state, operand) for operand in node.operands[1:]]
             else:
@@ -3224,6 +3243,8 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
+        if isinstance(out.constant, NamedCallbackSlot) and not tag.startswith('struct_field_ptr'):
+            out = dataclasses.replace(out, constant=None)
         if (isinstance(out.constant, AddressAlignment)
                 and tag not in ('alloc', 'int_from_ptr', 'ptr_cast', 'load', 'struct_field_val', 'agg_field_val',
                                 'wrap_optional', 'optional_payload', 'wrap_errunion_payload', 'unwrap_errunion_payload')):
@@ -3250,6 +3271,14 @@ class Checker:
         if self.strict and node.number in state.env:
             self.unknown('loop-borrow-reuse')
         projected = project_field(base, field, state.loc, frame + ':' + node.number, node.field_origin)
+        table = base.constant
+        if (isinstance(table, FunctionTable) and table.declaration and 0 <= field < len(table.fields)
+                and node.operands and self.source_type(node.operands[0]) == table.pointer_type
+                and node.result_type == '*const ' + table.fields[field].pointer_type
+                and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
+            token, = base.tokens
+            if not token.path and token.region == 'global:decl:' + table.declaration:
+                projected.constant = NamedCallbackSlot(table.declaration, field, table.fields[field])
         array = array_pointer_type(node.result_type)
         if (array and array[1] == 'u16' and array[0] <= 64 and self.active
                 and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):

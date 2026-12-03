@@ -86,6 +86,31 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIn('field-parent-provenance', checker.unproven)
                 self.assertFalse(state.env['2'].tokens)
 
+    def test_named_callback_load_requires_the_declared_field_and_type(self):
+        callback = FunctionPointer('target', '*const fn () void')
+        table = FunctionTable('*const Actions', (callback,), 'root:main.zig::@10')
+        for mutation in ('none', 'layout', 'index', 'field-type', 'load-type', 'pointer', 'mutable', 'overwrite'):
+            with self.subTest(mutation=mutation):
+                state = State()
+                checker = Checker({}, [], lambda _: '')
+                base = checker.value(state, Operand('function_table', table, table.pointer_type))
+                pointer = '*const ' + callback.pointer_type
+                node = Instruction('1', 'struct_field_ptr_index_0', '', [],
+                                   operands=(Operand('ref', '0'),), result_type='*u8' if mutation == 'field-type' else pointer)
+                checker.active = ['root']
+                checker.result_types['root'] = {'0': '*const Other' if mutation == 'layout' else table.pointer_type}
+                slot = checker.field_address(state, node, base, 1 if mutation == 'index' else 0, 'root')
+                token, = slot.tokens
+                if mutation == 'pointer':
+                    slot = dataclasses.replace(slot, tokens=frozenset({dataclasses.replace(token, path=())}))
+                elif mutation == 'mutable':
+                    state.kind[token.region] = 'global'
+                elif mutation == 'overwrite':
+                    checker.memory_store(state, slot, Value(poison=True))
+                result = checker.typed_load(state, slot, Operand('type', '*const fn (u8) void'
+                                                                 if mutation == 'load-type' else callback.pointer_type))
+                self.assertEqual(result.constant, callback if mutation == 'none' else None)
+
     def test_return_slot_rejects_an_unaccounted_write(self):
         def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
             return Instruction(str(index), tag, '', [], result_type=result, operands=operands)

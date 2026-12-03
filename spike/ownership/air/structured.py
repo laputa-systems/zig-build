@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -100,8 +100,13 @@ ERROR_UNION_PREFIX = re.compile(ERROR_SET + '!', re.DOTALL)
 CONST_POINTER_PREFIX = re.compile(r'^\*(?:align\([0-9]+\) )?const ')
 
 
-def _function_table(value: dict[str, object]) -> Operand:
-    if value.keys() != {'function_table', 'type'}:
+def _function_table(value: dict[str, object], version: int) -> Operand:
+    declaration = ''
+    if version >= 16 and 'declaration' in value:
+        declaration = _declaration(value['declaration'])
+        if not declaration.rsplit('::', 1)[1].startswith('@'):
+            raise ValueError('function table requires a declaration offset')
+    if set(value) != ({'function_table', 'type', 'declaration'} if declaration else {'function_table', 'type'}):
         raise ValueError('invalid function table fields')
     entries = value['function_table']
     if not isinstance(entries, list) or not entries:
@@ -120,15 +125,15 @@ def _function_table(value: dict[str, object]) -> Operand:
     prefix = CONST_POINTER_PREFIX.match(pointer_type)
     if prefix is None or not pointer_type[prefix.end():]:
         raise ValueError('expected a const table pointer')
-    return Operand('function_table', FunctionTable(pointer_type, tuple(fields)), pointer_type)
+    return Operand('function_table', FunctionTable(pointer_type, tuple(fields), declaration), pointer_type)
 
 
-def _operand(value: object, depth: int = 0, *, external_callee: bool = False, table: bool = False) -> Operand:
+def _operand(value: object, depth: int = 0, *, external_callee: bool = False, version: int = 4) -> Operand:
     if depth > 64:
         raise ValueError('aggregate nesting exceeds limit')
     value = _object(value, 'operand')
-    if table and 'function_table' in value:
-        return _function_table(value)
+    if 'function_table' in value and (version >= 16 or version >= 9 and depth == 0):
+        return _function_table(value, version)
     if external_callee and set(value) == {'external'}:
         target = _object(value['external'], 'external callee')
         if set(target) != {'symbol', 'library', 'signature', 'declaration_sha256'}:
@@ -150,7 +155,7 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False, ta
             raise ValueError('structured literal requires a type')
         type_name = _string(value['type'], 'operand type')
         if kind == 'void_variant':
-            tag = _operand(value[kind], depth + 1)
+            tag = _operand(value[kind], depth + 1, version=version)
             if tag.kind == 'unsupported':
                 return tag
             if tag.kind != 'constant' or type(tag.value) is not int:
@@ -183,7 +188,7 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False, ta
                 return Operand('error_union_error', _string(variant['error'], 'error name'), type_name)
             if set(variant) != {'payload'}:
                 raise ValueError('error union requires one variant')
-            payload = _operand(variant['payload'], depth + 1)
+            payload = _operand(variant['payload'], depth + 1, version=version)
             if payload.kind != 'unsupported':
                 if payload.type_name is None or not type_name.endswith('!' + payload.type_name):
                     raise ValueError('error union payload type mismatch')
@@ -204,7 +209,7 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False, ta
         items = value[kind]
         if not isinstance(items, list):
             raise ValueError('aggregate elements must be an array')
-        return Operand(kind, tuple(_operand(item, depth + 1) for item in items), type_name)
+        return Operand(kind, tuple(_operand(item, depth + 1, version=version) for item in items), type_name)
     allowed = {kind, 'type'} if kind == 'constant' else {kind}
     if set(value) != allowed and not (kind == 'constant' and set(value) == {kind}):
         raise ValueError('unexpected operand fields')
@@ -375,7 +380,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         if (typed_cast or labeled_switch) and len(operands) != 1:
             raise ValueError(f'{tag} requires one operand')
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
-        operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, table=version >= 9)
+        operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, version=version)
                          for index, item in enumerate(operands))
         atomic_order = None
         if compare_exchange:
@@ -411,8 +416,12 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
             raise ValueError(f'{tag} requires a reference as its first operand')
         if tag.startswith('call') and not operands:
             raise ValueError('call requires a callee operand')
-        for operand in operands:
-            if operand.kind == 'ref':
+        pending = list(operands)
+        while pending:
+            operand = pending.pop()
+            if isinstance(operand.value, tuple):
+                pending.extend(operand.value)
+            elif operand.kind == 'ref':
                 references.add(operand.value)
             elif operand.kind == 'function':
                 functions.add((operand.value, None))

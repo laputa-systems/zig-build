@@ -21,6 +21,7 @@ type InputOperand = str | Operand
 
 
 type Count = int | Literal['many']
+REGION_LIMIT = 4096
 
 
 @dataclasses.dataclass(frozen=True)
@@ -464,6 +465,102 @@ def instruction_location(node: Instruction) -> Location:
     return source.line, source.column, source.file
 
 
+@dataclasses.dataclass(frozen=True)
+class ReadThrough:
+    location: Location
+    result_type: str
+
+
+@dataclasses.dataclass(frozen=True)
+class FieldAddress:
+    location: Location
+    field: int
+    site: str
+
+
+@dataclasses.dataclass(frozen=True)
+class ParameterSlot:
+    site: str
+    allocated: Location
+    stored: Location
+    read: ReadThrough
+
+
+@dataclasses.dataclass(frozen=True)
+class ParameterReturn:
+    parameter: str
+    parameters: tuple[Instruction, ...]
+    slot: ParameterSlot | None
+    path: tuple[ReadThrough | FieldAddress, ...]
+    result_ref: str
+    terminator: Instruction
+
+
+def parameter_slot(nodes: list[Instruction], address: str, read: ReadThrough) -> tuple[str, ParameterSlot] | None:
+    if len(nodes) < 3 or not read.result_type.startswith('*'):
+        return None
+    alloc, store, cast = nodes[-3:]
+    if (alloc.tag != 'alloc' or alloc.operands != () or alloc.result_type != '*' + read.result_type
+            or alloc.source is None or store.source is None or any(node.arms for node in (alloc, store, cast))
+            or store.tag not in ('store', 'store_safe') or not store.operands or len(store.operands) != 2
+            or operand_ref(store.operands[0]) != alloc.number or cast.tag != 'ptr_cast'
+            or cast.result_type != '*const ' + read.result_type or not cast.operands or len(cast.operands) != 1
+            or operand_ref(cast.operands[0]) != alloc.number or address != cast.number):
+        return None
+    parameter = operand_ref(store.operands[1])
+    if parameter is None:
+        return None
+    return parameter, ParameterSlot(alloc.number, instruction_location(alloc), instruction_location(store), read)
+
+
+def infer_parameter_return(fn: Function) -> ParameterReturn | None:
+    if fn.declaration is None or not fn.body:
+        return None
+    *prefix, terminator = fn.body
+    if terminator.tag not in ('ret', 'ret_safe') or terminator.arms or not terminator.operands or len(terminator.operands) != 1:
+        return None
+    result = operand_ref(terminator.operands[0])
+    if result is None:
+        return None
+    current = result
+    path: list[ReadThrough | FieldAddress] = []
+    slot = None
+    while prefix and prefix[-1].tag != 'arg':
+        node = prefix.pop()
+        if (node.number != current or node.arms or node.source is None or node.result_type is None
+                or not node.operands or len(node.operands) != 1):
+            return None
+        address = operand_ref(node.operands[0])
+        if address is None:
+            return None
+        location = instruction_location(node)
+        if node.tag == 'load':
+            read = ReadThrough(location, node.result_type)
+            saved = parameter_slot(prefix, address, read)
+            if saved is not None:
+                current, slot = saved
+                del prefix[-3:]
+                break
+            path.append(read)
+        elif match := re.fullmatch(r'struct_field_ptr_index_([0-9]+)', node.tag):
+            path.append(FieldAddress(location, int(match[1]), node.number))
+        else:
+            return None
+        current = address
+    if not all(arg.tag == 'arg' and arg.operands == () and not arg.arms for arg in prefix):
+        return None
+    if not any(arg.number == current for arg in prefix):
+        return None
+    if slot and (len(prefix) != 1 or prefix[0].result_type != slot.read.result_type):
+        return None
+    return ParameterReturn(current, tuple(prefix), slot, tuple(reversed(path)), result, terminator)
+
+
+def project_field(base: Value, field: int, location: Location, identity: str) -> Value:
+    return Value(frozenset(Token(t.region, t.path + (('field', field),), location, identity)
+                           for t in base.tokens), poison=base.poison)
+
+
 def source_line(source: str, function: str) -> int:
     tail = function.rsplit('.', 1)[-1]
     tail = re.sub(r'__func_\d+$', '', tail)
@@ -509,6 +606,7 @@ class Checker:
         self.teardown_depth = 0
         self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
+        self.parameter_returns: dict[str, ParameterReturn | None] = {}
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
@@ -1076,6 +1174,12 @@ class Checker:
         if len(pointer.tokens) == 1:
             t = next(iter(pointer.tokens))
             value.origin = (t.region, t.path)
+        return value
+
+    def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
+        value = self.memory_load(state, address)
+        if pointer_type(result_type) and not value.tokens and value.length != 'zero':
+            value.poison = True
         return value
 
     def conditional_pointer_return(self, state: State, node: Instruction) -> bool:
@@ -1881,8 +1985,11 @@ class Checker:
                 self.live_after_cache[fn.name] = None
         if fn.declaration is not None and self.live_after_cache.get(fn.name) is None:
             self.unknown('unsupported-structured-cfg')
+        if fn.name not in self.parameter_returns:
+            self.parameter_returns[fn.name] = infer_parameter_return(fn)
+        summary = self.parameter_returns[fn.name]
         arg_index = 0
-        for node in fn.body:
+        for node in summary.parameters if summary else fn.body:
             if node.tag != 'arg':
                 continue
             argument_type = node.text if node.operands is None else node.result_type or ''
@@ -1893,7 +2000,31 @@ class Checker:
                     state.byte_regions.add(token.region)
             arg_index += 1
         self.exit_stack.append([])
-        leftover = self.walk([state], fn.body, frame, baseline)
+        if (summary is None or self.visits + len(fn.body) > self.visit_budget
+                or len(state.kind) + int(summary.slot is not None) > REGION_LIMIT):
+            leftover = self.walk([state], fn.body, frame, baseline)
+        else:
+            self.visits += len(fn.body)
+            self.interpreted_instances.add(fn.name)
+            value = state.env[summary.parameter]
+            if slot := summary.slot:
+                region = fresh(state, 'stack:' + frame + ':' + slot.site)
+                state.kind[region] = 'stack'
+                address = Value(frozenset({Token(region, (), slot.allocated)}))
+                state.env[slot.site] = address
+                state.loc = slot.stored
+                self.memory_store(state, address, value)
+                state.loc = slot.read.location
+                value = self.bound_tokens(self.typed_load(state, address, slot.read.result_type))
+            for step in summary.path:
+                state.loc = step.location
+                if isinstance(step, ReadThrough):
+                    value = self.typed_load(state, value, step.result_type)
+                else:
+                    value = project_field(value, step.field, step.location, frame + ':' + step.site)
+                value = self.bound_tokens(value)
+            state.env[summary.result_ref] = value
+            leftover = self.instruction(state, summary.terminator, frame, baseline)
         exits = self.exit_stack.pop()
         for exit_state, _ in exits:
             discard_frame(exit_state.memory, frame)
@@ -2200,9 +2331,7 @@ class Checker:
         elif tag in ('store', 'store_safe'):
             self.memory_store(state, get(0), get(1))
         elif tag == 'load':
-            out = self.memory_load(state, get(1))
-            if pointer_type(operands[0]) and not out.tokens and out.length != 'zero':
-                out.poison = True
+            out = self.typed_load(state, get(1), operands[0])
         elif tag == 'wrap_errunion_err':
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='error') if operands else Value(exit_kind='error')
         elif tag == 'unwrap_errunion_err':
@@ -2283,7 +2412,7 @@ class Checker:
                 self.unknown('loop-borrow-reuse')
             base = get(1)
             field = int(tag.rsplit('_', 1)[1])
-            out = Value(frozenset(Token(t.region, t.path + (('field', field),), state.loc, frame + ':' + node.number) for t in base.tokens), poison=base.poison)
+            out = project_field(base, field, state.loc, frame + ':' + node.number)
         elif tag in ('struct_field_ptr', 'ptr_elem_ptr', 'slice_elem_ptr'):
             if self.strict and node.number in state.env:
                 self.unknown('loop-borrow-reuse')
@@ -2662,15 +2791,18 @@ class Checker:
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
-        if len(state.kind) > 4096:
+        if len(state.kind) > REGION_LIMIT:
             collect_unreachable_stack(state, out)
-            if len(state.kind) > 4096:
+            if len(state.kind) > REGION_LIMIT:
                 self.unknown('budget:regions')
-        if len(out.tokens) > 64 or any(len(token.path) > 64 for token in out.tokens):
-            self.unknown('budget:tokens')
-            out = Value(poison=True)
-        state.env[node.number] = out
+        state.env[node.number] = self.bound_tokens(out)
         return [state]
+
+    def bound_tokens(self, value: Value) -> Value:
+        if len(value.tokens) > 64 or any(len(token.path) > 64 for token in value.tokens):
+            self.unknown('budget:tokens')
+            return Value(poison=True)
+        return value
 
     def bound_returns(self, frame: str):
         by_exit = {}

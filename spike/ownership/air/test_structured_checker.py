@@ -8,7 +8,8 @@ from pathlib import Path
 from checker import AllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
 from ordered_effects import infer_ordered_effects
-from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
+from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from table_dispatch import TableDispatch
 from structured import read_export
 
 
@@ -19,6 +20,24 @@ CONSTRUCTOR_ID = 'f' * 64
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_return_slot_rejects_an_unaccounted_write(self):
+        def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
+            return Instruction(str(index), tag, '', [], result_type=result, operands=operands)
+
+        ref = lambda n: Operand('ref', str(n))
+        table = FunctionTable('*const Actions', (FunctionPointer('step', '*const fn () void'),))
+        literal = Operand('function_table', table, table.pointer_type)
+        body = [node(0, 'arg', '**const Actions'), node(1, 'ret_ptr', '*Context'),
+                node(2, 'struct_field_ptr_index_0', '**const Actions', ref(1)),
+                node(3, 'store_safe', 'void', ref(2), literal)]
+        ret = node(5, 'ret_load', 'noreturn', ref(1))
+        other = FunctionTable(table.pointer_type, (FunctionPointer('other', '*const fn () void'),))
+        overwrite = node(4, 'store_safe', 'void', ref(0), Operand('function_table', other, other.pointer_type))
+        for writes in ([], [overwrite]):
+            function = Function('constructor', [], [*body, *writes, ret])
+            proof = TableDispatch({function.name: [function]})
+            self.assertEqual(proof.returned_table(function, 'Context', 0), None if writes else table)
+
     def test_guarded_summary_preserves_caller_storage_only_on_early_exit(self):
         def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
             return Instruction(str(index), tag, '', [], source=SourceLocation('guard.zig', index + 1, 1),

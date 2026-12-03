@@ -127,6 +127,8 @@ class TableDispatch:
                             'dbg_var_ptr', 'dbg_var_val', 'save_err_return_trace_index') and field_index(n) is None
                for n in callee.body):
             return None
+        stores = {n.number for n in callee.body if n.tag in ('store', 'store_safe')}
+        last_store = next((n for n in reversed(callee.body) if n.number in stores), None)
         table = None
         for projection, i in body.uses[slot.number]:
             if projection is ret:
@@ -141,12 +143,15 @@ class TableDispatch:
             if (dest != 0 or store.tag not in ('store', 'store_safe') or not store.operands
                     or len(store.operands) != 2 or not body.before(projection, store) or not body.before(store, ret)):
                 return None
+            stores.discard(store.number)
             if index == field:
+                if store is not last_store:
+                    return None
                 value = store.operands[1].value
                 if table is not None or not isinstance(value, FunctionTable) or projection.result_type != '*' + value.pointer_type:
                     return None
                 table = value
-        return table
+        return None if stores else table
 
     def known_table(self, frames: list[str], calls: list[Instruction], before: Instruction,
                     operand: Operand, result_type: str) -> FunctionTable | None:

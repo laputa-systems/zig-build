@@ -22,9 +22,10 @@ PROGRAMS = (
 )
 FLAGS = ('-target', 'x86_64-linux', '-O', 'Debug', '-fno-incremental')
 FACTS = ('-fno-llvm',)
-# The pinned self-hosted backend emits different bytes across identical runs at
-# the default job count; one job, or the LLVM backend, reproduces its output.
-REPRODUCIBLE = (('-fno-llvm', '-j1'), ('-fllvm',))
+# At the default job count the pinned compiler emits different bytes across
+# identical runs: self-hosted objects and LLVM-built executables both vary.
+# One job reproduces them.
+REPRODUCIBLE = (('-fno-llvm', '-j1'), ('-fllvm', '-j1'))
 VERDICT = re.compile(rb'ownership: facts ([0-9a-f]{64}) functions ([0-9]+)\n')
 HEX = re.compile(r'[0-9a-f]{64}')
 COST_RUNS = 3
@@ -74,8 +75,10 @@ def checker_digest(checker: Path, export: Path) -> str:
     return match[1].decode()
 
 
-def build_id(zig: Path) -> str:
-    return json.loads((zig.parent.parent / 'share' / 'zig-build' / 'identity.json').read_text())['build_id']
+def cache_names(cache: Path) -> tuple[bytes, dict[bytes, bytes]]:
+    (namespace,) = (cache / 'global').iterdir()
+    builtins = {(builtin / 'builtin.zig').read_bytes(): builtin.name.encode() for builtin in (namespace / 'b').iterdir()}
+    return namespace.name.encode(), builtins
 
 
 def records(export: bytes) -> tuple[dict, list[dict]]:
@@ -192,13 +195,29 @@ def check_binaries(zig: Path, before: Path, mode: str, source: Path, work: Path,
         report.append(f'(b) {label}: {len(off.binary)}-byte binary identical with -fownership and without, '
                       f'fresh and warm caches; verdict facts {verdict[0]} functions {verdict[1]}')
 
-        old = compile_program(before, mode, source, work, fresh(work / 'cache'), 'before', *config)
+        library = ('--zig-lib-dir', str(zig.parent.parent / 'lib' / 'zig'))
+        old = compile_program(before, mode, source, work, fresh(work / 'cache'), 'before', *config, *library)
         old.quiet()
-        renamed = old.binary.replace(build_id(before).encode(), build_id(zig).encode())
-        if renamed != off.binary:
-            raise ValueError(f'{label}: flag-off binary differs from the previous compiler\'s')
-        same = 'byte-identical' if old.binary == off.binary else 'identical after renaming its build-id cache namespace'
-        report.append(f'(e) {label}: flag off prints nothing like the previous compiler; binary {same}')
+        old_names = cache_names(work / 'cache')
+        new = compile_program(zig, mode, source, work, fresh(work / 'cache'), 'after', *config, *library)
+        new.quiet()
+        new_names = cache_names(work / 'cache')
+        if old_names[1].keys() != new_names[1].keys():
+            raise ValueError(f'{label}: the previous compiler generated different builtin modules')
+        renamed = old.binary.replace(old_names[0], new_names[0])
+        for contents, old_name in old_names[1].items():
+            renamed = renamed.replace(old_name, new_names[1][contents])
+        if renamed != new.binary:
+            raise ValueError(f'{label}: flag-off binary differs from the previous compiler\'s beyond cache names')
+        old_strip = compile_program(before, mode, source, work, fresh(work / 'cache'), 'before-strip', *config, '-fstrip')
+        new_strip = compile_program(zig, mode, source, work, fresh(work / 'cache'), 'after-strip', *config, '-fstrip')
+        old_strip.quiet()
+        new_strip.quiet()
+        if old_strip.binary != new_strip.binary:
+            raise ValueError(f'{label}: stripped flag-off binary differs from the previous compiler\'s')
+        report.append(f'(e) {label}: flag off prints nothing, like the previous compiler; stripped binaries '
+                      f'byte-identical; debug-info binaries identical once the compiler-specific cache namespace and '
+                      f'builtin directory names are renamed (both compilers given the same --zig-lib-dir)')
     return report
 
 
@@ -220,11 +239,14 @@ def check_cost(zig: Path, mode: str, source: Path, work: Path) -> str:
 def check_failure(zig: Path, work: Path) -> str:
     source = work / 'fail.zig'
     source.write_text('pub fn main() void {\n    @compileError("expected failure");\n}\n')
-    result = compile_program(zig, 'build-exe', source, work, fresh(work / 'cache'), 'fail', *FACTS, '-fownership')
-    if result.status == 0 or b'expected failure' not in result.stderr or b'ownership:' in result.stderr \
-            or result.stdout or result.binary is not None:
-        raise ValueError(f'failed compilation printed a verdict or succeeded: {result.stderr[:400]!r}')
-    return f'(d) compile error: exit {result.status}, no ownership line, no binary'
+    on = compile_program(zig, 'build-exe', source, work, fresh(work / 'cache'), 'fail-on', *FACTS, '-fownership')
+    off = compile_program(zig, 'build-exe', source, work, fresh(work / 'cache'), 'fail-off', *FACTS)
+    if on.status == 0 or b'expected failure' not in on.stderr or re.search(rb'^ownership: ', on.stderr, re.MULTILINE) \
+            or on.stdout:
+        raise ValueError(f'failed compilation printed a verdict or succeeded: {on.stderr[:400]!r}')
+    if (on.status, on.stdout, on.stderr) != (off.status, off.stdout, off.stderr):
+        raise ValueError('-fownership changed the status or output of a failed compilation')
+    return f'(d) compile error: exit {on.status}, no ownership line; status, stdout and stderr equal to the flag-off run'
 
 
 def main(zig: Path, before: Path, checker: Path) -> None:

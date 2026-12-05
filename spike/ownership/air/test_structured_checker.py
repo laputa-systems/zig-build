@@ -1670,7 +1670,13 @@ class StructuredCheckerTests(unittest.TestCase):
         body = [node(0, 'arg', result_type='mem.Allocator'), node(1, 'arg', result_type='mem.Allocator'),
                 node(2, 'arg', result_type='*u8'),
                 node(4, 'aggregate_init', (Operand('constant', None, 'type'), Operand('ref', '2'),
-                                           Operand('constant', None, '*const mem.Allocator.VTable')), 'mem.Allocator')]
+                                           Operand('constant', None, '*const mem.Allocator.VTable')), 'mem.Allocator'),
+                node(5, 'alloc', result_type='*mem.Allocator'),
+                node(6, 'store', (Operand('ref', '5'), Operand('ref', '0'))),
+                node(7, 'load', (Operand('ref', '5'),), 'mem.Allocator'),
+                node(8, 'struct_field_ptr_index_0', (Operand('ref', '5'),), '**anyopaque'),
+                node(9, 'store', (Operand('ref', '8'), Operand('ref', '2'))),
+                node(3, 'load', (Operand('ref', '5'),), 'mem.Allocator')]
         allocation = None
         for index, (operation, allocator) in enumerate(operations, start=10):
             if operation == 'create':
@@ -1718,6 +1724,19 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'unproven')
         self.assertEqual(result['contract_instances'], [])
         self.assertNotIn('allocator-interface', [requirement[0] for requirement in result['requirements']])
+
+    def test_copied_parameter_allocator_keeps_its_identity(self):
+        result = self.check_parameter_allocator((('create', 7), ('destroy-new', 0)))
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['requirements'], [('allocator-interface', f'param:{ROOT_ID}:0', (), ())])
+
+    def test_repointed_parameter_allocator_copy_stays_unproven(self):
+        for operations in ((('create', 3), ('destroy-new', 3)), (('create', 0), ('destroy-new', 3)),
+                           (('create', 3), ('destroy-new', 0))):
+            with self.subTest(operations=operations):
+                result = self.check_parameter_allocator(operations)
+                self.assertEqual(result['verdict'], 'unproven')
+                self.assertIn('unsupported:unparsed', result['unproven'])
 
     def test_parameter_allocator_identity_separates_parameters(self):
         result = self.check_parameter_allocator((('create', 0), ('destroy-new', 1)))

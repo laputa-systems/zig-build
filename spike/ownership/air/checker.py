@@ -5,16 +5,16 @@ from collections.abc import Callable, Iterable
 from typing import Literal, NotRequired, TypedDict
 
 if __package__:
-    from .contracts import match as contract_match
-    from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, declared_contract, intern_list_contract, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
+    from .declared_contracts import DECLARED, CallSite
     from .liveness import live_after
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 else:
-    from contracts import match as contract_match
-    from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, declared_contract, intern_list_contract, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
+    from declared_contracts import DECLARED, CallSite
     from liveness import live_after
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -550,51 +550,11 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
     return max(0, bound.value - initial.constant) + 1
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
-    parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
-    declared = declared_contract(function, result_type, parameters)
-    if declared is not None:
-        return declared
-    if (default_panic and function.declaration is not None and function.declaration in PANIC_MESSAGE_LENGTHS
-            and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
-        body = [node for node in function.body if node.tag != 'dbg_stmt']
-        if body and body[0].tag == 'save_err_return_trace_index' and body[0].operands == () and body[0].result_type == 'usize':
-            body = body[1:]
-        if [node.tag for node in body] != ['ret_addr', 'wrap_optional', 'call', 'unreach'] or any(node.arms for node in function.body):
-            return None
-        address, optional, call, _ = body
-        if (address.result_type != 'usize' or optional.result_type != '?usize'
-                or optional.operands != (Operand('ref', address.number),)
-                or call.result_type != 'noreturn' or not call.operands or len(call.operands) != 3):
-            return None
-        target, message, trace = call.operands
-        if (target.kind != 'function' or not isinstance(target.value, str)
-                or message != Operand('byte_slice', PANIC_MESSAGE_LENGTHS[function.declaration], '[]const u8')
-                or trace != Operand('ref', optional.number)):
-            return None
-        entries = functions.get(target.value, [])
-        if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
-            return function.declaration, 'panic', 'safety check calls the reviewed default panic handler'
-        return None
-    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, reviewed_fixtures=reviewed_fixtures, generated_error_return=generated_error_return)
-    if contract and contract[1] == 'print' and not parameters:
-        calls = []
-        def visit(nodes: list[Instruction]):
-            for node in nodes:
-                if node.tag == 'call' and node.operands:
-                    target = node.operands[0]
-                    entries = functions.get(target.value, []) if isinstance(target, Operand) and target.kind == 'function' and isinstance(target.value, str) else []
-                    if len(entries) == 1 and entries[0].declaration == 'std:Io/Writer.zig::@28102':
-                        calls.append(node)
-                for arm in node.arms:
-                    visit(arm)
-        visit(function.body)
-        if len(calls) != 1 or len(calls[0].operands) != 3:
-            return None
-        argument = calls[0].operands[2]
-        if not isinstance(argument, Operand) or argument.kind != 'aggregate' or argument.value != () or argument.type_name != '@TypeOf(.{})':
-            return None
-    return contract
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, intern_pool: bool = False, caller: Function | None = None, call_site: CallSite | None = None) -> tuple[str, str, str] | None:
+    enabled = (('sqlite', sqlite), ('print_safe', print_safe), ('default_panic', default_panic),
+               ('reviewed_fixtures', reviewed_fixtures), ('intern_pool', intern_pool))
+    return DECLARED.bind(function, result_type, functions, frozenset(name for name, flag in enabled if flag),
+                         caller=caller, call=call_site)
 
 
 def instruction_location(node: Instruction) -> Location:
@@ -715,6 +675,22 @@ def source_line(source: str, function: str) -> int:
         if re.search(pattern, line):
             return i
     return 1
+
+
+@dataclasses.dataclass
+class ContractCall:
+    state: State
+    node: Instruction
+    args: list[Value]
+    frame: str
+    callee: Function
+    effect: str
+    failure: State | None
+
+    def done(self, value: Value) -> list[tuple[State, Value]]:
+        if self.failure is None:
+            return [(self.state, value)]
+        return [(self.state, dataclasses.replace(value, exit_kind='success')), (self.failure, Value(exit_kind='error'))]
 
 
 class Checker:
@@ -2073,6 +2049,221 @@ class Checker:
                 (state, dataclasses.replace(aggregate((row,)), exit_kind='success')),
                 (error, Value(exit_kind='error'))]
 
+    def contract_allocate_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame = call.state, call.node, call.args, call.frame
+        size = (args[1].constant if len(args) > 1 and not args[1].poison
+                and args[1].initialization == 'definite' else None)
+        if type(size) is int and size == 0:
+            call.failure = None
+            return call.done(Value(length='zero'))
+        observed = (isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
+                    and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
+                    and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
+        if not observed and (type(size) is not int or size < 0):
+            self.unknown('allocation-length')
+            size = None
+        region = fresh(state, 'heap:' + frame + ':' + node.number)
+        state.kind[region] = 'heap'
+        state.byte_regions.add(region)
+        state.allocation_providers[region] = interface_provider(args[0])
+        state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
+                               and args[0].initialization == 'definite' else frozenset())
+        if not state.owner[region]:
+            self.unknown('allocator-handle')
+        state.extent[region] = 'many'
+        if size is not None:
+            state.allocation_lengths[region] = size
+        state.status.pop(region, None)
+        state.uncertain.discard(region)
+        return call.done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
+
+    def contract_free_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        if len(args) < 2:
+            self.unknown('missing-effect')
+            return call.done(Value())
+        memory = args[1]
+        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
+            return call.done(Value())
+        length = memory.length
+        exact_size = type(length) is int
+        if isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
+            storage, = memory.tokens
+            provider = state.allocation_providers.get(storage.region)
+            exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
+                          and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
+                          and not length.region.endswith(SUMMARY))
+        if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
+                or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
+            self.unknown('free-extent')
+            return call.done(Value())
+        owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
+        if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
+            self.unknown('allocator-handle')
+            return call.done(Value())
+        conditional = None
+        if isinstance(length, ObservedByteCount):
+            storage, = memory.tokens
+            if storage.region not in state.status:
+                conditional = storage.region
+        self.free(state, memory, args[0], 'many', state.loc)
+        if conditional is not None and conditional in state.status:
+            state.uncertain.add(conditional)
+        return call.done(Value())
+
+    def contract_allocate(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        region = fresh(state, 'heap:' + frame + ':' + node.number)
+        state.kind[region] = 'heap'
+        if byte_type(node.text if node.operands is None else node.result_type or ''):
+            state.byte_regions.add(region)
+        if node.operands is not None:
+            state.allocation_providers[region] = interface_provider(args[0])
+        state.owner[region] = handle_regions(args[0]) if args else frozenset()
+        if not state.owner[region]:
+            self.unknown('allocator-handle')
+        state.extent[region] = effect.removeprefix('allocate-')
+        state.status.pop(region, None)
+        state.uncertain.discard(region)
+        return call.done(Value(frozenset([Token(region, (), state.loc)])))
+
+    def contract_free(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        if len(args) > 1:
+            self.free(state, args[1], args[0], effect.removeprefix('free-'), state.loc)
+        else:
+            self.unknown('missing-effect')
+        return call.done(Value())
+
+    def contract_allocator_handle(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, callee, effect = call.state, call.node, call.args, call.callee, call.effect
+        handle = args[0] if args else Value(poison=True)
+        marker = ''
+        if effect == 'arena-handle':
+            slots = {token.region for token in handle.tokens}
+            markers = [marker for marker, slot in state.arena_slots.items() if slot is not None and slot[0] in slots]
+            if (len(markers) == 1 and not handle.poison and len(handle.tokens) == 1
+                    and (next(iter(handle.tokens)).region, next(iter(handle.tokens)).path) == state.arena_slots[markers[0]]):
+                marker = markers[0]
+            else:
+                state.ambiguous_arenas.update(markers)
+        if node.operands is not None:
+            handle = dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker))
+        return call.done(handle)
+
+    def contract_arena_init(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, frame = call.state, call.node, call.frame
+        marker = 'arena:' + frame + ':' + node.number
+        if marker in state.arena_slots:
+            state.ambiguous_arenas.add(marker)
+        else:
+            state.arena_slots[marker] = None
+        return call.done(Value(constant=marker))
+
+    def contract_allocator_deinit(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        handles = handle_regions(args[0]) if args else frozenset()
+        if not handles:
+            self.unknown('allocator-handle')
+        for region, owner in state.owner.items():
+            if owner & handles:
+                state.status[region] = state.loc
+                state.uncertain.discard(region)
+        return call.done(Value())
+
+    def contract_arena_release(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        receiver = args[0] if args else Value(poison=True)
+        loaded = self.memory_load(state, receiver) if effect == 'arena-reset' else receiver
+        marker = loaded.constant if isinstance(loaded.constant, str) and loaded.constant.startswith('arena:') else None
+        slot = state.arena_slots.get(marker) if marker else None
+        handles = handle_regions(receiver) if effect == 'arena-reset' else frozenset([loaded.origin[0]]) if loaded.origin else frozenset()
+        exact = (marker is not None and slot is not None and marker not in state.ambiguous_arenas
+                 and not state.merges and not loaded.poison and loaded.initialization == 'definite'
+                 and (loaded.origin == slot if effect == 'arena-deinit' else
+                      len(receiver.tokens) == 1 and not receiver.poison
+                      and (next(iter(receiver.tokens)).region, next(iter(receiver.tokens)).path) == slot))
+        if not exact:
+            self.unknown('arena-origin')
+        for region, owner in state.owner.items():
+            if owner & handles:
+                state.status[region] = state.loc
+                if exact and owner == handles:
+                    state.uncertain.discard(region)
+                else:
+                    self.unknown('arena-origin')
+                    state.uncertain.add(region)
+        return call.done(Value())
+
+    def contract_print(self, call: ContractCall) -> list[tuple[State, Value]]:
+        node = call.node
+        if node.operands is None and not print_scope(node.text):
+            self.unknown('contract-scope')
+        return self.contract_reads(call)
+
+    def contract_print_bytes(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
+                or len(args[0].fields) != 1):
+            self.unknown('print-bytes-provenance')
+        else:
+            data = args[0].fields[0]
+            self.use(state, data)
+            if not data.tokens and data.length not in ('zero', 0):
+                self.unknown('print-bytes-provenance')
+        return call.done(Value())
+
+    def contract_reads(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        for arg in args:
+            self.use(state, arg)
+        return call.done(Value())
+
+    def contract_observe(self, call: ContractCall) -> list[tuple[State, Value]]:
+        return call.done(Value())
+
+    def contract_swiss(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        if node.operands is not None:
+            no_allocation = effect == 'swiss-put' and self.intern_put_no_allocation(state, args)
+            value = self.intern_table_effect(state, node, frame, effect, args)
+            if no_allocation and call.failure is not None and not value.poison:
+                call.failure = None
+                value = dataclasses.replace(value, exit_kind='success')
+            return call.done(value)
+        return call.done(self.swiss_effect(state, node, frame, effect, args))
+
+    def contract_btree(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        return call.done(self.btree_effect(state, node, frame, effect, args))
+
+    def contract_sqlite(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        outcomes = self.sqlite_effect(state, node, frame, effect, args)
+        if call.failure is not None:
+            return call.done(outcomes[0][1])
+        return outcomes
+
+    def contract_byte_list(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        value, no_allocation = self.byte_list_effect(state, effect, args)
+        if no_allocation and call.failure is not None:
+            call.failure = None
+            value = dataclasses.replace(value, exit_kind='success')
+        return call.done(value)
+
+    def contract_intern_list(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        value, no_allocation = self.intern_list_effect(state, effect, args)
+        if no_allocation and call.failure is not None:
+            call.failure = None
+            value = dataclasses.replace(value, exit_kind='success')
+        return call.done(value)
+
+    def contract_list(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        return call.done(self.list_effect(state, node, frame, effect, args))
+
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[tuple[State, Value]]:
         failure = None
 
@@ -2095,16 +2286,20 @@ class Checker:
         self.reached_instances.add(name)
         callee = self.functions[name][0]
         if node.operands is None:
-            contract = contract_match(name, sqlite=self.sqlite)
+            contract = DECLARED.bind_name(name, frozenset({'sqlite'}) if self.sqlite else frozenset())
         else:
             if node.result_type is None:
                 self.unknown('missing-call-type')
+            parameters = [arg for arg in callee.body if arg.tag == 'arg']
+            callers = self.functions.get(self.active[-1], []) if self.active and len(parameters) == len(args) else []
             contract = structured_contract(
                 callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
                 print_safe=self.corpus is not None and self.corpus.print_safe,
                 reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures,
                 default_panic=self.corpus is not None and self.corpus.default_panic,
-                generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
+                intern_pool=self.corpus is not None and self.corpus.intern_pool,
+                caller=callers[0] if callers else None,
+                call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
             )
             if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
                                              'allocate-byte-slice', 'free-byte-slice'):
@@ -2113,18 +2308,9 @@ class Checker:
                     contract = None
                 elif provider.constructor == ALLOCATOR_INTERFACE:
                     self.requirements.add(('allocator-interface', provider.region, (), ()))
-            if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
-                caller = self.functions[self.active[-1]][0]
-                parameters = tuple(arg.result_type for arg in callee.body if arg.tag == 'arg')
-                if len(parameters) == len(args):
-                    contract = intern_table_contract(caller.declaration, caller.source_digest, callee.declaration,
-                                                    callee.source_digest, node.result_type, parameters)
-                    if contract is None:
-                        contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
-                                                        callee.source_digest, node.result_type, parameters)
         if contract and node.operands is not None:
             receiver = args[0] if args else Value()
-            if contract[1] == 'allocator-deinit' and callee.source_digest == DEBUG_ALLOCATOR_SOURCE:
+            if contract[1] == 'allocator-deinit':
                 if (not receiver.tokens or receiver.poison or receiver.initialization != 'definite'
                         or any(token.path or token.region not in state.reviewed_backings for token in receiver.tokens)):
                     self.unknown('allocator-backing')
@@ -2142,190 +2328,8 @@ class Checker:
             identity, effect, _reason = contract
             self.contracts.add(identity)
             self.contract_instances.add(name)
-            if effect in FALLIBLE_EFFECTS and error_union_call(node):
-                failure = clone_state(state)
-            if effect == 'allocate-byte-slice':
-                size = (args[1].constant if len(args) > 1 and not args[1].poison
-                        and args[1].initialization == 'definite' else None)
-                if type(size) is int and size == 0:
-                    failure = None
-                    return done(Value(length='zero'))
-                observed = (isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
-                            and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
-                            and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
-                if not observed and (type(size) is not int or size < 0):
-                    self.unknown('allocation-length')
-                    size = None
-                region = fresh(state, 'heap:' + frame + ':' + node.number)
-                state.kind[region] = 'heap'
-                state.byte_regions.add(region)
-                state.allocation_providers[region] = interface_provider(args[0])
-                state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
-                                       and args[0].initialization == 'definite' else frozenset())
-                if not state.owner[region]:
-                    self.unknown('allocator-handle')
-                state.extent[region] = 'many'
-                if size is not None:
-                    state.allocation_lengths[region] = size
-                state.status.pop(region, None)
-                state.uncertain.discard(region)
-                return done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
-            if effect == 'free-byte-slice':
-                if len(args) < 2:
-                    self.unknown('missing-effect')
-                    return done(Value())
-                memory = args[1]
-                if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
-                    return done(Value())
-                length = memory.length
-                exact_size = type(length) is int
-                if isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
-                    storage, = memory.tokens
-                    provider = state.allocation_providers.get(storage.region)
-                    exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
-                                  and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
-                                  and not length.region.endswith(SUMMARY))
-                if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
-                        or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
-                    self.unknown('free-extent')
-                    return done(Value())
-                owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
-                if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
-                    self.unknown('allocator-handle')
-                    return done(Value())
-                conditional = None
-                if isinstance(length, ObservedByteCount):
-                    storage, = memory.tokens
-                    if storage.region not in state.status:
-                        conditional = storage.region
-                self.free(state, memory, args[0], 'many', state.loc)
-                if conditional is not None and conditional in state.status:
-                    state.uncertain.add(conditional)
-                return done(Value())
-            if effect in ('allocate-one', 'allocate-many'):
-                region = fresh(state, 'heap:' + frame + ':' + node.number)
-                state.kind[region] = 'heap'
-                if byte_type(node.text if node.operands is None else node.result_type or ''):
-                    state.byte_regions.add(region)
-                if node.operands is not None:
-                    state.allocation_providers[region] = interface_provider(args[0])
-                state.owner[region] = handle_regions(args[0]) if args else frozenset()
-                if not state.owner[region]:
-                    self.unknown('allocator-handle')
-                state.extent[region] = effect.removeprefix('allocate-')
-                state.status.pop(region, None)
-                state.uncertain.discard(region)
-                return done(Value(frozenset([Token(region, (), state.loc)])))
-            if effect in ('free-one', 'free-many'):
-                if len(args) > 1:
-                    self.free(state, args[1], args[0], effect.removeprefix('free-'), state.loc)
-                else:
-                    self.unknown('missing-effect')
-                return done(Value())
-            if effect == 'allocator-handle':
-                handle = args[0] if args else Value(poison=True)
-                marker = ''
-                if callee.declaration == 'std:heap/ArenaAllocator.zig::@1050':
-                    slots = {token.region for token in handle.tokens}
-                    markers = [marker for marker, slot in state.arena_slots.items() if slot is not None and slot[0] in slots]
-                    if (len(markers) == 1 and not handle.poison and len(handle.tokens) == 1
-                            and (next(iter(handle.tokens)).region, next(iter(handle.tokens)).path) == state.arena_slots[markers[0]]):
-                        marker = markers[0]
-                    else:
-                        state.ambiguous_arenas.update(markers)
-                if node.operands is not None:
-                    handle = dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker))
-                return done(handle)
-            if effect == 'arena-init':
-                marker = 'arena:' + frame + ':' + node.number
-                if marker in state.arena_slots:
-                    state.ambiguous_arenas.add(marker)
-                else:
-                    state.arena_slots[marker] = None
-                return done(Value(constant=marker))
-            if effect == 'allocator-deinit':
-                handles = handle_regions(args[0]) if args else frozenset()
-                if not handles:
-                    self.unknown('allocator-handle')
-                for region, owner in state.owner.items():
-                    if owner & handles:
-                        state.status[region] = state.loc
-                        state.uncertain.discard(region)
-                return done(Value())
-            if effect in ('arena-reset', 'arena-deinit'):
-                receiver = args[0] if args else Value(poison=True)
-                loaded = self.memory_load(state, receiver) if effect == 'arena-reset' else receiver
-                marker = loaded.constant if isinstance(loaded.constant, str) and loaded.constant.startswith('arena:') else None
-                slot = state.arena_slots.get(marker) if marker else None
-                handles = handle_regions(receiver) if effect == 'arena-reset' else frozenset([loaded.origin[0]]) if loaded.origin else frozenset()
-                exact = (marker is not None and slot is not None and marker not in state.ambiguous_arenas
-                         and not state.merges and not loaded.poison and loaded.initialization == 'definite'
-                         and (loaded.origin == slot if effect == 'arena-deinit' else
-                              len(receiver.tokens) == 1 and not receiver.poison
-                              and (next(iter(receiver.tokens)).region, next(iter(receiver.tokens)).path) == slot))
-                if not exact:
-                    self.unknown('arena-origin')
-                for region, owner in state.owner.items():
-                    if owner & handles:
-                        state.status[region] = state.loc
-                        if exact and owner == handles:
-                            state.uncertain.discard(region)
-                        else:
-                            self.unknown('arena-origin')
-                            state.uncertain.add(region)
-                return done(Value())
-            if effect == 'print' and node.operands is None and not print_scope(node.text):
-                self.unknown('contract-scope')
-            if effect == 'print-bytes':
-                if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
-                        or len(args[0].fields) != 1):
-                    self.unknown('print-bytes-provenance')
-                else:
-                    data = args[0].fields[0]
-                    self.use(state, data)
-                    if not data.tokens and data.length not in ('zero', 0):
-                        self.unknown('print-bytes-provenance')
-                return done(Value())
-            if effect in ('print', 'panic'):
-                for arg in args:
-                    self.use(state, arg)
-                return done(Value())
-            if effect == 'observe':
-                return done(Value())
-            if effect == 'reads':
-                for arg in args:
-                    self.use(state, arg)
-                return done(Value())
-            if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
-                if node.operands is not None:
-                    no_allocation = effect == 'swiss-put' and self.intern_put_no_allocation(state, args)
-                    value = self.intern_table_effect(state, node, frame, effect, args)
-                    if no_allocation and failure is not None and not value.poison:
-                        failure = None
-                        value = dataclasses.replace(value, exit_kind='success')
-                    return done(value)
-                return done(self.swiss_effect(state, node, frame, effect, args))
-            if effect.startswith('btree-'):
-                return done(self.btree_effect(state, node, frame, effect, args))
-            if effect.startswith('sqlite-'):
-                outcomes = self.sqlite_effect(state, node, frame, effect, args)
-                if failure is not None:
-                    return done(outcomes[0][1])
-                return outcomes
-            if effect.startswith('list-byte-'):
-                value, no_allocation = self.byte_list_effect(state, effect, args)
-                if no_allocation and failure is not None:
-                    failure = None
-                    value = dataclasses.replace(value, exit_kind='success')
-                return done(value)
-            if effect.startswith('intern-names-') or effect.startswith('intern-chunks-'):
-                value, no_allocation = self.intern_list_effect(state, effect, args)
-                if no_allocation and failure is not None:
-                    failure = None
-                    value = dataclasses.replace(value, exit_kind='success')
-                return done(value)
-            if effect.startswith('list-'):
-                return done(self.list_effect(state, node, frame, effect, args))
+            failure = clone_state(state) if effect in FALLIBLE_EFFECTS and error_union_call(node) else None
+            return CONTRACT_EFFECTS[effect](self, ContractCall(state, node, args, frame, callee, effect, failure))
         for argument in args:
             for marker, slot in state.arena_slots.items():
                 if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
@@ -2733,7 +2737,7 @@ class Checker:
             elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
                 if node.operands is None:
                     functions = re.findall(r"\(function '([^']+)'\)", node.text)
-                    contract = contract_match(functions[-1]) if functions else None
+                    contract = DECLARED.bind_name(functions[-1], frozenset()) if functions else None
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
@@ -3628,6 +3632,57 @@ class Checker:
                           trusted_only_instances=sorted(trusted_only),
                           trusted_only_instance_count=len(trusted_only))
         return result
+
+
+CONTRACT_EFFECTS = {
+    'allocate-byte-slice': Checker.contract_allocate_byte_slice,
+    'free-byte-slice': Checker.contract_free_byte_slice,
+    'allocate-one': Checker.contract_allocate,
+    'allocate-many': Checker.contract_allocate,
+    'free-one': Checker.contract_free,
+    'free-many': Checker.contract_free,
+    'allocator-handle': Checker.contract_allocator_handle,
+    'arena-handle': Checker.contract_allocator_handle,
+    'arena-init': Checker.contract_arena_init,
+    'allocator-deinit': Checker.contract_allocator_deinit,
+    'arena-reset': Checker.contract_arena_release,
+    'arena-deinit': Checker.contract_arena_release,
+    'print': Checker.contract_print,
+    'print-bytes': Checker.contract_print_bytes,
+    'panic': Checker.contract_reads,
+    'reads': Checker.contract_reads,
+    'observe': Checker.contract_observe,
+    'swiss-get': Checker.contract_swiss,
+    'swiss-put': Checker.contract_swiss,
+    'swiss-deinit': Checker.contract_swiss,
+    'btree-get': Checker.contract_btree,
+    'btree-put': Checker.contract_btree,
+    'btree-clear': Checker.contract_btree,
+    'sqlite-open': Checker.contract_sqlite,
+    'sqlite-prepare': Checker.contract_sqlite,
+    'sqlite-close': Checker.contract_sqlite,
+    'sqlite-step': Checker.contract_sqlite,
+    'sqlite-reset': Checker.contract_sqlite,
+    'sqlite-finalize': Checker.contract_sqlite,
+    'sqlite-parameter-name': Checker.contract_sqlite,
+    'sqlite-column': Checker.contract_sqlite,
+    'list-byte-append': Checker.contract_byte_list,
+    'list-byte-deinit': Checker.contract_byte_list,
+    'intern-names-grow': Checker.contract_intern_list,
+    'intern-names-push': Checker.contract_intern_list,
+    'intern-names-pop': Checker.contract_intern_list,
+    'intern-names-deinit': Checker.contract_intern_list,
+    'intern-chunks-append': Checker.contract_intern_list,
+    'intern-chunks-deinit': Checker.contract_intern_list,
+    'list-grow': Checker.contract_list,
+    'list-append': Checker.contract_list,
+    'list-add': Checker.contract_list,
+    'list-push': Checker.contract_list,
+    'list-slot': Checker.contract_list,
+    'list-pop': Checker.contract_list,
+    'list-storage': Checker.contract_list,
+    'list-deinit': Checker.contract_list,
+}
 
 
 PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')

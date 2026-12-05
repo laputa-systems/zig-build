@@ -267,7 +267,7 @@
 +            switch (number.storage) {
 +                inline else => |value| {
 +                    const bits = @bitSizeOf(@TypeOf(value));
-+                    try out.print("{x:0>" ++ std.fmt.comptimePrint("{d}", .{bits / 4}) ++ "}", .{@as(std.meta.Int(.unsigned, bits), @bitCast(value))});
++                    try out.print("{x:0>" ++ std.fmt.comptimePrint("{d}", .{bits / 4}) ++ "}", .{@as(@Int(.unsigned, bits), @bitCast(value))});
 +                },
 +            }
 +            try out.writeAll("\",\"type\":");

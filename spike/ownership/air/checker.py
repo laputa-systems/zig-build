@@ -1220,7 +1220,7 @@ class Checker:
                 or struct.fields[1].constant != capacity):
             self.unknown('list-state')
             return Value(poison=True), False
-        if effect == 'list-byte-deinit' or count >= capacity:
+        if count >= capacity:
             if (len(struct.fields) < 3 or struct.fields[2].poison
                     or struct.fields[2].initialization != 'definite' or len(struct.fields[2].fields) != 1
                     or struct.fields[2].fields[0].poison or struct.fields[2].fields[0].initialization != 'definite'
@@ -1238,13 +1238,6 @@ class Checker:
                     or state.owner.get(storage) != owners):
                 self.unknown('list-storage')
                 return Value(poison=True), False
-        if effect == 'list-byte-deinit':
-            if capacity:
-                self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
-            state.lists.pop(key, None)
-            state.list_storage.pop(key, None)
-            self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
-            return Value(), False
         if len(args) < 3:
             self.unknown('missing-effect')
             return Value(poison=True), False
@@ -2501,12 +2494,15 @@ class Checker:
         return dataclasses.replace(result, constant=CallbackAllocatorHandle(callee.name, marker, callbacks=table.fields))
 
     def anchored_location(self, node: Instruction) -> Location:
+        return self.anchored(instruction_location(node))
+
+    def anchored(self, location: Location) -> Location:
         if self.anchors.isdisjoint(self.active):
-            return instruction_location(node)
+            return location
         for depth in range(1, len(self.active)):
             if self.active[depth] in self.anchors:
                 return instruction_location(self.call_sites[depth - 1])
-        return instruction_location(node)
+        return location
 
     def interface_field(self, projection: Instruction) -> tuple[Interface, InterfaceField] | None:
         index = field_index(projection)
@@ -2786,7 +2782,7 @@ class Checker:
             self.interpreted_instances.add(fn.name)
             value = state.env[summary.parameter]
             for step in summary.path:
-                state.loc = step.location
+                state.loc = self.anchored(step.location)
                 if isinstance(step, ReadThrough):
                     value = self.typed_load(state, value, step.result_type)
                 else:
@@ -2825,7 +2821,7 @@ class Checker:
             for current in states:
                 if not self.visit():
                     return []
-                current.loc = instruction_location(site)
+                current.loc = self.anchored_location(site)
                 current.assumptions.pop(site.number, None)
                 if isinstance(effect, CallEffect):
                     arguments = [self.value(current, operand) for operand in effect.arguments]
@@ -2860,7 +2856,7 @@ class Checker:
             if not self.visit():
                 continue
             state.assumptions.pop(guard.branch.number, None)
-            state.loc = instruction_location(guard.branch)
+            state.loc = self.anchored_location(guard.branch)
             for index, seed in self.branch_states(state, guard.branch, guard.predicate, frame):
                 if not self.visit():
                     continue
@@ -4088,7 +4084,6 @@ CONTRACT_EFFECTS = {
     'sqlite-parameter-name': Checker.contract_sqlite,
     'sqlite-column': Checker.contract_sqlite,
     'list-byte-append': Checker.contract_byte_list,
-    'list-byte-deinit': Checker.contract_byte_list,
     'intern-names-grow': Checker.contract_intern_list,
     'intern-names-push': Checker.contract_intern_list,
     'intern-names-pop': Checker.contract_intern_list,

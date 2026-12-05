@@ -542,6 +542,7 @@ pub const Checker = struct {
         const join_model: Join = .{ .tables = c.tables, .arena = c.arena };
         const merged = try join_model.mergeStates(ordered, name);
         try c.traceSelect(site, states.len, 1);
+        if (states[0].flow == .br) return c.portMissing(.@"merged-flow");
         return c.single(merged);
     }
 
@@ -598,6 +599,40 @@ pub const Checker = struct {
             error.IntegerRange => c.portMissing(.integers),
             error.OutOfMemory => error.OutOfMemory,
         };
+    }
+
+    /// The reference's bound_returns: the root's exits so far, out of the
+    /// frame and without bindings, selected per exit kind.
+    pub fn boundReturns(c: *Checker) Error!void {
+        const Group = struct { kind: value_.ExitKind, states: std.ArrayList(*State) };
+        var groups: std.ArrayList(Group) = .empty;
+        for (c.exits.items) |exit| {
+            var i: usize = 0;
+            while (i < exit.state.memory.count()) {
+                if (c.tables.inFrame(exit.state.memory.keys()[i].region, c.root)) {
+                    exit.state.memory.orderedRemoveAt(i);
+                } else i += 1;
+            }
+            exit.state.env.clearRetainingCapacity();
+            exit.state.assumptions.clearRetainingCapacity();
+            for (groups.items) |*group| {
+                if (group.kind == exit.result.exit_kind) {
+                    try group.states.append(c.arena, exit.state);
+                    break;
+                }
+            } else {
+                var members: std.ArrayList(*State) = .empty;
+                try members.append(c.arena, exit.state);
+                try groups.append(c.arena, .{ .kind = exit.result.exit_kind, .states = members });
+            }
+        }
+        var bounded: std.ArrayList(Exit) = .empty;
+        for (groups.items) |group| {
+            for (try c.select(group.states.items, .{ .exit_return = group.kind })) |selected| {
+                try bounded.append(c.arena, .{ .state = selected, .result = selected.result });
+            }
+        }
+        c.exits = bounded;
     }
 
     pub fn single(c: *Checker, state: *State) Allocator.Error![]*State {
@@ -714,6 +749,11 @@ pub const Checker = struct {
             },
             .unreach, .trap => return &.{},
             .cond_br, .switch_br => return branches.transfer(c, state, position, node, ops, tag),
+            .loop, .loop_switch_br => return loops.transfer(c, state, position, node),
+            .repeat => {
+                state.flow = .repeat;
+                return c.single(state);
+            },
             .int_cast, .int_cast_safe, .trunc, .bit_cast, .bit_cast_safe, .ptr_cast, .int_from_ptr => out = try casts.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
@@ -777,6 +817,7 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
 
 const summaries = @import("summaries.zig");
 const branches = @import("branches.zig");
+const loops = @import("loops.zig");
 const casts = @import("casts.zig");
 
 fn sourceTag(tag: facts.AirTag) bool {

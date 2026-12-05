@@ -107,3 +107,13 @@ const branches_results =
 test "the synthetic branches roots check as the reference does" {
     try expectFixtureResults(@embedFile("parity/fixtures/branches.jsonl"), branches_results);
 }
+
+const loops_results =
+    \\{"alternatives":4,"contract_instances":[],"contracts":[],"discharged":[],"function":"b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1","interpreted_instance_count":1,"interpreted_instances":["b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"],"iterations":5,"merges":[],"missing":[],"reached_instances":["b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1"],"requirements":[["live","param:b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1:0",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":[],"unresolved":[],"verdict":"rejected","violations":[["R3",[301,5,"root:main.zig"],[315,5,"root:main.zig"],[315,5,"root:main.zig"]]],"visits":53}
+    \\{"alternatives":5,"contract_instances":[],"contracts":[],"discharged":[],"function":"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2","interpreted_instance_count":1,"interpreted_instances":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],"iterations":32,"merges":["loop:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2:40:exit"],"missing":[],"reached_instances":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],"requirements":[["live","param:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2:0",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["budget:loop"],"unresolved":[],"verdict":"unproven","violations":[],"visits":2444}
+    \\{"alternatives":1,"contract_instances":[],"contracts":[],"discharged":[],"function":"b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3","interpreted_instance_count":1,"interpreted_instances":["b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3"],"iterations":3,"merges":[],"missing":[],"reached_instances":["b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":[],"unresolved":[],"verdict":"accepted","violations":[],"visits":8}
+++ "\n";
+
+test "the synthetic loops roots check as the reference does" {
+    try expectFixtureResults(@embedFile("parity/fixtures/loops.jsonl"), loops_results);
+}

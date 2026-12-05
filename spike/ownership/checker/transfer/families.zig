@@ -31,6 +31,10 @@ pub const Family = enum {
     @"reference-raises",
     /// Merging more than the alternative bound of states at a join.
     joins,
+    /// A reference defect: merge_states clears the flow of the merged state,
+    /// so alternatives that branch out of a block and are merged fall
+    /// through the code their branch skips.
+    @"merged-flow",
     /// The ParameterReturn and OrderedEffects shortcuts of function().
     summaries,
     /// Loads of function pointers that may resolve through a table.
@@ -48,7 +52,7 @@ pub const Family = enum {
 
     pub fn ported(family: Family) bool {
         return switch (family) {
-            .bookkeeping, .memory, .control, .casts, .branches, .joins => true,
+            .bookkeeping, .memory, .control, .casts, .branches, .joins, .loops => true,
             else => false,
         };
     }

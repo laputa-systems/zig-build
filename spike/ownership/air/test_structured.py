@@ -345,6 +345,105 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
 
+    def test_version_18_constant_values_are_typed_and_strict(self):
+        integer = {'pointer': {'base': {'integer': True}, 'offset': 4096}, 'type': '[*]const u8'}
+        bytes_ = {'bytes': 4, 'type': '[3:0]u8'}
+        valid = [
+            {'optional': {'constant': 7, 'type': 'u8'}, 'type': '?u8'},
+            {'optional': {'unsupported': 'aggregate expansion limit'}, 'type': '?[4096]u8'},
+            {'float': '3f800000', 'type': 'f32'},
+            {'float': '0' * 20, 'type': 'c_longdouble'},
+            {'integer': str(1 << 64), 'type': 'u128'},
+            {'integer': str(-(1 << 63) - 1), 'type': 'i128'},
+            {'integer': '9' * 5000, 'type': 'u65535'},
+            bytes_,
+            {'union': {'tag': {'constant': 1, 'type': 'Tag'}, 'payload': {'constant': 2, 'type': 'u8'}}, 'type': 'Choice'},
+            {'union': {'tag': None, 'payload': {'bytes': 8, 'type': '[8]u8'}}, 'type': 'Raw'},
+            {'bitpack': {'constant': 5, 'type': 'u8'}, 'type': 'Flags'},
+            integer,
+            {'pointer': {'base': {'declaration': 'root:main.zig::@12'}, 'offset': 8}, 'type': '*const u32'},
+            {'pointer': {'base': {'anonymous': bytes_}, 'offset': 0}, 'type': '*const [3:0]u8'},
+            {'pointer': {'base': {'comptime_field': {'constant': 1, 'type': 'u8'}}, 'offset': 0}, 'type': '*const u8'},
+            {'pointer': {'base': {'field': {'base': integer, 'index': 2}}, 'offset': 0}, 'type': '*const u8'},
+            {'pointer': {'base': {'element': {'base': integer, 'index': 3}}, 'offset': 0}, 'type': '[*]const u8'},
+            {'pointer': {'base': {'error_union_payload': integer}, 'offset': 0}, 'type': '*const u8'},
+            {'pointer': {'base': {'optional_payload': integer}, 'offset': 0}, 'type': '*const u8'},
+            {'slice': {'pointer': integer, 'length': {'constant': 3, 'type': 'usize'}}, 'type': '[:0]const u8'},
+            {'aggregate': [{'optional': {'float': '0000', 'type': 'f16'}, 'type': '?f16'}], 'type': '[1]?f16'},
+        ]
+        node = dict(NODE, operands=valid)
+        operands = self.parse([dict(HEADER, version=18), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0].operands
+        self.assertEqual([operand.kind for operand in operands],
+                         ['optional', 'optional', 'float', 'float', 'integer', 'integer', 'integer', 'bytes', 'union',
+                          'union', 'bitpack', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer', 'pointer',
+                          'pointer', 'slice', 'aggregate'])
+        self.assertEqual(operands[6].value, '9' * 5000)
+        self.assertEqual(operands[12].value.target, 'root:main.zig::@12')
+        self.assertEqual((operands[15].value.base, operands[15].value.index, operands[15].value.target.kind), ('field', 2, 'pointer'))
+        self.assertEqual(len(operands[9].value), 1)
+        for operand in valid:
+            with self.subTest(operand=operand), self.assertRaises(ValueError):
+                self.parse([dict(HEADER, version=17), dict(FUNC, binding=None, body=[dict(NODE, operands=[operand])]), FOOTER])
+        invalid = [
+            {'optional': {'constant': 7, 'type': 'u16'}, 'type': '?u8'},
+            {'optional': {'constant': 7, 'type': 'u8'}, 'type': 'u8'},
+            {'optional': {'ref': 0}, 'type': '?u8'},
+            {'optional': {'constant': 7, 'type': 'u8'}},
+            {'optional': {'constant': 7, 'type': 'u8'}, 'type': '?u8', 'payload': 1},
+            {'float': '3F800000', 'type': 'f32'},
+            {'float': '3f8000', 'type': 'f32'},
+            {'float': 1.0, 'type': 'f32'},
+            {'integer': '18446744073709551615', 'type': 'u128'},
+            {'integer': '-9223372036854775808', 'type': 'i128'},
+            {'integer': '012', 'type': 'u128'},
+            {'integer': 1 << 70, 'type': 'u128'},
+            {'bytes': -1, 'type': '[0]u8'},
+            {'bytes': 1 << 64, 'type': '[0]u8'},
+            {'bytes': True, 'type': '[1]u8'},
+            {'union': {'payload': {'constant': 2, 'type': 'u8'}}, 'type': 'Choice'},
+            {'union': {'tag': None, 'payload': {'constant': 2, 'type': 'u8'}, 'extra': 1}, 'type': 'Choice'},
+            {'bitpack': {'aggregate': [], 'type': 'struct {}'}, 'type': 'Flags'},
+            {'pointer': {'base': {'integer': True}, 'offset': 0}, 'type': 'u64'},
+            {'pointer': {'base': {'integer': 1}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'integer': True}, 'offset': 1 << 64}, 'type': '*u8'},
+            {'pointer': {'base': {'integer': True}, 'offset': 0, 'align': 1}, 'type': '*u8'},
+            {'pointer': {'base': {}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'integer': True, 'anonymous': bytes_}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'heap': True}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'declaration': 'root:main.zig::main'}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'field': {'base': {'constant': 0, 'type': 'usize'}, 'index': 0}}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'element': {'base': integer}}, 'offset': 0}, 'type': '*u8'},
+            {'pointer': {'base': {'optional_payload': bytes_}, 'offset': 0}, 'type': '*u8'},
+            {'slice': {'pointer': integer, 'length': {'constant': 3, 'type': 'usize'}}, 'type': '*const [3]u8'},
+            {'slice': {'pointer': bytes_, 'length': {'constant': 3, 'type': 'usize'}}, 'type': '[]const u8'},
+            {'slice': {'pointer': integer, 'length': {'float': '0000', 'type': 'f16'}}, 'type': '[]const u8'},
+            {'slice': {'pointer': integer}, 'type': '[]const u8'},
+        ]
+        for operand in invalid:
+            with self.subTest(operand=operand), self.assertRaises(ValueError):
+                self.parse([dict(HEADER, version=18), dict(FUNC, binding=None, body=[dict(NODE, operands=[operand])]), FOOTER])
+
+    def test_version_18_records_loop_switch_dispatch_and_optimized_vector_operators(self):
+        def read(version, node):
+            return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
+
+        dispatch = dict(NODE, index=1, tag='switch_dispatch', operands=[{'ref': 0}, {'constant': 1, 'type': 'u8'}])
+        loop = dict(NODE, tag='loop_switch_br', operands=[{'constant': 0, 'type': 'u8'}], arms=[[dispatch], [dict(NODE, index=2)]],
+                    switch_cases=[[0]])
+        reduce = dict(NODE, tag='reduce_optimized', operands=[{'constant': 0, 'type': 'f32'}], vector_operation='Add')
+        compare = dict(NODE, tag='cmp_vector_optimized', operands=[{'constant': 0, 'type': 'f32'}] * 2, vector_operation='lt')
+        parsed = read(18, loop)
+        self.assertEqual((parsed.switch_cases, parsed.arms[0][0].tag), ((((0, 0),),), 'switch_dispatch'))
+        self.assertEqual((read(18, reduce).vector_operation, read(18, compare).vector_operation), ('Add', 'lt'))
+        invalid = [(17, loop), (17, reduce), (17, compare), (18, dict(loop, switch_cases=[[0], [1], [2]])),
+                   (18, {k: v for k, v in loop.items() if k != 'switch_cases'}),
+                   (18, dict(loop, operands=[])), (18, dict(reduce, vector_operation='lt')),
+                   (18, dict(compare, vector_operation='Add')), (18, dict(compare, operands=[])),
+                   (18, dict(loop, arms=[[dict(dispatch, operands=[{'constant': 1, 'type': 'u8'}])], [dict(NODE, index=2)]]))]
+        for version, node in invalid:
+            with self.subTest(version=version, node=node), self.assertRaises(ValueError):
+                read(version, node)
+
     def test_void_union_variant_retains_its_typed_tag(self):
         tag = {'constant': 0, 'type': 'Tag(ResetMode)'}
         variant = {'void_variant': tag, 'type': 'ResetMode'}
@@ -466,6 +565,7 @@ class StructuredTests(unittest.TestCase):
             [dict(HEADER, version=1), FUNC, FOOTER],
             [dict(HEADER, version=2), FUNC, FOOTER],
             [dict(HEADER, version=3), FUNC, FOOTER],
+            [dict(HEADER, version=19), FUNC, FOOTER],
             [{k: v for k, v in HEADER.items() if k != 'compiler_build_id'}, FUNC, FOOTER],
             [dict(HEADER, inputs_sha256='not a hash'), FUNC, FOOTER],
             [dict(HEADER, strip=0), FUNC, FOOTER],

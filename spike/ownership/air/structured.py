@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases, UnionField
+    from .parser import CompareExchangeOrder, ConstantPointer, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases, UnionField
 else:
-    from parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases, UnionField
+    from parser import CompareExchangeOrder, ConstantPointer, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases, UnionField
 
 
 INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -98,6 +98,10 @@ ERROR_UNION_PREFIX = re.compile(ERROR_SET + '!', re.DOTALL)
 
 
 CONST_POINTER_PREFIX = re.compile(r'^\*(?:align\([0-9]+\) )?const ')
+CONSTANT_KINDS = frozenset(('optional', 'float', 'integer', 'bytes', 'union', 'bitpack', 'pointer', 'slice'))
+FLOAT_DIGITS = frozenset((4, 8, 16, 20, 32))
+POINTER_BASES = frozenset(('declaration', 'anonymous', 'comptime_field', 'integer', 'error_union_payload',
+                           'optional_payload', 'field', 'element'))
 
 
 def _function_table(value: dict[str, object], version: int) -> Operand:
@@ -142,6 +146,8 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False, ve
             _string(target['symbol'], 'external symbol'), _optional_string(target['library'], 'external library'),
             _string(target['signature'], 'external signature'), _sha256(target['declaration_sha256'], 'external declaration digest')))
     literal_kinds = {'aggregate', 'undefined', 'static_address', 'error', 'error_union', 'byte_slice', 'void_variant', 'empty_mutable_slice'}
+    if version >= 18:
+        literal_kinds |= CONSTANT_KINDS
     kinds = set(value) & ({'ref', 'type', 'constant', 'function', 'unsupported'} | literal_kinds)
     if kinds & (literal_kinds | {'constant'}):
         kinds.discard('type')
@@ -154,9 +160,11 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False, ve
         if set(value) != {kind, 'type'}:
             raise ValueError('structured literal requires a type')
         type_name = _string(value['type'], 'operand type')
+        if kind in CONSTANT_KINDS:
+            return _constant(kind, value[kind], type_name, depth, version)
         if kind == 'void_variant':
             tag = _operand(value[kind], depth + 1, version=version)
-            if tag.kind == 'unsupported':
+            if tag.kind in ('unsupported', 'integer'):
                 return tag
             if tag.kind != 'constant' or type(tag.value) is not int:
                 raise ValueError('void union variant requires a concrete enum tag')
@@ -227,6 +235,88 @@ def _operand(value: object, depth: int = 0, *, external_callee: bool = False, ve
         item = _string(item, kind)
     type_name = _string(value['type'], 'constant type') if 'type' in value and kind == 'constant' else None
     return Operand(kind, item, type_name)
+
+
+def _constant(kind: str, item: object, type_name: str, depth: int, version: int) -> Operand:
+    if kind == 'float':
+        bits = _string(item, 'float bits')
+        if len(bits) not in FLOAT_DIGITS or not re.fullmatch(r'[0-9a-f]+', bits):
+            raise ValueError('float requires its IEEE bit pattern in lowercase hex')
+        return Operand(kind, bits, type_name)
+    if kind == 'integer':
+        digits = _string(item, 'large integer')
+        if not re.fullmatch(r'-?(?:0|[1-9][0-9]*)', digits):
+            raise ValueError('large integer requires a decimal string')
+        if len(digits.lstrip('-')) <= 20 and -(1 << 63) <= int(digits) <= (1 << 64) - 1:
+            raise ValueError('large integer fits a 64-bit constant')
+        return Operand(kind, digits, type_name)
+    if kind == 'bytes':
+        length = _index(item, 'byte storage length')
+        if length > (1 << 64) - 1:
+            raise ValueError('byte storage length exceeds u64')
+        return Operand(kind, length, type_name)
+    if kind == 'optional':
+        if not type_name.startswith('?'):
+            raise ValueError('optional payload requires an optional type')
+        payload = _operand(item, depth + 1, version=version)
+        if payload.kind != 'unsupported' and payload.type_name != type_name[1:]:
+            raise ValueError('optional payload type mismatch')
+        return Operand(kind, (payload,), type_name)
+    if kind == 'bitpack':
+        backing = _operand(item, depth + 1, version=version)
+        if backing.kind not in ('constant', 'integer', 'undefined', 'unsupported'):
+            raise ValueError('bitpack requires a backing integer')
+        return Operand(kind, (backing,), type_name)
+    fields = _object(item, kind)
+    if kind == 'union':
+        if fields.keys() != {'tag', 'payload'}:
+            raise ValueError('invalid union value fields')
+        payload = _operand(fields['payload'], depth + 1, version=version)
+        if fields['tag'] is None:
+            return Operand(kind, (payload,), type_name)
+        return Operand(kind, (_operand(fields['tag'], depth + 1, version=version), payload), type_name)
+    if kind == 'slice':
+        if fields.keys() != {'pointer', 'length'} or not type_name.startswith(('[]', '[:')):
+            raise ValueError('invalid slice value')
+        pointer = _operand(fields['pointer'], depth + 1, version=version)
+        length = _operand(fields['length'], depth + 1, version=version)
+        if (pointer.kind not in ('pointer', 'undefined', 'unsupported')
+                or length.kind not in ('constant', 'undefined', 'unsupported')):
+            raise ValueError('invalid slice pointer or length')
+        return Operand(kind, (pointer, length), type_name)
+    if fields.keys() != {'base', 'offset'} or not type_name.startswith(('*', '[*', '?*', '?[*')):
+        raise ValueError('invalid constant pointer')
+    offset = _index(fields['offset'], 'pointer offset')
+    if offset > (1 << 64) - 1:
+        raise ValueError('pointer offset exceeds u64')
+    base = _object(fields['base'], 'pointer base')
+    if len(base) != 1 or not base.keys() <= POINTER_BASES:
+        raise ValueError('pointer requires one base')
+    (name, target), = base.items()
+    index = None
+    if name == 'declaration':
+        target = _declaration(target)
+        if not target.rsplit('::', 1)[1].startswith('@'):
+            raise ValueError('pointer declaration requires a declaration offset')
+    elif name == 'integer':
+        if target is not True:
+            raise ValueError('integer address marker must be true')
+        target = None
+    elif name in ('anonymous', 'comptime_field'):
+        target = _operand(target, depth + 1, version=version)
+    else:
+        if name in ('field', 'element'):
+            parent = _object(target, name)
+            if parent.keys() != {'base', 'index'}:
+                raise ValueError(f'invalid {name} pointer base')
+            index = _index(parent['index'], f'{name} index')
+            if index > (1 << 64) - 1:
+                raise ValueError(f'{name} index exceeds u64')
+            target = parent['base']
+        target = _operand(target, depth + 1, version=version)
+        if target.kind not in ('pointer', 'undefined', 'unsupported'):
+            raise ValueError('derived pointer requires a pointer base')
+    return Operand(kind, ConstantPointer(name, target, index, offset), type_name)
 
 
 def _span(value: object) -> SourceSpan:
@@ -330,7 +420,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
     body = []
     for raw in value:
         raw = _object(raw, 'instruction')
-        labeled_switch = version >= 8 and raw.get('tag') == 'switch_br'
+        labeled_switch = (version >= 8 and raw.get('tag') == 'switch_br'
+                          or version >= 18 and raw.get('tag') == 'loop_switch_br')
         typed_cast = version >= 8 and raw.get('tag') in ('bit_cast', 'bit_cast_safe')
         fields = SWITCH_FIELDS if labeled_switch else CAST_FIELDS if typed_cast else INSTRUCTION_FIELDS
         field_pointer = version >= 10 and raw.get('tag') in FIELD_TAGS
@@ -342,7 +433,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         payload_slot = version >= 12 and raw.get('tag') == 'errunion_payload_ptr_set'
         if payload_slot:
             fields = INSTRUCTION_FIELDS | {'payload_fields'}
-        vector_op = version >= 13 and raw.get('tag') in ('cmp_vector', 'reduce')
+        vector_op = (version >= 13 and raw.get('tag') in ('cmp_vector', 'reduce')
+                     or version >= 18 and raw.get('tag') in ('cmp_vector_optimized', 'reduce_optimized'))
         if vector_op:
             fields = INSTRUCTION_FIELDS | {'vector_operation'}
         alignment_bytes = None
@@ -397,7 +489,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                 if field.keys() != {'index', 'type'}:
                     raise ValueError('invalid union field')
                 field_index = _index(field['index'], 'union field index')
-                if field_index > 0xffffffff or operands[1].kind not in ('constant', 'unsupported'):
+                if field_index > 0xffffffff or operands[1].kind not in ('constant', 'unsupported', 'integer'):
                     raise ValueError('invalid union tag field')
                 if operands[1].kind == 'constant' and (type(operands[1].value) is not int or not operands[1].type_name):
                     raise ValueError('expected typed union tag')
@@ -424,8 +516,9 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         operation = None
         if vector_op:
             operation = _string(raw['vector_operation'], 'vector operation')
-            valid = ('eq', 'neq', 'lt', 'lte', 'gt', 'gte') if tag == 'cmp_vector' else ('And', 'Or', 'Xor', 'Min', 'Max', 'Add', 'Mul')
-            if operation not in valid or arms or len(operands) != (2 if tag == 'cmp_vector' else 1):
+            comparison = tag in ('cmp_vector', 'cmp_vector_optimized')
+            valid = ('eq', 'neq', 'lt', 'lte', 'gt', 'gte') if comparison else ('And', 'Or', 'Xor', 'Min', 'Max', 'Add', 'Mul')
+            if operation not in valid or arms or len(operands) != (2 if comparison else 1):
                 raise ValueError('invalid vector operation')
         payload_fields = None
         if payload_slot:
@@ -438,7 +531,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         if (origin is not None and tag == 'call_never_tail'
                 and (len(operands) != 1 or operands[0].kind != 'function' or arms or raw['result_type'] != 'void')):
             raise ValueError('invalid compiler error return call')
-        if tag in {'br', 'repeat', 'try'} and (not operands or operands[0].kind != 'ref'):
+        if (tag in {'br', 'repeat', 'try'} or version >= 18 and tag == 'switch_dispatch') and (not operands or operands[0].kind != 'ref'):
             raise ValueError(f'{tag} requires a reference as its first operand')
         if tag.startswith('call') and not operands:
             raise ValueError('call requires a callee operand')
@@ -447,6 +540,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
             operand = pending.pop()
             if isinstance(operand.value, tuple):
                 pending.extend(operand.value)
+            elif isinstance(operand.value, ConstantPointer) and isinstance(operand.value.target, Operand):
+                pending.append(operand.value.target)
             elif operand.kind == 'ref':
                 references.add(operand.value)
             elif operand.kind == 'function':

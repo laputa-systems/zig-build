@@ -1,0 +1,530 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -89,13 +89,11 @@ fn writeGlobalKey(out: *std.Io.Writer, zcu: *Zcu, global: OwnershipDeclaration.D
+     try std.json.Stringify.value(key.written(), .{}, out);
+ }
+ 
+-fn writeStaticAddress(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Ptr) !void {
++fn writeStaticAddress(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Ptr, depth: usize, remaining: *usize, refs: ?*References) !void {
+     if (pointer.base_addr == .int and pointer.byte_offset == 0 and Type.fromInterned(pointer.ty).isCPtr(zcu))
+         return writeNull(out, zcu, pointer.ty);
+-    if (pointer.base_addr != .nav or pointer.byte_offset != 0) {
+-        try out.writeAll("{\"unsupported\":\"non-declaration address\"}");
+-        return;
+-    }
++    if (pointer.base_addr != .nav or pointer.byte_offset != 0)
++        return writePointer(out, zcu, pointer, depth, remaining, refs);
+     const global = OwnershipDeclaration.resolveGlobal(zcu.gpa, zcu, pointer.base_addr.nav) catch |err| switch (err) {
+         error.Unsupported => {
+             try out.writeAll("{\"unsupported\":\"static address declaration\"}");
+@@ -111,82 +109,161 @@ fn writeStaticAddress(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Pt
+     try out.writeByte('}');
+ }
+ 
+-fn writeByteSlice(out: *std.Io.Writer, zcu: *Zcu, slice: InternPool.Key.Slice) !void {
++fn writeByteSlice(out: *std.Io.Writer, zcu: *Zcu, slice: InternPool.Key.Slice, depth: usize, remaining: *usize, refs: ?*References) !void {
+     const ip = &zcu.intern_pool;
+     const slice_type = switch (ip.indexToKey(slice.ty)) {
+         .ptr_type => |ty| ty,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice type\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     if (slice_type.flags.size != .slice or
+         slice_type.flags.is_volatile or slice_type.flags.is_allowzero or
+         slice_type.flags.address_space != .generic or slice_type.flags.vector_index != .none or
+         slice_type.packed_offset.host_size != 0 or slice_type.packed_offset.bit_offset != 0 or
+         slice_type.sentinel != .none)
+-        return out.writeAll("{\"unsupported\":\"byte slice type\"}");
++        return writeSlice(out, zcu, slice, depth, remaining, refs);
+     if (!slice_type.flags.is_const) {
+         if (slice_type.flags.alignment != .none or slice.len != .zero_usize)
+-            return out.writeAll("{\"unsupported\":\"byte slice type\"}");
++            return writeSlice(out, zcu, slice, depth, remaining, refs);
+         try out.writeAll("{\"empty_mutable_slice\":true,\"type\":");
+         try writeType(out, zcu, .fromInterned(slice.ty));
+         return out.writeByte('}');
+     }
+-    if (slice_type.child != .u8_type) return out.writeAll("{\"unsupported\":\"byte slice type\"}");
++    if (slice_type.child != .u8_type) return writeSlice(out, zcu, slice, depth, remaining, refs);
+     const pointer = switch (ip.indexToKey(slice.ptr)) {
+         .ptr => |ptr| ptr,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice pointer\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     const pointer_type = switch (ip.indexToKey(pointer.ty)) {
+         .ptr_type => |ty| ty,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice pointer type\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     if (pointer_type.flags.size != .many or !pointer_type.flags.is_const or
+         pointer_type.flags.is_volatile or pointer_type.flags.is_allowzero or
+         pointer_type.flags.address_space != .generic or pointer_type.flags.vector_index != .none or
+         pointer_type.packed_offset.host_size != 0 or pointer_type.packed_offset.bit_offset != 0 or
+         pointer_type.child != .u8_type or pointer.byte_offset != 0)
+-        return out.writeAll("{\"unsupported\":\"byte slice pointer type\"}");
++        return writeSlice(out, zcu, slice, depth, remaining, refs);
+     const base = switch (pointer.base_addr) {
+         .uav => |uav| uav,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice backing\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     const base_type = switch (ip.indexToKey(base.orig_ty)) {
+         .ptr_type => |ty| ty,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice backing type\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     const backing = switch (ip.indexToKey(base.val)) {
+         .aggregate => |value| value,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice backing\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     const array = switch (ip.indexToKey(backing.ty)) {
+         .array_type => |ty| ty,
+-        else => return out.writeAll("{\"unsupported\":\"byte slice backing type\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+     if (base_type.flags.size != .one or !base_type.flags.is_const or base_type.flags.is_volatile or
+         base_type.flags.is_allowzero or base_type.flags.address_space != .generic or
+         base_type.flags.vector_index != .none or base_type.packed_offset.host_size != 0 or
+         base_type.packed_offset.bit_offset != 0 or base_type.child != backing.ty or array.child != .u8_type)
+-        return out.writeAll("{\"unsupported\":\"byte slice backing type\"}");
++        return writeSlice(out, zcu, slice, depth, remaining, refs);
+     switch (backing.storage) {
+         .bytes => {},
+         .elems => |items| if (array.len != 0 or array.sentinel != .zero_u8 or
+             items.len > 1 or (items.len == 1 and items[0] != .zero_u8))
+-            return out.writeAll("{\"unsupported\":\"byte slice backing storage\"}"),
+-        .repeated_elem => return out.writeAll("{\"unsupported\":\"byte slice backing storage\"}"),
++            return writeSlice(out, zcu, slice, depth, remaining, refs),
++        .repeated_elem => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     }
+     const len = switch (ip.indexToKey(slice.len)) {
+         .int => |number| switch (number.storage) {
+             .u64 => |value| value,
+-            .i64 => |value| std.math.cast(u64, value) orelse return out.writeAll("{\"unsupported\":\"byte slice length\"}"),
+-            .big_int => return out.writeAll("{\"unsupported\":\"byte slice length\"}"),
++            .i64 => |value| std.math.cast(u64, value) orelse return writeSlice(out, zcu, slice, depth, remaining, refs),
++            .big_int => return writeSlice(out, zcu, slice, depth, remaining, refs),
+         },
+-        else => return out.writeAll("{\"unsupported\":\"byte slice length\"}"),
++        else => return writeSlice(out, zcu, slice, depth, remaining, refs),
+     };
+-    if (len > array.len) return out.writeAll("{\"unsupported\":\"byte slice bounds\"}");
++    if (len > array.len) return writeSlice(out, zcu, slice, depth, remaining, refs);
+     try out.print("{{\"byte_slice\":{d},\"type\":", .{len});
+     try writeType(out, zcu, .fromInterned(slice.ty));
+     try out.writeByte('}');
+ }
+ 
++fn writeSlice(out: *std.Io.Writer, zcu: *Zcu, slice: InternPool.Key.Slice, depth: usize, remaining: *usize, refs: ?*References) anyerror!void {
++    try out.writeAll("{\"slice\":{\"pointer\":");
++    try writePointerValue(out, zcu, slice.ptr, depth + 1, remaining, refs);
++    try out.writeAll(",\"length\":");
++    try writeAggregateElement(out, zcu, slice.len, depth + 1, remaining, refs);
++    try out.writeAll("},\"type\":");
++    try writeType(out, zcu, .fromInterned(slice.ty));
++    try out.writeByte('}');
++}
++
++fn writePointerValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, depth: usize, remaining: *usize, refs: ?*References) anyerror!void {
++    switch (zcu.intern_pool.indexToKey(index)) {
++        .ptr => |pointer| try writePointer(out, zcu, pointer, depth, remaining, refs),
++        else => try writeAggregateElement(out, zcu, index, depth, remaining, refs),
++    }
++}
++
++fn writePointer(out: *std.Io.Writer, zcu: *Zcu, pointer: InternPool.Key.Ptr, depth: usize, remaining: *usize, refs: ?*References) anyerror!void {
++    if (depth >= 64) return out.writeAll("{\"unsupported\":\"aggregate nesting limit\"}");
++    if (remaining.* == 0) return out.writeAll("{\"unsupported\":\"aggregate expansion limit\"}");
++    remaining.* -= 1;
++    var global: ?OwnershipDeclaration.Declaration = null;
++    defer if (global) |declaration| declaration.deinit(zcu.gpa);
++    switch (pointer.base_addr) {
++        .nav => |nav| global = OwnershipDeclaration.resolveGlobal(zcu.gpa, zcu, nav) catch |err| switch (err) {
++            error.Unsupported => return out.writeAll("{\"unsupported\":\"static address declaration\"}"),
++            else => |failure| return failure,
++        },
++        .comptime_alloc => return out.writeAll("{\"unsupported\":\"comptime allocation address\"}"),
++        else => {},
++    }
++    try out.writeAll("{\"pointer\":{\"base\":");
++    switch (pointer.base_addr) {
++        .nav => {
++            try out.writeAll("{\"declaration\":");
++            try writeGlobalKey(out, zcu, global.?);
++        },
++        .uav => |uav| {
++            try out.writeAll("{\"anonymous\":");
++            try writeAggregateElement(out, zcu, uav.val, depth + 1, remaining, refs);
++        },
++        .comptime_field => |value| {
++            try out.writeAll("{\"comptime_field\":");
++            try writeAggregateElement(out, zcu, value, depth + 1, remaining, refs);
++        },
++        .int => try out.writeAll("{\"integer\":true"),
++        .eu_payload => |base| {
++            try out.writeAll("{\"error_union_payload\":");
++            try writePointerValue(out, zcu, base, depth + 1, remaining, refs);
++        },
++        .opt_payload => |base| {
++            try out.writeAll("{\"optional_payload\":");
++            try writePointerValue(out, zcu, base, depth + 1, remaining, refs);
++        },
++        .field => |field| {
++            try out.writeAll("{\"field\":{\"base\":");
++            try writePointerValue(out, zcu, field.base, depth + 1, remaining, refs);
++            try out.print(",\"index\":{d}}}", .{field.index});
++        },
++        .arr_elem => |element| {
++            try out.writeAll("{\"element\":{\"base\":");
++            try writePointerValue(out, zcu, element.base, depth + 1, remaining, refs);
++            try out.print(",\"index\":{d}}}", .{element.index});
++        },
++        .comptime_alloc => unreachable,
++    }
++    try out.print("}},\"offset\":{d}}},\"type\":", .{pointer.byte_offset});
++    try writeType(out, zcu, .fromInterned(pointer.ty));
++    try out.writeByte('}');
++}
++
++fn writeLargeInteger(out: *std.Io.Writer, zcu: *Zcu, number: std.math.big.int.Const, ty: InternPool.Index) !void {
++    const digits = try number.toStringAlloc(zcu.gpa, 10, .lower);
++    defer zcu.gpa.free(digits);
++    try out.print("{{\"integer\":\"{s}\",\"type\":", .{digits});
++    try writeType(out, zcu, .fromInterned(ty));
++    try out.writeByte('}');
++}
++
+ fn writeAggregateValue(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index, refs: ?*References) !void {
+     var remaining: usize = 1024;
+     try writeAggregateElement(out, zcu, index, 0, &remaining, refs);
+@@ -243,7 +320,9 @@ fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index
+                 .elems => |items| items.len,
+                 .repeated_elem => ip.aggregateTypeLenIncludingSentinel(value.ty),
+                 .bytes => {
+-                    try out.writeAll("{\"unsupported\":\"aggregate storage\"}");
++                    try out.print("{{\"bytes\":{d},\"type\":", .{ip.aggregateTypeLenIncludingSentinel(value.ty)});
++                    try writeType(out, zcu, .fromInterned(value.ty));
++                    try out.writeByte('}');
+                     return;
+                 },
+             };
+@@ -276,11 +355,18 @@ fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index
+                 try writeType(out, zcu, .fromInterned(number.ty));
+                 try out.writeByte('}');
+             },
+-            .big_int => try out.writeAll("{\"unsupported\":\"large integer\"}"),
++            .big_int => |value| try writeLargeInteger(out, zcu, value, number.ty),
+         },
+         .un => |value| {
+             if (value.val != .void_value or value.tag == .none or ip.indexToKey(value.tag) != .enum_tag) {
+-                try out.writeAll("{\"unsupported\":\"union payload\"}");
++                try out.writeAll("{\"union\":{\"tag\":");
++                if (value.tag == .none) try out.writeAll("null")
++                else try writeAggregateElement(out, zcu, value.tag, depth + 1, remaining, refs);
++                try out.writeAll(",\"payload\":");
++                try writeAggregateElement(out, zcu, value.val, depth + 1, remaining, refs);
++                try out.writeAll("},\"type\":");
++                try writeType(out, zcu, .fromInterned(value.ty));
++                try out.writeByte('}');
+                 return;
+             }
+             try out.writeAll("{\"void_variant\":");
+@@ -297,13 +383,13 @@ fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index
+                     try writeType(out, zcu, .fromInterned(tag.ty));
+                     try out.writeByte('}');
+                 },
+-                .big_int => try out.writeAll("{\"unsupported\":\"large enum tag\"}"),
++                .big_int => |value| try writeLargeInteger(out, zcu, value, tag.ty),
+             }
+         },
+-        .slice => |slice| try writeByteSlice(out, zcu, slice),
++        .slice => |slice| try writeByteSlice(out, zcu, slice, depth, remaining, refs),
+         .ptr => |pointer| {
+             if (refs) |r| if (try writeFunctionTable(out, zcu, pointer, r, remaining)) return;
+-            try writeStaticAddress(out, zcu, pointer);
++            try writeStaticAddress(out, zcu, pointer, depth, remaining, refs);
+         },
+         .simple_value => |simple| switch (simple) {
+             .true, .false => try out.print("{{\"constant\":{s},\"type\":\"bool\"}}", .{if (simple == .true) "true" else "false"}),
+@@ -312,12 +398,35 @@ fn writeAggregateElement(out: *std.Io.Writer, zcu: *Zcu, index: InternPool.Index
+         },
+         .opt => |optional| {
+             if (optional.val != .none) {
+-                try out.writeAll("{\"unsupported\":\"aggregate optional payload\"}");
++                try out.writeAll("{\"optional\":");
++                try writeAggregateElement(out, zcu, optional.val, depth + 1, remaining, refs);
++                try out.writeAll(",\"type\":");
++                try writeType(out, zcu, .fromInterned(optional.ty));
++                try out.writeByte('}');
+                 return;
+             }
+             try writeNull(out, zcu, optional.ty);
+         },
+-        else => try out.writeAll("{\"unsupported\":\"aggregate element\"}"),
++        .float => |number| {
++            try out.writeAll("{\"float\":\"");
++            switch (number.storage) {
++                inline else => |value| {
++                    const bits = @bitSizeOf(@TypeOf(value));
++                    try out.print("{x:0>" ++ std.fmt.comptimePrint("{d}", .{bits / 4}) ++ "}", .{@as(std.meta.Int(.unsigned, bits), @bitCast(value))});
++                },
++            }
++            try out.writeAll("\",\"type\":");
++            try writeType(out, zcu, .fromInterned(number.ty));
++            try out.writeByte('}');
++        },
++        .bitpack => |value| {
++            try out.writeAll("{\"bitpack\":");
++            try writeAggregateElement(out, zcu, value.backing_int_val, depth + 1, remaining, refs);
++            try out.writeAll(",\"type\":");
++            try writeType(out, zcu, .fromInterned(value.ty));
++            try out.writeByte('}');
++        },
++        else => |key| try out.print("{{\"unsupported\":\"interned {s}\"}}", .{@tagName(key)}),
+     }
+ }
+ 
+@@ -446,29 +555,29 @@ fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, ref
+     } else if (ref.toInterned()) |interned| {
+         const ip = &zcu.intern_pool;
+         switch (ip.indexToKey(interned)) {
+-            .aggregate, .undef, .un, .err, .error_union, .opt, .enum_tag => try writeAggregateValue(out, zcu, interned, refs),
+-            .slice => |slice| try writeByteSlice(out, zcu, slice),
++            .aggregate, .undef, .un, .err, .error_union, .opt, .enum_tag, .slice => try writeAggregateValue(out, zcu, interned, refs),
+             .int => |number| switch (number.storage) {
+                 inline .u64, .i64 => |value| {
+                     try out.print("{{\"constant\":{d},\"type\":", .{value});
+                     try writeType(out, zcu, .fromInterned(number.ty));
+                     try out.writeByte('}');
+                 },
+-                .big_int => try out.writeAll("{\"unsupported\":\"large integer\"}"),
++                .big_int => |value| try writeLargeInteger(out, zcu, value, number.ty),
+             },
+             .@"extern" => |external| {
+                 if (callee) try writeExternalCallee(out, zcu, external)
+-                else try out.writeAll("{\"unsupported\":\"interned operand\"}");
++                else try writeAggregateValue(out, zcu, interned, refs);
+             },
+             .func => {
+                 if (callee) try writeCallee(out, zcu, interned, refs)
+-                else try out.writeAll("{\"unsupported\":\"interned operand\"}");
++                else try writeAggregateValue(out, zcu, interned, refs);
+             },
+             .ptr => |ptr| {
+                 if (!callee and (ptr.base_addr == .uav or ptr.base_addr == .nav)) {
+                     if (refs) |r| if (try writeFunctionTable(out, zcu, ptr, r, null)) return;
+                 }
+-                if (!callee and ptr.base_addr == .int) return writeStaticAddress(out, zcu, ptr);
++                var budget: usize = 1024;
++                if (!callee and ptr.base_addr == .int) return writeStaticAddress(out, zcu, ptr, 0, &budget, refs);
+                 if (!callee and ptr.base_addr == .nav and ptr.byte_offset == 0) {
+                     const pointer_type = ip.indexToKey(ptr.ty).ptr_type;
+                     const nav = ip.getNav(ptr.base_addr.nav);
+@@ -480,7 +589,7 @@ fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, ref
+                             pointer_type.flags.vector_index == .none and pointer_type.packed_offset.host_size == 0 and
+                             pointer_type.packed_offset.bit_offset == 0)
+                         {
+-                            return writeStaticAddress(out, zcu, ptr);
++                            return writeStaticAddress(out, zcu, ptr, 0, &budget, refs);
+                         }
+                     }
+                 }
+@@ -504,9 +613,10 @@ fn writeRef(out: *std.Io.Writer, ref: Air.Inst.Ref, zcu: *Zcu, callee: bool, ref
+                         else => {},
+                     }
+                 }
+-                try out.writeAll("{\"unsupported\":\"interned operand\"}");
++                if (callee) return out.writeAll("{\"unsupported\":\"callee address\"}");
++                try writePointer(out, zcu, ptr, 0, &budget, refs);
+             },
+-            else => try out.writeAll("{\"unsupported\":\"interned operand\"}"),
++            else => try writeAggregateValue(out, zcu, interned, refs),
+         }
+     } else {
+         try out.writeAll("{\"unsupported\":\"absent operand\"}");
+@@ -675,6 +785,105 @@ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, so
+         .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr, .is_non_err_ptr,
+         .set_err_return_trace, .is_named_enum_value => try writeRef(out, data.un_op, zcu, false, refs),
+         .splat, .array_to_vector, .int_cast, .int_cast_safe, .not, .clz => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .error_from_int, .int_from_error, .union_from_enum, .fptrunc, .fpext, .float_from_int,
++        .int_from_float, .int_from_float_optimized, .int_from_float_safe, .int_from_float_optimized_safe,
++        .ctz, .popcount, .byte_swap, .bit_reverse, .abs, .error_set_has_value, .addrspace_cast,
++        .c_va_arg, .c_va_copy => try writeRef(out, data.ty_op.operand, zcu, false, refs),
++        .tag_name, .error_name, .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10,
++        .floor, .ceil, .round, .trunc_float, .neg, .neg_optimized, .cmp_lte_errors_len,
++        .c_va_end => try writeRef(out, data.un_op, zcu, false, refs),
++        .inferred_alloc, .inferred_alloc_comptime, .breakpoint, .frame_addr, .c_va_start,
++        .wasm_memory_size, .work_item_id, .work_group_size, .work_group_id => {},
++        .add_optimized, .add_sat, .sub_optimized, .sub_sat, .mul_optimized, .mul_sat,
++        .div_float, .div_float_optimized, .div_trunc_optimized, .div_floor, .div_floor_optimized,
++        .div_ceil, .div_ceil_optimized, .div_exact, .div_exact_optimized, .rem, .rem_optimized,
++        .mod, .mod_optimized, .shl_exact, .shl_sat, .shr_exact, .cmp_lt_optimized,
++        .cmp_lte_optimized, .cmp_eq_optimized, .cmp_gte_optimized, .cmp_gt_optimized,
++        .cmp_neq_optimized, .atomic_store_unordered, .atomic_store_monotonic,
++        .atomic_store_release, .atomic_store_seq_cst, .legalize_vec_elem_val => {
++            try writeRef(out, data.bin_op.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, data.bin_op.rhs, zcu, false, refs);
++        },
++        .union_init => {
++            const init = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
++            try out.print("{{\"constant\":{d},\"type\":\"u32\"}},", .{init.field_index});
++            try writeRef(out, init.init, zcu, false, refs);
++        },
++        .atomic_load => try writeRef(out, data.atomic_load.ptr, zcu, false, refs),
++        .atomic_rmw => {
++            const rmw = air.extraData(Air.AtomicRmw, data.pl_op.payload).data;
++            try writeRef(out, data.pl_op.operand, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, rmw.operand, zcu, false, refs);
++        },
++        .prefetch => try writeRef(out, data.prefetch.ptr, zcu, false, refs),
++        .mul_add => {
++            const values = air.extraData(Air.Bin, data.pl_op.payload).data;
++            try writeRef(out, values.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, values.rhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, data.pl_op.operand, zcu, false, refs);
++        },
++        .shuffle_one => try writeRef(out, air.unwrapShuffleOne(zcu, index).operand, zcu, false, refs),
++        .shuffle_two => {
++            const shuffle = air.unwrapShuffleTwo(zcu, index);
++            try writeRef(out, shuffle.operand_a, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, shuffle.operand_b, zcu, false, refs);
++        },
++        .assembly => {
++            const assembly = air.unwrapAsm(index);
++            var first = true;
++            var outputs = assembly.iterateOutputs();
++            while (outputs.next()) |output| {
++                if (output.operand == .none) continue;
++                if (!first) try out.writeByte(',');
++                first = false;
++                try writeRef(out, output.operand, zcu, false, refs);
++            }
++            var inputs = assembly.iterateInputs();
++            while (inputs.next()) |input| {
++                if (!first) try out.writeByte(',');
++                first = false;
++                try writeRef(out, input.operand, zcu, false, refs);
++            }
++        },
++        .runtime_nav_ptr => if (OwnershipDeclaration.resolveGlobal(zcu.gpa, zcu, data.ty_nav.nav)) |global| {
++            defer global.deinit(zcu.gpa);
++            try out.writeAll("{\"static_address\":");
++            try writeGlobalKey(out, zcu, global);
++            try out.writeAll(",\"type\":");
++            try writeType(out, zcu, data.ty_nav.ty);
++            try out.writeByte('}');
++        } else |err| switch (err) {
++            error.Unsupported => try out.writeAll("{\"unsupported\":\"static address declaration\"}"),
++            else => |failure| return failure,
++        },
++        .wasm_memory_grow => try writeRef(out, data.pl_op.operand, zcu, false, refs),
++        .legalize_vec_store_elem => {
++            const values = air.extraData(Air.Bin, data.pl_op.payload).data;
++            try writeRef(out, data.pl_op.operand, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, values.lhs, zcu, false, refs);
++            try out.writeByte(',');
++            try writeRef(out, values.rhs, zcu, false, refs);
++        },
++        .legalize_compiler_rt_call => for (air.unwrapCompilerRtCall(index).args, 0..) |arg, i| {
++            if (i != 0) try out.writeByte(',');
++            try writeRef(out, arg, zcu, false, refs);
++        },
++        .spirv_runtime_array_len => {
++            const field = air.extraData(Air.StructField, data.ty_pl.payload).data;
++            try writeRef(out, field.struct_operand, zcu, false, refs);
++            try out.print(",{{\"constant\":{d},\"type\":\"u32\"}}", .{field.field_index});
++        },
++        .switch_dispatch => {
++            try writeIndex(out, data.br.block_inst, refs);
++            try out.writeByte(',');
++            try writeRef(out, data.br.operand, zcu, false, refs);
++        },
+         .cmpxchg_strong, .cmpxchg_weak => {
+             const cmp = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
+             try writeRef(out, cmp.ptr, zcu, false, refs);
+@@ -683,7 +892,7 @@ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, so
+             try out.writeByte(',');
+             try writeRef(out, cmp.new_value, zcu, false, refs);
+         },
+-        .cmp_vector => {
++        .cmp_vector, .cmp_vector_optimized => {
+             const cmp = air.extraData(Air.VectorCmp, data.ty_pl.payload).data;
+             try writeRef(out, cmp.lhs, zcu, false, refs);
+             try out.writeByte(',');
+@@ -697,13 +906,13 @@ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, so
+             try out.writeByte(',');
+             try writeRef(out, values.rhs, zcu, false, refs);
+         },
+-        .reduce => try writeRef(out, data.reduce.operand, zcu, false, refs),
++        .reduce, .reduce_optimized => try writeRef(out, data.reduce.operand, zcu, false, refs),
+         .max, .min, .bit_and, .bit_or, .xor, .div_trunc, .shl => {
+             try writeRef(out, data.bin_op.lhs, zcu, false, refs);
+             try out.writeByte(',');
+             try writeRef(out, data.bin_op.rhs, zcu, false, refs);
+         },
+-        .ptr_add, .slice => {
++        .ptr_add, .ptr_sub, .slice, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
+             const operands = air.extraData(Air.Bin, data.ty_pl.payload).data;
+             try writeRef(out, operands.lhs, zcu, false, refs);
+             try out.writeByte(',');
+@@ -740,7 +949,7 @@ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, so
+         },
+         .repeat => try writeIndex(out, data.repeat.loop_inst, refs),
+         .cond_br => try writeRef(out, air.unwrapCondBr(index).condition, zcu, false, refs),
+-        .switch_br => try writeRef(out, air.unwrapSwitch(index).operand, zcu, false, refs),
++        .switch_br, .loop_switch_br => try writeRef(out, air.unwrapSwitch(index).operand, zcu, false, refs),
+         .@"try", .try_cold => try writeRef(out, air.unwrapTry(index).error_union, zcu, false, refs),
+         .try_ptr, .try_ptr_cold => try writeRef(out, air.unwrapTryPtr(index).error_union_ptr, zcu, false, refs),
+         .aggregate_init => {
+@@ -759,13 +968,12 @@ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, so
+                 try writeRef(out, arg, zcu, false, refs);
+             }
+         },
+-        else => try out.writeAll("{\"unsupported\":\"instruction\"}"),
+     }
+     try out.writeAll("],\"arms\":[");
+     switch (tag) {
+         .block, .loop => try writeBody(air, out, air.unwrapBlock(index).body, zcu, source, refs),
+         .dbg_inline_block => try writeBody(air, out, air.unwrapDbgBlock(index).body, zcu, source, refs),
+-        .switch_br => {
++        .switch_br, .loop_switch_br => {
+             const branch = air.unwrapSwitch(index);
+             var cases = branch.iterateCases();
+             while (cases.next()) |case| {
+@@ -789,15 +997,15 @@ fn writeInst(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, so
+         else => {},
+     }
+     try out.writeByte(']');
+-    if (tag == .switch_br) {
++    if (tag == .switch_br or tag == .loop_switch_br) {
+         try out.writeAll(",\"switch_cases\":");
+         try writeSwitchCases(air, out, index, zcu);
+     } else if (tag == .bit_cast or tag == .bit_cast_safe) {
+         try out.writeAll(",\"integer_cast\":");
+         try writeIntegerCast(air, out, index, zcu);
+     }
+-    if (tag == .cmp_vector or tag == .reduce) {
+-        const operation = if (tag == .cmp_vector)
++    if (tag == .cmp_vector or tag == .cmp_vector_optimized or tag == .reduce or tag == .reduce_optimized) {
++        const operation = if (tag == .cmp_vector or tag == .cmp_vector_optimized)
+             @tagName(air.extraData(Air.VectorCmp, data.ty_pl.payload).data.compareOperator())
+         else
+             @tagName(data.reduce.operation);
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@ pub fn encode(allocator: Allocator, header: Header, records: []const Record) ![]
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 17),
++        .version = @as(u8, 18),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

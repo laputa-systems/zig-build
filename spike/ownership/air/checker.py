@@ -12,6 +12,7 @@ if __package__:
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from .structured import TYPE_PREFIX_TAGS
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
     from declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
@@ -20,6 +21,7 @@ else:
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from structured import TYPE_PREFIX_TAGS
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -3693,7 +3695,7 @@ class Checker:
                 self.unknown('unknown-provenance')
             if not zero_length:
                 update = self.word_write(state, destination, get(1)) if (node.operands is not None
-                    and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
+                    and tag in ('memset', 'memset_safe') and len(operands) > 1 and self.source_type(operands[1]) == 'u16') else None
                 self.invalidate_raw_storage(state, destination)
                 self.use(state, destination, write=True)
                 if update:
@@ -4891,9 +4893,6 @@ def error_union_call(node: Instruction) -> bool:
     return '!' in signature.rsplit(') ', 1)[-1]
 
 
-TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'int_cast', 'int_cast_safe', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
-                              'slice_elem_ptr', 'aggregate_init', 'slice', 'ptr_add', 'ptr_sub',
-                              'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr'))
 SOURCE_TAGS = frozenset(('alloc', 'ret_ptr', 'load', 'store', 'store_safe', 'ptr_elem_val', 'slice_elem_val',
                          'call', 'call_never_tail', 'call_always_tail', 'call_never_inline', 'ret_load',
                          'memcpy', 'memmove', 'memset', 'memset_safe'))

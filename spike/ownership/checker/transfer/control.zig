@@ -709,7 +709,6 @@ pub const Checker = struct {
             .store, .store_safe => {
                 const address = try operands_.get(c, state, ops, 0);
                 const stored = try operands_.get(c, state, ops, 1);
-                if (real.len == 0) return c.portMissing(.@"reference-raises");
                 try memory.memoryStore(c, state, address, stored, false);
             },
             .load => {

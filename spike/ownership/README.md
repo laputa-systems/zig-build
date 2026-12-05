@@ -300,7 +300,7 @@ ZIG_GLOBAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/global-cache" \
 
 `ownership-checker facts EXPORT` prints `facts HEX`; `--functions` adds one digest per function, `--canonical` prints the stream and `--function=NAME` prints one function's block. It exits 1 for a rejected export and names the rejection reason.
 
-Compare both readers over every `*.jsonl` under the given directories and over about 51,000 malformed mutants of small valid exports for every header version from 4 to 17:
+Compare both readers over every `*.jsonl` under the given directories and over about 53,000 malformed mutants of small valid exports for every header version from 4 to 17, including every tag with too few operands:
 
 ```sh
 TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_facts.py \

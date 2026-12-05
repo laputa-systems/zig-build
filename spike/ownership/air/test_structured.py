@@ -12,8 +12,9 @@ HEADER = {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 4,
           'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False}
 FOOTER = {'kind': 'complete', 'functions': 1}
 NODE = {'index': 0, 'tag': 'ret', 'operands': [], 'arms': [], 'source': None, 'result_type': None, 'origin': None}
+RET = dict(NODE, operands=[{'constant': None, 'type': 'void'}])
 FUNCTION_ID = 'c' * 64
-FUNC = {'kind': 'func', 'id': FUNCTION_ID, 'decl': 'root:main.zig::main', 'file': 'main.zig', 'body': [NODE]}
+FUNC = {'kind': 'func', 'id': FUNCTION_ID, 'decl': 'root:main.zig::main', 'file': 'main.zig', 'body': [RET]}
 
 
 class StructuredTests(unittest.TestCase):
@@ -325,7 +326,7 @@ class StructuredTests(unittest.TestCase):
         node = {'index': 3, 'tag': 'call', 'operands': [
             {'function': FUNCTION_ID}, {'ref': 0}, {'type': '*u8'},
             {'constant': 42, 'type': 'usize'}, {'constant': None},
-            {'unsupported': 'not implemented'}], 'arms': [[NODE]],
+            {'unsupported': 'not implemented'}], 'arms': [[RET]],
             'source': {'file': 'main.zig', 'line': 2, 'column': 7,
                        'context': {'inline_calls': [{'file': 'other.zig', 'line': 1, 'column': 2}], 'cleanup': True}},
             'result_type': 'error{Fail}!void', 'origin': None}

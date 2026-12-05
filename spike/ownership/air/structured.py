@@ -13,9 +13,61 @@ else:
 
 INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
 SWITCH_FIELDS = INSTRUCTION_FIELDS | {'switch_cases'}
-FIELD_TAGS = {'struct_field_ptr', 'field_parent_ptr', *(f'struct_field_ptr_index_{i}' for i in range(4))}
+DIRECT_FIELD_TAGS = frozenset(f'struct_field_ptr_index_{i}' for i in range(4))
+FIELD_TAGS = {'struct_field_ptr', 'field_parent_ptr', *DIRECT_FIELD_TAGS}
 FIELD_FIELDS = INSTRUCTION_FIELDS | {'field_origin'}
 CAST_FIELDS = INSTRUCTION_FIELDS | {'integer_cast'}
+
+
+# AIR tags whose first operand the checker reads as the result type, and
+# synthesizes from result_type when the export omits it.
+TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'int_cast', 'int_cast_safe', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
+                              'slice_elem_ptr', 'aggregate_init', 'slice', 'ptr_add', 'ptr_sub',
+                              'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr', *DIRECT_FIELD_TAGS))
+
+
+def _arity(minimum: int, tags: str) -> dict[str, int]:
+    return dict.fromkeys(tags.split(), minimum)
+
+
+# The operands an instruction must carry, by tag: the positions its AIR data
+# defines and the checker's transfer reads, not counting a leading type operand
+# of a TYPE_PREFIX_TAGS tag. Calls, aggregates and assembly take a variable
+# count; call's callee is checked separately. The Zig reader keeps the same
+# table in checker/facts/tags.zig, and test_operand_arity.py compares them.
+OPERAND_ARITY: dict[str, int] = {
+    **_arity(1, '''abs addrspace_cast array_to_slice array_to_vector atomic_load bit_cast bit_cast_safe bit_reverse
+                bool_not byte_swap clz cmp_lte_errors_len cond_br ctz error_cast error_from_int error_name
+                error_set_has_value errunion_payload_ptr_set fpext get_union_tag int_cast int_cast_safe int_from_bool
+                int_from_error int_from_ptr intcast is_err is_err_ptr is_named_enum_value is_non_err is_non_err_ptr
+                is_non_null is_non_null_ptr is_null is_null_ptr load loop_switch_br not optional_payload
+                optional_payload_ptr optional_payload_ptr_set popcount ptr_cast ptr_from_int ptr_slice_len_ptr
+                ptr_slice_ptr_ptr reduce repeat ret ret_load ret_safe set_err_return_trace shuffle_one slice_len
+                slice_ptr splat struct_field_ptr_index_0 struct_field_ptr_index_1 struct_field_ptr_index_2
+                struct_field_ptr_index_3 switch_br switch_dispatch tag_name trunc try try_cold try_ptr union_init
+                unwrap_errunion_err unwrap_errunion_err_ptr unwrap_errunion_payload unwrap_errunion_payload_ptr
+                wrap_errunion_err wrap_errunion_payload wrap_optional'''),
+    **_arity(2, '''add add_safe add_sat add_with_overflow add_wrap agg_field_val array_elem_val atomic_rmw
+                atomic_store_monotonic atomic_store_release atomic_store_seq_cst atomic_store_unordered bit_and bit_or br
+                cmp_eq cmp_gt cmp_gte cmp_lt cmp_lte cmp_neq cmp_vector div div_exact div_floor div_trunc field_parent_ptr
+                legalize_vec_elem_val max memcpy memmove memset memset_safe min mod mul mul_safe mul_with_overflow
+                mul_wrap ptr_add ptr_elem_ptr ptr_elem_val ptr_sub rem set_union_tag shl shl_exact shl_sat
+                shl_with_overflow shr shr_exact shuffle_two slice slice_elem_ptr slice_elem_val store store_safe
+                struct_field_ptr struct_field_val sub sub_safe sub_sat sub_with_overflow sub_wrap xor'''),
+    **_arity(3, 'cmpxchg_strong cmpxchg_weak legalize_vec_store_elem mul_add select'),
+}
+
+
+def _check_arity(tag: str, operands: tuple[Operand, ...]) -> None:
+    """Rejects an instruction with fewer operands than OPERAND_ARITY gives its
+    tag. One unsupported operand is the exporter's marker for an instruction
+    whose operands it does not serialize, and stands for all of them."""
+    minimum = OPERAND_ARITY.get(tag, 0)
+    count = len(operands)
+    if count and tag in TYPE_PREFIX_TAGS and operands[0].kind == 'type':
+        count -= 1
+    if count < minimum and not (len(operands) == 1 and operands[0].kind == 'unsupported'):
+        raise ValueError(f'{tag} requires at least {minimum} operands')
 
 
 TRACE_BOOKKEEPING_TAGS = frozenset({
@@ -369,6 +421,8 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
             raise ValueError(f'duplicate instruction index: {index}')
         indices.add(index)
         tag = _string(raw.get('tag'), 'instruction tag')
+        if tag.startswith('struct_field_ptr_index_') and tag not in DIRECT_FIELD_TAGS:
+            raise ValueError('AIR has no field pointer tag beyond struct_field_ptr_index_3')
         origin = raw['origin']
         if origin is not None:
             if origin != 'error_trace_bookkeeping' or tag not in TRACE_BOOKKEEPING_TAGS:
@@ -442,6 +496,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
             raise ValueError(f'{tag} requires a reference as its first operand')
         if tag.startswith('call') and not operands:
             raise ValueError('call requires a callee operand')
+        _check_arity(tag, operands)
         pending = list(operands)
         while pending:
             operand = pending.pop()

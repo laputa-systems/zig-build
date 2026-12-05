@@ -60,20 +60,12 @@ const raising_export =
     \\{"kind":"complete","functions":2,"sha256":"3cbcbe4562e3d1e5d677a890980039c8dd860abfb65c6d60d4c8b54ff7c5f74c"}
 ++ "\n";
 
-test "a pointer cast or a store without operands ends the root where the reference raises" {
+test "the reader rejects a pointer cast or a store without operands" {
     var input: std.Io.Reader = .fixed(raising_export);
     var diagnostic: jsonl.Diagnostic = .{};
-    var export_facts = try jsonl.read(testing.allocator, &input, &diagnostic);
-    defer export_facts.deinit();
-    var tables = try value.Tables.init(testing.allocator, &export_facts);
-    defer tables.deinit();
-    var run = control.Checker.init(testing.allocator, &tables, .{}, null);
-    defer run.deinit();
-    for (0..export_facts.functions.len) |root| {
-        const result = try run.check(@intCast(root));
-        try testing.expectEqual(@as(usize, 1), result.unproven.len);
-        try testing.expectEqualStrings("port-missing:reference-raises", result.unproven[0]);
-    }
+    try testing.expectError(error.InvalidExport, jsonl.read(testing.allocator, &input, &diagnostic));
+    try testing.expectEqual(jsonl.Reason.operand_arity, diagnostic.reason);
+    try testing.expectEqual(@as(u64, 2), diagnostic.line);
 }
 
 /// Checks every root of a synthetic parity export and compares the result

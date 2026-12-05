@@ -3386,7 +3386,10 @@ class Checker:
                                       array=(base.array[0], base.array[1], 'slice') if supported and base.array is not None else None)
         elif tag == 'slice_ptr' and node.operands is not None:
             base = get(len(operands) - 1)
-            if base.length == 'zero' and not base.tokens:
+            if (base.length == 'zero' and not base.tokens and not base.poison and base.initialization == 'definite'
+                    and node.result_type is not None and node.result_type.startswith('[*]')):
+                out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
+            elif base.length == 'zero' and not base.tokens:
                 self.unknown('unknown-provenance')
                 out = Value(poison=True)
             else:
@@ -3674,6 +3677,9 @@ class Checker:
                 or (isinstance(operands[2], Operand) and operands[2].kind == 'constant' and operands[2].value == 0)
             )
             destination = get(0)
+            if (node.operands is not None and len(node.operands) == 2 and destination.length == 'zero'
+                    and not destination.poison and destination.initialization == 'definite'):
+                zero_length = True
             source_bytes = None
             destination_span = None
             if node.operands is not None and not zero_length:
@@ -3766,6 +3772,11 @@ class Checker:
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+            offset = get(2) if node.operands is not None and len(node.operands) == 2 else Value(poison=True)
+            if (base.tokens and not base.poison and base.initialization == 'definite' and type(offset.constant) is int
+                    and offset.constant == 0 and not offset.poison and offset.initialization == 'definite'
+                    and not offset.tokens and not offset.fields):
+                out = dataclasses.replace(base, length='unknown', array=None)
             if tag == 'ptr_add' and base.poison and node.operands and len(node.operands) == 2:
                 index = get(2)
                 if (type(index.constant) is int and index.constant == 0 and not index.poison

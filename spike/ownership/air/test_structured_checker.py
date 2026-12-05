@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import UnionPayload, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
 from declared_contracts import CallSite, signature_result
 from ordered_effects import infer_ordered_effects
@@ -480,6 +480,91 @@ class StructuredCheckerTests(unittest.TestCase):
             with self.subTest(offset=offset, length=length, options=options):
                 _, reasons = evaluate(offset, length, **options)
                 self.assertIn('unknown-provenance', reasons)
+
+    def test_zero_length_copy_touches_neither_operand(self):
+        # Structured @memcpy, @memmove and @memset take their length from the destination slice; a
+        # zero-length destination accesses no memory, as in std.ArrayList growth from an empty list.
+        source = SourceLocation('copy.zig', 1, 1)
+        empty = Value(poison=True, constant=EmptySlicePointer('[*]u8'))
+        for tag in ('memcpy', 'memmove', 'memset_safe'):
+            for dead in (False, True):
+                with self.subTest(tag=tag, dead=dead):
+                    checker = Checker({}, [], lambda _: '')
+                    state = State(kind={'heap:new': 'heap'}, extent={'heap:new': 'many'})
+                    if dead:
+                        state.status['heap:new'] = (2, 1)
+                    state.env.update({'0': Value(frozenset({Token('heap:new', (), (1, 1))}), length='zero'), '1': empty})
+                    checker.instruction(state, Instruction('2', tag, '', [], operands=(Operand('ref', '0'), Operand('ref', '1')),
+                                                           result_type='void', source=source), 'root', 1)
+                    self.assertFalse(checker.unproven)
+                    self.assertFalse(checker.violations)
+        for tag in ('memcpy', 'memset_safe'):
+            with self.subTest(tag=tag, length=2):
+                checker = Checker({}, [], lambda _: '')
+                state = State(kind={'heap:new': 'heap', 'heap:old': 'heap'}, status={'heap:new': (2, 1)})
+                state.env.update({'0': Value(frozenset({Token('heap:new', (), (1, 1))}), length=2),
+                                  '1': Value(frozenset({Token('heap:old', (), (1, 1))}))})
+                checker.instruction(state, Instruction('2', tag, '', [], operands=(Operand('ref', '0'), Operand('ref', '1')),
+                                                       result_type='void', source=source), 'root', 1)
+                self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
+            destinations = [Value(frozenset({Token('heap:new', (), (1, 1))}), length='zero', poison=True)]
+            if tag == 'memcpy':
+                destinations.append(Value(frozenset({Token('heap:new', (), (1, 1))})))
+            for destination in destinations:
+                with self.subTest(tag=tag, destination=destination):
+                    checker = Checker({}, [], lambda _: '')
+                    state = State(kind={'heap:new': 'heap'})
+                    state.env.update({'0': destination, '1': empty})
+                    checker.instruction(state, Instruction('2', tag, '', [], operands=(Operand('ref', '0'), Operand('ref', '1')),
+                                                           result_type='void', source=source), 'root', 1)
+                    self.assertIn('unknown-provenance', checker.unproven)
+
+    def test_empty_slice_pointer_is_poison_only_where_it_is_used(self):
+        source = SourceLocation('empty.zig', 1, 1)
+        def run(slice_value: Value, *uses: Instruction) -> tuple[Checker, State]:
+            checker = Checker({}, [], lambda _: '')
+            state = State(kind={'heap:data': 'heap'}, status={'heap:data': (3, 1)})
+            state.env['0'] = slice_value
+            for node in (Instruction('1', 'slice_ptr', '', [], operands=(Operand('ref', '0'),), result_type='[*]u32', source=source), *uses):
+                checker.instruction(state, node, 'root', 1)
+            return checker, state
+        checker, state = run(Value(length='zero'))
+        self.assertFalse(checker.unproven)
+        self.assertTrue(state.env['1'].poison)
+        self.assertFalse(state.env['1'].tokens)
+        load = Instruction('2', 'load', '', [], operands=(Operand('ref', '1'),), result_type='u32', source=source)
+        checker, state = run(Value(length='zero'), load)
+        self.assertIn('unknown-provenance', checker.unproven)
+        checker, state = run(Value(length='zero', poison=True))
+        self.assertIn('unknown-provenance', checker.unproven)
+        checker, state = run(Value(frozenset({Token('heap:data', (), (2, 1))}), length=1), load)
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
+
+    def test_pointer_plus_zero_keeps_the_allocation_base(self):
+        source = SourceLocation('base.zig', 1, 1)
+        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+        def add(offset: int, dead: bool = False) -> tuple[Checker, State]:
+            checker = Checker({}, [], lambda _: '')
+            state = State(kind={'heap:data': 'heap', 'stack:allocator': 'stack'}, extent={'heap:data': 'many:u32'},
+                          owner={'heap:data': frozenset({'stack:allocator'})})
+            if dead:
+                state.status['heap:data'] = (3, 1)
+            state.env['0'] = Value(frozenset({Token('heap:data', (), (2, 1))}))
+            checker.instruction(state, Instruction('1', 'ptr_add', '', [], operands=(Operand('ref', '0'), Operand('constant', offset, 'usize')),
+                                                   result_type='[*]u32', source=source), 'root', 1)
+            return checker, state
+        checker, state = add(0)
+        self.assertEqual({token.path for token in state.env['1'].tokens}, {()})
+        checker.free(state, state.env['1'], handle, 'many:u32', (4, 1))
+        self.assertFalse(checker.unproven)
+        self.assertIn('heap:data', state.status)
+        checker, state = add(0, dead=True)
+        checker.use(state, state.env['1'])
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
+        checker, state = add(1)
+        checker.free(state, state.env['1'], handle, 'many:u32', (4, 1))
+        self.assertIn('free-base', checker.unproven)
+        self.assertNotIn('heap:data', state.status)
 
     def test_reconstructed_empty_slice_does_not_lend_its_pointer(self):
         def node(number: int, tag: str, result: str, *operands: Operand) -> Instruction:

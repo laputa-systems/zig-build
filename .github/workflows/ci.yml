@@ -34,6 +34,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      - uses: laputa-systems/buildlib/setup@93bc21bee5531eab4793e7a66649767d8bdd4337 # v0.13.0
+        with:
+          tools: cpython
+          lock: .github/tools.lock.json
       - name: Read LLVM producer revision
         id: pin
         run: python3 scripts/producer_pin.py

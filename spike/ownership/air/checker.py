@@ -391,6 +391,16 @@ def unsigned_width(name: str | None) -> int:
     return int(match[1]) if match and int(match[1]) <= 4096 else 0
 
 
+def integer_bounds(name: str | None) -> tuple[int, int] | None:
+    match = re.fullmatch(r'([ui])(size|[0-9]{1,5})', name or '')
+    if not match or (match[2] != 'size' and int(match[2]) > 65535):
+        return None
+    bits = 64 if match[2] == 'size' else int(match[2])
+    if match[1] == 'u':
+        return 0, (1 << bits) - 1
+    return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if bits else (0, 0)
+
+
 def pointer_type(operand: InputOperand) -> bool:
     return bool(re.search(r'(^|[,( <])(?:\*|\[\*|\[\]|\?\*|\?\[)', operand_type(operand)))
 
@@ -887,10 +897,13 @@ class Checker:
                     return aggregate(tuple(Value(constant=compare(a.constant, b.constant)) for a, b in pairs))
         return Value(poison=True)
 
-    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand]) -> Value:
+    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand], result_type: str | None) -> Value:
         operands = tuple(operands)
         values = [self.value(state, operand) for operand in operands]
         constants = [value.constant if not value.poison and value.initialization == 'definite' else None for value in values]
+        bounds = integer_bounds(result_type)
+        integers = (bounds is not None and len(constants) == 2
+                    and all(type(c) is int and bounds[0] <= c <= bounds[1] for c in constants))
         if tag in ('bool_not', 'not') and len(constants) == 1 and isinstance(constants[0], bool):
             return Value(constant=not constants[0])
         if tag in ('is_non_null', 'is_null') and values:
@@ -913,17 +926,20 @@ class Checker:
                 else operand.kind == 'constant' and re.fullmatch(r'[ui](?:size|[0-9]+)', operand_type(operand))
                 for operand in operands
             )
-            if integer_literals and type(numerator) is int and type(denominator) is int and denominator:
+            if integer_literals and integers and denominator:
                 quotient = abs(numerator) // abs(denominator)
                 if (numerator < 0) != (denominator < 0):
                     quotient = -quotient
-                return Value(constant=quotient if tag == 'div_trunc' else numerator - quotient * denominator)
+                result = quotient if tag == 'div_trunc' else numerator - quotient * denominator
+                if bounds[0] <= result <= bounds[1]:
+                    return Value(constant=result)
             return Value()
         binary = {
-            'add': lambda a, b: a + b, 'sub': lambda a, b: a - b, 'mul': lambda a, b: a * b,
-            'bit_and': lambda a, b: a & b, 'bit_or': lambda a, b: a | b, 'xor': lambda a, b: a ^ b,
-            'min': min, 'max': max,
+            'add': operator.add, 'add_safe': operator.add, 'sub': operator.sub, 'sub_safe': operator.sub,
+            'mul': operator.mul, 'mul_safe': operator.mul, 'bit_and': operator.and_, 'bit_or': operator.or_,
+            'xor': operator.xor, 'min': min, 'max': max,
         }
+        wrapping = {'add_wrap': operator.add, 'sub_wrap': operator.sub, 'mul_wrap': operator.mul}
         if tag == 'bit_and' and len(constants) == 2:
             for address, mask in ((0, 1), (1, 0)):
                 alignment = constants[address]
@@ -931,15 +947,25 @@ class Checker:
                 if (isinstance(alignment, AddressAlignment) and not values[address].tokens
                         and type(bits) is int and 0 <= bits < alignment.bytes):
                     return Value(constant=0)
-        if tag in binary and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+        if tag in binary and integers:
             result = binary[tag](constants[0], constants[1])
-            return Value() if result is None else Value(constant=result)
+            return Value(constant=result) if bounds[0] <= result <= bounds[1] else Value()
+        if tag in wrapping and integers:
+            low, high = bounds
+            return Value(constant=(wrapping[tag](constants[0], constants[1]) - low) % (high - low + 1) + low)
+        if (tag in ('bit_and', 'bit_or', 'xor') and result_type == 'bool' and len(constants) == 2
+                and all(type(c) is bool for c in constants)):
+            return Value(constant=binary[tag](constants[0], constants[1]))
         comparisons = {
             'cmp_eq': lambda a, b: a == b, 'cmp_neq': lambda a, b: a != b,
             'cmp_lt': lambda a, b: a < b, 'cmp_lte': lambda a, b: a <= b,
             'cmp_gt': lambda a, b: a > b, 'cmp_gte': lambda a, b: a >= b,
         }
-        if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+        if (tag in comparisons and len(constants) == 2 and all(type(c) is int for c in constants)
+                and all(self.integer_operand(operand, c) for operand, c in zip(operands, constants))):
+            return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(type(c) is bool for c in constants)
+                and all(self.source_type(operand) == 'bool' for operand in operands)):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
         if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and isinstance(constants[0], ObservedByteCount)
                 and all(self.source_type(operand) == 'usize' for operand in operands)
@@ -951,6 +977,11 @@ class Checker:
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
             return Value(constant=(constants[0] == constants[1]) == (tag == 'cmp_eq'))
         return Value()
+
+    def integer_operand(self, operand: InputOperand, number: int) -> bool:
+        name = self.source_type(operand)
+        bounds = integer_bounds(name)
+        return bounds[0] <= number <= bounds[1] if bounds is not None else name not in ('bool', None)
 
     def assume(self, state: State, ref: str, value: bool) -> bool:
         current = state.assumptions.get(ref)
@@ -3489,7 +3520,7 @@ class Checker:
                         elif tag == 'sub_safe' and left >= right:
                             out = Value(constant=left - right)
         elif tag in SCALAR_TAGS:
-            out = self.scalar(state, tag, operands)
+            out = self.scalar(state, tag, operands, node.result_type)
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True

@@ -19,6 +19,17 @@ CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
 CONSTRUCTOR_ID = 'f' * 64
 
+def typed_integers(type_name: str, *numbers: int) -> tuple[Operand, ...]:
+    return tuple(Operand('constant', number, type_name) for number in numbers)
+
+
+def integer_fold(tag: str, result_type: str, *operands: Operand) -> object:
+    checker = Checker({}, [], lambda _: '')
+    state = State()
+    checker.instruction(state, Instruction('1', tag, '', [], operands=operands, result_type=result_type), 'root', 1)
+    return state.env['1'].constant
+
+
 def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
     context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
     checker = Checker(debug_provider_functions(identity), [], lambda _: '',
@@ -595,8 +606,8 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         c_null = Operand('constant', None, '[*c]u8')
         absent = Operand('constant', None, '?*anyopaque')
-        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
-        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
+        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent), 'bool').constant, True)
+        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,), 'bool').constant, False)
 
     def test_vector_reduction_keeps_uncertain_or_mismatched_lanes_unproven(self):
         for lanes, expected in (
@@ -665,18 +676,18 @@ class StructuredCheckerTests(unittest.TestCase):
                 state = State()
                 checker.memory_store(state, field, checker.value(state, stored))
                 state.env['0'] = checker.typed_load(state, field, Operand('type', load_type))
-                self.assertIs(checker.scalar(state, 'is_null', (Operand('ref', '0'),)).constant, expected)
+                self.assertIs(checker.scalar(state, 'is_null', (Operand('ref', '0'),), 'bool').constant, expected)
 
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')
         absent = State(env={'0': checker.value(State(), Operand('constant', None, '?usize'))})
         zero = State(env={'0': Value(constant=0)})
-        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,)).constant, False)
-        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,)).constant, True)
+        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,), 'bool').constant, False)
+        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,), 'bool').constant, True)
         self.assertEqual(len(checker.select([absent, zero], 'optional')), 2)
         merged = merge_states([absent, zero], 'optional')
-        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,)).constant)
+        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,), 'bool').constant)
 
     def test_compiler_integer_operations_preserve_only_representable_indices(self):
         checker = Checker({}, [], lambda _: '')
@@ -701,6 +712,64 @@ class StructuredCheckerTests(unittest.TestCase):
         state.env['1'] = Value(constant=1, initialization='partial')
         checker.instruction(state, node, 'root', 1)
         self.assertEqual(next(iter(state.env['2'].tokens)).path, (('elem', '?'),))
+
+    def test_checked_arithmetic_overflow_is_illegal_behavior_not_a_constant(self):
+        # Zig langref "Integer Overflow": +, -, * overflowing the result type is detectable illegal behavior.
+        for tag, result_type, numbers, expected in (
+            ('add', 'u8', (200, 100), None), ('add_safe', 'i8', (100, 100), None),
+            ('sub', 'u8', (1, 2), None), ('sub_safe', 'i8', (-100, 100), None),
+            ('mul', 'u8', (16, 16), None), ('mul_safe', 'i32', (2**16, 2**15), None),
+            ('add', 'usize', (2**64 - 1, 1), None), ('add', 'u8', (256, 0), None),
+            ('add', 'i8', (-3, 5), 2), ('mul_safe', 'i8', (-8, 16), -128), ('sub', 'u32', (7, 7), 0),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+
+    def test_wrapping_arithmetic_wraps_to_the_result_width(self):
+        # Zig langref "Wrapping Operations": +%, -%, *% wrap in two's complement at the result width.
+        for tag, result_type, numbers, expected in (
+            ('add_wrap', 'u8', (200, 100), 44), ('sub_wrap', 'u8', (0, 1), 255),
+            ('mul_wrap', 'i8', (64, 2), -128), ('sub_wrap', 'i8', (-128, 1), 127),
+            ('add_wrap', 'usize', (2**64 - 1, 2), 1), ('add_wrap', 'u8', (256, 0), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+
+    def test_bitwise_min_max_and_comparisons_keep_operands_in_their_types(self):
+        # Zig langref "Operators": &, |, ^, @min and @max of in-range operands stay in the operand type.
+        for tag, result_type, numbers, expected in (
+            ('bit_and', 'i8', (-1, 5), 5), ('bit_or', 'i8', (-128, 1), -127), ('xor', 'u8', (255, 1), 254),
+            ('min', 'u8', (3, 9), 3), ('max', 'i8', (-3, -9), -3), ('bit_or', 'u8', (256, 1), None),
+            ('max', 'u8', (300, 1), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+        for operand_type, numbers, expected in (('u8', (300, 255), None), ('i8', (-129, 0), None),
+                                                ('u8', (255, 254), True), ('i8', (-128, 127), False)):
+            with self.subTest(operand_type=operand_type, numbers=numbers):
+                self.assertEqual(integer_fold('cmp_gt', 'bool', *typed_integers(operand_type, *numbers)), expected)
+
+    def test_booleans_are_not_integer_operands(self):
+        # Zig langref "Primitive Types": bool is not an integer; arithmetic and ordering reject it and
+        # @intFromBool is the conversion. Boolean and/or/xor/== stay boolean.
+        true, false, one = Operand('constant', True, 'bool'), Operand('constant', False, 'bool'), Operand('constant', 1, 'u1')
+        for tag, result_type, operands, expected in (
+            ('add', 'u8', (true, true), None), ('sub', 'u1', (true, false), None),
+            ('cmp_eq', 'bool', (true, one), None), ('cmp_lt', 'bool', (false, true), None),
+            ('max', 'u1', (true, false), None), ('bit_or', 'u1', (true, one), None),
+            ('bit_or', 'bool', (true, false), True), ('bit_and', 'bool', (true, false), False),
+            ('xor', 'bool', (true, true), False), ('cmp_eq', 'bool', (true, true), True),
+            ('cmp_neq', 'bool', (true, false), True), ('int_from_bool', 'u1', (true,), 1),
+        ):
+            with self.subTest(tag=tag, operands=operands):
+                self.assertIs(integer_fold(tag, result_type, *operands), expected)
+
+    def test_signed_truncating_division_overflow_is_not_folded(self):
+        # Zig langref "@divTrunc": minInt / -1 overflows (Sema.zirDivTrunc adds addDivIntOverflowSafety).
+        self.assertIsNone(integer_fold('div_trunc', 'i8', *typed_integers('i8', -128, -1)))
+        self.assertEqual(integer_fold('div_trunc', 'i8', *typed_integers('i8', -127, -1)), 127)
+        self.assertEqual(integer_fold('rem', 'i8', *typed_integers('i8', -7, 2)), -1)
+        self.assertIsNone(integer_fold('div_trunc', 'u8', *typed_integers('u8', 512, 2)))
 
     def test_region_budget_counts_stack_slots_that_can_still_be_reached(self):
         from checker import Frame
@@ -1714,9 +1783,9 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         left, right = (Operand('ref', arg.number) for arg in args)
         state.env['0'] = state.env['1'] = Value(constant=first)
-        self.assertIs(checker.scalar(state, 'cmp_eq', (left, right)).constant, True)
+        self.assertIs(checker.scalar(state, 'cmp_eq', (left, right), 'bool').constant, True)
         state.env['1'] = Value(constant=second)
-        self.assertIsNone(checker.scalar(state, 'cmp_eq', (left, right)).constant)
+        self.assertIsNone(checker.scalar(state, 'cmp_eq', (left, right), 'bool').constant)
         address = Value(frozenset({Token('slot', (), (1, 1))}))
         checker.memory_store(state, address, Value(length=first))
         checker.invalidate_raw_storage(state, address)

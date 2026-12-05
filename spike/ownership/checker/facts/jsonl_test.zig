@@ -42,6 +42,9 @@ fn instruction(comptime index: []const u8, comptime tag: []const u8, comptime op
         ",\"arms\":[],\"source\":null,\"result_type\":\"*u8\",\"origin\":null" ++ extra ++ "}";
 }
 
+/// The operand of a void return: AIR's ret always carries one.
+const void_operand = "[{\"constant\":null,\"type\":\"void\"}]";
+
 const Outcome = union(enum) {
     accepted: facts.Facts,
     rejected: jsonl.Diagnostic,
@@ -104,7 +107,7 @@ test "every operand kind reads into the facts IR" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const callee = try function(gpa, 17, id_b, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]");
+    const callee = try function(gpa, 17, id_b, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]");
     const caller = try function(gpa, 17, id_a, "[" ++ comptime instruction("0", "call", operands, "") ++ "]");
     var result = try expectAccepted(try read(try exportText(gpa, 17, &.{ caller, callee })));
     defer result.deinit();
@@ -153,6 +156,9 @@ const gates = [_]Gate{
     .{ .version = 15, .tag = "cmpxchg_weak", .operands = "[{\"ref\":0},{\"ref\":0},{\"ref\":0}]", .field = ",\"atomic_order\":{\"success\":\"acq_rel\",\"failure\":\"acquire\"}", .result_type = "?u8" },
     .{ .version = 17, .tag = "set_union_tag", .operands = "[{\"ref\":0},{\"constant\":1,\"type\":\"E\"}]", .field = ",\"union_field\":{\"index\":1,\"type\":\"u8\"}", .result_type = "void" },
     .{ .version = 17, .tag = "agg_field_val", .operands = "[{\"ref\":0},{\"constant\":1,\"type\":\"u32\"}]", .field = ",\"union_member\":-9223372036854775808" },
+    .{ .version = 18, .tag = "loop_switch_br", .operands = "[{\"ref\":0}]", .field = ",\"switch_cases\":[]" },
+    .{ .version = 18, .tag = "cmp_vector_optimized", .operands = "[{\"ref\":0},{\"ref\":0}]", .field = ",\"vector_operation\":\"gt\"" },
+    .{ .version = 18, .tag = "reduce_optimized", .operands = "[{\"ref\":0}]", .field = ",\"vector_operation\":\"Mul\"" },
 };
 
 fn gatedBody(gpa: Allocator, gate: Gate, with_field: bool) ![]u8 {
@@ -171,7 +177,7 @@ test "each tag-specific field is required from its version and unexpected before
         var result = try expectAccepted(try readBody(gate.version, try gatedBody(gpa, gate, true)));
         const detail = result.instructions.items(.detail)[result.functions[0].body.start + 1];
         result.deinit();
-        try testing.expect(detail != .none or std.mem.eql(u8, gate.tag, "switch_br"));
+        try testing.expect(detail != .none or std.mem.eql(u8, gate.tag, "switch_br") or std.mem.eql(u8, gate.tag, "loop_switch_br"));
         const missing: jsonl.Reason = if (std.mem.eql(u8, gate.tag, "alloc")) .alloc_alignment else .instruction_fields;
         try expectRejected(missing, try readBody(gate.version, try gatedBody(gpa, gate, false)));
         if (!std.mem.eql(u8, gate.tag, "alloc")) {
@@ -180,21 +186,52 @@ test "each tag-specific field is required from its version and unexpected before
     }
 }
 
-test "header versions outside 4 to 17 are rejected" {
-    for ([_]u8{ 3, 18 }) |version| try expectRejected(.unsupported_header, try readBody(version, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]"));
-    for ([_]u8{ 4, 17 }) |version| {
-        var result = try expectAccepted(try readBody(version, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]"));
+test "header versions outside 4 to 18 are rejected" {
+    for ([_]u8{ 3, 19 }) |version| try expectRejected(.unsupported_header, try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
+    for ([_]u8{ 4, 18 }) |version| {
+        var result = try expectAccepted(try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
         result.deinit();
     }
+}
+
+const v18_constants =
+    \\{"float":"3c00","type":"f16"},{"integer":"18446744073709551616","type":"u128"},{"bytes":3,"type":"[3]u8"},
+    \\{"optional":{"constant":1,"type":"u8"},"type":"?u8"},{"bitpack":{"constant":5,"type":"u8"},"type":"Flags"},
+    \\{"union":{"tag":null,"payload":{"constant":2,"type":"u8"}},"type":"Choice"},
+    \\{"union":{"tag":{"constant":1,"type":"Tag"},"payload":{"float":"00000000","type":"f32"}},"type":"Choice"},
+    \\{"pointer":{"base":{"integer":true},"offset":8},"type":"*u8"},
+    \\{"pointer":{"base":{"declaration":"root:main.zig::@3"},"offset":0},"type":"*const u8"},
+    \\{"pointer":{"base":{"element":{"base":{"pointer":{"base":{"anonymous":{"bytes":2,"type":"[2]u8"}},"offset":0},"type":"*const [2]u8"},"index":1}},"offset":1},"type":"[*]const u8"},
+    \\{"slice":{"pointer":{"pointer":{"base":{"integer":true},"offset":16},"type":"[*]u8"},"length":{"constant":0,"type":"usize"}},"type":"[]u8"}
+;
+
+test "version 18 constants are read as uninterpreted operands and unknown before it" {
+    const body = "[" ++ comptime instruction("0", "ret", "[" ++ v18_constants ++ "]", "") ++ "]";
+    var result = try expectAccepted(try readBody(18, body));
+    defer result.deinit();
+    const operands = result.operands[result.instructions.items(.operands)[result.functions[0].body.start].start..][0..11];
+    const kinds = [_][]const u8{ "float", "integer", "bytes", "optional", "bitpack", "union", "union", "pointer", "pointer", "pointer", "slice" };
+    for (operands, kinds) |operand, kind| {
+        try testing.expectEqualStrings(kind, @tagName(operand.value));
+        try testing.expect(operand.uninterpreted());
+    }
+    try testing.expectEqual(@as(u32, 1), operands[5].value.@"union".len);
+    const element = result.constant_pointers[operands[9].value.pointer];
+    try testing.expectEqual(facts.ConstantPointer.Base.element, element.base);
+    try testing.expectEqual(@as(?u64, 1), element.index);
+    try expectRejected(.operand_fields, try readBody(17, "[" ++ comptime instruction("0", "ret", "[{\"float\":\"3c00\",\"type\":\"f16\"}]", "") ++ "]"));
+    try expectRejected(.large_integer, try readBody(18, "[" ++ comptime instruction("0", "ret", "[{\"integer\":\"-9223372036854775808\",\"type\":\"i64\"}]", "") ++ "]"));
+    try expectRejected(.optional_payload_type, try readBody(18, "[" ++ comptime instruction("0", "ret", "[{\"optional\":{\"constant\":1,\"type\":\"u16\"},\"type\":\"?u8\"}]", "") ++ "]"));
+    try expectRejected(.derived_pointer_base, try readBody(18, "[" ++ comptime instruction("0", "ret", "[{\"pointer\":{\"base\":{\"field\":{\"base\":{\"constant\":0,\"type\":\"usize\"},\"index\":0}},\"offset\":0},\"type\":\"*u8\"}]", "") ++ "]"));
 }
 
 test "definition bindings are required from version 7 and rejected before it" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const without = "{\"kind\":\"func\",\"id\":\"" ++ id_a ++ "\",\"decl\":\"root:main.zig::f\",\"file\":\"main.zig\",\"body\":[" ++ comptime instruction("0", "ret", "[]", "") ++ "]}";
+    const without = "{\"kind\":\"func\",\"id\":\"" ++ id_a ++ "\",\"decl\":\"root:main.zig::f\",\"file\":\"main.zig\",\"body\":[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]}";
     try expectRejected(.missing_binding, try read(try exportText(gpa, 7, &.{without})));
-    const with_null = "{\"kind\":\"func\",\"id\":\"" ++ id_a ++ "\",\"decl\":\"root:main.zig::f\",\"file\":\"main.zig\",\"binding\":null,\"body\":[" ++ comptime instruction("0", "ret", "[]", "") ++ "]}";
+    const with_null = "{\"kind\":\"func\",\"id\":\"" ++ id_a ++ "\",\"decl\":\"root:main.zig::f\",\"file\":\"main.zig\",\"binding\":null,\"body\":[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]}";
     try expectRejected(.function_fields, try read(try exportText(gpa, 6, &.{with_null})));
     var result = try expectAccepted(try read(try exportText(gpa, 7, &.{with_null})));
     defer result.deinit();
@@ -206,7 +243,7 @@ test "unsupported identities exist from version 5 and sort after defined functio
     defer arena.deinit();
     const gpa = arena.allocator();
     const unsupported = "{\"kind\":\"unsupported_identity\",\"decl\":\"root:main.zig::g\",\"file\":\"main.zig\",\"source_digest\":\"" ++ digest ++ "\"}";
-    const defined = try function(gpa, 5, id_a, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]");
+    const defined = try function(gpa, 5, id_a, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]");
     try expectRejected(.record_kind, try read(try exportText(gpa, 4, &.{ unsupported, defined })));
     var result = try expectAccepted(try read(try exportText(gpa, 5, &.{ unsupported, defined })));
     defer result.deinit();
@@ -249,17 +286,17 @@ test "table targets must exist and agree with the target's signature, ignoring n
     defer arena.deinit();
     const gpa = arena.allocator();
     const table = "[" ++ comptime instruction("0", "ret", "[{\"function_table\":[{\"function\":\"" ++ id_b ++ "\",\"type\":\"*const noinline fn () void\"}],\"type\":\"*const T\"}]", "") ++ "]";
-    const callee = try function(gpa, 17, id_b, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]");
+    const callee = try function(gpa, 17, id_b, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]");
     var result = try expectAccepted(try read(try exportText(gpa, 17, &.{ try function(gpa, 17, id_a, table), callee })));
     result.deinit();
     try expectRejected(.unresolved_function, try read(try exportText(gpa, 17, &.{try function(gpa, 17, id_a, table)})));
-    const other = "{\"kind\":\"func\",\"id\":\"" ++ id_b ++ "\",\"decl\":\"root:main.zig::g\",\"file\":\"main.zig\",\"binding\":{\"qualified_name\":\"g\",\"signature\":\"fn () u8\",\"declaration_sha256\":\"" ++ digest ++ "\"},\"body\":[" ++ comptime instruction("0", "ret", "[]", "") ++ "]}";
+    const other = "{\"kind\":\"func\",\"id\":\"" ++ id_b ++ "\",\"decl\":\"root:main.zig::g\",\"file\":\"main.zig\",\"binding\":{\"qualified_name\":\"g\",\"signature\":\"fn () u8\",\"declaration_sha256\":\"" ++ digest ++ "\"},\"body\":[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]}";
     try expectRejected(.table_signature, try read(try exportText(gpa, 17, &.{ try function(gpa, 17, id_a, table), other })));
 }
 
 test "references resolve across arms and by integer value of any size" {
     const body =
-        \\[{"index":1180591620717411303424,"tag":"block","operands":[],"arms":[[{"index":5,"tag":"br","operands":[{"ref":1180591620717411303424}],"arms":[],"source":null,"result_type":null,"origin":null}]],"source":null,"result_type":null,"origin":null},
+        \\[{"index":1180591620717411303424,"tag":"block","operands":[],"arms":[[{"index":5,"tag":"br","operands":[{"ref":1180591620717411303424},{"constant":null,"type":"void"}],"arms":[],"source":null,"result_type":null,"origin":null}]],"source":null,"result_type":null,"origin":null},
         \\ {"index":6,"tag":"ret","operands":[{"ref":5}],"arms":[],"source":null,"result_type":null,"origin":null}]
     ;
     var result = try expectAccepted(try readBody(17, body));
@@ -286,12 +323,12 @@ test "declarations follow Python's Unicode word rule and path rules" {
     const accepted = [_][]const u8{ "root:main.zig::f\u{e9}", "root:main.zig::f\u{660}", "dep/a-b/c:main.zig::@0", "test_runner:main.zig::a.b", "root:main.zig::f__func_1x" };
     const rejected = [_][]const u8{ "root:main.zig::f\u{b7}", "root:main.zig::\u{e9}", "dep:main.zig::f", "root:main.zig::@01", "root:main.zig::f.__func_12", "root:main.zig::a..b" };
     for (accepted) |declaration| {
-        const record = try std.fmt.allocPrint(gpa, "{{\"kind\":\"func\",\"id\":\"{s}\",\"decl\":\"{s}\",\"file\":\"main.zig\",\"binding\":null,\"body\":[{s}]}}", .{ id_a, declaration, instruction("0", "ret", "[]", "") });
+        const record = try std.fmt.allocPrint(gpa, "{{\"kind\":\"func\",\"id\":\"{s}\",\"decl\":\"{s}\",\"file\":\"main.zig\",\"binding\":null,\"body\":[{s}]}}", .{ id_a, declaration, instruction("0", "ret", void_operand, "") });
         var result = try expectAccepted(try read(try exportText(gpa, 17, &.{record})));
         result.deinit();
     }
     for (rejected) |declaration| {
-        const record = try std.fmt.allocPrint(gpa, "{{\"kind\":\"func\",\"id\":\"{s}\",\"decl\":\"{s}\",\"file\":\"main.zig\",\"binding\":null,\"body\":[{s}]}}", .{ id_a, declaration, instruction("0", "ret", "[]", "") });
+        const record = try std.fmt.allocPrint(gpa, "{{\"kind\":\"func\",\"id\":\"{s}\",\"decl\":\"{s}\",\"file\":\"main.zig\",\"binding\":null,\"body\":[{s}]}}", .{ id_a, declaration, instruction("0", "ret", void_operand, "") });
         try expectRejected(.invalid_declaration, try read(try exportText(gpa, 17, &.{record})));
     }
 }
@@ -335,7 +372,7 @@ test "export framing: termination, footer digest and count, trailing records" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const valid = try exportText(gpa, 17, &.{try function(gpa, 17, id_a, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]")});
+    const valid = try exportText(gpa, 17, &.{try function(gpa, 17, id_a, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]")});
     try expectRejected(.unterminated_record, try read(valid[0 .. valid.len - 1]));
     try expectRejected(.incomplete, try read(valid[0 .. std.mem.lastIndexOfScalar(u8, valid[0 .. valid.len - 1], '\n').? + 1]));
     try expectRejected(.record_after_complete, try read(try std.mem.concat(gpa, u8, &.{ valid, valid[0 .. std.mem.indexOfScalar(u8, valid, '\n').? + 1] })));
@@ -351,8 +388,8 @@ test "the canonical digest is independent of record order" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const gpa = arena.allocator();
-    const a = try function(gpa, 17, id_a, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]");
-    const b = try function(gpa, 17, id_b, "[" ++ comptime instruction("0", "ret", "[]", "") ++ "]");
+    const a = try function(gpa, 17, id_a, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]");
+    const b = try function(gpa, 17, id_b, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]");
     var first = try expectAccepted(try read(try exportText(gpa, 17, &.{ a, b })));
     defer first.deinit();
     var second = try expectAccepted(try read(try exportText(gpa, 17, &.{ b, a })));
@@ -363,4 +400,33 @@ test "the canonical digest is independent of record order" {
     try canonical.writeFunction(gpa, &second, second.functions[0], &second_block.writer);
     try testing.expectEqualStrings(first_block.written(), second_block.written());
     try testing.expect(!std.mem.eql(u8, &first.export_sha256, &second.export_sha256));
+}
+
+test "an instruction with fewer operands than its tag's arity is rejected" {
+    const arg = comptime instruction("0", "arg", "[]", "");
+    const rejected = [_][]const u8{
+        comptime instruction("1", "store", "[{\"ref\":0}]", ""),
+        comptime instruction("1", "ptr_cast", "[]", ""),
+        comptime instruction("1", "load", "[{\"type\":\"*u8\"}]", ""),
+        comptime instruction("1", "memset", "[{\"ref\":0}]", ""),
+        comptime instruction("1", "struct_field_val", "[]", ""),
+    };
+    inline for (rejected) |node| try expectRejected(.operand_arity, try readBody(6, "[" ++ arg ++ "," ++ node ++ "]"));
+    const accepted = [_][]const u8{
+        comptime instruction("1", "store", "[{\"unsupported\":\"instruction\"}]", ""),
+        comptime instruction("1", "load", "[{\"type\":\"*u8\"},{\"ref\":0}]", ""),
+        comptime instruction("1", "frobnicate", "[]", ""),
+    };
+    inline for (accepted) |node| {
+        var result = try expectAccepted(try readBody(6, "[" ++ arg ++ "," ++ node ++ "]"));
+        result.deinit();
+    }
+}
+
+test "a struct_field_ptr_index tag beyond 3 is rejected" {
+    for ([_][]const u8{ "struct_field_ptr_index_4", "struct_field_ptr_index_", "struct_field_ptr_index_00" }) |tag| {
+        var buffer: [256]u8 = undefined;
+        const node = try std.fmt.bufPrint(&buffer, "[{{\"index\":0,\"tag\":\"{s}\",\"operands\":[],\"arms\":[],\"source\":null,\"result_type\":\"*u8\",\"origin\":null}}]", .{tag});
+        try expectRejected(.field_pointer_tag, try readBody(6, node));
+    }
 }

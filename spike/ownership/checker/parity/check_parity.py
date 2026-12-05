@@ -1,5 +1,6 @@
 """Runs the reference checker and the Zig port over every root of every given
-export and compares them root by root.
+export, and of the synthetic exports under fixtures/, and compares them root
+by root. The synthetic exports exercise rules that no captured root reaches.
 
 A root is in scope when the reference reaches the end of its check without a
 feature of a family the port lacks. For every in-scope root the canonical
@@ -32,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 from export_bundle import export_name, restore_export
 
 REFERENCE = Path(__file__).resolve().parent / 'reference.py'
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 SEEDS = ('0', '1')
 EXAMPLE = '''example:
   TMPDIR=$PWD/.work/tmp python3.15 spike/ownership/checker/parity/check_parity.py \\
@@ -338,7 +340,7 @@ def main() -> int:
 
     exports: list[Export] = []
     seen: set[str] = set()
-    for path in args.export:
+    for path in [*args.export, *sorted(FIXTURES.glob('*.jsonl'))]:
         digest = file_digest(path)
         if digest not in seen:
             seen.add(digest)

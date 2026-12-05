@@ -1,0 +1,10 @@
+{
+  "span_anchors": [
+    {
+      "source": "std:array_list.zig",
+      "source_sha256": "28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef",
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "reason": "std.ArrayList methods interpreted from their bodies in place of their contracts; a finding inside the file reports the client call that entered it"
+    }
+  ]
+}

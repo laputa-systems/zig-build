@@ -65,10 +65,10 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
     }
 }
 
-/// get(len(operands) - 1), which raises IndexError in the reference when
-/// there is no operand.
+/// get(len(operands) - 1). Asserts an operand: the export reader rejects a
+/// cast without one (OPERAND_ARITY), and a type-prefix tag has its prefix.
 fn last(c: *Checker, state: *State, ops: Operands) Error!*const Value {
-    if (ops.len() == 0) return c.portMissing(.@"reference-raises");
+    std.debug.assert(ops.len() != 0);
     return operands_.get(c, state, ops, ops.len() - 1);
 }
 
@@ -132,7 +132,7 @@ fn intCast(c: *Checker, state: *State, ops: Operands, truncate: bool) Error!*con
 
 /// Checker.source_type: the result type of a referenced instruction, or
 /// the operand's own type.
-fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
+pub fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
     switch (operand) {
         .real => |real| if (Body.ref(real)) |number| {
             const position = c.body.definition(number) orelse return null;

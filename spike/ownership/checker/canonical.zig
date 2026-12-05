@@ -450,7 +450,29 @@ const Emitter = struct {
             .aggregate => |items| try e.operands(items),
             .void_variant, .error_union_payload => |child| try e.operands(.{ .start = @intFromEnum(child), .len = 1 }),
             .undefined, .empty_mutable_slice => try e.nullValue(),
-            .byte_slice => |length| try e.unsigned(length),
+            .byte_slice, .bytes => |length| try e.unsigned(length),
+            .float, .integer => |id| try e.string(id),
+            .optional, .bitpack => |child| try e.operands(.{ .start = @intFromEnum(child), .len = 1 }),
+            .@"union", .slice => |items| try e.operands(items),
+            .pointer => |index| {
+                const pointer = e.f.constant_pointers[index];
+                var inner = try e.field("base");
+                try e.text(@tagName(pointer.base));
+                e.pop(inner);
+                inner = try e.field("target");
+                switch (pointer.target) {
+                    .none => try e.nullValue(),
+                    .declaration => |id| try e.string(id),
+                    .operand => |child| try e.operand(e.f.operand(child)),
+                }
+                e.pop(inner);
+                inner = try e.field("index");
+                if (pointer.index) |position| try e.unsigned(position) else try e.nullValue();
+                e.pop(inner);
+                inner = try e.field("offset");
+                try e.unsigned(pointer.offset);
+                e.pop(inner);
+            },
         }
         e.pop(mark);
         mark = try e.field("type_name");

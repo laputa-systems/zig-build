@@ -135,6 +135,15 @@ pub const Operand = struct {
     value: Value,
     type_name: ?StringId,
 
+    /// The reference's UNINTERPRETED_OPERAND_KINDS: operands the checker has
+    /// no rule for, whose instruction is unproven.
+    pub fn uninterpreted(operand: Operand) bool {
+        return switch (operand.value) {
+            .unsupported, .optional, .float, .integer, .bytes, .@"union", .bitpack, .pointer, .slice => true,
+            else => false,
+        };
+    }
+
     pub const Value = union(enum) {
         ref: Integer,
         type: StringId,
@@ -153,6 +162,33 @@ pub const Operand = struct {
         void_variant: OperandId,
         byte_slice: u64,
         empty_mutable_slice,
+        /// Version 18 constants the checker does not interpret.
+        optional: OperandId,
+        float: StringId,
+        integer: StringId,
+        bytes: u64,
+        /// The tag operand, when the export names one, then the payload.
+        @"union": Range,
+        bitpack: OperandId,
+        /// Indexes `Facts.constant_pointers`.
+        pointer: u32,
+        /// The pointer operand, then the length operand.
+        slice: Range,
+    };
+};
+
+pub const ConstantPointer = struct {
+    base: Base,
+    target: Target,
+    index: ?u64,
+    offset: u64,
+
+    pub const Base = enum { declaration, anonymous, comptime_field, integer, error_union_payload, optional_payload, field, element };
+
+    pub const Target = union(enum) {
+        none,
+        declaration: StringId,
+        operand: OperandId,
     };
 };
 
@@ -216,6 +252,7 @@ pub const Facts = struct {
     instructions: std.MultiArrayList(Instruction).Slice,
     operands: []const Operand,
     function_pointers: []const FunctionPointer,
+    constant_pointers: []const ConstantPointer,
     sources: []const SourceLocation,
     inline_calls: []const SourceSpan,
     switch_cases: []const Range,
@@ -229,6 +266,7 @@ pub const Facts = struct {
         facts.instructions.deinit(gpa);
         gpa.free(facts.operands);
         gpa.free(facts.function_pointers);
+        gpa.free(facts.constant_pointers);
         gpa.free(facts.sources);
         gpa.free(facts.inline_calls);
         gpa.free(facts.switch_cases);

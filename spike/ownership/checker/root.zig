@@ -11,6 +11,7 @@ pub const bundle = @import("bundle.zig");
 pub const value = @import("domain/value.zig");
 pub const state = @import("domain/state.zig");
 pub const memory = @import("domain/memory.zig");
+pub const join = @import("domain/join.zig");
 pub const result = @import("result.zig");
 pub const control = @import("transfer/control.zig");
 pub const families = @import("transfer/families.zig");
@@ -23,4 +24,5 @@ test {
     _ = @import("transfer/types.zig");
     _ = @import("transfer/control.zig");
     _ = @import("check_test.zig");
+    _ = @import("domain/join_test.zig");
 }

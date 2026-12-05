@@ -13,7 +13,7 @@ from checker import AddressAlignment, ErrorName, NullPointer, State, Token, Valu
 
 UNPORTED_FIELDS = ('allocation_providers', 'allocation_lengths', 'reviewed_backings', 'word_contents',
                    'byte_contents', 'arena_slots', 'ambiguous_arenas', 'maps', 'lists', 'list_storage',
-                   'callers', 'owner', 'extent', 'merges')
+                   'callers', 'owner', 'extent')
 
 
 def text(item: object) -> str:
@@ -77,12 +77,15 @@ def canonical(state: State, *, signature: bool = False) -> str:
         'generation': ordered([[site, count] for site, count in state.generation.items()]),
         'kind': ordered([[region, kind] for region, kind in state.kind.items()]),
         'memory': ordered([[[region, path(steps)], value(item)] for (region, steps), item in state.memory.items()]),
+        'merges': ordered(list(state.merges)),
         'result': value(state.result),
         'status': ordered([[region, list(location)] for region, location in state.status.items()]),
         'suspended': ordered([[token(item), [certainty, list(location)]] for item, (certainty, location) in state.suspended.items()]),
         'uncertain': ordered(list(state.uncertain)),
     }
-    if not signature:
+    if signature:
+        del document['merges']
+    else:
         document['assumptions'] = ordered([[ref, truth] for ref, truth in state.assumptions.items()])
     return text(document)
 

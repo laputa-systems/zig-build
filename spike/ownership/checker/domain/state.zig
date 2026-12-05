@@ -11,7 +11,8 @@
 //!   state = {"assumptions": [[REF, BOOL]...], "byte_regions": [REGION...],
 //!            "env": [[REF, VALUE]...], "flow": FLOW,
 //!            "generation": [[SITE, COUNT]...], "kind": [[REGION, KIND]...],
-//!            "memory": [[[REGION, PATH], VALUE]...], "result": VALUE,
+//!            "memory": [[[REGION, PATH], VALUE]...], "merges": [SITE...],
+//!            "result": VALUE,
 //!            "status": [[REGION, LOCATION]...],
 //!            "suspended": [[TOKEN, [CERTAINTY, LOCATION]]...],
 //!            "uncertain": [REGION...]}
@@ -27,11 +28,13 @@
 //!   PATH = [[STEP, INDEX]...], INDEX an integer or a string
 //!   LOCATION = the reference's Location tuple as an array of 2, 3, 4 or 6
 //!   REF = the instruction number as a decimal string; REGION, SITE, FLOW,
-//!   IDENTITY = the reference's strings.
+//!   IDENTITY = the reference's strings; "merges" holds the join sites whose
+//!   alternatives were merged into the state.
 //!
 //! The location of the state is not part of the digest, as it is not part of
-//! the reference's state_signature. The signature that select() deduplicates
-//! by is the same text without the "assumptions" member.
+//! the reference's state_signature. The reference's state_signature is the
+//! same text without the "merges" member; the hard signature that select()
+//! deduplicates by also leaves out "assumptions".
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -99,6 +102,7 @@ pub const State = struct {
     suspended: std.AutoArrayHashMapUnmanaged(Token, Suspension) = .empty,
     assumptions: std.AutoArrayHashMapUnmanaged(Inst, bool) = .empty,
     byte_regions: std.AutoArrayHashMapUnmanaged(RegionId, void) = .empty,
+    merges: std.AutoArrayHashMapUnmanaged(value_.TextId, void) = .empty,
     loc: LocationId = .unknown,
     flow: Flow = .next,
     result: *const Value = &Value.empty,
@@ -116,6 +120,7 @@ pub const State = struct {
             .suspended = try state.suspended.clone(arena),
             .assumptions = try state.assumptions.clone(arena),
             .byte_regions = try state.byte_regions.clone(arena),
+            .merges = try state.merges.clone(arena),
             .loc = state.loc,
             .flow = state.flow,
             .result = state.result,
@@ -124,14 +129,20 @@ pub const State = struct {
     }
 };
 
-pub const Section = enum { digest, signature };
+pub const Section = enum {
+    digest,
+    /// The reference's state_signature(state, soft=True).
+    soft_signature,
+    /// The reference's state_signature(state, soft=False).
+    signature,
+};
 
 /// Writes the canonical text. scratch holds sort buffers and is reset by the
 /// caller; nothing written to it outlives the call.
 pub fn writeCanonical(tables: *const Tables, scratch: Allocator, state: *const State, section: Section, w: *Writer) (Writer.Error || Allocator.Error)!void {
     var e: Emitter = .{ .tables = tables, .scratch = scratch };
     try w.writeByte('{');
-    if (section == .digest) {
+    if (section != .signature) {
         try w.writeAll("\"assumptions\":");
         var items = try e.list(state.assumptions.count());
         for (state.assumptions.keys(), state.assumptions.values()) |ref, truth| {
@@ -203,6 +214,12 @@ pub fn writeCanonical(tables: *const Tables, scratch: Allocator, state: *const S
         }
         try items.finish(w);
     }
+    if (section == .digest) {
+        try w.writeAll(",\"merges\":");
+        var items = try e.list(state.merges.count());
+        for (state.merges.keys()) |site| try pyjson.writeString(try items.next(), tables.string(site));
+        try items.finish(w);
+    }
     try w.writeAll(",\"result\":");
     try e.value(w, state.result);
     try w.writeAll(",\"status\":");
@@ -246,10 +263,10 @@ pub fn digest(tables: *const Tables, scratch: Allocator, state: *const State) (W
     return std.fmt.bytesToHex(hashing.hasher.finalResult(), .lower);
 }
 
-pub fn signature(tables: *const Tables, scratch: Allocator, state: *const State) (Writer.Error || Allocator.Error)![Sha256.digest_length]u8 {
+pub fn signature(tables: *const Tables, scratch: Allocator, state: *const State, section: Section) (Writer.Error || Allocator.Error)![Sha256.digest_length]u8 {
     var buffer: [4096]u8 = undefined;
     var hashing: Writer.Hashing(Sha256) = .init(&buffer);
-    try writeCanonical(tables, scratch, state, .signature, &hashing.writer);
+    try writeCanonical(tables, scratch, state, section, &hashing.writer);
     try hashing.writer.flush();
     return hashing.hasher.finalResult();
 }

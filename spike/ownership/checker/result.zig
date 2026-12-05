@@ -2,7 +2,7 @@
 //! reference's CheckResult. The reference writes it as
 //! json.dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=True);
 //! write produces the same bytes. Keys that only the call path populates
-//! (contracts, contract_instances, missing, unresolved, discharged, merges,
+//! (contracts, contract_instances, missing, unresolved, discharged,
 //! trusted_only_instances) are present and empty.
 
 const std = @import("std");
@@ -93,6 +93,8 @@ pub const Result = struct {
     /// Sorted by Requirement.writeRepr text.
     requirements: []const Requirement,
     alternatives: usize,
+    /// Sorted by bytes.
+    merges: []const []const u8,
     visits: u64,
     iterations: u64,
     /// Whether the root was interpreted: it visited an instruction or entered a block.
@@ -105,7 +107,12 @@ pub const Result = struct {
         try pyjson.writeString(w, name);
         try w.print(",\"interpreted_instance_count\":{d},\"interpreted_instances\":[", .{@intFromBool(r.interpreted)});
         if (r.interpreted) try pyjson.writeString(w, name);
-        try w.print("],\"iterations\":{d},\"merges\":[],\"missing\":[],\"reached_instances\":[", .{r.iterations});
+        try w.print("],\"iterations\":{d},\"merges\":[", .{r.iterations});
+        for (r.merges, 0..) |site, index| {
+            if (index != 0) try w.writeByte(',');
+            try pyjson.writeString(w, site);
+        }
+        try w.writeAll("],\"missing\":[],\"reached_instances\":[");
         try pyjson.writeString(w, name);
         try w.writeAll("],\"requirements\":[");
         for (r.requirements, 0..) |requirement, index| {

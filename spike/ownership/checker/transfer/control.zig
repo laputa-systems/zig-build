@@ -16,6 +16,7 @@ const state_ = @import("../domain/state.zig");
 const State = state_.State;
 const Flow = state_.Flow;
 const Cells = @import("../domain/memory.zig").Cells;
+const Join = @import("../domain/join.zig").Join;
 const result_ = @import("../result.zig");
 const families = @import("families.zig");
 const Family = families.Family;
@@ -54,10 +55,17 @@ const Exit = struct {
     result: *const Value,
 };
 
-const Site = union(enum) {
-    block: struct { inst: Inst, flow: Flow },
+/// Where the reference's join() runs: the site names block:, branch: and
+/// loop: with the instruction.
+pub const JoinKind = enum { block, branch, loop, loop_exit };
+
+/// The reference's select() site string.
+pub const Site = union(enum) {
+    join: struct { kind: JoinKind, inst: Inst, flow: Flow },
     @"return",
     error_return,
+    /// bound_returns: EXIT_KIND-return:FUNCTION.
+    exit_return: value_.ExitKind,
 };
 
 pub const Checker = struct {
@@ -82,6 +90,8 @@ pub const Checker = struct {
     exits: std.ArrayList(Exit) = .empty,
     current: std.ArrayList(Inst) = .empty,
     missing: ?Family = null,
+    merges: std.AutoArrayHashMapUnmanaged(value_.TextId, void) = .empty,
+    iterations: u64 = 0,
 
     pub fn init(gpa: Allocator, tables: *Tables, options: Options, trace_out: ?*Writer) Checker {
         return .{
@@ -115,6 +125,8 @@ pub const Checker = struct {
         c.exits = .empty;
         c.current = .empty;
         c.missing = null;
+        c.merges = .empty;
+        c.iterations = 0;
 
         c.run() catch |err| switch (err) {
             error.PortMissing => {
@@ -243,6 +255,7 @@ pub const Checker = struct {
         }.lessThan);
         const requirements = try c.arena.alloc(result_.Requirement, keyed.len);
         for (requirements, keyed) |*slot, item| slot.* = item.requirement;
+        const merges = try c.sortedMerges(c.merges.keys());
         return .{
             .function = c.root,
             .verdict = if (violations.len != 0) .rejected else if (unproven.len != 0) .unproven else .accepted,
@@ -250,8 +263,9 @@ pub const Checker = struct {
             .unproven = unproven,
             .requirements = requirements,
             .alternatives = c.peak,
+            .merges = merges,
             .visits = c.visits,
-            .iterations = 0,
+            .iterations = c.iterations,
             .interpreted = c.interpreted,
         };
     }
@@ -317,11 +331,30 @@ pub const Checker = struct {
         try c.violations.append(c.arena, v);
     }
 
-    /// The reference's violation(): no state here comes from a merge, so the
-    /// finding is always reported.
+    /// The reference's violation(): a finding on a state that merged
+    /// alternatives is reported as unproven, naming the merge sites.
     pub fn violation(c: *Checker, state: *const State, rule: result_.Rule, borrow: value_.LocationId, invalidated: value_.LocationId, use: value_.LocationId) Error!void {
-        _ = state;
-        try c.addViolation(.{ .rule = rule, .borrow = borrow, .invalidated = invalidated, .use = use });
+        if (state.merges.count() == 0) {
+            return c.addViolation(.{ .rule = rule, .borrow = borrow, .invalidated = invalidated, .use = use });
+        }
+        var reason: Writer.Allocating = .init(c.arena);
+        try reason.writer.writeAll("merged-alternatives:");
+        for (try c.sortedMerges(state.merges.keys()), 0..) |site, index| {
+            if (index != 0) try reason.writer.writeByte(',');
+            try reason.writer.writeAll(site);
+        }
+        try c.unknown(reason.written());
+    }
+
+    fn sortedMerges(c: *Checker, sites: []const value_.TextId) Allocator.Error![]const []const u8 {
+        const names = try c.arena.alloc([]const u8, sites.len);
+        for (names, sites) |*slot, site| slot.* = c.tables.string(site);
+        std.mem.sort([]const u8, names, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        return names;
     }
 
     fn visit(c: *Checker) Error!bool {
@@ -334,7 +367,7 @@ pub const Checker = struct {
         return true;
     }
 
-    fn walk(c: *Checker, states: []*State, range: facts.Range) Error![]*State {
+    pub fn walk(c: *Checker, states: []*State, range: facts.Range) Error![]*State {
         var current = states;
         for (range.start..range.end()) |p| {
             const position: u32 = @intCast(p);
@@ -410,12 +443,12 @@ pub const Checker = struct {
                 try outputs.append(c.arena, output);
             }
         }
-        return c.join(outputs.items, node.number);
+        return c.join(outputs.items, .block, node.number);
     }
 
     /// The reference's join(): groups by flow, in the string order of the
     /// flow labels, and selects within each group.
-    fn join(c: *Checker, states: []*State, block: Inst) Error![]*State {
+    pub fn join(c: *Checker, states: []*State, kind: JoinKind, inst: Inst) Error![]*State {
         const Group = struct { label: []const u8, flow: Flow, states: std.ArrayList(*State) };
         var groups: std.ArrayList(Group) = .empty;
         for (states) |state| {
@@ -439,7 +472,7 @@ pub const Checker = struct {
         }.lessThan);
         var joined: std.ArrayList(*State) = .empty;
         for (groups.items) |group| {
-            try joined.appendSlice(c.arena, try c.select(group.states.items, .{ .block = .{ .inst = block, .flow = group.flow } }));
+            try joined.appendSlice(c.arena, try c.select(group.states.items, .{ .join = .{ .kind = kind, .inst = inst, .flow = group.flow } }));
         }
         return joined.items;
     }
@@ -448,21 +481,29 @@ pub const Checker = struct {
         var buffer: facts.FunctionNameBuffer = undefined;
         const name = c.tables.functionName(c.root, &buffer);
         switch (site) {
-            .block => |block| {
-                try w.print("block:{s}:{d}", .{ name, block.inst });
-                if (block.flow != .next) {
+            .join => |join_site| {
+                const prefix = switch (join_site.kind) {
+                    .block => "block",
+                    .branch => "branch",
+                    .loop, .loop_exit => "loop",
+                };
+                try w.print("{s}:{s}:{d}", .{ prefix, name, join_site.inst });
+                if (join_site.kind == .loop_exit) try w.writeAll(":exit");
+                if (join_site.flow != .next) {
                     try w.writeByte(':');
-                    try block.flow.write(w);
+                    try join_site.flow.write(w);
                 }
             },
             .@"return" => try w.print("return:{s}", .{name}),
             .error_return => try w.print("error-return:{s}", .{name}),
+            .exit_return => |kind| try w.print("{s}-return:{s}", .{ @tagName(kind), name }),
         }
     }
 
-    /// The reference's select() up to the alternative bound; a join that
-    /// would merge ends the root.
-    fn select(c: *Checker, states: []*State, site: Site) Error![]*State {
+    /// The reference's select(): the first of each set of equal states, with
+    /// the assumptions they agree on; past the alternative bound, all of them
+    /// merged onto the first.
+    pub fn select(c: *Checker, states: []*State, site: Site) Error![]*State {
         if (states.len <= 1) {
             c.peak = @max(c.peak, states.len);
             try c.traceSelect(site, states.len, states.len);
@@ -471,7 +512,7 @@ pub const Checker = struct {
         var unique: std.AutoArrayHashMapUnmanaged([32]u8, *State) = .empty;
         for (states) |state| {
             defer _ = c.scratch_arena.reset(.retain_capacity);
-            const key = try state_.signature(c.tables, c.scratch_arena.allocator(), state);
+            const key = try state_.signature(c.tables, c.scratch_arena.allocator(), state, .signature);
             const entry = try unique.getOrPut(c.arena, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = state;
@@ -494,8 +535,14 @@ pub const Checker = struct {
             try c.traceSelect(site, states.len, ordered.len);
             return ordered;
         }
+        var label: Writer.Allocating = .init(c.arena);
+        try c.writeSite(&label.writer, site);
+        const name = try c.tables.intern(label.written());
+        try c.merges.put(c.arena, name, {});
+        const join_model: Join = .{ .tables = c.tables, .arena = c.arena };
+        const merged = try join_model.mergeStates(ordered, name);
         try c.traceSelect(site, states.len, 1);
-        return c.portMissing(.joins);
+        return c.single(merged);
     }
 
     fn traceSelect(c: *Checker, site: Site, in: usize, out: usize) Error!void {
@@ -553,7 +600,7 @@ pub const Checker = struct {
         };
     }
 
-    fn single(c: *Checker, state: *State) Allocator.Error![]*State {
+    pub fn single(c: *Checker, state: *State) Allocator.Error![]*State {
         const one = try c.arena.alloc(*State, 1);
         one[0] = state;
         return one;

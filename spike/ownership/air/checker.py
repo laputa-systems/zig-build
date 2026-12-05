@@ -401,6 +401,11 @@ def integer_bounds(name: str | None) -> tuple[int, int] | None:
     return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if bits else (0, 0)
 
 
+def wrap_integer(number: int, bounds: tuple[int, int]) -> int:
+    low, high = bounds
+    return (number - low) % (high - low + 1) + low
+
+
 def pointer_type(operand: InputOperand) -> bool:
     return bool(re.search(r'(^|[,( <])(?:\*|\[\*|\[\]|\?\*|\?\[)', operand_type(operand)))
 
@@ -940,6 +945,7 @@ class Checker:
             'xor': operator.xor, 'min': min, 'max': max,
         }
         wrapping = {'add_wrap': operator.add, 'sub_wrap': operator.sub, 'mul_wrap': operator.mul}
+        saturating = {'add_sat': operator.add, 'sub_sat': operator.sub}
         if tag == 'bit_and' and len(constants) == 2:
             for address, mask in ((0, 1), (1, 0)):
                 alignment = constants[address]
@@ -951,8 +957,9 @@ class Checker:
             result = binary[tag](constants[0], constants[1])
             return Value(constant=result) if bounds[0] <= result <= bounds[1] else Value()
         if tag in wrapping and integers:
-            low, high = bounds
-            return Value(constant=(wrapping[tag](constants[0], constants[1]) - low) % (high - low + 1) + low)
+            return Value(constant=wrap_integer(wrapping[tag](constants[0], constants[1]), bounds))
+        if tag in saturating and integers:
+            return Value(constant=min(max(saturating[tag](constants[0], constants[1]), bounds[0]), bounds[1]))
         if (tag in ('bit_and', 'bit_or', 'xor') and result_type == 'bool' and len(constants) == 2
                 and all(type(c) is bool for c in constants)):
             return Value(constant=binary[tag](constants[0], constants[1]))
@@ -3480,6 +3487,17 @@ class Checker:
             out.poison = True
         elif tag in ('add_with_overflow', 'sub_with_overflow', 'mul_with_overflow', 'shl_with_overflow'):
             out.fields = (Value(), Value())
+            shape = re.fullmatch(r'struct \{ ([ui](?:size|[0-9]{1,5})), u1 \}', node.result_type or '')
+            bounds = integer_bounds(shape[1]) if shape and tag != 'shl_with_overflow' else None
+            values = [get(0), get(1)]
+            if (bounds is not None and len(operands) == 2 and all(self.source_type(op) == shape[1] for op in operands)
+                    and all(type(v.constant) is int and v.initialization == 'definite' and not v.poison
+                            and not v.tokens and not v.fields and bounds[0] <= v.constant <= bounds[1] for v in values)):
+                arithmetic = {'add_with_overflow': operator.add, 'sub_with_overflow': operator.sub,
+                              'mul_with_overflow': operator.mul}[tag]
+                exact = arithmetic(values[0].constant, values[1].constant)
+                out = aggregate((Value(constant=wrap_integer(exact, bounds)),
+                                 Value(constant=int(not bounds[0] <= exact <= bounds[1]))))
         elif tag == 'slice_len':
             value = get(len(operands) - 1)
             if value.poison:

@@ -771,6 +771,64 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(integer_fold('rem', 'i8', *typed_integers('i8', -7, 2)), -1)
         self.assertIsNone(integer_fold('div_trunc', 'u8', *typed_integers('u8', 512, 2)))
 
+    def test_saturating_arithmetic_clamps_to_the_result_type(self):
+        # Zig langref "Saturating Arithmetic": +| and -| clamp to the result type's minimum and maximum.
+        true = Operand('constant', True, 'bool')
+        for tag, result_type, operands, expected in (
+            ('add_sat', 'u8', typed_integers('u8', 200, 100), 255), ('add_sat', 'i8', typed_integers('i8', 100, 100), 127),
+            ('add_sat', 'i8', typed_integers('i8', -100, -100), -128), ('sub_sat', 'u8', typed_integers('u8', 1, 2), 0),
+            ('sub_sat', 'i8', typed_integers('i8', -100, 100), -128), ('add_sat', 'usize', typed_integers('usize', 2, 3), 5),
+            ('sub_sat', 'i16', typed_integers('i16', -5, -7), 2), ('add_sat', 'u8', typed_integers('u8', 256, 0), None),
+            ('add_sat', 'u1', (true, true), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, operands=operands):
+                self.assertEqual(integer_fold(tag, result_type, *operands), expected)
+
+    def test_overflow_builtins_return_the_wrapped_value_and_the_exact_overflow_bit(self):
+        # Zig langref "@addWithOverflow", "@subWithOverflow", "@mulWithOverflow": the result is
+        # struct { T, u1 } holding the wrapped result and 1 exactly when the true result does not fit T.
+        def fields(tag, result_type, *operands):
+            checker = Checker({}, [], lambda _: '')
+            state = State()
+            node = Instruction('1', tag, '', [], operands=operands, result_type=result_type)
+            checker.instruction(state, node, 'root', 1)
+            return tuple(field.constant for field in state.env['1'].fields)
+
+        for tag, operand_type, numbers, expected in (
+            ('add_with_overflow', 'u8', (200, 100), (44, 1)), ('add_with_overflow', 'u8', (1, 2), (3, 0)),
+            ('sub_with_overflow', 'u8', (0, 1), (255, 1)), ('sub_with_overflow', 'i8', (-128, 1), (127, 1)),
+            ('mul_with_overflow', 'usize', (2**32, 2**32), (0, 1)), ('mul_with_overflow', 'i8', (-8, 16), (-128, 0)),
+            ('mul_with_overflow', 'u64', (2**32 - 1, 2**32 + 1), (2**64 - 1, 0)),
+            ('add_with_overflow', 'u8', (256, 0), (None, None)), ('shl_with_overflow', 'u8', (1, 3), (None, None)),
+        ):
+            with self.subTest(tag=tag, operand_type=operand_type, numbers=numbers):
+                result_type = f'struct {{ {operand_type}, u1 }}'
+                self.assertEqual(fields(tag, result_type, *typed_integers(operand_type, *numbers)), expected)
+        true = Operand('constant', True, 'bool')
+        self.assertEqual(fields('add_with_overflow', 'struct { u16, u1 }', *typed_integers('u8', 1, 2)), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u8, u1 }', *typed_integers('u8', 1)), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u1, u1 }', true, true), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u8, u1 }', Operand('unsupported', 'instruction')), (None, None))
+
+        def math_mul(a, b):
+            body = [Instruction('1', 'mul_with_overflow', '', [], operands=typed_integers('usize', a, b),
+                                result_type='struct { usize, u1 }'),
+                    Instruction('2', 'struct_field_val', '', [], operands=(Operand('ref', '1'), Operand('constant', 1, 'u32')),
+                                result_type='u1'),
+                    Instruction('3', 'cmp_neq', '', [], operands=(Operand('ref', '2'), Operand('constant', 0, 'u1')),
+                                result_type='bool'),
+                    Instruction('4', 'struct_field_val', '', [], operands=(Operand('ref', '1'), Operand('constant', 0, 'u32')),
+                                result_type='usize')]
+            checker = Checker({'mul': [Function('mul', [], body)]}, [], lambda _: '')
+            checker.active = ['mul']
+            state = State()
+            for node in body:
+                checker.instruction(state, node, 'mul', 1)
+            return state.env['3'].constant, state.env['4'].constant
+
+        self.assertEqual(math_mul(5, 2**62), (True, 2**62))
+        self.assertEqual(math_mul(24, 16), (False, 384))
+
     def test_region_budget_counts_stack_slots_that_can_still_be_reached(self):
         from checker import Frame
         checker = Checker({}, [], lambda _: '')

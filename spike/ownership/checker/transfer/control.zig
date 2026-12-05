@@ -713,6 +713,7 @@ pub const Checker = struct {
                 return &.{};
             },
             .unreach, .trap => return &.{},
+            .cond_br, .switch_br => return branches.transfer(c, state, position, node, ops, tag),
             .int_cast, .int_cast_safe, .trunc, .bit_cast, .bit_cast_safe, .ptr_cast, .int_from_ptr => out = try casts.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
@@ -775,6 +776,7 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
 }
 
 const summaries = @import("summaries.zig");
+const branches = @import("branches.zig");
 const casts = @import("casts.zig");
 
 fn sourceTag(tag: facts.AirTag) bool {

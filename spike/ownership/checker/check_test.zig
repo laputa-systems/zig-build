@@ -75,3 +75,35 @@ test "a pointer cast or a store without operands ends the root where the referen
         try testing.expectEqualStrings("port-missing:reference-raises", result.unproven[0]);
     }
 }
+
+/// Checks every root of a synthetic parity export and compares the result
+/// lines with what checker/parity/reference.py records for them.
+fn expectFixtureResults(export_bytes: []const u8, expected_results: []const u8) !void {
+    var input: std.Io.Reader = .fixed(export_bytes);
+    var diagnostic: jsonl.Diagnostic = .{};
+    var export_facts = try jsonl.read(testing.allocator, &input, &diagnostic);
+    defer export_facts.deinit();
+    var tables = try value.Tables.init(testing.allocator, &export_facts);
+    defer tables.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var run = control.Checker.init(testing.allocator, &tables, .{ .visit_budget = 200_000 }, null);
+    defer run.deinit();
+    for (0..export_facts.functions.len) |root| {
+        const result = try run.check(@intCast(root));
+        try result.writeJson(&tables, &out.writer);
+        try out.writer.writeByte('\n');
+    }
+    try testing.expectEqualStrings(expected_results, out.written());
+}
+
+const branches_results =
+    \\{"alternatives":8,"contract_instances":[],"contracts":[],"discharged":[],"function":"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1","interpreted_instance_count":1,"interpreted_instances":["a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"],"iterations":0,"merges":["block:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:18"],"missing":[],"reached_instances":["a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["merged-alternatives:block:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1:18"],"unresolved":[],"verdict":"unproven","violations":[],"visits":56}
+    \\{"alternatives":2,"contract_instances":[],"contracts":[],"discharged":[],"function":"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2","interpreted_instance_count":1,"interpreted_instances":["a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"],"iterations":0,"merges":[],"missing":[],"reached_instances":["a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":[],"unresolved":[],"verdict":"rejected","violations":[["R3",[28,5,"root:main.zig"],[46,5,"root:main.zig"],[46,5,"root:main.zig"]]],"visits":13}
+    \\{"alternatives":3,"contract_instances":[],"contracts":[],"discharged":[],"function":"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3","interpreted_instance_count":1,"interpreted_instances":["a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"],"iterations":0,"merges":[],"missing":[],"reached_instances":["a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":[],"unresolved":[],"verdict":"rejected","violations":[["R3",[47,5,"root:main.zig"],[68,5,"root:main.zig"],[68,5,"root:main.zig"]]],"visits":22}
+    \\{"alternatives":6,"contract_instances":[],"contracts":[],"discharged":[],"function":"a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4","interpreted_instance_count":1,"interpreted_instances":["a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"],"iterations":0,"merges":["block:a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4:23"],"missing":[],"reached_instances":["a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["merged-alternatives:block:a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4:23"],"unresolved":[],"verdict":"unproven","violations":[],"visits":47}
+++ "\n";
+
+test "the synthetic branches roots check as the reference does" {
+    try expectFixtureResults(@embedFile("parity/fixtures/branches.jsonl"), branches_results);
+}

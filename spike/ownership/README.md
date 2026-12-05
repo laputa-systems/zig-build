@@ -311,7 +311,7 @@ It prints the first differing function and canonical line for a mismatched expor
 
 ## Compare summary configurations
 
-`Checker(..., summaries=...)` selects how callees are summarized. `patterns` is the default and applies the `ParameterReturn` and `OrderedEffects` shortcuts. `off` interprets every callee body in the caller's state. Any other value raises `ValueError`.
+`Checker(..., summaries=...)` selects how callees are summarized. `patterns` is the default and applies the `ParameterReturn` and `OrderedEffects` shortcuts. `off` interprets every callee body in the caller's state. `general` infers one summary per instance and replays it where it applies, as [design.md](design.md) section "O7 general summaries" describes. Any other value raises `ValueError`.
 
 `air/summary_diff.py` runs every root of a capture under two configurations, in both checker modes, with the same visit budget and alternative bound. It reads either capture format: a `structured_corpus.py --capture` directory or a `score.py --capture` directory. `--export FILE` with `--root ID` or `--source FILE` checks one raw export instead. A structured capture is verified as `--replay` verifies it, and the checker gets the same corpus capabilities. A scoreboard capture supplies its recorded root selections and no capability. The default budget is the corpus budget: 2,000,000 visits for a structured capture, 200,000 for a scoreboard capture.
 
@@ -326,7 +326,7 @@ Each root and mode is compared on the observation set of `summary_observations.p
 - (c) The candidate rejects where the reference accepted, or the rejection rules or spans differ.
 - (d) Any other difference. The row lists the differing fields.
 
-The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. The header gives each configuration's total visits and how many instances had an inferred pattern summary, so a run where the shortcuts never apply is visible. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
+The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. The header gives each configuration's total visits and how many instances had an inferred summary, so a run where the shortcuts never apply is visible. For `general` it also counts the calls that applied a summary and the fallbacks by reason. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
 
 `air/visit_profile.py` takes the same inputs and attributes each visit to the function instance that is executing, exclusively, and to every instance on the call stack, inclusively. It also counts the calls of each instance and its distinct entry states, which bounds the reuse a per-instance summary cache could get. Entry states are compared exactly, and region names include the call path, so the distinct counts are upper bounds. It reports the distribution of visits per root, the share of all visits taken by the top 20 instances, calls against distinct entry states, and for each root that ended on `budget:visits` the callee that consumed the most. Its default budget is the scoreboard budget of 200,000 visits.
 

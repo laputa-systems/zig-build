@@ -11,13 +11,13 @@ FOOTPRINT_LIMIT = 64
 
 type Certainty = Literal['must', 'may']
 type Extent = Literal['one', 'many']
-type ExitKind = Literal['normal', 'error', 'unknown']
+type ExitKind = Literal['normal', 'error', 'unknown', 'noreturn']
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
                  | tuple[int, int, str, str, int, int])
 
 CERTAINTIES = ('must', 'may')
 EXTENTS = ('one', 'many')
-EXIT_KINDS = ('normal', 'error', 'unknown')
+EXIT_KINDS = ('normal', 'error', 'unknown', 'noreturn')
 RULES = ('R1', 'R2', 'R3', 'R4', 'R5', 'R6')
 SENSITIVITY_KINDS = ('constant', 'length', 'provider', 'table')
 TRUST_LEVELS = ('trusted', 'checked')

@@ -82,6 +82,7 @@ pub const Checker = struct {
     exits: std.ArrayList(Exit) = .empty,
     current: std.ArrayList(Inst) = .empty,
     missing: ?Family = null,
+    flow: ?Dataflow = null,
 
     pub fn init(gpa: Allocator, tables: *Tables, options: Options, trace_out: ?*Writer) Checker {
         return .{
@@ -115,6 +116,7 @@ pub const Checker = struct {
         c.exits = .empty;
         c.current = .empty;
         c.missing = null;
+        c.flow = null;
 
         c.run() catch |err| switch (err) {
             error.PortMissing => {
@@ -253,6 +255,24 @@ pub const Checker = struct {
             .visits = c.visits,
             .iterations = 0,
             .interpreted = c.interpreted,
+        };
+    }
+
+    /// The root's def-use structure, built on first use.
+    pub fn dataflow(c: *Checker) Allocator.Error!*const Dataflow {
+        if (c.flow == null) c.flow = try Dataflow.init(c.arena, &c.body);
+        return &c.flow.?;
+    }
+
+    /// The value's integer constant, or null when it holds none; an integer
+    /// outside i64 ends the root.
+    pub fn integerConstant(c: *Checker, v: *const Value) error{PortMissing}!?i64 {
+        return switch (v.constant) {
+            .integer => |integer| switch (integer) {
+                .small => |number| number,
+                .big => c.portMissing(.integers),
+            },
+            else => null,
         };
     }
 
@@ -628,7 +648,9 @@ pub const Checker = struct {
                 const address = try operands_.get(c, state, ops, 0);
                 const stored = try operands_.get(c, state, ops, 1);
                 if (real.len == 0) return c.portMissing(.@"reference-raises");
+                const records_words = memory.recordsWords(c, state, real, address, stored);
                 try memory.memoryStore(c, state, address, stored, false);
+                if (records_words) return c.portMissing(.@"library-state");
             },
             .load => {
                 const result_type = c.body.resultType(position) orelse "";
@@ -667,9 +689,16 @@ pub const Checker = struct {
             },
             .unreach, .trap => return &.{},
             .int_cast, .int_cast_safe, .trunc, .bit_cast, .bit_cast_safe, .ptr_cast, .int_from_ptr => out = try casts.transfer(c, state, position, node, ops, tag),
+            .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .agg_field_val, .aggregate_init, .field_parent_ptr => out = try fields.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
-        if (out.constant == .alignment and !keepsAlignment(tag)) {
+        const kept = switch (out.constant) {
+            .alignment => keepsAlignment(tag),
+            .word_range => keepsWordRange(tag),
+            .projected_field => keepsProjectedField(tag),
+            else => true,
+        };
+        if (!kept) {
             var plain = out.*;
             plain.constant = .none;
             out = try value_.make(c.arena, plain);
@@ -729,6 +758,8 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
 
 const summaries = @import("summaries.zig");
 const casts = @import("casts.zig");
+const fields = @import("fields.zig");
+const Dataflow = @import("dataflow.zig");
 
 fn sourceTag(tag: facts.AirTag) bool {
     return switch (tag) {
@@ -741,6 +772,27 @@ fn typePrefixTag(tag: facts.AirTag) bool {
     return switch (tag) {
         .load, .bit_cast, .int_cast, .int_cast_safe, .trunc, .struct_field_ptr, .ptr_elem_ptr, .slice_elem_ptr, .aggregate_init, .slice, .ptr_add, .ptr_sub, .ptr_slice_ptr_ptr, .ptr_slice_len_ptr => true,
         .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => true,
+        else => false,
+    };
+}
+
+fn isFieldPointer(tag: facts.AirTag) bool {
+    return switch (tag) {
+        .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => true,
+        else => false,
+    };
+}
+
+fn keepsWordRange(tag: facts.AirTag) bool {
+    return isFieldPointer(tag) or switch (tag) {
+        .load, .ptr_cast, .ptr_add, .ptr_elem_ptr, .slice_elem_ptr, .slice => true,
+        else => false,
+    };
+}
+
+fn keepsProjectedField(tag: facts.AirTag) bool {
+    return isFieldPointer(tag) or switch (tag) {
+        .load, .ptr_cast, .wrap_optional, .optional_payload, .wrap_errunion_payload, .unwrap_errunion_payload, .agg_field_val => true,
         else => false,
     };
 }

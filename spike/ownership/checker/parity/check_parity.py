@@ -1,5 +1,6 @@
 """Runs the reference checker and the Zig port over every root of every given
-export and compares them root by root.
+export, and of the synthetic exports under parity/fixtures, and compares them
+root by root.
 
 A root is in scope when the reference reaches the end of its check without a
 feature of a family the port lacks. For every in-scope root the canonical
@@ -32,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 from export_bundle import export_name, restore_export
 
 REFERENCE = Path(__file__).resolve().parent / 'reference.py'
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 SEEDS = ('0', '1')
 EXAMPLE = '''example:
   TMPDIR=$PWD/.work/tmp python3.15 spike/ownership/checker/parity/check_parity.py \\
@@ -322,7 +324,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=EXAMPLE, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checker', type=Path, required=True, help='the ownership-checker executable')
     parser.add_argument('--work', type=Path, required=True, help='scratch directory for restored bundle exports')
-    parser.add_argument('--export', type=Path, action='append', default=[], help='a facts.jsonl export; repeatable')
+    parser.add_argument('--export', type=Path, action='append', default=[],
+                        help='a facts.jsonl export; repeatable; the synthetic exports under parity/fixtures are always compared')
     parser.add_argument('--bundle', type=Path, action='append', default=[], help='a capture bundle directory; repeatable')
     parser.add_argument('--jobs', type=int, default=os.cpu_count(), help='exports compared at once (default: CPU count)')
     parser.add_argument('--budget', type=int, default=200000, help='visit budget, as score.py uses (default: 200000)')
@@ -338,7 +341,7 @@ def main() -> int:
 
     exports: list[Export] = []
     seen: set[str] = set()
-    for path in args.export:
+    for path in [*sorted(FIXTURES.glob('*.jsonl')), *args.export]:
         digest = file_digest(path)
         if digest not in seen:
             seen.add(digest)

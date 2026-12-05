@@ -311,7 +311,7 @@ It prints the first differing function and canonical line for a mismatched expor
 
 ## Check roots with the Zig checker
 
-`ownership-checker check --export FILE --root ID` checks one exported function instance as `air/checker.py` checks a root and prints its result as canonical JSON, byte for byte what `json.dumps(result, sort_keys=True, separators=(',', ':'))` prints for the reference's `CheckResult`. `--bundle DIR --digest SHA256` reads the export from a capture bundle and verifies it against the manifest; `--all-roots` checks every instance; `--trace 1` prints the unknown reasons, violations, selects and budget events before each result, and `--trace 2` adds the state digest that `checker/domain/state.zig` specifies after every instruction. The port covers bookkeeping, memory, control and cast instructions. A root that needs anything else ends with the unproven reason `port-missing:FAMILY`; `ownership-checker families` prints the tag-to-family table.
+`ownership-checker check --export FILE --root ID` checks one exported function instance as `air/checker.py` checks a root and prints its result as canonical JSON, byte for byte what `json.dumps(result, sort_keys=True, separators=(',', ':'))` prints for the reference's `CheckResult`. `--bundle DIR --digest SHA256` reads the export from a capture bundle and verifies it against the manifest; `--all-roots` checks every instance; `--trace 1` prints the unknown reasons, violations, selects and budget events before each result, and `--trace 2` adds the state digest that `checker/domain/state.zig` specifies after every instruction. The port covers bookkeeping, memory, control, cast and field instructions. A root that needs anything else ends with the unproven reason `port-missing:FAMILY`; `ownership-checker families` prints the tag-to-family table.
 
 Compare it with the reference over every root of every export:
 
@@ -321,7 +321,7 @@ TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/check_parit
     --export FILE... --bundle DIR... --trace 2 --measure
 ```
 
-`parity/reference.py` runs a subclass of the reference `Checker` that logs the same events and stops a root at the first family the port lacks. The driver compares the result and events of every root the reference finishes, under `PYTHONHASHSEED` 0 and 1. It prints parity by family and the out-of-scope roots by missing family, and for each mismatch the first differing event. It exits 1 on any mismatch.
+`parity/reference.py` runs a subclass of the reference `Checker` that logs the same events and stops a root at the first family the port lacks. The driver compares the result and events of every root the reference finishes, under `PYTHONHASHSEED` 0 and 1. It always adds the synthetic exports under `checker/parity/fixtures/`, which exercise rules the captured corpora reach rarely; each `NAME.expected` holds the reference's `--trace 2` output for `NAME.jsonl`, which `make ownership-checker-test` also checks. It prints parity by family and the out-of-scope roots by missing family, and for each mismatch the first differing event. It exits 1 on any mismatch.
 
 ## Compare summary configurations
 

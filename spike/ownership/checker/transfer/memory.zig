@@ -14,6 +14,8 @@ const control = @import("control.zig");
 const Checker = control.Checker;
 const Error = control.Error;
 const types = @import("types.zig");
+const casts = @import("casts.zig");
+const facts = @import("../facts.zig");
 
 pub fn stackAddress(c: *Checker, state: *State, inst: value_.Inst, array: ?value_.Array, alignment: ?u64) Error!*const Value {
     const site: value_.SiteKey = .{ .frame = c.root, .inst = inst };
@@ -158,6 +160,15 @@ pub fn memoryLoad(c: *Checker, state: *State, pointer: *const Value) Error!*cons
 
 pub fn typedLoad(c: *Checker, state: *State, address: *const Value, result_type: []const u8) Error!*const Value {
     var loaded = (try memoryLoad(c, state, address)).*;
+    switch (address.constant) {
+        .word_range => |view| {
+            var name: [32]u8 = undefined;
+            const words = std.fmt.bufPrint(&name, "[{d}]u16", .{view.length}) catch unreachable;
+            if (std.mem.eql(u8, result_type, words) and !address.poison and address.initialization == .definite and address.tokens.len == 1)
+                return &Value.poisoned;
+        },
+        else => {},
+    }
     switch (loaded.constant) {
         .null_pointer => |name| {
             if (std.mem.eql(u8, c.tables.f.string(name), result_type)) return value_.make(c.arena, loaded);
@@ -169,6 +180,31 @@ pub fn typedLoad(c: *Checker, state: *State, address: *const Value, result_type:
     }
     if (types.isPointer(result_type) and loaded.tokens.len == 0 and loaded.length != .zero) loaded.poison = true;
     return value_.make(c.arena, loaded);
+}
+
+/// Whether store() records u16 words for the address, the reference's
+/// word_write; the record lives in state the port does not model.
+pub fn recordsWords(c: *Checker, state: *const State, real: []const facts.Operand, address: *const Value, stored: *const Value) bool {
+    const view = switch (address.constant) {
+        .word_range => |view| view,
+        else => return false,
+    };
+    if (view.length != 1) return false;
+    const pointer_type = casts.sourceType(c, .{ .real = real[0] }) orelse return false;
+    if (!std.mem.eql(u8, pointer_type, "*u16")) return false;
+    if (address.poison or address.initialization != .definite or address.tokens.len != 1) return false;
+    const word = switch (stored.constant) {
+        .integer => |integer| switch (integer) {
+            .small => |n| n,
+            .big => return false,
+        },
+        else => return false,
+    };
+    if (stored.poison or stored.initialization != .definite or stored.tokens.len != 0 or stored.fields.len != 0) return false;
+    if (word < 0 or word > 65535) return false;
+    const region = address.tokens[0].region;
+    if (c.tables.isSummary(region) or state.kind.get(region) != .stack) return false;
+    return !state.status.contains(region) and !state.uncertain.contains(region);
 }
 
 pub fn memoryStore(c: *Checker, state: *State, pointer: *const Value, v: *const Value, definite: bool) Error!void {

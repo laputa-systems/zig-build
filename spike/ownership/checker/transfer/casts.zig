@@ -32,7 +32,7 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
     }
     const result_type = c.body.resultType(position) orelse "";
     switch (tag) {
-        .ptr_cast => return castArray(c, try last(c, state, ops), result_type),
+        .ptr_cast => return castArray(c, try last(c, state, ops), tag, result_type),
         .bit_cast => {
             var out = try last(c, state, ops);
             if (!types.isPointer(operands_.typeName(c.tables.f, ops.at(0)))) {
@@ -49,7 +49,7 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
                     }
                 }
             }
-            return castArray(c, out, result_type);
+            return castArray(c, out, tag, result_type);
         },
         .int_from_ptr => {
             const pointer = try operands_.get(c, state, ops, 0);
@@ -132,7 +132,7 @@ fn intCast(c: *Checker, state: *State, ops: Operands, truncate: bool) Error!*con
 
 /// Checker.source_type: the result type of a referenced instruction, or
 /// the operand's own type.
-fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
+pub fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
     switch (operand) {
         .real => |real| if (Body.ref(real)) |number| {
             const position = c.body.definition(number) orelse return null;
@@ -143,15 +143,32 @@ fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
     return operands_.typeName(c.tables.f, operand);
 }
 
-/// cast_array without WordRange views, which no ported family creates.
-fn castArray(c: *Checker, v: *const Value, result_type: []const u8) Error!*const Value {
-    const current = v.array orelse return v;
-    const shape = types.arrayPointer(result_type) catch return c.portMissing(.integers);
-    if (shape) |s| {
-        const target: value_.Array = .{ .count = s.count, .element = try c.tables.intern(s.element), .kind = .pointer };
-        if (std.meta.eql(current, target)) return v;
+/// The reference's cast_array.
+fn castArray(c: *Checker, v: *const Value, tag: facts.AirTag, result_type: []const u8) Error!*const Value {
+    const shape = types.arrayPointer(result_type) catch |err| switch (err) {
+        error.IntegerRange => null,
+    };
+    var out = v.*;
+    if (v.array) |current| {
+        const same = if (shape) |s| current.count == s.count and current.kind == .pointer and
+            std.mem.eql(u8, c.tables.string(current.element), s.element) else false;
+        if (!same) out.array = null;
     }
-    var plain = v.*;
-    plain.array = null;
-    return value_.make(c.arena, plain);
+    const view = switch (out.constant) {
+        .word_range => |view| view,
+        else => return if (std.meta.eql(out.array, v.array)) v else value_.make(c.arena, out),
+    };
+    if (tag == .ptr_cast) {
+        if (shape) |s| {
+            if (std.mem.eql(u8, s.element, "u16") and s.count <= view.length) {
+                var narrowed = view;
+                narrowed.length = s.count;
+                out.constant = .{ .word_range = narrowed };
+                return value_.make(c.arena, out);
+            }
+        }
+        if (std.mem.eql(u8, result_type, "[*]u16") or std.mem.eql(u8, result_type, "[*]const u16")) return value_.make(c.arena, out);
+    }
+    out.constant = .none;
+    return value_.make(c.arena, out);
 }

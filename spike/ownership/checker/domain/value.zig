@@ -139,10 +139,30 @@ pub const Constant = union(enum) {
     error_name: facts.StringId,
     /// AddressAlignment(bytes)
     alignment: u64,
+    /// ProjectedField(origin, parent_borrow, parent_identity)
+    projected_field: ProjectedField,
+    /// WordRange(field, capacity, start, length)
+    word_range: WordRange,
 
     pub fn eql(a: Constant, b: Constant) bool {
         return std.meta.eql(a, b);
     }
+};
+
+/// The witness of a field pointer projected from a single exact parent.
+pub const ProjectedField = struct {
+    container: facts.DigestId,
+    index: u32,
+    parent_borrow: LocationId,
+    parent_identity: ?Identity,
+};
+
+/// A view of u16 words of a stack array field.
+pub const WordRange = struct {
+    field: PathId,
+    capacity: u64,
+    start: u64,
+    length: u64,
 };
 
 pub const Length = union(enum) {

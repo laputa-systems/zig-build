@@ -23,4 +23,5 @@ test {
     _ = @import("transfer/types.zig");
     _ = @import("transfer/control.zig");
     _ = @import("check_test.zig");
+    _ = @import("fixture_test.zig");
 }

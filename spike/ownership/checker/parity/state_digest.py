@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
-from checker import AddressAlignment, ErrorName, NullPointer, State, Token, Value
+from checker import AddressAlignment, ErrorName, NullPointer, ProjectedField, State, Token, Value, WordRange
 
 UNPORTED_FIELDS = ('allocation_providers', 'allocation_lengths', 'reviewed_backings', 'word_contents',
                    'byte_contents', 'arena_slots', 'ambiguous_arenas', 'maps', 'lists', 'list_storage',
@@ -47,6 +47,10 @@ def constant(item: object) -> list | None:
         return ['ErrorName', item.name]
     if isinstance(item, AddressAlignment):
         return ['AddressAlignment', item.bytes]
+    if isinstance(item, ProjectedField):
+        return ['ProjectedField', [item.origin.container, item.origin.index], list(item.parent_borrow), item.parent_identity]
+    if isinstance(item, WordRange):
+        return ['WordRange', path(item.field), item.capacity, item.start, item.length]
     raise ValueError(f'no canonical form for constant {type(item).__name__}')
 
 

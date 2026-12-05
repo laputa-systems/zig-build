@@ -23,6 +23,8 @@
 //!   CONSTANT = null | ["bool", BOOL] | ["int", INT] | ["str", STR]
 //!            | ["NullPointer", STR] | ["ErrorName", STR]
 //!            | ["AddressAlignment", INT]
+//!            | ["ProjectedField", [CONTAINER, INT], LOCATION, IDENTITY]
+//!            | ["WordRange", PATH, INT, INT, INT]
 //!   TOKEN = [REGION, PATH, LOCATION, IDENTITY]
 //!   PATH = [[STEP, INDEX]...], INDEX an integer or a string
 //!   LOCATION = the reference's Location tuple as an array of 2, 3, 4 or 6
@@ -330,6 +332,19 @@ const Emitter = struct {
                 try w.writeByte(']');
             },
             .alignment => |bytes| try w.print("[\"AddressAlignment\",{d}]", .{bytes}),
+            .projected_field => |witness| {
+                const container = std.fmt.bytesToHex(tables.f.digest(witness.container).*, .lower);
+                try w.print("[\"ProjectedField\",[\"{s}\",{d}],", .{ &container, witness.index });
+                try tables.writeLocationJson(w, witness.parent_borrow);
+                try w.writeByte(',');
+                try tables.writeIdentityJson(w, witness.parent_identity);
+                try w.writeByte(']');
+            },
+            .word_range => |view| {
+                try w.writeAll("[\"WordRange\",");
+                try tables.writePathJson(w, view.field);
+                try w.print(",{d},{d},{d}]", .{ view.capacity, view.start, view.length });
+            },
         }
         try w.writeAll(",\"exit_kind\":");
         try pyjson.writeString(w, @tagName(v.exit_kind));

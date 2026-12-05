@@ -5,19 +5,286 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import Checker, CorpusCapability, State, Token, Value, aggregate, clone_state, infer_parameter_return, merge_states, rename_state, structured_contract, union
-from contracts import ALLOCATOR_SOURCE, ARENA_SOURCE, MEM_SOURCE, BTREE_SOURCE, BTREE_RECEIVER, DEBUG_SOURCE, SQLITE_SOURCE, match_declaration
+from checker import UnionPayload, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
+from declared_contracts import CallSite, signature_result
 from ordered_effects import infer_ordered_effects
-from parser import Function, Instruction, Operand, SourceLocation, SourceSpan
+from parser import DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, bound, bound_caller, debug_provider_functions, identity_changes
+from table_dispatch import TableDispatch
 from structured import read_export
 
 
 ROOT_ID = 'c' * 64
 CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
+CONSTRUCTOR_ID = 'f' * 64
+
+def typed_integers(type_name: str, *numbers: int) -> tuple[Operand, ...]:
+    return tuple(Operand('constant', number, type_name) for number in numbers)
+
+
+def integer_fold(tag: str, result_type: str, *operands: Operand) -> object:
+    checker = Checker({}, [], lambda _: '')
+    state = State()
+    checker.instruction(state, Instruction('1', tag, '', [], operands=operands, result_type=result_type), 'root', 1)
+    return state.env['1'].constant
+
+
+def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
+    context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+    checker = Checker(debug_provider_functions(identity), [], lambda _: '',
+                      corpus=CorpusCapability('test', reviewed_fixtures=True))
+    checker.active = ['root']
+    node = Instruction('1', 'call', '', [], operands=(Operand('function', identity),), result_type='mem.Allocator')
+    state = State(kind={'stack:gpa': 'stack'})
+    return checker.call(state, node, [context], identity, 'root')[0][1]
+
+
 
 
 class StructuredCheckerTests(unittest.TestCase):
+    def test_named_tag_check_uses_the_discriminant_observed_before_the_union_dies(self):
+        arg = Instruction('0', 'arg', '', [], result_type='Choice', operands=())
+        extract = Instruction('1', 'get_union_tag', '', [], result_type='Tag', operands=(Operand('ref', '0'),))
+        check = Instruction('2', 'is_named_enum_value', '', [], result_type='bool', operands=(Operand('ref', '1'),))
+        root = Function('root', [], [arg, extract, check])
+        checker = Checker({'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        known = ActiveUnionField('Choice', 91, 'Tag', UnionField(2, 'usize'))
+        domain = UnionPayload('Choice', 'Tag', ((17, 1), (91, 2)))
+        for witness, number in ((known, 91), (domain, None)):
+            state = State(env={'0': Value(constant=witness)})
+            checker.instruction(state, extract, 'root', 1)
+            del state.env['0']
+            self.assertEqual(checker.value(state, check.operands[0]).constant, number)
+            checker.instruction(state, check, 'root', 1)
+            self.assertIs(state.env['2'].constant, True)
+            for invalid in (Value(constant=91), Value(poison=True, constant=state.env['1'].constant),
+                            dataclasses.replace(state.env['1'], initialization='partial')):
+                state.env['1'] = invalid
+                checker.instruction(state, check, 'root', 1)
+                self.assertIsNone(state.env['2'].constant)
+        state = State(env={'0': Value(constant=dataclasses.replace(known, tag_type='Other'))})
+        checker.instruction(state, extract, 'root', 1)
+        checker.instruction(state, check, 'root', 1)
+        self.assertIsNone(state.env['2'].constant)
+        self.assertIn('union-discriminant', checker.unproven)
+
+    def test_union_payload_retag_alias_replacement_and_join(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'slot': 'stack'})
+        token = Token('slot', (), (1, 1))
+        slot = Value(frozenset({token}))
+        def field_pointer(index):
+            return Value(frozenset({dataclasses.replace(token, path=(('field', index),))}))
+
+        def tag(number, index):
+            field = ActiveUnionField('Choice', number, 'Tag', UnionField(index, '[]const u8'))
+            return Value(fields=(Value(poison=True),) * (index + 1), constant=field, poison=True)
+
+        first, second = tag(17, 1), tag(91, 2)
+        checker.memory_store(state, slot, first)
+        checker.memory_store(state, field_pointer(1), Value(length=3), store_type='[]const u8')
+        original = checker.memory_load(state, slot)
+        self.assertFalse(original.poison)
+        self.assertEqual(original.fields[1].length, 3)
+        checker.memory_store(state, slot, second)
+        self.assertTrue(checker.memory_load(state, field_pointer(1)).poison)
+        checker.memory_store(state, field_pointer(2), Value(length=8), store_type='[]const u8')
+        current = checker.memory_load(state, slot)
+        self.assertEqual(current.fields[2].length, 8)
+        self.assertTrue(union((original, current)).poison)
+        checker.memory_store(state, field_pointer(1), Value(length=19), store_type='[]const u8')
+        overwritten = checker.memory_load(state, slot)
+        self.assertTrue(overwritten.poison)
+        self.assertIsNone(overwritten.constant)
+        self.assertTrue(checker.memory_load(state, field_pointer(2)).poison)
+        checker.memory_store(state, slot, first)
+        checker.memory_store(state, field_pointer(1), Value(constant=2), store_type='usize')
+        self.assertTrue(checker.memory_load(state, slot).poison)
+
+    def test_partial_byte_copy_cannot_establish_a_union_discriminant(self):
+        src = Token('src', (), (1, 1))
+        dst = Token('dst', (), (1, 1))
+        field = ActiveUnionField('Choice', 17, 'Tag', UnionField(1, '[]const u8'))
+        tagged = Value(fields=(Value(poison=True), Value(length=3)), constant=field)
+        for op in ('memcpy', 'memmove'):
+            for content in (tagged, aggregate((tagged,))):
+                checker = Checker({}, [], lambda _: '')
+                state = State(kind={'src': 'stack', 'dst': 'stack'})
+                state.env.update(src=Value(frozenset({src})), dst=Value(frozenset({dst}), length=16))
+                checker.memory_store(state, state.env['src'], content)
+                copy = Instruction('2', op, '', [], operands=(Operand('ref', 'dst'), Operand('ref', 'src')),
+                                   source=SourceLocation('copy.zig', 1, 1), result_type='void')
+                checker.instruction(state, copy, 'caller', 1)
+                self.assertIn('union-storage-copy', checker.unproven)
+                copied = checker.memory_load(state, state.env['dst'])
+                self.assertTrue(copied.poison)
+                self.assertIsNone(copied.constant)
+                self.assertFalse(copied.fields)
+
+    def test_unreferenced_expired_row_does_not_force_distinct_copy_outcomes_to_merge(self):
+        checker = Checker({}, [], lambda _: '', alternatives=4)
+        site = 'sqlite-row:step'
+        row = site + '#1'
+        absent = State()
+        expired = State(kind={row: 'sqlite-row'}, owner={row: frozenset({'stmt'})},
+                        status={row: (2, 3)}, generation={site: 1})
+        alternatives = []
+        for payload in ('scalar', 'text', 'blob'):
+            for initial in (absent, expired):
+                state = clone_state(initial)
+                state.env['payload'] = Value(constant=payload)
+                alternatives.append(state)
+        kept = checker.select(alternatives, 'after-step')
+        self.assertEqual({state.env['payload'].constant for state in kept}, {'scalar', 'text', 'blob'})
+        self.assertEqual(len(kept), 3)
+        for state in kept:
+            self.assertFalse(state.merges)
+            self.assertNotIn(row, state.kind)
+            self.assertEqual(fresh(state, site), site + '#2')
+
+        for preserved in ('borrowed', 'maybe-live', 'live'):
+            state = clone_state(expired)
+            if preserved == 'borrowed':
+                state.result = Value(frozenset({Token(row, (), (1, 1))}))
+            elif preserved == 'maybe-live':
+                state.uncertain.add(row)
+            else:
+                del state.status[row]
+            checker.select([state, *(clone_state(absent) for _ in range(4))], 'retained-row')
+            self.assertIn(row, state.kind)
+            self.assertNotIn(site, absent.generation)
+
+    def test_joining_failed_prepare_and_finalized_statement_keeps_connection_closable(self):
+        db = Value(frozenset({Token('db', (), (1, 1))}))
+        address = Value(frozenset({Token('slot', (), (1, 1))}))
+        initial = State(kind={'db': 'sqlite-connection', 'slot': 'stack'})
+        checker = Checker({}, [], lambda _: '')
+        checker.memory_store(initial, address, aggregate((db, Value(constant=False))))
+        finalized = clone_state(initial)
+        finalized.kind['stmt'] = 'sqlite-statement'
+        finalized.owner['stmt'] = frozenset({'db'})
+        finalized.status['stmt'] = (3, 1)
+        node = Instruction('0', 'call', '', [])
+        finalized.env['handle'] = Value(frozenset({Token('stmt', (), (2, 1))}))
+        for scenario in ('absent', 'live', 'possibly-finalized', 'opaque'):
+            other = clone_state(initial if scenario in ('absent', 'opaque') else finalized)
+            if scenario == 'live':
+                del other.status['stmt']
+            elif scenario == 'possibly-finalized':
+                other.uncertain.add('stmt')
+            elif scenario == 'opaque':
+                other.env['handle'] = Value(poison=True, initialization='partial')
+            checker.unproven.clear()
+            joined = merge_states([finalized, other], 'error-exit')
+            [(result, value)] = checker.sqlite_effect(joined, node, 'root', 'sqlite-close', [address])
+            if scenario == 'absent':
+                self.assertFalse(checker.unproven)
+                self.assertEqual(value.exit_kind, 'success')
+                self.assertIn('db', result.status)
+            else:
+                self.assertIn('sqlite-outstanding-statements', checker.unproven)
+                self.assertNotIn('db', result.status)
+
+    def test_word_window_loses_facts_on_alias_writes_and_joins(self):
+        checker = Checker({}, [], lambda _: '')
+        field = (('field', 2),)
+        token = Token('stack:table', field, (4, 1))
+        pointer = Value(frozenset({token}), constant=WordRange(field, 4, 1, 2))
+        state = State(kind={token.region: 'stack'}, word_contents={token.region: (field, (1, 3, 5, 7))})
+        def load(current: State) -> Value:
+            return checker.typed_load(current, pointer, '[2]u16')
+        self.assertEqual(tuple(word.constant for word in load(state).fields), (3, 5))
+        state.env['0'] = pointer
+        for result_type in ('*const [3]u16', '*const [4]u8'):
+            cast = Instruction('1', 'ptr_cast', '', [], operands=(Operand('ref', '0'),), result_type=result_type)
+            checker.instruction(state, cast, 'frame', 1)
+            self.assertIsNone(state.env['1'].constant)
+        for index in (-1, 3):
+            add = Instruction('1', 'ptr_add', '', [], operands=(Operand('ref', '0'), Operand('constant', index, 'usize')),
+                              result_type='[*]u16')
+            checker.instruction(state, add, 'frame', 1)
+            self.assertIsNone(state.env['1'].constant)
+        alias = dataclasses.replace(token, path=field + (('elem', '?'),))
+        changed = clone_state(state)
+        checker.memory_store(changed, Value(frozenset({alias})), Value(constant=8))
+        self.assertTrue(load(changed).poison)
+        self.assertTrue(load(merge_states([state, changed], 'branch')).poison)
+        state.status[token.region] = (6, 3)
+        self.assertTrue(load(state).poison)
+        self.assertIn(('R1', token.borrow, (6, 3), state.loc), checker.violations)
+
+    def test_recovered_parent_retains_lifetime_and_borrow_identity(self):
+        origin = FieldOrigin('e' * 64, 1)
+        field = Instruction('1', 'struct_field_ptr_index_1', '', [], operands=(Operand('ref', '0'),),
+                            source=SourceLocation('parent.zig', 2, 1), result_type='*u32', field_origin=origin)
+        recover = Instruction('2', 'field_parent_ptr', '', [], operands=(Operand('ref', '1'), Operand('constant', 1, 'u32')),
+                              source=SourceLocation('parent.zig', 3, 1), result_type='*Packet', field_origin=origin)
+        parent = Token('heap:node', (), (1, 4), 'parent-loan')
+        for strict in (False, True):
+            checker = Checker({}, [], lambda _: '', strict)
+            state = State(env={'0': Value(frozenset({parent}))}, kind={'heap:node': 'heap'})
+            checker.instruction(state, field, 'frame', 1)
+            checker.instruction(state, recover, 'frame', 1)
+            recovered = state.env['2']
+            self.assertEqual(recovered.tokens, frozenset({parent}))
+            self.assertFalse(checker.unproven)
+            state.status[parent.region] = (4, 2)
+            state.loc = (5, 3)
+            checker.use(state, recovered)
+            self.assertIn(('R1', parent.borrow, (4, 2), state.loc), checker.violations)
+            if strict:
+                child, = state.env['1'].tokens
+                state.suspended[child] = ('definite', (4, 1))
+                checker.instruction(state, recover, 'frame', 1)
+                self.assertIn('field-parent-provenance', checker.unproven)
+                self.assertFalse(state.env['2'].tokens)
+
+    def test_named_callback_load_requires_the_declared_field_and_type(self):
+        callback = FunctionPointer('target', '*const fn () void')
+        table = FunctionTable('*const Actions', (callback,), 'root:main.zig::@10')
+        for mutation in ('none', 'layout', 'index', 'field-type', 'load-type', 'pointer', 'mutable', 'overwrite'):
+            with self.subTest(mutation=mutation):
+                state = State()
+                checker = Checker({}, [], lambda _: '')
+                base = checker.value(state, Operand('function_table', table, table.pointer_type))
+                pointer = '*const ' + callback.pointer_type
+                node = Instruction('1', 'struct_field_ptr_index_0', '', [],
+                                   operands=(Operand('ref', '0'),), result_type='*u8' if mutation == 'field-type' else pointer)
+                checker.active = ['root']
+                checker.result_types['root'] = {'0': '*const Other' if mutation == 'layout' else table.pointer_type}
+                slot = checker.field_address(state, node, base, 1 if mutation == 'index' else 0, 'root')
+                token, = slot.tokens
+                if mutation == 'pointer':
+                    slot = dataclasses.replace(slot, tokens=frozenset({dataclasses.replace(token, path=())}))
+                elif mutation == 'mutable':
+                    state.kind[token.region] = 'global'
+                elif mutation == 'overwrite':
+                    checker.memory_store(state, slot, Value(poison=True))
+                result = checker.typed_load(state, slot, Operand('type', '*const fn (u8) void'
+                                                                 if mutation == 'load-type' else callback.pointer_type))
+                self.assertEqual(result.constant, callback if mutation == 'none' else None)
+
+    def test_return_slot_rejects_an_unaccounted_write(self):
+        def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
+            return Instruction(str(index), tag, '', [], result_type=result, operands=operands)
+
+        ref = lambda n: Operand('ref', str(n))
+        table = FunctionTable('*const Actions', (FunctionPointer('step', '*const fn () void'),))
+        literal = Operand('function_table', table, table.pointer_type)
+        body = [node(0, 'arg', '**const Actions'), node(1, 'ret_ptr', '*Context'),
+                node(2, 'struct_field_ptr_index_0', '**const Actions', ref(1)),
+                node(3, 'store_safe', 'void', ref(2), literal)]
+        ret = node(5, 'ret_load', 'noreturn', ref(1))
+        other = FunctionTable(table.pointer_type, (FunctionPointer('other', '*const fn () void'),))
+        overwrite = node(4, 'store_safe', 'void', ref(0), Operand('function_table', other, other.pointer_type))
+        for writes in ([], [overwrite]):
+            function = Function('constructor', [], [*body, *writes, ret])
+            proof = TableDispatch({function.name: [function]})
+            self.assertEqual(proof.returned_table(function, 'Context', 0), None if writes else table)
+
     def test_guarded_summary_preserves_caller_storage_only_on_early_exit(self):
         def node(index: int, tag: str, result: str, *operands: Operand) -> Instruction:
             return Instruction(str(index), tag, '', [], source=SourceLocation('guard.zig', index + 1, 1),
@@ -131,6 +398,66 @@ class StructuredCheckerTests(unittest.TestCase):
                 if reason == 'budget:tokens':
                     self.assertTrue(normal[0][1].poison)
 
+    def test_empty_slice_reconstruction_requires_untouched_descriptor_and_two_zeroes(self):
+        def evaluate(offset: int, length: int, *, overwrite: bool = False, dereference: bool = False,
+                     descriptor: Value | None = None):
+            def node(number: int, tag: str, result: str, *operands: Operand) -> Instruction:
+                return Instruction(str(number), tag, '', [], operands=operands, result_type=result,
+                                   source=SourceLocation('empty.zig', number + 1, 1))
+
+            ref = lambda number: Operand('ref', str(number))
+            body = [node(0, 'arg', '*const []u8'),
+                    node(1, 'ptr_slice_ptr_ptr', '*const [*]u8', ref(0))]
+            if overwrite:
+                body.append(node(2, 'store_safe', 'void', ref(1), Operand('undefined', None, '[*]u8')))
+            body.extend([node(3, 'load', '[*]u8', ref(1)),
+                         node(4, 'ptr_add', '[*]u8', ref(3), Operand('constant', offset, 'usize'))])
+            if dereference:
+                body.append(node(5, 'load', 'u8', ref(4)))
+            else:
+                body.append(node(5, 'slice', '[]u8', ref(4), Operand('constant', length, 'usize')))
+            body.append(node(6, 'ret_safe', 'noreturn', ref(5)))
+            fn = Function('reslice', [], body)
+            checker = Checker({fn.name: [fn]}, [], lambda _: '')
+            checker.active = [fn.name]
+            state = State(kind={'storage': 'stack'},
+                          memory={('storage', ()): descriptor if descriptor is not None else Value(length='zero')})
+            address = Value(frozenset({Token('storage', (), (1, 1))}))
+            exits, _ = checker.function(fn, state, [address], fn.name)
+            return exits[0][1], checker.unproven
+
+        value, reasons = evaluate(0, 0)
+        self.assertFalse(reasons)
+        self.assertEqual(value, Value(length='zero'))
+        for offset, length, options in ((1, 0, {}), (0, 1, {}), (0, 0, {'overwrite': True}),
+                                       (0, 0, {'dereference': True}),
+                                       (0, 0, {'descriptor': Value(length='zero', initialization='partial')})):
+            with self.subTest(offset=offset, length=length, options=options):
+                _, reasons = evaluate(offset, length, **options)
+                self.assertIn('unknown-provenance', reasons)
+
+    def test_reconstructed_empty_slice_does_not_lend_its_pointer(self):
+        def node(number: int, tag: str, result: str, *operands: Operand) -> Instruction:
+            return Instruction(str(number), tag, '', [], operands=operands, result_type=result,
+                               source=SourceLocation('empty.zig', number + 1, 1))
+
+        ref = lambda number: Operand('ref', str(number))
+        zero = Operand('constant', 0, 'usize')
+        body = [node(0, 'arg', '*const []u8'),
+                node(1, 'ptr_slice_ptr_ptr', '*const [*]u8', ref(0)),
+                node(2, 'load', '[*]u8', ref(1)),
+                node(3, 'ptr_add', '[*]u8', ref(2), zero),
+                node(4, 'slice', '[]u8', ref(3), zero),
+                node(5, 'slice_ptr', '[*]u8', ref(4)),
+                node(6, 'ptr_elem_val', 'u8', ref(5), zero),
+                node(7, 'ret_safe', 'noreturn', ref(6))]
+        fn = Function('escape', [], body)
+        checker = Checker({fn.name: [fn]}, [], lambda _: '')
+        checker.active = [fn.name]
+        state = State(kind={'storage': 'stack'}, memory={('storage', ()): Value(length='zero')})
+        checker.function(fn, state, [Value(frozenset({Token('storage', (), (1, 1))}))], fn.name)
+        self.assertIn('unknown-provenance', checker.unproven)
+
     def test_inferred_field_view_uses_the_callers_receiver(self):
         def instruction(index: int, tag: str, result: str, *refs: int) -> Instruction:
             return Instruction(str(index), tag, '', [], operands=tuple(Operand('ref', str(ref)) for ref in refs),
@@ -234,17 +561,18 @@ class StructuredCheckerTests(unittest.TestCase):
             return inst(index, 'call', (Operand('function', callee), *args), result)
         void = Operand('constant', None, 'void')
         allocator = Operand('ref', '0')
-        body_a = [inst(0, 'alloc', result_type='*mem.Allocator'),
+        body_a = [inst(0, 'alloc', result_type='*heap.ArenaAllocator'),
                   call(1, helper, 'void'), call(2, helper, 'void'),
-                  call(3, trusted, 'error{OutOfMemory}!*u8', allocator), inst(4, 'ret', (void,))]
-        body_b = [inst(0, 'alloc', result_type='*mem.Allocator'),
-                  call(1, trusted, 'error{OutOfMemory}!*u8', allocator), inst(2, 'ret', (void,))]
+                  call(3, trusted, 'mem.Allocator', allocator), inst(4, 'ret', (void,))]
+        body_b = [inst(0, 'alloc', result_type='*heap.ArenaAllocator'),
+                  call(1, trusted, 'mem.Allocator', allocator), inst(2, 'ret', (void,))]
         functions = {
             root_a: [Function(root_a, [], body_a, 'root:coverage.zig::@0', 'coverage.zig')],
             root_b: [Function(root_b, [], body_b, 'root:coverage.zig::@1', 'coverage.zig')],
             helper: [Function(helper, [], [inst(0, 'ret', (void,))], 'root:coverage.zig::@2', 'coverage.zig')],
-            trusted: [Function(trusted, [], [inst(0, 'arg', result_type='mem.Allocator'), inst(1, 'ret', (void,))],
-                               'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR_SOURCE)],
+            trusted: [bound(Function(trusted, [], [inst(0, 'arg', result_type='*heap.ArenaAllocator'), inst(1, 'ret', (void,))],
+                                     'std:heap/ArenaAllocator.zig::@1050', 'heap/ArenaAllocator.zig'),
+                            'heap.ArenaAllocator.allocator', 'fn (*heap.ArenaAllocator) mem.Allocator')],
         }
         checker = Checker(functions, [], lambda _: '')
         for root, interpreted in ((root_a, [root_a, helper]), (root_b, [root_b])):
@@ -280,19 +608,88 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         c_null = Operand('constant', None, '[*c]u8')
         absent = Operand('constant', None, '?*anyopaque')
-        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
-        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
+        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent), 'bool').constant, True)
+        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,), 'bool').constant, False)
+
+    def test_vector_reduction_keeps_uncertain_or_mismatched_lanes_unproven(self):
+        for lanes, expected in (
+            ((Value(constant=255), Value(constant=2)), 1),
+            ((Value(constant=True), Value(constant=2)), None),
+            ((Value(constant=256), Value(constant=2)), None),
+            ((Value(constant=1, poison=True), Value(constant=2)), None),
+            ((Value(constant=1, initialization='partial'), Value(constant=2)), None),
+            ((Value(constant=1),), None),
+            ((Value(frozenset({Token('p', (), (1, 1))}), constant=1), Value(constant=2)), None),
+        ):
+            arg = Instruction('0', 'arg', '', [], operands=(), result_type='@Vector(2, u8)')
+            op = Instruction('1', 'reduce', '', [], operands=(Operand('ref', '0'),), result_type='u8',
+                             vector_operation='Add')
+            checker = Checker({'example': [Function('example', [], [arg, op])]}, [], lambda _: '')
+            checker.active = ['example']
+            state = State(env={'0': aggregate(lanes)})
+            checker.instruction(state, op, 'example', 1)
+            self.assertEqual(state.env['1'].constant, expected)
+            self.assertEqual('vector-operands' in checker.unproven, expected is None)
+
+    def test_payload_slot_requires_private_storage_and_all_fields_initialized(self):
+        def inst(number, tag, *refs, ty=None, fields=None):
+            return Instruction(str(number), tag, '', [], operands=tuple(Operand('ref', str(i)) for i in refs),
+                               result_type=ty, payload_fields=fields)
+
+        slot = inst(0, 'ret_ptr', ty='*error{Skip}!Pair')
+        setter = inst(1, 'errunion_payload_ptr_set', 0, ty='*Pair', fields=2)
+        load = inst(2, 'ret_load', 0)
+        for alias in (False, True):
+            body = [slot, setter, load]
+            if alias:
+                body.insert(1, inst(3, 'ptr_cast', 0, ty='*Pair'))
+            checker = Checker({'pair': [Function('pair', [], body)]}, [], lambda _: '')
+            checker.active = ['pair']
+            state = State()
+            checker.instruction(state, slot, 'pair', 1)
+            checker.instruction(state, setter, 'pair', 1)
+            if alias:
+                self.assertIn('error-union-payload-slot', checker.unproven)
+                self.assertTrue(state.env['1'].poison)
+                continue
+            payload = state.env['1']
+            pointer = state.env['0']
+            for count in range(3):
+                value = checker.memory_load(state, pointer)
+                self.assertEqual(value.exit_kind, 'success')
+                self.assertEqual(value.poison, count < 2)
+                self.assertEqual([field.constant for field in value.fields], [5 if count else None, 7 if count == 2 else None])
+                if count < 2:
+                    target = checker.field_address(state, setter, payload, count, 'pair')
+                    checker.memory_store(state, target, Value(constant=5 + 2 * count))
+
+    def test_nullable_pointer_load_distinguishes_typed_absence_from_missing_provenance(self):
+        checker = Checker({}, [], lambda _: '')
+        field = Value(frozenset({Token('slot', (('field', 1),), (1, 1))}))
+        for stored, load_type, expected in (
+            (Operand('constant', None, '?*u8'), '?*u8', True),
+            (Operand('constant', None, '[*c]u8'), '[*c]u8', True),
+            (Operand('constant', False, 'bool'), '?*u8', None),
+            (Operand('constant', None, '?*u8'), '*u8', None),
+            (Operand('constant', None, '?*u8'), '?bool', None),
+            (Operand('undefined', None, '?*u8'), '?*u8', None),
+        ):
+            with self.subTest(stored=stored, load_type=load_type):
+                state = State()
+                checker.memory_store(state, field, checker.value(state, stored))
+                state.env['0'] = checker.typed_load(state, field, Operand('type', load_type))
+                self.assertIs(checker.scalar(state, 'is_null', (Operand('ref', '0'),), 'bool').constant, expected)
 
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')
         absent = State(env={'0': checker.value(State(), Operand('constant', None, '?usize'))})
         zero = State(env={'0': Value(constant=0)})
-        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,)).constant, False)
-        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,)).constant, True)
+        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,), 'bool').constant, False)
+        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,), 'bool').constant, True)
         self.assertEqual(len(checker.select([absent, zero], 'optional')), 2)
         merged = merge_states([absent, zero], 'optional')
-        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,)).constant)
+        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,), 'bool').constant)
 
     def test_compiler_integer_operations_preserve_only_representable_indices(self):
         checker = Checker({}, [], lambda _: '')
@@ -317,6 +714,217 @@ class StructuredCheckerTests(unittest.TestCase):
         state.env['1'] = Value(constant=1, initialization='partial')
         checker.instruction(state, node, 'root', 1)
         self.assertEqual(next(iter(state.env['2'].tokens)).path, (('elem', '?'),))
+
+    def test_checked_arithmetic_overflow_is_illegal_behavior_not_a_constant(self):
+        # Zig langref "Integer Overflow": +, -, * overflowing the result type is detectable illegal behavior.
+        for tag, result_type, numbers, expected in (
+            ('add', 'u8', (200, 100), None), ('add_safe', 'i8', (100, 100), None),
+            ('sub', 'u8', (1, 2), None), ('sub_safe', 'i8', (-100, 100), None),
+            ('mul', 'u8', (16, 16), None), ('mul_safe', 'i32', (2**16, 2**15), None),
+            ('add', 'usize', (2**64 - 1, 1), None), ('add', 'u8', (256, 0), None),
+            ('add', 'i8', (-3, 5), 2), ('mul_safe', 'i8', (-8, 16), -128), ('sub', 'u32', (7, 7), 0),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+
+    def test_wrapping_arithmetic_wraps_to_the_result_width(self):
+        # Zig langref "Wrapping Operations": +%, -%, *% wrap in two's complement at the result width.
+        for tag, result_type, numbers, expected in (
+            ('add_wrap', 'u8', (200, 100), 44), ('sub_wrap', 'u8', (0, 1), 255),
+            ('mul_wrap', 'i8', (64, 2), -128), ('sub_wrap', 'i8', (-128, 1), 127),
+            ('add_wrap', 'usize', (2**64 - 1, 2), 1), ('add_wrap', 'u8', (256, 0), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+
+    def test_bitwise_min_max_and_comparisons_keep_operands_in_their_types(self):
+        # Zig langref "Operators": &, |, ^, @min and @max of in-range operands stay in the operand type.
+        for tag, result_type, numbers, expected in (
+            ('bit_and', 'i8', (-1, 5), 5), ('bit_or', 'i8', (-128, 1), -127), ('xor', 'u8', (255, 1), 254),
+            ('min', 'u8', (3, 9), 3), ('max', 'i8', (-3, -9), -3), ('bit_or', 'u8', (256, 1), None),
+            ('max', 'u8', (300, 1), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+        for operand_type, numbers, expected in (('u8', (300, 255), None), ('i8', (-129, 0), None),
+                                                ('u8', (255, 254), True), ('i8', (-128, 127), False)):
+            with self.subTest(operand_type=operand_type, numbers=numbers):
+                self.assertEqual(integer_fold('cmp_gt', 'bool', *typed_integers(operand_type, *numbers)), expected)
+
+    def test_booleans_are_not_integer_operands(self):
+        # Zig langref "Primitive Types": bool is not an integer; arithmetic and ordering reject it and
+        # @intFromBool is the conversion. Boolean and/or/xor/== stay boolean.
+        true, false, one = Operand('constant', True, 'bool'), Operand('constant', False, 'bool'), Operand('constant', 1, 'u1')
+        for tag, result_type, operands, expected in (
+            ('add', 'u8', (true, true), None), ('sub', 'u1', (true, false), None),
+            ('cmp_eq', 'bool', (true, one), None), ('cmp_lt', 'bool', (false, true), None),
+            ('max', 'u1', (true, false), None), ('bit_or', 'u1', (true, one), None),
+            ('bit_or', 'bool', (true, false), True), ('bit_and', 'bool', (true, false), False),
+            ('xor', 'bool', (true, true), False), ('cmp_eq', 'bool', (true, true), True),
+            ('cmp_neq', 'bool', (true, false), True), ('int_from_bool', 'u1', (true,), 1),
+        ):
+            with self.subTest(tag=tag, operands=operands):
+                self.assertIs(integer_fold(tag, result_type, *operands), expected)
+
+    def test_signed_truncating_division_overflow_is_not_folded(self):
+        # Zig langref "@divTrunc": minInt / -1 overflows (Sema.zirDivTrunc adds addDivIntOverflowSafety).
+        self.assertIsNone(integer_fold('div_trunc', 'i8', *typed_integers('i8', -128, -1)))
+        self.assertEqual(integer_fold('div_trunc', 'i8', *typed_integers('i8', -127, -1)), 127)
+        self.assertEqual(integer_fold('rem', 'i8', *typed_integers('i8', -7, 2)), -1)
+        self.assertIsNone(integer_fold('div_trunc', 'u8', *typed_integers('u8', 512, 2)))
+
+    def test_saturating_arithmetic_clamps_to_the_result_type(self):
+        # Zig langref "Saturating Arithmetic": +| and -| clamp to the result type's minimum and maximum.
+        true = Operand('constant', True, 'bool')
+        for tag, result_type, operands, expected in (
+            ('add_sat', 'u8', typed_integers('u8', 200, 100), 255), ('add_sat', 'i8', typed_integers('i8', 100, 100), 127),
+            ('add_sat', 'i8', typed_integers('i8', -100, -100), -128), ('sub_sat', 'u8', typed_integers('u8', 1, 2), 0),
+            ('sub_sat', 'i8', typed_integers('i8', -100, 100), -128), ('add_sat', 'usize', typed_integers('usize', 2, 3), 5),
+            ('sub_sat', 'i16', typed_integers('i16', -5, -7), 2), ('add_sat', 'u8', typed_integers('u8', 256, 0), None),
+            ('add_sat', 'u1', (true, true), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, operands=operands):
+                self.assertEqual(integer_fold(tag, result_type, *operands), expected)
+
+    def test_overflow_builtins_return_the_wrapped_value_and_the_exact_overflow_bit(self):
+        # Zig langref "@addWithOverflow", "@subWithOverflow", "@mulWithOverflow": the result is
+        # struct { T, u1 } holding the wrapped result and 1 exactly when the true result does not fit T.
+        def fields(tag, result_type, *operands):
+            checker = Checker({}, [], lambda _: '')
+            state = State()
+            node = Instruction('1', tag, '', [], operands=operands, result_type=result_type)
+            checker.instruction(state, node, 'root', 1)
+            return tuple(field.constant for field in state.env['1'].fields)
+
+        for tag, operand_type, numbers, expected in (
+            ('add_with_overflow', 'u8', (200, 100), (44, 1)), ('add_with_overflow', 'u8', (1, 2), (3, 0)),
+            ('sub_with_overflow', 'u8', (0, 1), (255, 1)), ('sub_with_overflow', 'i8', (-128, 1), (127, 1)),
+            ('mul_with_overflow', 'usize', (2**32, 2**32), (0, 1)), ('mul_with_overflow', 'i8', (-8, 16), (-128, 0)),
+            ('mul_with_overflow', 'u64', (2**32 - 1, 2**32 + 1), (2**64 - 1, 0)),
+            ('add_with_overflow', 'u8', (256, 0), (None, None)), ('shl_with_overflow', 'u8', (1, 3), (None, None)),
+        ):
+            with self.subTest(tag=tag, operand_type=operand_type, numbers=numbers):
+                result_type = f'struct {{ {operand_type}, u1 }}'
+                self.assertEqual(fields(tag, result_type, *typed_integers(operand_type, *numbers)), expected)
+        true = Operand('constant', True, 'bool')
+        self.assertEqual(fields('add_with_overflow', 'struct { u16, u1 }', *typed_integers('u8', 1, 2)), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u8, u1 }', *typed_integers('u8', 1)), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u1, u1 }', true, true), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u8, u1 }', Operand('unsupported', 'instruction')), (None, None))
+
+        def math_mul(a, b):
+            body = [Instruction('1', 'mul_with_overflow', '', [], operands=typed_integers('usize', a, b),
+                                result_type='struct { usize, u1 }'),
+                    Instruction('2', 'struct_field_val', '', [], operands=(Operand('ref', '1'), Operand('constant', 1, 'u32')),
+                                result_type='u1'),
+                    Instruction('3', 'cmp_neq', '', [], operands=(Operand('ref', '2'), Operand('constant', 0, 'u1')),
+                                result_type='bool'),
+                    Instruction('4', 'struct_field_val', '', [], operands=(Operand('ref', '1'), Operand('constant', 0, 'u32')),
+                                result_type='usize')]
+            checker = Checker({'mul': [Function('mul', [], body)]}, [], lambda _: '')
+            checker.active = ['mul']
+            state = State()
+            for node in body:
+                checker.instruction(state, node, 'mul', 1)
+            return state.env['3'].constant, state.env['4'].constant
+
+        self.assertEqual(math_mul(5, 2**62), (True, 2**62))
+        self.assertEqual(math_mul(24, 16), (False, 384))
+
+    def test_memcpy_alias_check_folds_only_for_provably_distinct_storage(self):
+        # Sema.zirMemcpy (Zig 0.17.1 src/Sema.zig:24871-24878) guards @memcpy with
+        # bit_or(cmp_gte(dest, src + len), cmp_gte(src, dest + len)) before calling panic.memcpyAlias.
+        kinds = {'stack:copy:a#1': 'stack', 'stack:copy:a#2': 'stack', 'stack:copy:a#0': 'stack', 'stack:copy:d#2': 'stack',
+                 'stack:copy/3:d#1': 'stack', 'stack:copy/9:e#1': 'stack', 'stack:cop:e#1': 'stack',
+                 'heap:copy:b#1': 'heap', 'heap:copy:b#2': 'heap', 'heap:copy:b#0': 'heap', 'heap:copy:c#1': 'heap',
+                 'global:table': 'global', 'global:other': 'global', 'global:literal-bytes#0': 'const',
+                 'param:copy:2': 'param', 'param:copy:3': 'param', 'sqlite-row:copy:7#1': 'sqlite-row'}
+
+        def check(dest, source, *, status=(), uncertain=(), first_base='2', second_base='1', second_length=None,
+                  first_bound='ptr_add', first_compare='cmp_gte', user='bit_or', extra_use=False, frame='copy'):
+            length = Operand('constant', 4, 'usize')
+            def node(number, tag, result_type, *operands):
+                return Instruction(str(number), tag, '', [], operands=operands, result_type=result_type)
+            body = [node(0, 'arg', '[*]u32'), node(1, 'arg', '[*]u32'), node(2, 'arg', '[*]const u32'),
+                    node(3, first_bound, '[*]const u32', Operand('ref', first_base), length),
+                    node(4, 'ptr_add', '[*]u32', Operand('ref', second_base), second_length or length),
+                    node(5, first_compare, 'bool', Operand('ref', '1'), Operand('ref', '3')),
+                    node(6, 'cmp_gte', 'bool', Operand('ref', '2'), Operand('ref', '4')),
+                    node(7, user, 'bool', Operand('ref', '5'), Operand('ref', '6'))]
+            if extra_use:
+                body.append(node(8, 'bool_not', 'bool', Operand('ref', '6')))
+            checker = Checker({'copy': [Function('copy', [], body)]}, [], lambda _: '')
+            checker.active = ['copy']
+            state = State(env={'0': pointer('heap:copy:c#1'), '1': dest, '2': source}, kind=dict(kinds),
+                          status={region: (1, 1) for region in status}, uncertain=set(uncertain))
+            for instruction in body[3:]:
+                checker.instruction(state, instruction, frame, 1)
+            witnesses = [type(state.env[ref].constant).__name__ for ref in ('5', '6')]
+            return state.env['7'].constant, witnesses
+
+        def pointer(*regions, path=(), **fields):
+            return Value(frozenset(Token(region, path, (1, 1)) for region in regions), **fields)
+
+        stack, heap = pointer('stack:copy:a#1'), pointer('heap:copy:b#1')
+        param, row, table = pointer('param:copy:2'), pointer('sqlite-row:copy:7#1'), pointer('global:table')
+        literal = pointer('global:literal-bytes#0')
+        self.assertEqual(check(stack, heap), (True, ['PointerOrder', 'PointerOrder']))
+        for label, arguments, options in (
+            ('heap into stack', (heap, stack), {}),
+            ('two stack slots of one frame', (stack, pointer('stack:copy:d#2')), {}),
+            ('stack slot of a caller frame', (stack, pointer('stack:copy/3:d#1')), {'frame': 'copy/3'}),
+            ('two live heap allocations', (pointer('heap:copy:c#1'), heap), {}),
+            ('fresh heap from caller storage', (heap, param), {}),
+            ('fresh heap from external row bytes', (heap, row), {}),
+            ('caller storage into fresh heap', (param, heap), {}),
+            ('freed heap and a stack slot', (stack, heap), {'status': ('heap:copy:b#1',)}),
+            ('possibly freed heap and a stack slot', (stack, heap), {'uncertain': ('heap:copy:b#1',)}),
+            ('exited stack slot and heap', (pointer('stack:copy/9:e#1'), heap), {}),
+            ('stack slot and a global', (stack, table), {}),
+            ('heap and the literal bytes summary', (heap, literal), {}),
+        ):
+            with self.subTest(label):
+                self.assertIs(check(*arguments, **options)[0], True)
+        for label, arguments, options in (
+            ('same region', (stack, pointer('stack:copy:a#1', path=(('elem', 8),))), {}),
+            ('stack summary and heap', (pointer('stack:copy:a#0'), heap), {}),
+            ('heap summary and caller storage', (pointer('heap:copy:b#0'), param), {}),
+            ('heap summary and a heap allocation', (pointer('heap:copy:b#0'), pointer('heap:copy:c#1')), {}),
+            ('literal bytes summary and caller storage', (literal, param), {}),
+            ('two destination tokens', (pointer('stack:copy:a#1', 'heap:copy:c#1'), heap), {}),
+            ('two source tokens', (stack, pointer('heap:copy:b#1', 'heap:copy:c#1')), {}),
+            ('poisoned destination', (pointer('stack:copy:a#1', poison=True), heap), {}),
+            ('poisoned source', (stack, pointer('heap:copy:b#1', poison=True)), {}),
+            ('partially initialized source', (stack, pointer('heap:copy:b#1', initialization='partial')), {}),
+            ('partially initialized destination', (pointer('stack:copy:a#1', initialization='partial'), heap), {}),
+            ('unknown destination provenance', (Value(), heap), {}),
+            ('unknown source provenance', (stack, Value()), {}),
+            ('freed heap and another heap allocation', (pointer('heap:copy:c#1'), heap), {'status': ('heap:copy:b#1',)}),
+            ('possibly freed heap and another heap allocation', (pointer('heap:copy:c#1'), heap), {'uncertain': ('heap:copy:b#1',)}),
+            ('freed heap and caller storage', (heap, param), {'status': ('heap:copy:b#1',)}),
+            ('heap and freed caller storage', (heap, param), {'status': ('param:copy:2',)}),
+            ('heap and possibly freed row bytes', (heap, row), {'uncertain': ('sqlite-row:copy:7#1',)}),
+            ('two caller regions', (param, pointer('param:copy:3')), {}),
+            ('two globals', (table, pointer('global:other')), {}),
+            ('stack slot and caller storage', (stack, param), {}),
+            ('global and caller storage', (table, param), {}),
+            ('unrecorded region', (pointer('heap:copy:z#1'), heap), {}),
+            ('two generations of one heap site', (pointer('heap:copy:b#2'), heap), {}),
+            ('two generations of one stack slot', (stack, pointer('stack:copy:a#2')), {}),
+            ('stack slot of an exited frame', (pointer('stack:copy/9:e#1'), stack), {}),
+            ('stack slot of a sibling frame', (stack, pointer('stack:cop:e#1')), {}),
+            ('different lengths', (stack, heap), {'second_length': Operand('constant', 5, 'usize')}),
+            ('first bound built from a third pointer', (stack, heap), {'first_base': '0'}),
+            ('second bound built from the source', (stack, heap), {'second_base': '2'}),
+            ('bound below the source', (stack, heap), {'first_bound': 'ptr_sub'}),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(check(*arguments, **options)[0])
+        for label, options, witnesses in (('strict comparison', {'first_compare': 'cmp_gt'}, ['NoneType', 'NoneType']),
+                                          ('conjunction', {'user': 'bit_and'}, ['NoneType', 'NoneType']),
+                                          ('comparison with another user', {'extra_use': True}, ['PointerOrder', 'NoneType'])):
+            with self.subTest(label):
+                self.assertEqual(check(stack, heap, **options), (None, witnesses))
 
     def test_region_budget_counts_stack_slots_that_can_still_be_reached(self):
         from checker import Frame
@@ -376,9 +984,10 @@ class StructuredCheckerTests(unittest.TestCase):
             return Instruction(str(number), tag, '', list(arms), operands=tuple(operands),
                                result_type=result_type, source=loc)
         free_id = 'f' * 64
-        free = Function(free_id, [], [node(0, 'arg', result_type='mem.Allocator'),
-                                     node(1, 'arg', result_type='[]u8')],
-                        declaration='std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR_SOURCE)
+        free = bound(Function(free_id, [], [node(0, 'arg', result_type='mem.Allocator'),
+                                           node(1, 'arg', result_type='[]u8')],
+                              declaration='std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR),
+                     'mem.Allocator.free', 'fn (mem.Allocator, []u8) void')
         loop = node(16, 'loop', arms=([node(17, 'load', (ref(8),), 'usize'),
             node(18, 'block', arms=([node(19, 'bit_cast', (ref(17),), 'u64'),
                 node(20, 'bit_cast', (ref(14),), 'u64'),
@@ -415,7 +1024,8 @@ class StructuredCheckerTests(unittest.TestCase):
                     payload = Value(frozenset({Token(region, (), (1, 1))}), length=allocations[region])
                     checker.memory_store(state, slot, aggregate((payload, Value(constant=0))))
                 chunks = Value(frozenset({Token('heap:chunks', (), (1, 1))}), length=2)
-                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
+                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}),
+                                  constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227'))
                 normal, errors = checker.function(function, state, [chunks, allocator], 'pool')
                 self.assertFalse(errors)
                 self.assertEqual(len(normal), 1)
@@ -581,7 +1191,9 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('unknown-provenance', checker.unproven)
 
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
-                         inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE, destroy_type: str = '*u8'):
+                         inline_block: bool = False, declaration_digest: str | None = None, destroy_type: str = '*u8',
+                         backing_digest: str = PAGE_ALLOCATOR_SOURCE, backing_table: str = PAGE_TABLE,
+                         stack_free: bool = False, walked: bool = False):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -608,7 +1220,8 @@ class StructuredCheckerTests(unittest.TestCase):
                 release, instruction(12, 'br', (ref(11), void)),
             ]], result_type='void')
         body = [
-            instruction(0, 'alloc', result_type='*mem.Allocator'),
+            instruction(13, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+            instruction(0, 'call', (Operand('function', CONSTRUCTOR_ID), ref(13)), result_type='mem.Allocator'),
             instruction(1, 'call', (Operand('function', CREATE_ID), ref(0)), result_type=allocation_type),
             instruction(3, 'try', (ref(1),), arms=[[instruction(2, 'ret_safe', (zero,))]], result_type='*u8'),
             instruction(4, 'store', (ref(3), zero)),
@@ -616,6 +1229,16 @@ class StructuredCheckerTests(unittest.TestCase):
             *((release, *loads) if stale else (*loads, release)),
             instruction(7, 'ret_safe', (void,)),
         ]
+        if stack_free:
+            body = [
+                instruction(13, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+                instruction(0, 'call', (Operand('function', CONSTRUCTOR_ID), ref(13)), result_type='mem.Allocator'),
+                instruction(15, 'alloc', result_type='*u8'),
+                instruction(16, 'store_safe', (ref(15), zero)),
+                *([instruction(17, 'dbg_stmt')] if walked else []),
+                instruction(5, 'call', (Operand('function', DESTROY_ID), ref(0), ref(15)), result_type='void'),
+                instruction(7, 'ret_safe', (void,)),
+            ]
 
         def encode(node):
             operands = []
@@ -623,6 +1246,8 @@ class StructuredCheckerTests(unittest.TestCase):
             for operand in node.operands:
                 value = int(operand.value) if operand.kind == 'ref' else operand.value
                 record = {operand.kind: value}
+                if isinstance(value, FunctionTable):
+                    record = {'function_table': [{'function': field.target, 'type': field.pointer_type} for field in value.fields]}
                 if operand.type_name is not None:
                     record['type'] = operand.type_name
                 operands.append(record)
@@ -639,20 +1264,43 @@ class StructuredCheckerTests(unittest.TestCase):
         allocator_arg = encode(instruction(0, 'arg', result_type='mem.Allocator'))
         unsupported = encode(instruction(2, 'unparsed', (Operand('unsupported', 'callee body'),)))
         records = [
-            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 4,
+            {'kind': 'header', 'schema': 'zig-ownership-export', 'version': 9,
              'compiler_build_id': 'a' * 64, 'inputs_sha256': 'b' * 64,
-             'target': 'x86_64-linux', 'optimize': 'Debug', 'strip': False},
+             'target': 'x86_64-linux.5.10...7.2-musl', 'optimize': 'Debug', 'strip': False},
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
             {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::@6009',
-             'file': 'mem/Allocator.zig', 'body': [allocator_arg, unsupported], 'source_digest': source_digest},
+             'file': 'mem/Allocator.zig', 'body': [allocator_arg, unsupported], 'source_digest': ALLOCATOR},
             {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::@7141',
              'file': 'mem/Allocator.zig', 'body': [
                  allocator_arg, encode(instruction(1, 'arg', result_type=destroy_type)), unsupported,
-             ], 'source_digest': source_digest},
+             ], 'source_digest': ALLOCATOR},
         ]
+        records[1]['body'].insert(1, {
+            'index': 14, 'tag': 'store_safe', 'operands': [
+                {'ref': 13},
+                {'type': DEBUG_ALLOCATOR_RECEIVER[1:], 'aggregate': [
+                    {'type': 'mem.Allocator', 'aggregate': [
+                        {'type': '*anyopaque', 'undefined': True},
+                        {'type': '*const mem.Allocator.VTable', 'static_address': backing_table}]}]}],
+            'arms': [], 'result_type': 'void', 'source': {'file': 'pair.zig', 'line': 1, 'column': 1}, 'origin': None})
+        records.append({'kind': 'func', 'id': 'b' * 64, 'decl': 'std:heap/PageAllocator.zig::@6715',
+                        'file': 'heap/PageAllocator.zig', 'source_digest': backing_digest,
+                        'body': [unsupported]})
+        for record in records[1:]:
+            record['binding'] = None
+        create = bound(Function(CREATE_ID, [], []), 'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8').binding
+        destroy = bound(Function(DESTROY_ID, [], []), 'mem.Allocator.destroy', 'fn (mem.Allocator, *u8) void').binding
+        destroy = dataclasses.replace(destroy, signature=f'fn (mem.Allocator, {destroy_type}) void')
+        for record, binding in ((records[2], create), (records[3], destroy)):
+            record['binding'] = {'qualified_name': binding.qualified_name, 'signature': binding.signature,
+                                 'declaration_sha256': declaration_digest or binding.declaration_sha256}
+        for name, (function,) in debug_provider_functions(CONSTRUCTOR_ID).items():
+            records.append({'kind': 'func', 'id': name, 'decl': function.declaration, 'file': function.source_file,
+                            'binding': dataclasses.asdict(function.binding) if function.binding else None,
+                            'source_digest': function.source_digest, 'body': [encode(node) for node in function.body]})
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
-        footer = {'kind': 'complete', 'functions': 3, 'sha256': hashlib.sha256(data).hexdigest()}
+        footer = {'kind': 'complete', 'functions': len(records) - 1, 'sha256': hashlib.sha256(data).hexdigest()}
         data += (json.dumps(footer) + '\n').encode()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'ownership.jsonl'
@@ -662,13 +1310,14 @@ class StructuredCheckerTests(unittest.TestCase):
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
 
     def test_arena_origins_prove_only_uncopied_receivers(self):
-        def fn(offset, parameters):
+        def fn(offset, parameters, method, result):
             args = [Instruction(str(i), 'arg', '', [], result_type=parameter, operands=()) for i, parameter in enumerate(parameters)]
-            return [Function(str(offset), [], args, f'std:heap/ArenaAllocator.zig::@{offset}', 'heap/ArenaAllocator.zig', ARENA_SOURCE)]
-        functions = {'init': fn(1294, ('mem.Allocator',)),
-                     'handle': fn(1050, ('*heap.ArenaAllocator',)),
-                     'deinit': fn(1422, ('heap.ArenaAllocator',)),
-                     'reset': fn(3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'))}
+            return [bound(Function(str(offset), [], args, f'std:heap/ArenaAllocator.zig::@{offset}', 'heap/ArenaAllocator.zig'),
+                          'heap.ArenaAllocator.' + method, f'fn ({", ".join(parameters)}) {result}')]
+        functions = {'init': fn(1294, ('mem.Allocator',), 'init', 'heap.ArenaAllocator'),
+                     'handle': fn(1050, ('*heap.ArenaAllocator',), 'allocator', 'mem.Allocator'),
+                     'deinit': fn(1422, ('heap.ArenaAllocator',), 'deinit', 'void'),
+                     'reset': fn(3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'), 'reset', 'bool')}
         def node(number, result):
             return Instruction(str(number), 'call', '', [], operands=(), result_type=result)
         def setup():
@@ -712,7 +1361,8 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.memory_store(state, copy, checker.memory_load(state, original))
         allocator = checker.call(state, node(3, 'mem.Allocator'), [copy], 'handle', 'frame')[0][1]
         allocator_args = [Instruction('0', 'arg', '', [], result_type='mem.Allocator', operands=())]
-        checker.functions['create'] = [Function('create', [], allocator_args, 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR_SOURCE)]
+        checker.functions['create'] = [bound(Function('create', [], allocator_args, 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig'),
+                                             'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8')]
         allocated_state, allocated = checker.call(state, node(4, 'error{OutOfMemory}!*u8'), [allocator], 'create', 'frame')[0]
         allocated_region = next(iter(allocated.tokens)).region
         self.assertEqual(allocated_state.owner[allocated_region], frozenset({'stack:copy'}))
@@ -751,66 +1401,113 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('arena-origin', checker.unproven)
 
     def test_retained_debug_metadata_uses_the_exact_reviewed_fixture_configuration(self):
-        from contracts import DEBUG_ALLOCATOR_SOURCE, RETAINED_DEBUG_ALLOCATOR_RECEIVER
+        from contracts import RETAINED_DEBUG_ALLOCATOR_RECEIVER
         receiver = RETAINED_DEBUG_ALLOCATOR_RECEIVER
-        for offset, result, effect in ((14227, 'mem.Allocator', 'allocator-handle'), (22012, 'heap.Check', 'allocator-deinit')):
-            decl = f'std:heap/debug_allocator.zig::@{offset}'
-            self.assertEqual(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (receiver,), reviewed_fixtures=True)[1], effect)
-            self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (receiver,)))
-            mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
-            self.assertIsNone(match_declaration(decl, DEBUG_ALLOCATOR_SOURCE, result, (mixed,), reviewed_fixtures=True))
+        deinit = bound(Function('deinit', [], [], 'std:heap/debug_allocator.zig::@22012', 'heap/debug_allocator.zig'),
+                       receiver[1:] + '.deinit', f'fn ({receiver}) heap.Check')
+        self.assertEqual(structured_contract(deinit, 'heap.Check', {}, reviewed_fixtures=True)[1], 'allocator-deinit')
+        self.assertIsNone(structured_contract(deinit, 'heap.Check', {}))
+        mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
+        mixed_binding = dataclasses.replace(deinit.binding, qualified_name=mixed[1:] + '.deinit', signature=f'fn ({mixed}) heap.Check')
+        self.assertIsNone(structured_contract(dataclasses.replace(deinit, binding=mixed_binding), 'heap.Check', {}, reviewed_fixtures=True))
 
-    def test_arena_observe_requires_authorized_target_and_exact_source(self):
-        declaration = 'std:mem.zig::@182998'
-        parameters = ('*heap.ArenaAllocator',)
-        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', parameters, reviewed_fixtures=True)[1], 'observe')
-        self.assertEqual(match_declaration(declaration, MEM_SOURCE, 'void', ('**u8',), reviewed_fixtures=True)[1], 'observe')
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('**u8',)))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', parameters))
-        self.assertIsNone(match_declaration(declaration, 'a' * 64, 'void', parameters, reviewed_fixtures=True))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'void', ('*u8',), reviewed_fixtures=True))
-        self.assertIsNone(match_declaration(declaration, MEM_SOURCE, 'u8', parameters, reviewed_fixtures=True))
+    def test_pointer_barrier_follows_reviewed_declaration_across_source_edits(self):
+        digest = '9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e'
+        for parameter in ('*heap.ArenaAllocator', '**u8'):
+            binding = DefinitionBinding('mem.doNotOptimizeAway', f'fn ({parameter}) void', digest)
+            arg = Instruction('0', 'arg', '', [], operands=(), result_type=parameter)
+            body = [arg, Instruction('1', 'alloc', '', [], result_type='*' + parameter),
+                    Instruction('2', 'store_safe', '', [], operands=(Operand('ref', '1'), Operand('ref', '0'))),
+                    Instruction('3', 'ptr_cast', '', [], operands=(Operand('ref', '1'),)),
+                    Instruction('4', 'assembly', '', []),
+                    Instruction('5', 'ret_safe', '', [], operands=(Operand('constant', None, 'void'),))]
+            fn = Function('barrier', [], body, declaration='std:mem.zig::@182998',
+                          binding=binding, target='x86_64-linux.5.10...7.2-musl')
+            moved = dataclasses.replace(fn, declaration='std:mem.zig::@183002', source_digest='a' * 64)
+            for candidate in (fn, moved):
+                self.assertEqual(structured_contract(candidate, 'void', {})[:2], (candidate.declaration, 'observe'))
+            for change in (dict(target=None), dict(declaration='root:mem.zig::@182998'),
+                           dict(binding=None), dict(_body=[*body[:-1], body[2], body[-1]]),
+                           dict(binding=dataclasses.replace(binding, declaration_sha256='0' * 64)),
+                           dict(binding=dataclasses.replace(binding, qualified_name='other')),
+                           dict(binding=dataclasses.replace(binding, signature='fn (*u8) void'))):
+                self.assertIsNone(structured_contract(dataclasses.replace(fn, **change), 'void', {}))
+            self.assertIsNone(structured_contract(fn, 'u8', {}))
+
+    def test_pointer_barrier_rejects_mismatched_instantiation_and_body(self):
+        digest = '9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e'
+        binding = DefinitionBinding('mem.doNotOptimizeAway', 'fn (**u8) void', digest)
+
+        def barrier(parameter, store_operands, cast_operand):
+            body = [Instruction('0', 'arg', '', [], operands=(), result_type=parameter),
+                    Instruction('1', 'alloc', '', [], result_type='*' + parameter),
+                    Instruction('2', 'store_safe', '', [], operands=store_operands),
+                    Instruction('3', 'ptr_cast', '', [], operands=(Operand('ref', cast_operand),)),
+                    Instruction('4', 'assembly', '', []),
+                    Instruction('5', 'ret_safe', '', [], operands=(Operand('constant', None, 'void'),))]
+            return Function('barrier', [], body, declaration='std:mem.zig::@182998',
+                            binding=binding, target='x86_64-linux.5.10...7.2-musl')
+
+        stored = (Operand('ref', '1'), Operand('ref', '0'))
+        self.assertEqual(structured_contract(barrier('**u8', stored, '1'), 'void', {})[1], 'observe')
+        for candidate in (barrier('*heap.ArenaAllocator', stored, '1'),
+                          barrier('**u8', (Operand('ref', '0'), Operand('ref', '1')), '1'),
+                          barrier('**u8', stored, '0'),
+                          dataclasses.replace(barrier('**u8', stored, '1'), unsupported_identity=True)):
+            self.assertIsNone(structured_contract(candidate, 'void', {}))
 
     def test_arena_contracts_require_exact_source_and_signature(self):
         bindings = (
-            (1050, ('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),
-            (1294, ('mem.Allocator',), 'heap.ArenaAllocator', 'arena-init'),
-            (1422, ('heap.ArenaAllocator',), 'void', 'arena-deinit'),
-            (3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'), 'bool', 'arena-reset'),
+            (1050, 'allocator', 'fn (*heap.ArenaAllocator) mem.Allocator', 'arena-handle'),
+            (1294, 'init', 'fn (mem.Allocator) heap.ArenaAllocator', 'arena-init'),
+            (1422, 'deinit', 'fn (heap.ArenaAllocator) void', 'arena-deinit'),
+            (3876, 'reset', 'fn (*heap.ArenaAllocator, heap.ArenaAllocator.ResetMode) bool', 'arena-reset'),
         )
-        for offset, parameters, result, effect in bindings:
-            declaration = f'std:heap/ArenaAllocator.zig::@{offset}'
+        for offset, method, signature, effect in bindings:
+            function = bound(Function(method, [], [], f'std:heap/ArenaAllocator.zig::@{offset}', 'heap/ArenaAllocator.zig'),
+                             'heap.ArenaAllocator.' + method, signature)
+            result = signature_result(signature)
             with self.subTest(effect=effect):
-                self.assertEqual(match_declaration(declaration, ARENA_SOURCE, result, parameters)[1], effect)
-                self.assertIsNone(match_declaration(declaration, 'a' * 64, result, parameters))
-                self.assertIsNone(match_declaration(declaration.replace('std:', 'root:'), ARENA_SOURCE, result, parameters))
-                self.assertIsNone(match_declaration(declaration, ARENA_SOURCE, result, parameters + ('u32',)))
-                self.assertIsNone(match_declaration(declaration, ARENA_SOURCE, 'u32', parameters))
+                self.assertEqual(structured_contract(function, result, {})[1], effect)
+                for changed in identity_changes(function).values():
+                    self.assertIsNone(structured_contract(changed, result, {}))
+                self.assertIsNone(structured_contract(function, 'u32', {}))
 
     def test_btree_contracts_require_pinned_declaration_and_exact_specialization(self):
-        tree = BTREE_RECEIVER
+        tree = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
         put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'
         bindings = (
-            (13535, ('*const ' + tree, 'u32'), '?*u32', 'btree-get'),
-            (17098, ('*' + tree, 'mem.Allocator', 'u32', 'u32'), put_result, 'btree-put'),
-            (19603, ('*' + tree, 'mem.Allocator'), 'void', 'btree-clear'),
+            (13535, 'getPtr', f'fn (*const {tree}, u32) ?*u32', 'btree-get'),
+            (17098, 'put', f'fn (*{tree}, mem.Allocator, u32, u32) {put_result}', 'btree-put'),
+            (19603, 'clearAndFree', f'fn (*{tree}, mem.Allocator) void', 'btree-clear'),
         )
-        for offset in (12844, 12997):
-            self.assertIsNone(match_declaration(f'dep/stdx:btree/map.zig::@{offset}', BTREE_SOURCE,
-                                                'void', ('*' + tree,)))
-        for offset, parameters, result, effect in bindings:
-            declaration = f'dep/stdx:btree/map.zig::@{offset}'
+        def method(offset, name, signature, digest=None):
+            function = Function(name, [], [], f'dep/stdx:btree/map.zig::@{offset}', 'btree/map.zig')
+            if digest is None:
+                return bound(function, f'{tree}.{name}', signature)
+            return Function(name, [], [Instruction('0', 'arg', '', [], operands=(), result_type='*' + tree)],
+                            function.declaration, function.source_file,
+                            '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce',
+                            binding=DefinitionBinding(f'{tree}.{name}', signature, digest), target='x86_64-linux.5.10...7.2-musl')
+        for offset, name, digest in ((12844, 'lockPointers', 'eedefb061571089e62a381e4f297e4dcff6232b891b5596bfcb8074f62e266fd'),
+                                     (12997, 'unlockPointers', 'f5b6002642e9bf59f13484f689e7ea53f9eec1cd42680a101042663dfbee6313')):
+            self.assertIsNone(structured_contract(method(offset, name, f'fn (*{tree}) void', digest), 'void', {}))
+        for offset, name, signature, effect in bindings:
+            function = method(offset, name, signature)
+            result = signature_result(signature)
             with self.subTest(effect=effect):
-                self.assertEqual(match_declaration(declaration, BTREE_SOURCE, result, parameters)[1], effect)
-                self.assertIsNone(match_declaration(declaration, 'a' * 64, result, parameters))
-                self.assertIsNone(match_declaration(declaration.replace('dep/stdx:', 'root:'), BTREE_SOURCE, result, parameters))
-                self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, result, parameters + ('u32',)))
-                self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, 'u32', parameters))
-                self.assertIsNone(match_declaration(declaration, BTREE_SOURCE, result, tuple(p.replace('u32', 'u64') for p in parameters)))
+                self.assertEqual(structured_contract(function, result, {})[1], effect)
+                for changed in identity_changes(function).values():
+                    self.assertIsNone(structured_contract(changed, result, {}))
+                self.assertIsNone(structured_contract(function, 'u32', {}))
+                wide = dataclasses.replace(function.binding, qualified_name=function.binding.qualified_name.replace('u32', 'u64'),
+                                           signature=signature.replace('u32', 'u64'))
+                self.assertIsNone(structured_contract(dataclasses.replace(function, binding=wide), result.replace('u32', 'u64'), {}))
 
     def test_reviewed_byte_output_checks_the_slice_lifetime(self):
         parameter = Instruction('0', 'arg', '', [], operands=(), result_type='struct { []const u8 }')
-        writer = Function('print', [], [parameter], 'std:debug.zig::@13485', 'debug.zig', DEBUG_SOURCE)
+        writer = bound(Function('print', [], [parameter], 'std:debug.zig::@13485', 'debug.zig'),
+                       'debug.print', 'fn (struct { []const u8 }) void')
         checker = Checker({'print': [writer]}, [], lambda _: '', corpus=CorpusCapability('0' * 64, False, True))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'print'),), result_type='void')
         state = State()
@@ -829,94 +1526,117 @@ class StructuredCheckerTests(unittest.TestCase):
         call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
                            Operand('byte_slice', 23, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
         end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
-        wrapper = Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig', DEBUG_SOURCE)
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', DEBUG_SOURCE)
+        wrapper = bound(Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig'),
+                        "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch", 'fn () noreturn')
+        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', wrapper.source_digest,
+                           binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
+                                                     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
         functions = {'handler': [handler]}
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions))
         self.assertEqual(structured_contract(wrapper, 'noreturn', functions, default_panic=True)[1], 'panic')
         handler.declaration = 'root:main.zig::@20733'
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
         handler.declaration = 'std:debug.zig::@20733'
+        handler.source_digest = 'f' * 64
+        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
+        handler.source_digest = wrapper.source_digest
+        self.assertIsNone(structured_contract(dataclasses.replace(wrapper, source_digest='f' * 64), 'noreturn', functions, default_panic=True))
         wrapper.body.insert(2, call)
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
 
     def test_only_generated_calls_can_bind_the_error_trace_writer(self):
-        declaration = 'std:lang.zig::@46745'
-        digest = '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
-        self.assertEqual(match_declaration(declaration, digest, 'void', (), generated_error_return=True)[1], 'observe')
-        self.assertIsNone(match_declaration(declaration, digest, 'void', ()))
-        self.assertIsNone(match_declaration(declaration, '0' * 64, 'void', (), generated_error_return=True))
-        self.assertIsNone(match_declaration(declaration, digest, 'void', ('*u8',), generated_error_return=True))
+        writer = bound(Function('returnError', [], [], 'std:lang.zig::@46745', 'lang.zig'), 'lang.returnError', 'noinline fn () void')
+        generated = CallSite('call_never_tail', 'error_trace_bookkeeping')
+        self.assertEqual(structured_contract(writer, 'void', {}, call_site=generated)[1], 'observe')
+        self.assertIsNone(structured_contract(writer, 'void', {}))
+        self.assertIsNone(structured_contract(writer, 'void', {}, call_site=CallSite('call', 'error_trace_bookkeeping')))
+        for changed in identity_changes(writer).values():
+            self.assertIsNone(structured_contract(changed, 'void', {}, call_site=generated))
 
     def test_print_contract_is_scoped_to_reviewed_default_output_and_scalar_abi(self):
-        declaration = 'std:debug.zig::@13485'
-        for parameters in ((), ('struct { u8 }',)):
-            self.assertEqual(match_declaration(declaration, DEBUG_SOURCE, 'void', parameters, print_safe=True)[1], 'print')
-        self.assertIsNone(match_declaration(declaration, DEBUG_SOURCE, 'void', ('struct { []const u8 }',)))
-        for decl, digest, result, parameters, enabled in (
-            (declaration, DEBUG_SOURCE, 'void', (), False),
-            ('dep/std:debug.zig::@13485', DEBUG_SOURCE, 'void', (), True),
-            (declaration, 'f' * 64, 'void', (), True),
-            (declaration, DEBUG_SOURCE, 'u8', (), True),
-            (declaration, DEBUG_SOURCE, 'void', ('struct { []u8 }',), True),
-            (declaration, DEBUG_SOURCE, 'void', ('root.Formatter',), True),
-        ):
-            self.assertIsNone(match_declaration(decl, digest, result, parameters, print_safe=enabled))
+        def printer(signature):
+            return bound(Function('print', [], [], 'std:debug.zig::@13485', 'debug.zig'), 'debug.print', signature)
+        scalar = printer('fn (struct { u8 }) void')
+        self.assertEqual(structured_contract(scalar, 'void', {}, print_safe=True)[1], 'print')
+        self.assertIsNone(structured_contract(scalar, 'void', {}))
+        self.assertIsNone(structured_contract(printer('fn (struct { []const u8 }) void'), 'void', {}))
+        self.assertIsNone(structured_contract(scalar, 'u8', {}, print_safe=True))
+        for signature in ('fn (struct { []u8 }) void', 'fn (root.Formatter) void'):
+            other = dataclasses.replace(scalar, binding=dataclasses.replace(scalar.binding, signature=signature))
+            self.assertIsNone(structured_contract(other, 'void', {}, print_safe=True))
+        for changed in identity_changes(scalar).values():
+            self.assertIsNone(structured_contract(changed, 'void', {}, print_safe=True))
 
     def test_erased_print_arguments_require_the_empty_tuple(self):
-        writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig')
+        writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig',
+                          'fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d', binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
+                                                    '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a'))
         def candidate(argument):
             call = Instruction('0', 'call', '', [], operands=(Operand('function', 'writer'),
                                                               Operand('ref', '1'), argument), result_type='void')
-            return Function('print', [], [call], 'std:debug.zig::@13485', 'debug.zig', DEBUG_SOURCE)
+            return bound(Function('print', [], [call], 'std:debug.zig::@13485', 'debug.zig'), 'debug.print', 'fn (@TypeOf(.{})) void')
         empty = Operand('aggregate', (), '@TypeOf(.{})')
         formatter = Operand('aggregate', (), 'root.CustomFormatter')
         self.assertEqual(structured_contract(candidate(empty), 'void', {'writer': [writer]}, print_safe=True)[1], 'print')
         self.assertIsNone(structured_contract(candidate(formatter), 'void', {'writer': [writer]}, print_safe=True))
         self.assertIsNone(structured_contract(candidate(empty), 'void', {}, print_safe=True))
+        edited = dataclasses.replace(writer, binding=dataclasses.replace(writer.binding, declaration_sha256='f' * 64))
+        self.assertIsNone(structured_contract(candidate(empty), 'void', {'writer': [edited]}, print_safe=True))
+        moved = dataclasses.replace(writer, source_digest='f' * 64)
+        self.assertIsNone(structured_contract(candidate(empty), 'void', {'writer': [moved]}, print_safe=True))
+        self.assertIsNone(structured_contract(dataclasses.replace(candidate(empty), source_digest='f' * 64), 'void',
+                                              {'writer': [writer]}, print_safe=True))
 
     def test_intern_table_contract_checks_both_ends_of_the_call(self):
-        from contracts import INTERN_SOURCE, SWISS_SOURCE, intern_table_contract
-        receiver = '*const swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
-        binding = ['dep/stdx:intern.zig::@2599', INTERN_SOURCE, 'dep/stdx:swiss/map.zig::@14353',
-                   SWISS_SOURCE, '?u32', (receiver, '[]const u8')]
-        self.assertEqual(intern_table_contract(*binding)[1], 'swiss-get')
-        for index, replacement in enumerate(('root:intern.zig::@2599', 'f' * 64, 'dep/other:swiss/map.zig::@14353',
-                                             'f' * 64, 'u32', (receiver, '[]u8'))):
-            different = binding.copy()
-            different[index] = replacement
-            self.assertIsNone(intern_table_contract(*different))
+        table = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
+        get = bound(Function('get', [], [], 'dep/stdx:swiss/map.zig::@14353', 'swiss/map.zig'),
+                    table + '.get', f'fn (*const {table}, []const u8) ?u32')
+        def caller(name):
+            return bound_caller(Function(name, [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), name,
+                                'fn (*intern.Pool, mem.Allocator, []const u8) error{OutOfMemory}!u32')
+        intern = caller('intern.Pool.intern')
+        self.assertEqual(structured_contract(get, '?u32', {}, intern_pool=True, caller=intern)[1], 'swiss-get')
+        self.assertIsNone(structured_contract(get, '?u32', {}, caller=intern))
+        self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True))
+        self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True, caller=caller('intern.Pool.deinit')))
+        for key in ('declaration_sha256', 'source_digest', 'module'):
+            self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True, caller=identity_changes(intern)[key]))
+        for changed in identity_changes(get).values():
+            self.assertIsNone(structured_contract(changed, '?u32', {}, intern_pool=True, caller=intern))
+        self.assertIsNone(structured_contract(get, 'u32', {}, intern_pool=True, caller=intern))
 
     def test_intern_list_contract_pins_caller_role_and_specialization(self):
-        from contracts import ARRAY_LIST_SOURCE, INTERN_SOURCE, intern_list_contract
-        names = '*array_list.Aligned([]const u8,null)'
-        chunks = '*array_list.Aligned(intern.Pool.Chunk,null)'
+        names = 'array_list.Aligned([]const u8,null)'
+        chunks = 'array_list.Aligned(intern.Pool.Chunk,null)'
         cases = (
-            ('@2599', '@64321', (names, 'mem.Allocator', 'usize'), 'error{OutOfMemory}!void', 'intern-names-grow'),
-            ('@2599', '@48102', (names, '[]const u8'), 'void', 'intern-names-push'),
-            ('@2599', '@70367', (names,), '?[]const u8', 'intern-names-pop'),
-            ('@3975', '@47740', (chunks, 'mem.Allocator', 'intern.Pool.Chunk'), 'error{OutOfMemory}!void', 'intern-chunks-append'),
-            ('@3667', '@31869', (chunks, 'mem.Allocator'), 'void', 'intern-chunks-deinit'),
-            ('@3667', '@31869', (names, 'mem.Allocator'), 'void', 'intern-names-deinit'),
+            ('intern.Pool.intern', names + '.ensureUnusedCapacity', f'fn (*{names}, mem.Allocator, usize) error{{OutOfMemory}}!void', 'intern-names-grow'),
+            ('intern.Pool.intern', names + '.appendAssumeCapacity', f'fn (*{names}, []const u8) void', 'intern-names-push'),
+            ('intern.Pool.intern', names + '.pop', f'fn (*{names}) ?[]const u8', 'intern-names-pop'),
+            ('intern.Pool.copy', chunks + '.append', f'fn (*{chunks}, mem.Allocator, intern.Pool.Chunk) error{{OutOfMemory}}!void', 'intern-chunks-append'),
+            ('intern.Pool.deinit', chunks + '.deinit', f'fn (*{chunks}, mem.Allocator) void', 'intern-chunks-deinit'),
+            ('intern.Pool.deinit', names + '.deinit', f'fn (*{names}, mem.Allocator) void', 'intern-names-deinit'),
         )
-        for caller, declaration, parameters, result, effect in cases:
-            binding = ['dep/stdx:intern.zig::' + caller, INTERN_SOURCE, 'std:array_list.zig::' + declaration,
-                       ARRAY_LIST_SOURCE, result, parameters]
+        for caller_name, name, signature, effect in cases:
+            callee = bound(Function('callee', [], [], 'std:array_list.zig::@0', 'array_list.zig'), name, signature)
+            caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@0', 'intern.zig'), caller_name, 'fn () void')
+            other = bound_caller(caller, 'intern.Pool.lookup', 'fn () void')
+            result = signature_result(signature)
             with self.subTest(effect=effect):
-                self.assertEqual(intern_list_contract(*binding)[1], effect)
-                for index, replacement in enumerate(('root:intern.zig::' + caller, 'f' * 64,
-                                                     'root:array_list.zig::' + declaration, 'f' * 64,
-                                                     'unexpected', parameters + ('u8',))):
-                    different = binding.copy()
-                    different[index] = replacement
-                    self.assertIsNone(intern_list_contract(*different))
+                self.assertEqual(structured_contract(callee, result, {}, intern_pool=True, caller=caller)[1], effect)
+                self.assertIsNone(structured_contract(callee, result, {}, caller=caller))
+                self.assertIsNone(structured_contract(callee, result, {}, intern_pool=True, caller=other))
+                self.assertIsNone(structured_contract(callee, 'unexpected', {}, intern_pool=True, caller=caller))
+                for key in ('declaration_sha256', 'source_digest', 'module'):
+                    self.assertIsNone(structured_contract(callee, result, {}, intern_pool=True, caller=identity_changes(caller)[key]))
+                for changed in identity_changes(callee).values():
+                    self.assertIsNone(structured_contract(changed, result, {}, intern_pool=True, caller=caller))
 
     def test_intern_list_tracks_descriptor_and_chunk_payloads(self):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
         names = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
         chunks = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         empty = aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),))))
         checker.memory_store(state, names, empty)
         checker.memory_store(state, chunks, empty)
@@ -944,16 +1664,16 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertNotIn('heap:payload', state.status)
 
     def test_intern_list_structured_call_mutates_the_pool_field(self):
-        from contracts import ARRAY_LIST_SOURCE, INTERN_SOURCE
-        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig', INTERN_SOURCE)
+        caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), 'intern.Pool.intern', 'fn () void')
         parameters = ('*array_list.Aligned([]const u8,null)', 'mem.Allocator', 'usize')
         arguments = [Instruction(str(index), 'arg', '', [], result_type=arg) for index, arg in enumerate(parameters)]
-        callee = Function('callee', [], arguments, 'std:array_list.zig::@64321', 'array_list.zig', ARRAY_LIST_SOURCE)
+        callee = bound(Function('callee', [], arguments, 'std:array_list.zig::@64321', 'array_list.zig'),
+                       'array_list.Aligned([]const u8,null).ensureUnusedCapacity', 'fn (*array_list.Aligned([]const u8,null), mem.Allocator, usize) error{OutOfMemory}!void')
         checker = Checker({'caller': [caller], 'callee': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
         outcomes = checker.call(state, call, [receiver, allocator, Value(constant=1)], 'callee', 'root')
@@ -967,16 +1687,16 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(no_growth[0][1].exit_kind, 'success')
 
     def test_intern_chunk_append_omits_oom_only_with_capacity(self):
-        from contracts import ARRAY_LIST_SOURCE, INTERN_SOURCE
-        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@3975', 'intern.zig', INTERN_SOURCE)
+        caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@3975', 'intern.zig'), 'intern.Pool.copy', 'fn () void')
         parameters = ('*array_list.Aligned(intern.Pool.Chunk,null)', 'mem.Allocator', 'intern.Pool.Chunk')
         arguments = [Instruction(str(index), 'arg', '', [], result_type=arg) for index, arg in enumerate(parameters)]
-        callee = Function('callee', [], arguments, 'std:array_list.zig::@47740', 'array_list.zig', ARRAY_LIST_SOURCE)
+        callee = bound(Function('callee', [], arguments, 'std:array_list.zig::@47740', 'array_list.zig'),
+                       'array_list.Aligned(intern.Pool.Chunk,null).append', 'fn (*array_list.Aligned(intern.Pool.Chunk,null), mem.Allocator, intern.Pool.Chunk) error{OutOfMemory}!void')
         checker = Checker({'caller': [caller], 'callee': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:bytes': 'heap'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 0),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         chunk = aggregate((Value(frozenset({Token('heap:bytes', (), (1, 1))}), length=4), Value(constant=0)))
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'callee'),), result_type='error{OutOfMemory}!void')
@@ -991,7 +1711,7 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:payload': 'heap'})
         receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         payload = Value(frozenset({Token('heap:payload', (), (2, 1))}), length=8)
         checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
         key = frozenset({('stack:pool', (('field', 2),))})
@@ -1010,12 +1730,12 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('maybe-dead', checker.unproven)
 
     def test_intern_list_rejects_wrong_and_stale_storage(self):
-        for mutation in ('wrong-role', 'replacement', 'interior', 'stale', 'extent', 'owner', 'dead-owner', 'uncertain-owner', 'owner-alias', 'locked'):
+        for mutation in ('wrong-role', 'replacement', 'interior', 'stale', 'extent', 'owner', 'dead-owner', 'uncertain-owner', 'owner-alias', 'callbacks', 'constructor', 'unstamped', 'locked'):
             with self.subTest(mutation=mutation):
                 checker = Checker({}, [], lambda _: '')
                 state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
                 receiver = Value(frozenset({Token('stack:pool', (('field', 2),), (1, 1))}))
-                allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+                allocator = debug_allocator_handle()
                 checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
                 checker.intern_list_effect(state, 'intern-names-grow', [receiver, allocator, Value(constant=1)])
                 key = frozenset({('stack:pool', (('field', 2),))})
@@ -1037,6 +1757,12 @@ class StructuredCheckerTests(unittest.TestCase):
                     state.status['stack:gpa'] = (2, 1)
                 elif mutation == 'uncertain-owner':
                     state.uncertain.add('stack:gpa')
+                elif mutation == 'callbacks':
+                    allocator = dataclasses.replace(allocator, fields=(allocator.fields[0], Value()))
+                elif mutation == 'constructor':
+                    allocator = dataclasses.replace(allocator, constant=dataclasses.replace(allocator.constant, constructor='other'))
+                elif mutation == 'unstamped':
+                    allocator = dataclasses.replace(allocator, constant=None)
                 elif mutation == 'owner-alias':
                     allocator = Value(frozenset({Token('stack:gpa', (('field', 0),), (1, 1))}))
                 else:
@@ -1049,7 +1775,8 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         state = State(loc=(1, 1))
         table = Value(frozenset([Token('stack:pool', (('field', 3),), state.loc)]))
-        allocator = Value(frozenset([Token('stack:gpa', (), state.loc)]))
+        allocator = debug_allocator_handle()
+        state.kind['stack:gpa'] = 'stack'
         key = Value(frozenset([Token('heap:bytes', (), (2, 1))]), length=6)
         state.kind['heap:bytes'] = 'heap'
         node = Instruction('3', 'call', '', [], operands=())
@@ -1080,7 +1807,7 @@ class StructuredCheckerTests(unittest.TestCase):
         state = State(loc=(1, 1), kind={'stack:pool': 'stack', 'stack:gpa': 'stack',
                                        'heap:key': 'heap', 'stack:query': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         key = Value(frozenset({Token('heap:key', (), (2, 1))}), length=3)
         query = Value(frozenset({Token('stack:query', (), (2, 1))}), length=3)
         checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
@@ -1137,17 +1864,17 @@ class StructuredCheckerTests(unittest.TestCase):
 
     def test_intern_table_put_only_fails_when_allocation_may_occur(self):
         from checker import state_signature
-        from contracts import INTERN_SOURCE, SWISS_SOURCE
         table_type = '*swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
         parameters = (table_type, 'mem.Allocator', '[]const u8', 'u32')
-        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig', INTERN_SOURCE)
+        caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), 'intern.Pool.intern', 'fn () void')
         arguments = [Instruction(str(i), 'arg', '', [], result_type=arg) for i, arg in enumerate(parameters)]
-        callee = Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig', SWISS_SOURCE)
+        callee = bound(Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig'),
+                       table_type[1:] + '.put', f'fn ({", ".join(parameters)}) error{{OutOfMemory}}!void')
         checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         checker.memory_store(state, table, aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
                                                       Value(constant=0), Value(constant=0), aggregate(()))))
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
@@ -1175,17 +1902,17 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertFalse(checker.unproven)
 
     def test_intern_table_put_does_not_assume_unknown_capacity_or_dead_owners(self):
-        from contracts import INTERN_SOURCE, SWISS_SOURCE
         table_type = '*swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
         parameters = (table_type, 'mem.Allocator', '[]const u8', 'u32')
-        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig', INTERN_SOURCE)
+        caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), 'intern.Pool.intern', 'fn () void')
         arguments = [Instruction(str(i), 'arg', '', [], result_type=arg) for i, arg in enumerate(parameters)]
-        callee = Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig', SWISS_SOURCE)
+        callee = bound(Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig'),
+                       table_type[1:] + '.put', f'fn ({", ".join(parameters)}) error{{OutOfMemory}}!void')
         checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:key': 'heap'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
+        allocator = debug_allocator_handle()
         key = Value(frozenset({Token('heap:key', (), (1, 1))}), length=1)
         state.byte_regions.add('heap:key')
         state.allocation_lengths['heap:key'] = 1
@@ -1195,6 +1922,18 @@ class StructuredCheckerTests(unittest.TestCase):
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'put'),), result_type='error{OutOfMemory}!void')
         state = checker.call(state, call, [table, allocator, key, Value(constant=0)], 'put', 'root')[0][0]
         map_key = frozenset({('stack:pool', (('field', 3),))})
+        for handle in (dataclasses.replace(allocator, constant=None),
+                       dataclasses.replace(allocator, fields=(), constant=dataclasses.replace(allocator.constant, callbacks=())),
+                       dataclasses.replace(allocator, fields=(allocator.fields[0], Value())),
+                       dataclasses.replace(allocator, constant=dataclasses.replace(allocator.constant, constructor='other'))):
+            with self.subTest(handle=handle):
+                probe = clone_state(state)
+                self.assertFalse(checker.intern_put_no_allocation(probe, [table, handle, key]))
+                result = checker.intern_table_effect(probe, call, 'root', 'swiss-deinit', [table, handle])
+                self.assertTrue(result.poison)
+                self.assertIn('intern-table-allocator', checker.unproven)
+                self.assertFalse(probe.status)
+                checker.unproven.clear()
         ambiguous = clone_state(state)
         ambiguous.byte_contents.clear()
         first = checker.call(ambiguous, call, [table, allocator, key, Value(constant=1)], 'put', 'root')
@@ -1226,40 +1965,168 @@ class StructuredCheckerTests(unittest.TestCase):
                 outcomes = checker.call(probe, call, [table, allocator, key, Value(constant=0)], 'put', 'root')
                 self.assertEqual(len(outcomes), 2)
 
+    def test_column_byte_count_is_one_observation_and_loses_identity_on_raw_writes_or_aging(self):
+        args = [Instruction(str(i), 'arg', '', [], operands=(), result_type='usize') for i in range(2)]
+        root = Function('root', [], args)
+        checker = Checker({'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        state = State(kind={'row': 'sqlite-row', 'slot': 'stack'})
+        token = Token('row', (), (1, 1))
+        row = aggregate((Value(frozenset({token})),))
+        node = Instruction('3', 'call', '', [])
+        def observe():
+            [(_, column)] = checker.sqlite_effect(state, node, 'root', 'sqlite-column', [row, Value(constant=0)])
+            return column.fields[3].length
+        first = observe()
+        second = observe()
+        self.assertIsInstance(first, ObservedByteCount)
+        self.assertNotEqual(first, second)
+        left, right = (Operand('ref', arg.number) for arg in args)
+        state.env['0'] = state.env['1'] = Value(constant=first)
+        self.assertIs(checker.scalar(state, 'cmp_eq', (left, right), 'bool').constant, True)
+        state.env['1'] = Value(constant=second)
+        self.assertIsNone(checker.scalar(state, 'cmp_eq', (left, right), 'bool').constant)
+        address = Value(frozenset({Token('slot', (), (1, 1))}))
+        checker.memory_store(state, address, Value(length=first))
+        checker.invalidate_raw_storage(state, address)
+        self.assertIn('byte-count-storage-write', checker.unproven)
+        self.assertTrue(checker.memory_load(state, address).poison)
+        state.allocation_lengths['heap'] = first
+        rename_state(state, first.region, first.region + '#0')
+        self.assertIsNone(state.env['0'].constant)
+        self.assertEqual(state.env['1'].constant, second)
+        self.assertNotIn('heap', state.allocation_lengths)
+
+    def test_sqlite_copy_preserves_provider_identity_through_release(self):
+        args = [Instruction(str(i), 'arg', '', [], result_type=t, operands=())
+                for i, t in enumerate(('mem.Allocator', '[]const u8'))]
+        free = bound(Function('free', [], args, 'std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR),
+                     'mem.Allocator.free', 'fn (mem.Allocator, []const u8) void')
+        source = Instruction('0', 'arg', '', [], operands=(), result_type='root.Value')
+        selector = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),),
+                          result_type='@typeInfo(root.Value).@"union".tag_type.?')
+        branch = Instruction('2', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),), switch_cases=(((3, 3), (4, 4)),))
+        count = Instruction('4', 'arg', '', [], operands=(), result_type='usize')
+        root = Function('root', [], [source, selector, branch, count])
+        alloc = bound(Function('alloc', [], [args[0], count], 'std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
+                      'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8')
+        checker = Checker({'alloc': [alloc], 'free': [free], 'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row'})
+        node = Instruction('3', 'call', '', [], operands=(Operand('function', 'free'),), result_type='void')
+        row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
+        allocator = debug_allocator_handle()
+        [(state, column)] = checker.sqlite_effect(state, node, 'root', 'sqlite-column', [row, Value(constant=0)])
+        count_value = Value(constant=column.fields[3].length)
+        allocate = Instruction('5', 'call', '', [], operands=(Operand('function', 'alloc'), Operand('ref', '3'),
+                               Operand('ref', '4')), result_type='error{OutOfMemory}![]u8')
+        (state, copied), (_, failure) = checker.call(state, allocate, [allocator, count_value], 'alloc', 'root')
+        self.assertEqual(failure.exit_kind, 'error')
+        storage, = copied.tokens
+        copy = dataclasses.replace(column, fields=(*column.fields[:3], copied, copied), tokens=copied.tokens)
+        for change in ('none', 'other-constructor', 'missing-provider', 'different-blob', 'overwritten-union',
+                       'shortened', 'unknown-extent', 'aged'):
+            with self.subTest(change=change):
+                probe = clone_state(state)
+                release = debug_allocator_handle('a' * 64) if change == 'other-constructor' else allocator
+                value = copy
+                if change == 'missing-provider':
+                    del probe.allocation_providers[storage.region]
+                elif change == 'different-blob':
+                    value = dataclasses.replace(value, fields=(*value.fields[:4], Value()))
+                elif change == 'overwritten-union':
+                    value = aggregate(value.fields)
+                elif change == 'unknown-extent':
+                    del probe.allocation_lengths[storage.region]
+                probe.env['0'] = value
+                if change == 'aged':
+                    rename_state(probe, storage.region, storage.region + '#summary')
+                (_, selected), _ = checker.branch_states(probe, branch, branch.operands[0], 'probe')
+                selected_union = selected.env['0']
+                checker.unproven.clear()
+                if selected_union.poison:
+                    self.assertIn(change, ('different-blob', 'overwritten-union'))
+                    continue
+                payload = selected_union.fields[3]
+                if change == 'shortened':
+                    payload = dataclasses.replace(payload, length=1)
+                checker.call(selected, node, [release, payload], 'free', 'root')
+                self.assertEqual(bool(selected.status), change == 'none')
+                self.assertEqual(bool(checker.unproven), change != 'none')
+                if change == 'none':
+                    self.assertIn(storage.region, selected.uncertain)
+
+
+    def test_sqlite_column_default_arm_cannot_reenter_a_byte_payload_case(self):
+        source = Instruction('0', 'arg', '', [], operands=(), result_type='root.Value')
+        tag = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),),
+                          result_type='@typeInfo(root.Value).@"union".tag_type.?')
+        split = Instruction('2', 'switch_br', '', [[], [], []], operands=(Operand('ref', '1'),),
+                            switch_cases=(((3, 3),), ((4, 4),)))
+        release = Instruction('3', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),),
+                              switch_cases=(((3, 3), (4, 4)),))
+        checker = Checker({'root': [Function('root', [], [source, tag, split, release])]}, [], lambda _: '')
+        checker.active = ['root']
+        state = State(kind={'row': 'sqlite-row'})
+        row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
+        [(state, column)] = checker.sqlite_effect(state, tag, 'root', 'sqlite-column', [row, Value(constant=0)])
+        state.env['0'] = column
+        text, blob, scalar = checker.branch_states(state, split, split.operands[0], 'root')
+        for expected, (_, arm) in ((3, text), (4, blob)):
+            selected = arm.env['0']
+            self.assertEqual(selected.constant.members, ((expected, expected),))
+            self.assertEqual(selected.tokens, column.fields[expected].tokens)
+        other = scalar[1]
+        self.assertEqual(other.env['0'].constant.members, ((0, 0), (1, 1), (2, 2)))
+        self.assertFalse(other.env['0'].tokens)
+        self.assertEqual([i for i, _ in checker.branch_states(other, release, release.operands[0], 'root')], [1])
+
+    def test_text_sqlite_wrappers_require_a_verified_allocator(self):
+        for name in ('root.Row.dupe', 'root.OwnedValue.deinit'):
+            with self.subTest(name=name):
+                ret = Instruction('1', 'ret', '@void_value', [])
+                fn = Function(name, [], [ret])
+                checker = Checker({name: [fn]}, ['root.'], lambda _: '', sqlite=True)
+                checker.active = ['root']
+                context = Value(frozenset({Token('stack:context', (), (1, 1))}))
+                node = Instruction('0', 'call', name, [])
+                checker.call(State(), node, [Value(), context], name, 'root')
+                self.assertNotIn(name, checker.contract_instances)
+                self.assertIn(name, checker.interpreted_instances)
+
     def test_sqlite_probe_signatures_select_reviewed_effects(self):
         cases = (
             (6554, ('root.OpenOptions',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection', 'sqlite-open'),
             (8816, ('*root.Connection',), 'error{StatementsOutstanding}!void', 'sqlite-close'),
             (10563, ('*root.Connection', '[]const u8'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,EmptyStatement,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,MultipleStatements,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,StatementTooLong,TooBig,Unexpected}!root.Statement', 'sqlite-prepare'),
-            (17109, ('*root.OwnedValue', 'mem.Allocator'), 'void', 'sqlite-owned-deinit'),
             (17928, ('*root.Statement',), 'void', 'sqlite-finalize'),
             (18320, ('*const root.Statement', 'usize'), '?[]const u8', 'sqlite-parameter-name'),
             (20081, ('*root.Statement',), 'void', 'sqlite-reset'),
             (20388, ('*root.Statement',), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!?root.Row', 'sqlite-step'),
             (21559, ('root.Row', 'usize'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.Value', 'sqlite-column'),
-            (22272, ('root.Row', 'mem.Allocator', 'usize'), 'error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.OwnedValue', 'sqlite-dupe'),
         )
+        names = {6554: 'root.Connection.openMemory', 8816: 'root.Connection.close', 10563: 'root.Connection.prepare',
+                 17928: 'root.Statement.finalize', 18320: 'root.Statement.parameterName', 20081: 'root.Statement.reset',
+                 20388: 'root.Statement.step', 21559: 'root.Row.column'}
         for offset, parameters, result, effect in cases:
             with self.subTest(effect=effect):
-                declaration = f'dep/sqlite:root.zig::@{offset}'
-                self.assertEqual(match_declaration(declaration, SQLITE_SOURCE, result, parameters, sqlite=True)[1], effect)
+                function = bound(Function(names[offset], [], [], f'dep/sqlite:root.zig::@{offset}', 'root.zig'),
+                                 names[offset], f'fn ({", ".join(parameters)}) {result}')
+                self.assertEqual(structured_contract(function, result, {}, sqlite=True)[1], effect)
 
     def test_sqlite_declarations_require_exact_identity_and_opt_in(self):
-        declaration = 'dep/sqlite:root.zig::@18320'
-        parameters = ('*const root.Statement', 'usize')
         result = '?[]const u8'
-        self.assertEqual(match_declaration(declaration, SQLITE_SOURCE, result, parameters, sqlite=True)[1],
-                         'sqlite-parameter-name')
-        for decl, digest, return_type, args, enabled in (
-            (declaration, SQLITE_SOURCE, result, parameters, False),
-            ('dep/other:root.zig::@18320', SQLITE_SOURCE, result, parameters, True),
-            ('dep/sqlite:other.zig::@18320', SQLITE_SOURCE, result, parameters, True),
-            ('dep/sqlite:root.zig::@18321', SQLITE_SOURCE, result, parameters, True),
-            (declaration, 'f' * 64, result, parameters, True),
-            (declaration, SQLITE_SOURCE, '[]const u8', parameters, True),
-            (declaration, SQLITE_SOURCE, result, ('*root.Statement', 'usize'), True),
-        ):
-            self.assertIsNone(match_declaration(decl, digest, return_type, args, sqlite=enabled))
+        function = bound(Function('parameterName', [], [], 'dep/sqlite:root.zig::@18320', 'root.zig'),
+                         'root.Statement.parameterName', 'fn (*const root.Statement, usize) ?[]const u8')
+        self.assertEqual(structured_contract(function, result, {}, sqlite=True)[1], 'sqlite-parameter-name')
+        self.assertIsNone(structured_contract(function, result, {}))
+        for declaration in ('dep/other:root.zig::@18320', 'dep/sqlite:other.zig::@18320'):
+            self.assertIsNone(structured_contract(dataclasses.replace(function, declaration=declaration), result, {}, sqlite=True))
+        for changed in identity_changes(function).values():
+            self.assertIsNone(structured_contract(changed, result, {}, sqlite=True))
+        self.assertIsNone(structured_contract(function, '[]const u8', {}, sqlite=True))
+        mutable = dataclasses.replace(function.binding, signature='fn (*root.Statement, usize) ?[]const u8')
+        self.assertIsNone(structured_contract(dataclasses.replace(function, binding=mutable), result, {}, sqlite=True))
 
     def test_sqlite_open_requires_null_diagnostic_in_structured_options(self):
         checker = Checker({}, [], lambda _: '', sqlite=True)
@@ -1429,6 +2296,89 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('unsupported:err_return_trace', run(False)['unproven'])
         self.assertTrue(run(True, dangling=True).violations)
 
+    def check_parameter_allocator(self, operations: tuple[tuple[str, int], ...]):
+        source = SourceLocation('helper.zig', 2, 5)
+
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+
+        body = [node(0, 'arg', result_type='mem.Allocator'), node(1, 'arg', result_type='mem.Allocator'),
+                node(2, 'arg', result_type='*u8'),
+                node(4, 'aggregate_init', (Operand('constant', None, 'type'), Operand('ref', '2'),
+                                           Operand('constant', None, '*const mem.Allocator.VTable')), 'mem.Allocator'),
+                node(5, 'alloc', result_type='*mem.Allocator'),
+                node(6, 'store', (Operand('ref', '5'), Operand('ref', '0'))),
+                node(7, 'load', (Operand('ref', '5'),), 'mem.Allocator'),
+                node(8, 'struct_field_ptr_index_0', (Operand('ref', '5'),), '**anyopaque'),
+                node(9, 'store', (Operand('ref', '8'), Operand('ref', '2'))),
+                node(3, 'load', (Operand('ref', '5'),), 'mem.Allocator')]
+        allocation = None
+        for index, (operation, allocator) in enumerate(operations, start=10):
+            if operation == 'create':
+                body.append(node(index, 'call', (Operand('function', CREATE_ID), Operand('ref', str(allocator))),
+                                 'error{OutOfMemory}!*u8'))
+                failure = Instruction(str(index + 200), 'ret', '', [], operands=(Operand('constant', None, 'void'),), source=source)
+                body.append(Instruction(str(index + 100), 'try', '', [[failure]], operands=(Operand('ref', str(index)),),
+                                        source=source, result_type='*u8'))
+                allocation = str(index + 100)
+            else:
+                target = allocation if operation == 'destroy-new' else '2'
+                body.append(node(index, 'call', (Operand('function', DESTROY_ID), Operand('ref', str(allocator)),
+                                                 Operand('ref', target)), 'void'))
+        body.append(node(99, 'ret', (Operand('constant', None, 'void'),)))
+        unsupported = node(9, 'unparsed', (Operand('unsupported', 'callee body'),))
+        functions = {
+            ROOT_ID: [Function(ROOT_ID, [], body, 'root:helper.zig::take', 'helper.zig')],
+            CREATE_ID: [bound(Function(CREATE_ID, [], [node(0, 'arg', result_type='mem.Allocator'), unsupported],
+                                       'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig'),
+                              'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8')],
+            DESTROY_ID: [bound(Function(DESTROY_ID, [], [node(0, 'arg', result_type='mem.Allocator'),
+                                                         node(1, 'arg', result_type='*u8'), unsupported],
+                                        'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig'),
+                               'mem.Allocator.destroy', 'fn (mem.Allocator, *u8) void')],
+        }
+        return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_parameter_allocator_frees_through_the_interface_contract(self):
+        result = self.check_parameter_allocator((('destroy', 0),))
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['contract_instances'], [DESTROY_ID])
+        self.assertIn(('free-capable', f'param:{ROOT_ID}:2', (), (f'param:{ROOT_ID}:0',)), result['requirements'])
+        self.assertIn(('allocator-interface', f'param:{ROOT_ID}:0', (), ()), result['requirements'])
+
+    def test_parameter_allocator_frees_its_own_allocation(self):
+        result = self.check_parameter_allocator((('create', 0), ('destroy-new', 0)))
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['contract_instances'], [CREATE_ID, DESTROY_ID])
+        self.assertEqual(result['requirements'], [('allocator-interface', f'param:{ROOT_ID}:0', (), ())])
+
+    def test_parameter_allocator_double_free_is_rejected(self):
+        result = self.check_parameter_allocator((('create', 0), ('destroy-new', 0), ('destroy-new', 0)))
+        self.assertEqual(result['verdict'], 'rejected')
+
+    def test_allocator_built_over_a_parameter_context_stays_unproven(self):
+        result = self.check_parameter_allocator((('create', 4), ('destroy-new', 4)))
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertEqual(result['contract_instances'], [])
+        self.assertNotIn('allocator-interface', [requirement[0] for requirement in result['requirements']])
+
+    def test_copied_parameter_allocator_keeps_its_identity(self):
+        result = self.check_parameter_allocator((('create', 7), ('destroy-new', 0)))
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['requirements'], [('allocator-interface', f'param:{ROOT_ID}:0', (), ())])
+
+    def test_repointed_parameter_allocator_copy_stays_unproven(self):
+        for operations in ((('create', 3), ('destroy-new', 3)), (('create', 0), ('destroy-new', 3)),
+                           (('create', 3), ('destroy-new', 0))):
+            with self.subTest(operations=operations):
+                result = self.check_parameter_allocator(operations)
+                self.assertEqual(result['verdict'], 'unproven')
+                self.assertIn('unsupported:unparsed', result['unproven'])
+
+    def test_parameter_allocator_identity_separates_parameters(self):
+        result = self.check_parameter_allocator((('create', 0), ('destroy-new', 1)))
+        self.assertNotEqual(result['verdict'], 'accepted')
+
     def test_shared_transfers_keep_cross_file_locations_and_trust(self):
         valid = self.check_allocation(stale=False)
         self.assertEqual(valid['verdict'], 'accepted')
@@ -1469,12 +2419,27 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'accepted')
         self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
 
+    def test_allocation_requires_the_bound_backing_table_and_source(self):
+        for result in (self.check_allocation(stale=False, backing_digest='0' * 64),
+                       self.check_allocation(stale=False, backing_table='root:other.zig::@406')):
+            self.assertEqual(result['verdict'], 'unproven')
+            self.assertIn('allocator-backing', result['unproven'])
+            self.assertNotIn(CREATE_ID, result['contract_instances'])
+
     def test_unreviewed_destroy_specialization_does_not_get_a_contract(self):
         result = self.check_allocation(stale=True, destroy_type='*u16')
         self.assertEqual(result['verdict'], 'unproven')
         self.assertEqual(result['contract_instances'], [CREATE_ID])
 
+    def test_ordered_effects_keep_the_reviewed_backing(self):
+        for walked in (False, True):
+            with self.subTest(walked=walked):
+                result = self.check_allocation(stale=False, stack_free=True, walked=walked)
+                self.assertEqual(result['verdict'], 'rejected')
+                self.assertEqual(result['unproven'], [])
+                self.assertEqual([violation[0] for violation in result['violations']], ['R2'])
+
     def test_unreviewed_declaration_does_not_get_a_contract(self):
-        result = self.check_allocation(stale=False, source_digest='f' * 64)
+        result = self.check_allocation(stale=False, declaration_digest='f' * 64)
         self.assertEqual(result['verdict'], 'unproven')
-        self.assertFalse(result['contract_instances'])
+        self.assertEqual(result['contract_instances'], [])

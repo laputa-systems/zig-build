@@ -111,6 +111,28 @@ sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixture
 sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --compiler "$OWNERSHIP_ZIG" --bpoz "$BPOZ" --check
 ```
 
+### Capture and replay the matrices
+
+The exports depend only on the compiler and the sources, so a checker change can be qualified without the compiler. Capture each matrix once on the host that has the compiler. `--capture` runs the normal gate and also keeps every export zstd-compressed in a new directory, with a `manifest.json` written only when the run completes. A failed or interrupted capture removes the directory. The fixture capture is about 7 GB of raw exports before compression.
+
+```sh
+mkdir -p .work/capture
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixtures --compiler "$OWNERSHIP_ZIG" --capture .work/capture/fixtures --check > .work/capture/fixtures.jsonl
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --compiler "$OWNERSHIP_ZIG" --bpoz "$BPOZ" --capture .work/capture/clients --check > .work/capture/clients.jsonl
+```
+
+Copy the capture directories to any host with this checkout and replay them. Replay needs neither the compiler nor the BPOZ checkout. `--jobs` runs that many checker processes at once, and the output order stays the serial order.
+
+```sh
+mkdir -p .work/replay
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixtures --replay .work/capture/fixtures --jobs 8 --check > .work/replay/fixtures.jsonl
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --replay .work/capture/clients --jobs 8 --check > .work/replay/clients.jsonl
+```
+
+Replay prints the same records as a compiler run, so the usual comparison of case, strip, mode verdicts and each root's verdict and violations applies to its output unchanged. The records differ in three fields. They omit `export_seconds` and `export_peak_rss_bytes`, because replay does not export; the manifest keeps the captured values as `captured_export_seconds` and `captured_export_peak_rss_bytes`. They add `capture_manifest_sha256`. `--case` selects one captured case and `--check` keeps its meaning.
+
+Replay checks the capture before it checks any case, and stops with exit 1 on the first problem. A capture fails replay when its manifest is missing, it was captured from the other corpus kind, a case of the current corpus is absent from it, it holds a case the corpus no longer has, a fixture or client source changed since the capture, or it pins a different BPOZ revision. Each export is decompressed and must match its manifest SHA-256 before it is checked. Its header must also name the captured compiler. The checker gets the same corpus capabilities as in a compiler run.
+
 ### Compiler producer bring-up
 
 The experimental compiler patches live in [patches/o4](patches/o4). The textual AIR recipe above applies only the top-level patch. For a compiler producer build, start from the pinned Zig 0.17.1 source archive and apply both directories in numbered order. The traversal switch `--ownership-probe` writes explicitly incomplete diagnostic JSON to stderr. The structured reader rejects that stream. The probe and the canonical encoder have separate output paths.
@@ -232,7 +254,85 @@ For BPOZ libraries, the scoreboard checks the pinned module build first. If its 
 
 To run one corpus, add `--corpus <name>` to `OWNERSHIP_SCORE_ARGS`. To run the development slice alone, add `--slice dev`. The full run takes over an hour, so use it at milestones.
 
+### Capture and replay the scoreboard
+
+Exports take most of a scoreboard run, and they depend only on the compiler and the pinned inputs. Capture them once on x86-64 Linux with the ownership compiler and the three inputs. Then replay the capture on any host with this checkout, macOS included. Replay needs neither the compiler nor any `--input` directory.
+
+```sh
+make ownership-score OWNERSHIP_ZIG=<zig> OWNERSHIP_SCORE_ARGS="--input bpoz=<bpoz-dir> --input juliet=<juliet-dir> --input mutants=<mutants-dir> --capture .work/capture/score"
+make ownership-score OWNERSHIP_REPLAY=.work/capture/score OWNERSHIP_SCORE_ARGS="--jobs 8"
+make ownership-score OWNERSHIP_REPLAY=.work/capture/score OWNERSHIP_SCORE_ARGS="--corpus juliet --slice dev"
+```
+
+`--capture DIR` scores normally and also keeps each export zstd-compressed as `DIR/<export-sha256>.jsonl.zst`. A build that several cases share is stored once. `DIR` must not exist. A failed or interrupted capture removes it, and `DIR/manifest.json` is written only when the run completes. The manifest records the compiler SHA-256, the `corpora.lock.json` pin of each captured corpus, each input path with its pinned revision, and every scored build. For each build it records the case IDs, slices, and source digests. It also records the plain compilation and export outcome, with any failure reason, timings, export size and export digest, and the root selection of each case. A failed compilation or export replays as the same `compile:` or `export:` record.
+
+Replay keeps `--corpus`, `--slice`, `--budget` and `--jobs`, so one corpus or the development slice can be scored from a full capture. It writes `records.jsonl` and `summary.json` in the same shape as a compiler run. In replayed records, `plain_seconds`, `export_seconds` and `export_bytes` are the captured values, so `export_over_plain_compile` describes the capture run. `checker_seconds` is measured again. The summary's `run.replay` names the manifest SHA-256 and the captured fields.
+
+Replay stops with exit 1 before it checks any case if any of the following holds:
+
+- The manifest is missing or malformed, or a case is captured twice.
+- A selected corpus is absent from the capture, or its captured pin differs from `corpora.lock.json`.
+- A captured input revision differs from its pin.
+- A selected case is absent from the capture, or its captured slice or source digest differs from the pinned case.
+- A selected case's export is missing.
+
+Each export is decompressed and must match its manifest SHA-256 before it is checked, and a corrupt or changed export stops the run.
+
+Root selection reads source files: entry markers in the root source and, for package tests, each package file whose digest it compares with the export. The capture therefore records each case's selected roots and whether they are package-owned, the fact that decides the `corpus` owner. It carries no source bytes. Replay hands these roots to the same check function, in the same capped worker. The checker gets the same export, roots, mode, budget and alternative bound, and still no corpus capability. The files that root selection verified are bound by the digests inside the export, which replay verifies. Two limits follow. A change to root selection or to package test configuration needs a new capture. A case whose checker exceeded the memory limit before it selected roots has no recorded selection, and its replay stops with `no root selection`.
+
+The scoreboard compiles about 3,700 builds: 1,321 Juliet builds for 2,642 cases, 2,171 mutants, and 229 others. At about 10 MB per raw Juliet export, Juliet alone is about 13 GB before compression. The compressed size has not been measured yet. After the first capture, `du -sh .work/capture/score` gives the real figure.
+
 After you change a corpus, regenerate its `cases.jsonl` with the corpus's own script, then run `corpora/pin.py <corpus>` to record the new manifest digest. While you change the checker, read held-out results as counts and reason codes, not case sources.
+
+## Read exports with the Zig checker library
+
+`checker/` is the Zig side of the checker, starting with the facts reader: `facts.zig` defines the facts IR, `facts/jsonl.zig` reads an export into it with the same acceptance rules as `air/structured.py`, and `canonical.zig` serializes the IR into the canonical facts stream that `checker/parity/facts_digest.py` also writes from the Python reader's objects. Equal SHA-256 digests of that stream mean the two readers returned the same facts.
+
+Build and test with Zig 0.17.1 from the repository root:
+
+```sh
+TMPDIR="$PWD/.work/tmp" make ownership-checker-test
+ZIG_LOCAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/local-cache" \
+ZIG_GLOBAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/global-cache" \
+    zig build --build-file spike/ownership/checker/build.zig -Doptimize=ReleaseSafe \
+    --prefix "$PWD/.work/tmp/ownership-checker/release"
+```
+
+`ownership-facts EXPORT` prints `facts HEX`; `--functions` adds one digest per function, `--canonical` prints the stream and `--function=NAME` prints one function's block. It exits 1 for a rejected export and names the rejection reason.
+
+Compare both readers over every `*.jsonl` under the given directories and over about 51,000 malformed mutants of small valid exports for every header version from 4 to 17:
+
+```sh
+TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_facts.py \
+    --exports DIR... --checker .work/tmp/ownership-checker/release/bin/ownership-facts --jobs 8
+```
+
+It prints the first differing function and canonical line for a mismatched export, and fails on any export mismatch, any accept/reject or facts disagreement on a mutant, or a Zig rejection reason no mutant reaches. The readers can still differ in two places that depend on the Python process rather than the file. CPython's recursion limit rejects arm nesting deeper than about 995 levels, and the exact depth moves with the caller's stack; the Zig reader rejects nesting deeper than 995. CPython rejects integer literals longer than 4300 digits unless `PYTHONINTMAXSTRDIGITS` changes that limit; the Zig reader keeps 4300. `checker/facts/unicode_tables.zig` holds Python's Unicode `\w` and `str.isspace` ranges; regenerate it with `checker/parity/gen_unicode_tables.py` when the reference Python changes, and `--check` reports a stale table.
+
+## Compare summary configurations
+
+`Checker(..., summaries=...)` selects how callees are summarized. `patterns` is the default and applies the `ParameterReturn` and `OrderedEffects` shortcuts. `off` interprets every callee body in the caller's state. Any other value raises `ValueError`.
+
+`air/summary_diff.py` runs every root of a capture under two configurations, in both checker modes, with the same visit budget and alternative bound. It reads either capture format: a `structured_corpus.py --capture` directory or a `score.py --capture` directory. `--export FILE` with `--root ID` or `--source FILE` checks one raw export instead. A structured capture is verified as `--replay` verifies it, and the checker gets the same corpus capabilities. A scoreboard capture supplies its recorded root selections and no capability. The default budget is the corpus budget: 2,000,000 visits for a structured capture, 200,000 for a scoreboard capture.
+
+```sh
+python3.15 spike/ownership/air/summary_diff.py .work/capture/clients --jobs 8 --json .work/tmp/diff-clients.json
+```
+
+Each root and mode is compared on the observation set of `summary_observations.py`: verdict, violations with rule and spans, unproven, unresolved, requirements, missing, contracts, contract instances, trusted-only instances, reached instances, and the canonical normal and error return values. Every differing root falls into one class:
+
+- (a) The reference ended only on `budget:*` reasons and the candidate decided. The reference is checked again at ten times the budget unless `--no-confirm` is given, and the row reports the outcome. If the larger run lands in (b) or (c), the row takes that class.
+- (b) The candidate accepts where the reference did not, for a reason other than the budget. This is a potential unsoundness.
+- (c) The candidate rejects where the reference accepted, or the rejection rules or spans differ.
+- (d) Any other difference. The row lists the differing fields.
+
+The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. The header gives each configuration's total visits and how many instances had an inferred pattern summary, so a run where the shortcuts never apply is visible. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
+
+`air/visit_profile.py` takes the same inputs and attributes each visit to the function instance that is executing, exclusively, and to every instance on the call stack, inclusively. It also counts the calls of each instance and its distinct entry states, which bounds the reuse a per-instance summary cache could get. Entry states are compared exactly, and region names include the call path, so the distinct counts are upper bounds. It reports the distribution of visits per root, the share of all visits taken by the top 20 instances, calls against distinct entry states, and for each root that ended on `budget:visits` the callee that consumed the most. Its default budget is the scoreboard budget of 200,000 visits.
+
+```sh
+python3.15 spike/ownership/air/visit_profile.py .work/capture/clients --jobs 8 --json .work/tmp/profile-clients.json
+```
 
 ## BorrIR comparison
 

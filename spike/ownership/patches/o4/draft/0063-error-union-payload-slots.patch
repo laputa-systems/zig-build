@@ -1,0 +1,53 @@
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -592,6 +592,19 @@
+     };
+ }
+
++fn payloadFields(air: Air, index: Air.Inst.Index, zcu: *Zcu) ?usize {
++    const ip = &zcu.intern_pool;
++    const input = air.instructions.items(.data)[@backingInt(index)].ty_op.operand;
++    const container = ordinaryPointee(ip, air.typeOf(input, ip)) orelse return null;
++    const payload = ordinaryPointee(ip, air.typeOfIndex(index, ip)) orelse return null;
++    if (ip.indexToKey(container) != .error_union_type or
++        Type.fromInterned(container).errorUnionPayload(zcu).toIntern() != payload or
++        ip.indexToKey(payload) != .struct_type) return null;
++    const ty = Type.fromInterned(payload);
++    if (ty.containerLayout(zcu) == .@"packed") return null;
++    return ty.structFieldCount(zcu);
++}
++
+ fn writeFieldOrigin(air: Air, out: *std.Io.Writer, index: Air.Inst.Index, zcu: *Zcu, refs: ?*References, field: Field) !void {
+     const ip = &zcu.intern_pool;
+     const input = air.typeOf(field.operand, ip);
+@@ -622,7 +635,7 @@
+         .load, .ptr_cast, .bit_cast, .bit_cast_safe, .error_cast, .trunc, .int_from_ptr, .ptr_from_int, .array_to_slice,
+         .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
+         .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
+-        .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr,
++        .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .errunion_payload_ptr_set,
+         .wrap_errunion_payload, .wrap_errunion_err, .get_union_tag, .slice_ptr, .slice_len,
+         .ptr_slice_len_ptr, .ptr_slice_ptr_ptr,
+         .struct_field_ptr_index_0, .struct_field_ptr_index_1,
+@@ -728,6 +741,10 @@
+     } else if (tag == .bit_cast or tag == .bit_cast_safe) {
+         try out.writeAll(",\"integer_cast\":");
+         try writeIntegerCast(air, out, index, zcu);
++    }
++    if (tag == .errunion_payload_ptr_set) {
++        try out.writeAll(",\"payload_fields\":");
++        try std.json.Stringify.value(payloadFields(air, index, zcu), .{}, out);
+     }
+     if (tag == .arg and refs != null) {
+         const ip = &zcu.intern_pool;
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 11),
++        .version = @as(u8, 12),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,

@@ -143,6 +143,16 @@ Version 7 adds a `binding` field to each identified function record. For a named
 
 Version 8 records the integer and enum labels of each `switch_br` in arm order. A single number is a case item and a pair is an inclusive range. A trailing arm without labels is the default. The checker selects an arm when it knows the operand's integer value and every label. Missing label facts or an unknown operand retain all alternatives. For a bitcast between integers or enum backing types of equal width and signedness, the exporter records that integer representation when the destination accepts every bit pattern. This lets the checker follow a known value through a nonexhaustive enum without assuming that a checked cast to an exhaustive enum succeeds.
 
+Version 9 identifies immutable, zero-offset struct literals whose fields are function pointers. Each field names its exported function instance and preserves its pointer type in declaration order. The compiler verifies the pointed-to declaration against the field signature before emitting the table. An unavailable body, incompatible signature or unsupported field leaves the operand unresolved. The reader validates the target references against the completed stream.
+
+Version 14 adds `alignment_bytes` to each `alloc`. The value is the power-of-two alignment guaranteed for the stack slot on the export target.
+
+Version 15 records the pointer, expected value and replacement value for `cmpxchg_strong` and `cmpxchg_weak`, in that order. The `atomic_order` object carries the Zig `success` and `failure` orders. A successful operation returns null and writes the replacement. A failed operation returns the observed value and preserves the cell. Weak compare-exchange permits a spurious failure when the values match.
+
+Version 16 can include a `declaration` on an immutable function table, including a table referenced by an aggregate initializer. Its value identifies the global by module, file and declaration offset. Each slot binds a function body at its declared signature. A mutable global still exports its storage address.
+
+Version 17 records both operands of `set_union_tag`. For a known tag, `union_field` gives the declaration index and payload type. A dynamic tag has a null field binding. Each `agg_field_val` carries the numeric `union_member` for its projected tagged union field when representable. An ordinary structure projection carries null. A grouped switch capture may select a different field with the same payload type. Both numeric tags must belong to the selected case.
+
 ### 3.2 Stable identities
 
 An instance ID is the lowercase SHA-256 digest of a versioned encoding of the module, source declaration and complete function specialization, including function type and coercion. An unnamed constant pointer carries its original pointer type, the pointed-to value, its current pointer type and byte offset. Literal enum names are length-prefixed. Byte arrays and repeated aggregate elements use the canonical forms from the pinned InternPool. A declaration key uses a root, std or dependency import-alias path, a module-relative file, and a lexical declaration path or a byte offset within the source snapshot. Examples are `std:mem/Allocator.zig::create` and `dep/outer/inner:lib.zig::@377`. Module identity and declaration paths must not depend on raw InternPool indices, thread IDs, scheduling, generated counters or unstable printed names. An anonymous declaration may use its source location within the pinned source snapshot.
@@ -165,7 +175,7 @@ A diagnostic identifies the original borrow, invalidating operation and use with
 
 ### 4.1 Reviewed implementations
 
-O4 reuses the existing Python contract implementations. A versioned binding identifies the reviewed implementation, its stable declaration and applicable instance or source scope. The scope includes relevant specialization values and the pinned source identity. A name or mangled-name match alone cannot authorize a contract. An out-of-scope or ambiguous binding is unproven. A general contract DSL is deferred.
+O4 reuses the existing Python contract implementations. A versioned binding identifies the reviewed implementation, its stable declaration and applicable instance or source scope. The scope includes relevant specialization values, the declaration digest and the pinned source identity. A name or mangled-name match alone cannot authorize a contract. An out-of-scope or ambiguous binding is unproven. A general contract DSL is deferred.
 
 A contract describes reads, writes, invalidations, returns, allocation and deallocation requirements for each supported exit. It specifies whether an effect models implementation lifetime or a declared API restriction. A contract can be trusted when its implementation and scope have been reviewed, and the result reports that trust and its reason. The trusted dependency set is transitive through visible calls and other contracts.
 
@@ -189,7 +199,9 @@ These contracts are trusted boundaries for the same reason as the allocator and 
 
 ### 4.4 Fact and verdict identity
 
-The first structured allocator bindings use the recorded declaration byte offset, the exact source digest, and the runtime parameter and result types. Each result reports the matched instance independently of the declaration key.
+Each structured contract is data in `spike/ownership/contracts/*.json`. `declared_contracts.py` loads every file and rejects an unknown field, effect, capability or shape, a repeated signature, and two contracts that bind the same instance. A contract binds a callee instance by the identity the export gives it: the declaration's module and file, the file's source SHA-256, the qualified name and declaration SHA-256 from the version 7 binding, one listed signature, and the export target. The call's result type must equal the signature's result, and the body's runtime parameter types must equal the signature's parameters, less the zero-bit empty tuple. The declaration's byte offset takes no part. The declaration digest covers only the text of that one function. Its body can call helpers elsewhere in the file, so the file digest is required as well. Any edit to the file, including one above the declaration, therefore drops the contract, and the checker interprets the body. Only the pointer barrier omits the file digest, because the engine checks its whole call-free body. An instance without a binding, or with an unsupported identity, binds nothing.
+
+Optional fields narrow a contract. `capability` names a corpus capability the run must grant. `callers` lists the calling declarations, each with its file digest. `call` fixes the call tag and origin. `shape` names a body check the engine runs: the pointer barrier, a safety panic that passes `message_length` bytes to the `calls` declaration, or a print whose only writer call, to `calls`, passes the empty tuple. A `calls` declaration also carries its file digest. Each effect admits a fixed set of these conditions, and the loader rejects any other combination, so a sqlite contract cannot lose its capability and an intern contract cannot lose its callers. Name patterns must be distinct, and only the SQLite effects take the `sqlite` capability. Each result reports the callee's declaration key as the contract identity. The checker maps each effect name to one effect implementation. The textual checker's name patterns are in `textual-air.json`. The contract-set digest covers `contracts.py`, `declared_contracts.py` and every contract file.
 
 Compiler fact identity depends on the compiler, source and export inputs, never the contract set. Contracts neither alter the exported bodies nor prune compiler facts. A verdict identity hashes the complete export, checker implementation, contract implementation and applicable scope, mode, budgets and roots. Any change to these inputs invalidates a reused verdict. Export and verdict identities are separate.
 
@@ -245,6 +257,16 @@ For the pinned intern pool, Swiss insertion can fail when a new key requires a l
 
 **Scalars and derived pointers.** The AIR checker folds supported integer operations, booleans and known tags. Integer truncation uses the target width and signedness. Literal signed division and remainder round the quotient toward zero. Unsupported scalar results stay unknown and keep both predicate arms reachable. Pointer derivations retain their allocation region. A scalar bit cast stays unknown.
 
+**Integer widths.** Folding uses the instruction's result type: `u`/`i` followed by a width, and `usize` and `isize` at 64 bits. Every other result type, including `comptime_int` and the C integer types, stays unknown. Each operand must be an integer, not a `bool`, within the result type. Plain and safety-checked `add`, `sub` and `mul` fold only when the exact result fits. Overflow is illegal behavior in Zig, so the result has no value to record. The wrapping forms reduce modulo the width in two's complement. Truncating division of the minimum signed value by -1 overflows and stays unknown. `&`, `|`, `^`, `@min` and `@max` of operands that fit cannot leave the type. On `bool` results the three bitwise tags apply boolean logic. An integer comparison folds only when each operand fits its own integer type, or its type is not an integer type, as for an enum tag. Booleans compare only for equality and only with booleans. The saturating `add_sat` and `sub_sat` clamp the exact result to the type's bounds. `@addWithOverflow`, `@subWithOverflow` and `@mulWithOverflow` fold when the result type is `struct { T, u1 }` and both operands have type `T` and fit it. The first field holds the wrapped result. The second field is 1 exactly when the true result does not fit `T`. `@shlWithOverflow` and `shl_sat` stay unknown. Version 16 exports record the operands of the overflow builtins as unsupported, so this fold applies only once the exporter emits them.
+
+**Copy alias check.** In safe builds Sema guards `@memcpy` with `bit_or(cmp_gte(dest, ptr_add(src, len)), cmp_gte(src, ptr_add(dest, len)))` and calls `panic.memcpyAlias` when the result is false (Zig 0.17.1 `Sema.zig:24871-24878`). Version 16 exports carry this shape on the raw many-pointers of both operands. Pointer comparisons otherwise stay unknown, and the checker decides only this disjunction. The two bounds must add the same length to the opposite pointer, and each comparison must be used only by the disjunction. Each pointer must be exactly one definite token without poison, and the two regions must be recorded and come from different allocation sites. The check is true in three cases. Zig pointer arithmetic stays within its allocation, so in each case one range ends before the other begins.
+
+- **Different storage classes.** Stack slots, heap allocations and static storage (`global` and `const` regions) never share an address, whether or not either object is still live. A stack or heap side must not be a summary. A static side may be a summary, such as the literal-bytes region, because every member is static storage.
+- **Two stack slots.** Both must be live, not summaries, and in the executing frame or one of its callers. The checker does not mark the slots of an exited frame dead, and two generations of one `alloc` share an address.
+- **A heap allocation and another region.** The heap allocation is a region this analysis allocated. Both regions must be live and not summaries. The other region may be heap, caller-provided or external, such as SQLite row bytes. An allocator returns storage disjoint from every live object, and using the other region records its liveness requirement. A region that is dead or possibly dead at the copy may have been freed and its storage reused, so it stays unknown.
+
+The check stays unknown, and the panic arm reachable, in these cases: the same region at any offset, two generations of one site, a summary outside static storage, several tokens, poison or unknown provenance. It also stays unknown for two caller-provided regions, two static regions (the linker may merge constants), and a stack slot or static region against a caller-provided region.
+
 Memory cells carry definite or partial initialization. Missing cells contribute partial initialization when a forced join merges them with present cells. A weak store through an unknown element leaves a partial wildcard cell. A concrete-index load includes possible contents from every overlapping wildcard, even when the concrete cell is definitely initialized. A partial wildcard cannot make an absent concrete cell definitely initialized. A wildcard load over a partial cell gives unknown provenance. A copy with known coverage updates only the covered cells and carries their initialization. When source shape or contents cannot establish pointer provenance, the copy poisons the affected destination.
 
 Trusted summaries describe effects and use the same deallocation checks as visible bodies. One free checks each distinct allocation base once, even when joined tokens have different borrow origins. The checker checks lifetime, allocation base, extent, and allocator identity before accepting the operation.
@@ -276,6 +298,38 @@ The version 7 binding locates a declaration. Reusing an inferred summary or a de
 Safe C at `f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637` informed these controls. Its rules restrict overlapping calls that can restructure an owner. Its trusted library overlays describe release families, emptied out parameters and temporary results. The call handler expires temporaries around calls with exceptions for recognized readers and special handling for a temporary passed into the call. Zig uses receiver-specific storage effects to preserve precision across independent resources. [Current rules](https://github.com/safe-c-project/safe-c/blob/f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637/safe-c-docs/rules.md#5-a-borrow-ends-before-what-it-borrows) · [Library contracts](https://github.com/safe-c-project/safe-c/blob/f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637/safe-c-docs/types.md) · [Call handling](https://github.com/safe-c-project/safe-c/blob/f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637/clang/lib/CIR/FrontendAction/SafeCOwnership.cpp#L2559-L2580)
 
 The historical M2 model tests which rules prevent individual counterexamples. Its theorems cover the modeled operations. Safe C also counts runtime bounds protection in its project evidence. The Zig scoreboard counts static verdicts, with export failures, trust share and cost reported separately. [Model counterexamples](https://github.com/safe-c-project/safe-c/blob/f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637/safe-c-lean/SafeC/OwnHoles.lean) · [Historical model scope](https://github.com/safe-c-project/safe-c/blob/f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637/safe-c-lean/OWNERSHIP.md) · [Safe C evidence](https://github.com/safe-c-project/safe-c/blob/f5ac1cdc33b5ac7ce5dae774c2dd83de223ed637/README.md#evidence)
+
+#### O7 summary record
+
+`spike/ownership/air/summary.py` defines the record that decisions 2 and 3 share: an inferred summary and a declared contract are the same immutable value, serialized by the same strict parser. The module is pure data and algebra; it imports nothing from the checker.
+
+**Paths.** A path names a place. Its root is `param i`, `global id` or `result`. The root alone denotes the cell that holds the argument (or the global, or the result), not the storage the argument points to; `deref` loads the pointer held in the current place and moves to its pointee. A pointer parameter's pointee, which the checker calls region `param:<fn>:<i>`, is therefore `p_i.deref`. The other steps project within one place: `field k`, `elem n` or `elem ?`, `slice ptr` and `slice len` (`len` is always last). Depth is the number of `deref` steps, at most 3. A path with `family` set denotes its place and everything reachable from it through any steps; a recursive type collapses into a family node. Every `deref` in a summary reads memory as it was **at function entry**: a load that the body satisfies from its own earlier store is not a path, it is the stored value. This is what lets a caller substitute every path before the first effect.
+
+**Values, providers and lengths.** A value expression is an unordered union of atoms: `address(path)` (a pointer to that place), `fresh(site)`, `int n`, `bool b`, `null` and `poison`. The empty union is a value that carries no storage. A provider expression is `provider(path)` from a param or global root: the allocator value held at that place. A length expression is a constant, the scalar held at a param-rooted path, or unknown.
+
+**Events.** `use(path, write)`, `free(path, provider, extent)`, `invalidate(path)`, `alloc(site, provider, extent, length)`, `store(dst, value)`, `call(callee path, args)`, `diag(rule, borrow, invalidated, use)`, `unproven(reason)` and `trust(ids)`. Every event except `unproven` and `trust` carries a certainty, `must` or `may`, and a checker location. Extent is `one` or `many`.
+
+**Exits.** A summary has at most one exit per kind: `normal` (also the success exit of an error union), `error` with a non-empty name set or `any`, and `unknown`. Each exit has a guard (a conjunction of `eq(path, int|bool)`, `null(path, bool)`, `tag(path, n)` over param-rooted paths, and `callee-error(site, name|null)`), a result value, and effects: either an ordered event list or an unordered footprint. A summary also has a sensitivity set of `(constant|length|provider|table, path)`, a dependency set of `(instance, sha256)`, and a provenance: `inferred`, or `declared-trusted` / `declared-checked` with the binding `source`, `qualified_name`, `signatures`, `declaration_sha256` and `target` that `contracts/*.json` already uses.
+
+**Canonical form and digest.** The canonical byte form is the JSON of `to_json()` with sorted object keys, no whitespace, ASCII escapes and no floats; the digest is its SHA-256, and it is what a caller's dependency set records. The parser rejects unknown or missing fields, wrong JSON types (a bool where an int is required, a float anywhere), duplicate object keys, duplicate set members, parameter indices outside the declared count, depths above 3, and an unknown schema string (`ownership-summary/1`).
+
+Order is semantic, and kept as written, in exactly these places: the events of an `ordered` list, the arguments of a `call`, the steps of a path, and the items of a location. Everything else is a set, written sorted by the canonical text of each member: exits, guard predicates, value atoms, footprint events, error names, sensitivity, dependencies, signatures and trust ids. Two summaries that differ only in the order of a set, or in construction or hash-seed order, have the same bytes and digest.
+
+**Normalization.** Identical `use` reads are deduplicated between barriers. A barrier is a `free`, `invalidate`, `call`, `store` or write `use`; a write `use` is never deduplicated. An ordered list longer than 64 events after deduplication becomes a footprint.
+
+**Join** (fixpoint iteration of one instance). Both sides need the same parameter count and provenance. Exits join only with the exit of the same kind; an exit present on one side is kept. Error names unite, guards keep their common predicates, results unite. Two ordered lists are aligned on a longest common subsequence of events compared without certainty: an aligned event is `must` only when it is `must` on both sides, and an event from one side only becomes `may` and keeps its place relative to its own side's events. A footprint on either side gives a footprint of all events, `must` only for an event present as `must` on both sides. Sensitivity and dependencies unite. The argument order is canonicalized, so the join is commutative; it is idempotent up to normalization.
+
+**Conservative order.** `conservative(A, B)` holds when applying `A` can accept no caller that applying `B` would not, which is the declaration check (an inferred summary must lie within its declaration). On normalized summaries: equal parameter count; `A`'s sensitivity contains `B`'s; and every exit of `B` has an exit of the same kind in `A` whose error set contains `B`'s, whose guard is a subset of `B`'s, whose result contains `B`'s atoms or `poison`, and whose events cover `B`'s. A `may` event covers the same event at either certainty; a `must` event covers only `must`; a store or call covers when its values contain the other's. Ordered events must embed in order; `A` may add `use`, `diag`, `alloc`, `unproven`, `trust` and `may` events, but not a `must` free, invalidation, store or call. A footprint covers a list or footprint by membership; a list never covers a footprint.
+
+**Substitution.** The caller supplies `root(root)`, its opaque tokens for a root's cell, and `deref(place)`, the tokens a place held at entry or unknown. A substituted place is a caller token plus the projection steps after it. Each event carries the resolution of every path it names and of every prefix it loads through, in event order.
+
+**Applicability.** An exit whose guard is false under the caller's known scalars drops out; guards are three-valued and an undecided exit stays with truth unknown. The summary falls back to interpreting the body, with the first reason found, when:
+- `sensitivity`: a sensitive input is concrete in the caller and no guard predicate names it;
+- `alias`: a store precedes a read of a place that overlaps it after substitution and the two paths do not share a base (the same root and the same steps up to the last `deref`). A `call` counts as a store to the family of each address it passes, with no shared-base exemption;
+- `strict` (R4 only): a write through one parameter precedes a read through another and the two overlap after substitution;
+- `footprint`: in a footprint, any store and read overlap as above in either order, or any used place overlaps any freed or invalidated place.
+
+An unresolved path overlaps everything. The test reads only the summary and the caller's answers, never a budget.
 
 ### 5.4 Unknowns are never accepted
 
@@ -326,7 +380,7 @@ The following is illustrative, not an implemented O4 schema. The verdict identit
  "measures":{"instances":312,"checked":3,"visits":48210}}
 ```
 
-The existing textual AIR prototype writes one JSON record per checked function with `runner.py module … --records=PATH`. A record carries `verdict`, `violations` and `unproven` reasons, and the trusted `contracts` it used. It also carries `requirements`: the preconditions inferred on the function's own parameters, which every caller must discharge. A structured getter that directly returns an untouched parameter field can report a `pointer-content` requirement on that field. The caller must supply an initialized pointer with known provenance. A later dereference checks its lifetime. A `free-capable` requirement names the allocator regions the free used, and requires the allocation base. `discharged` lists the visible callees whose bodies were checked against this function's concrete arguments, so their requirements were discharged at these call sites. `missing` and `unresolved` name callees without a body or contract. A `budget:` reason names an exhausted budget.
+The existing textual AIR prototype writes one JSON record per checked function with `runner.py module … --records=PATH`. A record carries `verdict`, `violations` and `unproven` reasons, and the trusted `contracts` it used. It also carries `requirements`: the preconditions inferred on the function's own parameters, which every caller must discharge. A structured getter that directly returns an untouched parameter field can report a `pointer-content` requirement on that field. The caller must supply an initialized pointer with known provenance. A later dereference checks its lifetime. A `free-capable` requirement names the allocator regions the free used, and requires the allocation base. An `allocator-interface` requirement names a `mem.Allocator` parameter that the reviewed `Allocator` wrappers allocated or freed through. The function cannot see that allocator's implementation, so each caller must supply an allocator whose vtable honors the interface. Within the function, memory allocated through that parameter must be freed through the same parameter. An allocator assembled locally, even over a parameter context, has no reviewed provider and stays unproven. `discharged` lists the visible callees whose bodies were checked against this function's concrete arguments, so their requirements were discharged at these call sites. `missing` and `unresolved` name callees without a body or contract. A `budget:` reason names an exhausted budget.
 
 ## 6. Fixture mapping
 
@@ -423,3 +477,76 @@ The table describes intended strict-mode verdicts, not completed O4 results. O4 
 - **R4 strictness.** It will reject legitimate Zig aliasing, for example intrusive lists or two cursors writing one buffer. Measure the rejection rate on BPOZ (O5) before treating R4 as default. Default mode drops R4; the fixture expectation for each mode must still account for other independent uncertainty.
 - **Identity canonicalization.** Anonymous types rendered by byte offset change when unrelated edits shift the file. A pinned snapshot is the reproducibility boundary. Cross-revision identity stability is deferred.
 - **Incremental compilation.** Excluded for the spike. Re-analysis would need record replacement keyed by `AnalUnit`, plus deletion handling.
+
+## 8. Zig port (O8)
+
+The Zig library under `checker/` replaces the Python reference once both give the same verdict, rule and spans on every case. The port follows the reference's semantics exactly, including the order-dependent parts, and each difference is fixed in whichever side is wrong.
+
+### 8.1 What is ported, and when
+
+- **Ported now:** the export reader, the abstract domain (tokens, values, states), memory cells, joins and merges, structured control flow, loops, liveness, and every transfer family that is not a call. The summary work in O7 does not change these.
+- **Ported after O7 fixes the summary record:** call application and contracts read from data.
+- **Never ported:** the textual-AIR path, `CorpusCapability`, the name-pattern contract tables, the per-library effect interpreters and the state fields that serve only them, and the two pattern shortcuts. O7 deletes or replaces each of them.
+
+### 8.2 Layout
+
+`facts.zig` is the interface both entries produce: functions sorted by export id, bodies as arrays, strings interned. No ordering depends on an interned id; wherever the reference sorts strings, the port compares the strings. `facts/jsonl.zig` reads the export with the reference reader's validation. `canonical.zig` defines the facts digest used for parity. The domain lives under `domain/`, the transfer families under `transfer/`, and the comparison drivers under `parity/`.
+
+The compiler entry renders the export bytes in memory and feeds them to the same reader, so the standalone and in-compiler entries see identical facts. A direct adapter from AIR to the facts interface comes with the cost work in O11, and its acceptance is the same facts digest.
+
+### 8.3 Parity method
+
+Parity is measured per root on captured exports. The reference emits, per root, its result, the set of transfer families the root visited, and an event log of unknowns, violations, state selections and budget events, each stamped with the visit count. A tag the port lacks ends the root with `port-missing:<family>`, so a root counts toward parity once every family it uses is ported, and a divergence names its first differing event.
+
+### 8.4 Reference behaviours the port must mirror or the reference must fix
+
+- State selection keeps the first of equal states, merges onto the first alternative, and lets the last writer win for region kind, owner and extent.
+- Flow labels sort as strings, so `br:%12` precedes `br:%9`.
+- The reported invalidation span is the minimum of location tuples of mixed length, compared as Python compares tuples.
+- R1 and R2 record a violation directly. R3 and R4 go through the path that downgrades a finding from a merged state to `merged-alternatives`. The asymmetry is mirrored until it is decided.
+- A merge step iterates a set of keys. Any result that changes with the hash seed is a reference defect, found by running the reference under two seeds.
+- The reference interprets callees by native recursion. The port uses an explicit work stack and a named depth reason, and the reference gains the same reason.
+
+## 9. Source contracts and markers (O10)
+
+Contracts and unchecked markers in source are ordinary Zig 0.17.1. The official compiler evaluates them at comptime and emits nothing for them.
+
+### 9.1 Form
+
+A small dependency-free package, `ownership`, exposes functions that take only comptime arguments. Users call them from container-level `comptime` blocks and name the target by its owning type and declaration name:
+
+```zig
+comptime {
+    own.contract(@This(), "getPtr", .{ .ok = .{
+        .effects = &.{ .{ .reads = "self.*.**" } },
+        .returns = &.{ .{ .address = "self.*.values.ptr.*[_]" }, .null },
+    } });
+}
+```
+
+- `contract` declares a summary that the body is checked against.
+- `trusted` declares a summary for a declaration whose body cannot be checked. It is counted, and for a function with a body it carries the body digest, so an edit makes it stale.
+- `interface` declares the summary of a vtable field. A call through the field applies it, and each function stored into the field is checked against it.
+- `unchecked` overrides one instance's verdict and records which verdict it overrode. It needs a `trusted` summary beside it when the inferred effects are incomplete.
+- `strict` turns on R4 for a namespace when the flag is on.
+
+Each function validates its input and lowers it to the canonical summary JSON of section "O7 summary record", then calls one primitive, `record`. Path strings use parameter names: `.*` is a dereference, `.name` a field, `[_]` an unknown element, `.ptr` and `.len` the slice steps, `result` and `global:name` the other roots, and a trailing `.**` a family.
+
+Rejected alternatives: doc comments are not typed and would need text parsing; adjacent declarations by naming convention are never analyzed unless referenced; wrapper types change call sites and can change the ABI; attributes such as `linksection` change the binary.
+
+### 9.2 Recognition
+
+The patched compiler hooks Sema at a call to `record`, which it recognizes by the declaration digest of the primitive and the package's schema constant, never by name. It stores each record against the comptime block's analysis unit, so incremental re-analysis replaces it. A generic container registers one record per instantiation. Contracts on `std` stay in `contracts/*.json`, because official `std` cannot carry markers. A source contract binds only declarations of its own module, and a declaration with both a source and a data contract is an error.
+
+### 9.3 Declaration checking and reports
+
+A body breaks its contract when the declared summary is not at least as conservative as the inferred one, in the order section "O7 summary record" defines. Callers always apply the declared summary, so one broken declaration yields one error. Within a recursive group, recursive calls apply the declaration.
+
+A rejection prints the rule and three notes: the borrow, the invalidation and the use. An unproven result prints a reason code from a closed, versioned set, the instruction, and the callee chain. The audit, one JSON document per compilation, lists per root the verdict, the reached contracts and unchecked markers, and the trusted share for module-owned and `std` instances separately.
+
+### 9.4 Open before implementation
+
+- The record cannot yet say "everything allocated through this provider", which an arena reset needs.
+- Declaration identity must cover dependency modules by package hash, module name and path.
+- A mid-file marker shifts line information, so "same binary" holds with stripping or modulo line numbers.
+- The distinct exit status for ownership failures has no path through `zig build`, whose runner exits 1 for any failed step.

@@ -1,22 +1,25 @@
 import dataclasses
+import operator
 import re
 from collections.abc import Callable, Iterable
 from typing import Literal, NotRequired, TypedDict
 
 if __package__:
-    from .contracts import match as contract_match
-    from .contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
+    from .declared_contracts import DECLARED, CallSite
     from .liveness import live_after
+    from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, Function, Instruction, Operand
+    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 else:
-    from contracts import match as contract_match
-    from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
+    from declared_contracts import DECLARED, CallSite
     from liveness import live_after
+    from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, Function, Instruction, Operand
+    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -72,7 +75,12 @@ class Token:
     identity: str = ''
 
 
-type SliceLength = int | Literal['zero', 'unknown']
+@dataclasses.dataclass(frozen=True, order=True)
+class ObservedByteCount:
+    region: str
+
+
+type SliceLength = int | ObservedByteCount | Literal['zero', 'unknown']
 type Initialization = Literal['definite', 'partial']
 
 
@@ -81,7 +89,98 @@ class ErrorName:
     name: str
 
 
-type Constant = bool | int | str | ErrorName | None
+@dataclasses.dataclass(frozen=True, order=True)
+class NullPointer:
+    type_name: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class AllocatorHandle:
+    constructor: str
+    marker: str = ''
+
+
+@dataclasses.dataclass(frozen=True, order=True, kw_only=True)
+class CallbackAllocatorHandle(AllocatorHandle):
+    callbacks: tuple[FunctionPointer, ...]
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class NamedCallbackSlot:
+    declaration: str
+    field: int
+    callback: FunctionPointer
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class ProjectedField:
+    origin: FieldOrigin
+    parent_borrow: Location
+    parent_identity: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class WordRange:
+    field: tuple[tuple[str, int | str], ...]
+    capacity: int
+    start: int
+    length: int
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class AddressAlignment:
+    bytes: int
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class UnionPayload:
+    union_type: str
+    tag_type: str
+    members: tuple[tuple[int, int], ...]
+
+    def in_arm(self, cases: SwitchCases, arm: int) -> UnionPayload:
+        def arm_for(tag: int) -> int:
+            return next((i for i, labels in enumerate(cases) if any(lo <= tag <= hi for lo, hi in labels)), len(cases))
+        return UnionPayload(self.union_type, self.tag_type, tuple(pair for pair in self.members if arm_for(pair[0]) == arm))
+
+    def restrict(self, value: Value, *, grouped: bool) -> Value:
+        live = {index for _, index in self.members}
+        if not live or max(live) >= len(value.fields):
+            return Value(poison=True)
+        if grouped and any(value.fields[i] != value.fields[self.members[0][1]] for i in live):
+            return Value(poison=True)
+        fields = tuple(field if index in live else Value(poison=True) for index, field in enumerate(value.fields))
+        tokens = frozenset(token for index, field in enumerate(fields) if index in live for token in field.tokens)
+        return dataclasses.replace(value, fields=fields, tokens=tokens, constant=self)
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class EmptySlicePointer:
+    pointer_type: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class NamedUnionTag:
+    tag_type: str
+    number: int | None
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class ActiveUnionField:
+    union_type: str
+    number: int
+    tag_type: str
+    field: UnionField
+    capture: tuple[str, str, str] | None = None
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class PointerOrder:
+    left: str
+    right: str
+
+
+type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -134,6 +233,8 @@ def union(values: Iterable[Value]) -> Value:
     kinds = {v.exit_kind for v in values}
     slice_lengths = {v.length for v in values}
     constants = {(type(v.constant).__name__, v.constant) for v in values}
+    if (absent or len(constants) != 1) and any(isinstance(v.constant, ActiveUnionField) for v in values):
+        return Value(frozenset(t for v in values for t in v.tokens), poison=True)
     initializations = {v.initialization for v in values}
     arrays = {v.array for v in values}
     exit_kind = kinds.pop() if len(kinds) == 1 and not absent else 'unknown' if kinds - {'normal'} else 'normal'
@@ -142,6 +243,44 @@ def union(values: Iterable[Value]) -> Value:
                  slice_lengths.pop() if len(slice_lengths) == 1 else 'unknown', constants.pop()[1] if len(constants) == 1 else None,
                  'partial' if absent or 'partial' in initializations else 'definite',
                  arrays.pop() if len(arrays) == 1 and not absent else None)
+
+
+@dataclasses.dataclass(frozen=True)
+class AllocationProvider:
+    constructor: str
+    region: str
+    path: Path
+
+
+def allocation_provider(handle: Value) -> AllocationProvider | None:
+    if (not isinstance(handle.constant, AllocatorHandle) or handle.poison
+            or handle.initialization != 'definite' or len(handle.tokens) != 1):
+        return None
+    if handle.fields and not isinstance(handle.constant, CallbackAllocatorHandle):
+        return None
+    if isinstance(handle.constant, CallbackAllocatorHandle):
+        if len(handle.fields) != 2 or not handle.constant.callbacks:
+            return None
+        context, table = handle.fields
+        if (context.tokens != handle.tokens or context.poison or context.initialization != 'definite'
+                or not isinstance(table.constant, FunctionTable) or table.constant.pointer_type != '*const mem.Allocator.VTable'
+                or table.constant.fields != handle.constant.callbacks or table.poison or table.initialization != 'definite'):
+            return None
+    token, = handle.tokens
+    if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
+        return None
+    return AllocationProvider(handle.constant.constructor, token.region, token.path)
+
+
+def interface_provider(handle: Value) -> AllocationProvider | None:
+    provider = allocation_provider(handle)
+    if (provider is not None or handle.constant is not None or handle.fields or handle.poison
+            or handle.initialization != 'definite' or len(handle.tokens) != 1):
+        return provider
+    token, = handle.tokens
+    if not token.region.startswith('param:') or token.path:
+        return None
+    return AllocationProvider(ALLOCATOR_INTERFACE, token.region, ())
 
 
 @dataclasses.dataclass
@@ -170,7 +309,10 @@ class State:
     kind: dict[str, str] = dataclasses.field(default_factory=dict)
     owner: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
     extent: dict[str, str] = dataclasses.field(default_factory=dict)
-    allocation_lengths: dict[str, int] = dataclasses.field(default_factory=dict)
+    allocation_providers: dict[str, AllocationProvider | None] = dataclasses.field(default_factory=dict)
+    allocation_lengths: dict[str, int | ObservedByteCount] = dataclasses.field(default_factory=dict)
+    reviewed_backings: set[str] = dataclasses.field(default_factory=set)
+    word_contents: dict[str, tuple[Path, tuple[int | None, ...]]] = dataclasses.field(default_factory=dict)
     byte_contents: dict[tuple[str, int], bytes] = dataclasses.field(default_factory=dict)
     generation: dict[str, int] = dataclasses.field(default_factory=dict)
     suspended: dict[Token, tuple[str, Location]] = dataclasses.field(default_factory=dict)
@@ -205,7 +347,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 def clone_state(state: State) -> State:
     return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
-                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), generation=dict(state.generation), suspended=dict(state.suspended),
+                 kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), word_contents=dict(state.word_contents), reviewed_backings=set(state.reviewed_backings), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
@@ -246,6 +388,28 @@ def operand_type(operand: InputOperand) -> str:
     if operand.kind == 'type' and isinstance(operand.value, str):
         return operand.value
     return operand.type_name or ''
+
+
+def unsigned_width(name: str | None) -> int:
+    if name == 'usize':
+        return 64
+    match = re.fullmatch(r'u([0-9]{1,4})', name or '')
+    return int(match[1]) if match and int(match[1]) <= 4096 else 0
+
+
+def integer_bounds(name: str | None) -> tuple[int, int] | None:
+    match = re.fullmatch(r'([ui])(size|[0-9]{1,5})', name or '')
+    if not match or (match[2] != 'size' and int(match[2]) > 65535):
+        return None
+    bits = 64 if match[2] == 'size' else int(match[2])
+    if match[1] == 'u':
+        return 0, (1 << bits) - 1
+    return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if bits else (0, 0)
+
+
+def wrap_integer(number: int, bounds: tuple[int, int]) -> int:
+    low, high = bounds
+    return (number - low) % (high - low + 1) + low
 
 
 def pointer_type(operand: InputOperand) -> bool:
@@ -307,7 +471,7 @@ def live_byte_span(state: State, value: Value) -> tuple[str, int, int] | None:
         extent = state.allocation_lengths.get(token.region)
     else:
         return None
-    if extent is None or start + length > extent:
+    if type(extent) is not int or start + length > extent:
         return None
     return token.region, start, length
 
@@ -407,48 +571,11 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
     return max(0, bound.value - initial.constant) + 1
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
-    parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
-    if (default_panic and function.declaration is not None and function.declaration in PANIC_MESSAGE_LENGTHS
-            and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
-        body = [node for node in function.body if node.tag != 'dbg_stmt']
-        if body and body[0].tag == 'save_err_return_trace_index' and body[0].operands == () and body[0].result_type == 'usize':
-            body = body[1:]
-        if [node.tag for node in body] != ['ret_addr', 'wrap_optional', 'call', 'unreach'] or any(node.arms for node in function.body):
-            return None
-        address, optional, call, _ = body
-        if (address.result_type != 'usize' or optional.result_type != '?usize'
-                or optional.operands != (Operand('ref', address.number),)
-                or call.result_type != 'noreturn' or not call.operands or len(call.operands) != 3):
-            return None
-        target, message, trace = call.operands
-        if (target.kind != 'function' or not isinstance(target.value, str)
-                or message != Operand('byte_slice', PANIC_MESSAGE_LENGTHS[function.declaration], '[]const u8')
-                or trace != Operand('ref', optional.number)):
-            return None
-        entries = functions.get(target.value, [])
-        if len(entries) == 1 and entries[0].declaration == 'std:debug.zig::@20733' and entries[0].source_digest == DEBUG_SOURCE:
-            return function.declaration, 'panic', 'safety check calls the reviewed default panic handler'
-        return None
-    contract = match_declaration(function.declaration, function.source_digest, result_type, parameters, sqlite=sqlite, print_safe=print_safe, reviewed_fixtures=reviewed_fixtures, generated_error_return=generated_error_return)
-    if contract and contract[1] == 'print' and not parameters:
-        calls = []
-        def visit(nodes: list[Instruction]):
-            for node in nodes:
-                if node.tag == 'call' and node.operands:
-                    target = node.operands[0]
-                    entries = functions.get(target.value, []) if isinstance(target, Operand) and target.kind == 'function' and isinstance(target.value, str) else []
-                    if len(entries) == 1 and entries[0].declaration == 'std:Io/Writer.zig::@28102':
-                        calls.append(node)
-                for arm in node.arms:
-                    visit(arm)
-        visit(function.body)
-        if len(calls) != 1 or len(calls[0].operands) != 3:
-            return None
-        argument = calls[0].operands[2]
-        if not isinstance(argument, Operand) or argument.kind != 'aggregate' or argument.value != () or argument.type_name != '@TypeOf(.{})':
-            return None
-    return contract
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, intern_pool: bool = False, caller: Function | None = None, call_site: CallSite | None = None) -> tuple[str, str, str] | None:
+    enabled = (('sqlite', sqlite), ('print_safe', print_safe), ('default_panic', default_panic),
+               ('reviewed_fixtures', reviewed_fixtures), ('intern_pool', intern_pool))
+    return DECLARED.bind(function, result_type, functions, frozenset(name for name, flag in enabled if flag),
+                         caller=caller, call=call_site)
 
 
 def instruction_location(node: Instruction) -> Location:
@@ -480,6 +607,7 @@ class FieldAddress:
     location: Location
     field: int
     site: str
+    origin: FieldOrigin | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -514,7 +642,7 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
         if node.tag == 'load':
             path.append(ReadThrough(location, node.result_type))
         elif match := re.fullmatch(r'struct_field_ptr_index_([0-9]+)', node.tag):
-            path.append(FieldAddress(location, int(match[1]), node.number))
+            path.append(FieldAddress(location, int(match[1]), node.number, node.field_origin))
         else:
             return None
         current = address
@@ -525,19 +653,35 @@ def infer_parameter_return(fn: Function) -> ParameterReturn | None:
     return ParameterReturn(current, tuple(prefix), tuple(reversed(path)), result, terminator)
 
 
-def stack_address(state: State, frame: str, site: str, array: ArrayPointer | None) -> Value:
-    region = fresh(state, 'stack:' + frame + ':' + site)
+def stack_address(state: State, frame: str, site: Instruction, array: ArrayPointer | None) -> Value:
+    region = fresh(state, 'stack:' + frame + ':' + site.number)
     state.kind[region] = 'stack'
-    return Value(frozenset({Token(region, (), state.loc)}), array=array)
+    alignment = AddressAlignment(site.alignment_bytes) if site.alignment_bytes is not None else None
+    return Value(frozenset({Token(region, (), state.loc)}), array=array, constant=alignment)
 
 
-def cast_array(value: Value, array: ArrayPointer | None) -> Value:
-    return dataclasses.replace(value, array=None) if value.array is not None and value.array != array else value
+def cast_array(value: Value, node: Instruction, array: ArrayPointer | None) -> Value:
+    if value.array is not None and value.array != array:
+        value = dataclasses.replace(value, array=None)
+    view = value.constant
+    if not isinstance(view, WordRange):
+        return value
+    if node.tag == 'ptr_cast':
+        if array and array[1] == 'u16' and array[0] <= view.length:
+            return dataclasses.replace(value, constant=dataclasses.replace(view, length=array[0]))
+        if node.result_type in ('[*]u16', '[*]const u16'):
+            return value
+    return dataclasses.replace(value, constant=None)
 
 
-def project_field(base: Value, field: int, location: Location, identity: str) -> Value:
+def project_field(base: Value, field: int, location: Location, identity: str, origin: FieldOrigin | None) -> Value:
+    witness = None
+    if origin is not None and origin.index == field and len(base.tokens) == 1 and not base.poison and base.initialization == 'definite':
+        parent, = base.tokens
+        if not parent.region.endswith(SUMMARY) and all(step[1] != '?' for step in parent.path):
+            witness = ProjectedField(origin, parent.borrow, parent.identity)
     return Value(frozenset(Token(t.region, t.path + (('field', field),), location, identity)
-                           for t in base.tokens), poison=base.poison)
+                           for t in base.tokens), poison=base.poison, initialization=base.initialization, constant=witness)
 
 
 def source_line(source: str, function: str) -> int:
@@ -554,9 +698,33 @@ def source_line(source: str, function: str) -> int:
     return 1
 
 
+@dataclasses.dataclass
+class ContractCall:
+    state: State
+    node: Instruction
+    args: list[Value]
+    frame: str
+    callee: Function
+    effect: str
+    failure: State | None
+
+    def done(self, value: Value) -> list[tuple[State, Value]]:
+        if self.failure is None:
+            return [(self.state, value)]
+        return [(self.state, dataclasses.replace(value, exit_kind='success')), (self.failure, Value(exit_kind='error'))]
+
+
+SUMMARY_MODES = ('off', 'patterns')
+
+
 class Checker:
-    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None):
+    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None, summaries: str = 'patterns'):
+        if summaries not in SUMMARY_MODES:
+            raise ValueError(f'unknown summaries mode {summaries!r}; expected one of {", ".join(SUMMARY_MODES)}')
+        self.summary_mode = summaries
         self.functions = functions
+        self.page_source_reviewed = has_reviewed_page_table(functions)
+        self.dispatch = TableDispatch(functions)
         self.sqlite = sqlite
         if corpus is not None and not isinstance(corpus, CorpusCapability):
             raise ValueError('invalid structured corpus capability')
@@ -578,6 +746,7 @@ class Checker:
         self.discharged: set[str] = set()
         self.visits = 0
         self.active: list[str] = []
+        self.call_sites: list[Instruction] = []
         self.exit_stack: list[list[tuple[State, Value]]] = []
         self.peak_alternatives = 0
         self.merges: set[str] = set()
@@ -599,6 +768,17 @@ class Checker:
     def use(self, state: State, value: Value, write: bool = False):
         if value.poison or value.initialization == 'partial':
             self.unknown('unknown-provenance')
+        if write and state.reviewed_backings:
+            if not value.tokens or value.poison or value.initialization != 'definite':
+                state.reviewed_backings.clear()
+            else:
+                state.reviewed_backings.difference_update(token.region for token in value.tokens)
+        if write and state.word_contents:
+            if value.poison or not value.tokens or value.initialization != 'definite':
+                state.word_contents.clear()
+            else:
+                for token in value.tokens:
+                    state.word_contents.pop(token.region, None)
         if write:
             regions = {token.region for token in value.tokens}
             for key, summary in state.maps.items():
@@ -647,17 +827,83 @@ class Checker:
                     if certainty:
                         state.suspended[candidate] = (certainty, state.loc)
 
-    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand]) -> Value:
+    def source_type(self, operand: InputOperand) -> str | None:
+        ref = operand_ref(operand)
+        if ref is None:
+            return operand_type(operand)
+        if not self.active:
+            return None
+        name = self.active[-1]
+        if name not in self.result_types:
+            pending = list(self.functions[name][0].body)
+            types = {}
+            while pending:
+                definition = pending.pop()
+                types[definition.number] = definition.result_type
+                for arm in definition.arms:
+                    pending.extend(arm)
+            self.result_types[name] = types
+        return self.result_types[name].get(ref)
+
+    def vector(self, state: State, node: Instruction, operands: tuple[InputOperand, ...]) -> Value:
+        types = [self.source_type(op) for op in operands]
+        values = [self.value(state, op) for op in operands]
+        tag = node.tag
+        vector_type = types[0] if tag in ('reduce', 'cmp_vector') and types else node.result_type
+        shape = re.fullmatch(r'@Vector\(([1-9][0-9]{0,3}), (u[0-9]{1,4})\)', vector_type or '')
+        if not shape:
+            return Value(poison=True)
+        count, element_type = int(shape[1]), shape[2]
+        bits = unsigned_width(element_type)
+        if not bits or count > REGION_LIMIT:
+            return Value(poison=True)
+        limit = 1 << bits
+        mask_type = f'@Vector({count}, bool)'
+
+        def scalar_lane(value: Value, boolean: bool) -> bool:
+            return (value.exit_kind == 'normal' and value.initialization == 'definite' and not value.poison and not value.tokens and not value.fields
+                    and (type(value.constant) is bool if boolean else type(value.constant) is int and 0 <= value.constant < limit))
+
+        def vector_lanes(value: Value, boolean: bool = False) -> bool:
+            return (value.exit_kind == 'normal' and value.initialization == 'definite' and not value.poison and not value.tokens
+                    and len(value.fields) == count and all(scalar_lane(field, boolean) for field in value.fields))
+
+        if tag == 'splat' and types == [element_type] and scalar_lane(values[0], False):
+            return aggregate((values[0],) * count)
+        if tag == 'array_to_vector' and types == [f'[{count}]{element_type}'] and vector_lanes(values[0]):
+            return aggregate(values[0].fields)
+        if tag == 'select' and types == [mask_type, vector_type, vector_type]:
+            mask, left, right = values
+            if vector_lanes(mask, True) and vector_lanes(left) and vector_lanes(right):
+                return aggregate(tuple(a if bit.constant else b for bit, a, b in zip(mask.fields, left.fields, right.fields)))
+        if tag == 'reduce' and types == [vector_type] and node.result_type == element_type and vector_lanes(values[0]):
+            if node.vector_operation == 'Add':
+                return Value(constant=sum(field.constant for field in values[0].fields) % limit)
+        if types == [vector_type, vector_type] and all(vector_lanes(value) for value in values):
+            pairs = zip(values[0].fields, values[1].fields)
+            if tag == 'sub_wrap':
+                return aggregate(tuple(Value(constant=(a.constant - b.constant) % limit) for a, b in pairs))
+            if tag == 'cmp_vector' and node.result_type == mask_type:
+                compare = {'lt': operator.lt, 'lte': operator.le, 'eq': operator.eq, 'neq': operator.ne,
+                           'gt': operator.gt, 'gte': operator.ge}.get(node.vector_operation)
+                if compare:
+                    return aggregate(tuple(Value(constant=compare(a.constant, b.constant)) for a, b in pairs))
+        return Value(poison=True)
+
+    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand], result_type: str | None) -> Value:
         operands = tuple(operands)
         values = [self.value(state, operand) for operand in operands]
         constants = [value.constant if not value.poison and value.initialization == 'definite' else None for value in values]
+        bounds = integer_bounds(result_type)
+        integers = (bounds is not None and len(constants) == 2
+                    and all(type(c) is int and bounds[0] <= c <= bounds[1] for c in constants))
         if tag in ('bool_not', 'not') and len(constants) == 1 and isinstance(constants[0], bool):
             return Value(constant=not constants[0])
         if tag in ('is_non_null', 'is_null') and values:
             value = values[-1]
             if value.poison or value.initialization == 'partial':
                 return Value()
-            if value.constant is False:
+            if value.constant is False or isinstance(value.constant, NullPointer):
                 known = False
             elif value.tokens or value.constant is True or type(value.constant) is int:
                 known = True
@@ -673,30 +919,115 @@ class Checker:
                 else operand.kind == 'constant' and re.fullmatch(r'[ui](?:size|[0-9]+)', operand_type(operand))
                 for operand in operands
             )
-            if integer_literals and type(numerator) is int and type(denominator) is int and denominator:
+            if integer_literals and integers and denominator:
                 quotient = abs(numerator) // abs(denominator)
                 if (numerator < 0) != (denominator < 0):
                     quotient = -quotient
-                return Value(constant=quotient if tag == 'div_trunc' else numerator - quotient * denominator)
+                result = quotient if tag == 'div_trunc' else numerator - quotient * denominator
+                if bounds[0] <= result <= bounds[1]:
+                    return Value(constant=result)
             return Value()
         binary = {
-            'add': lambda a, b: a + b, 'sub': lambda a, b: a - b, 'mul': lambda a, b: a * b,
-            'bit_and': lambda a, b: a & b, 'bit_or': lambda a, b: a | b, 'xor': lambda a, b: a ^ b,
-            'min': min, 'max': max,
+            'add': operator.add, 'add_safe': operator.add, 'sub': operator.sub, 'sub_safe': operator.sub,
+            'mul': operator.mul, 'mul_safe': operator.mul, 'bit_and': operator.and_, 'bit_or': operator.or_,
+            'xor': operator.xor, 'min': min, 'max': max,
         }
-        if tag in binary and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+        wrapping = {'add_wrap': operator.add, 'sub_wrap': operator.sub, 'mul_wrap': operator.mul}
+        saturating = {'add_sat': operator.add, 'sub_sat': operator.sub}
+        if tag == 'bit_and' and len(constants) == 2:
+            for address, mask in ((0, 1), (1, 0)):
+                alignment = constants[address]
+                bits = constants[mask]
+                if (isinstance(alignment, AddressAlignment) and not values[address].tokens
+                        and type(bits) is int and 0 <= bits < alignment.bytes):
+                    return Value(constant=0)
+        if tag in binary and integers:
             result = binary[tag](constants[0], constants[1])
-            return Value() if result is None else Value(constant=result)
+            return Value(constant=result) if bounds[0] <= result <= bounds[1] else Value()
+        if tag in wrapping and integers:
+            return Value(constant=wrap_integer(wrapping[tag](constants[0], constants[1]), bounds))
+        if tag in saturating and integers:
+            return Value(constant=min(max(saturating[tag](constants[0], constants[1]), bounds[0]), bounds[1]))
+        if (tag in ('bit_and', 'bit_or', 'xor') and result_type == 'bool' and len(constants) == 2
+                and all(type(c) is bool for c in constants)):
+            return Value(constant=binary[tag](constants[0], constants[1]))
         comparisons = {
             'cmp_eq': lambda a, b: a == b, 'cmp_neq': lambda a, b: a != b,
             'cmp_lt': lambda a, b: a < b, 'cmp_lte': lambda a, b: a <= b,
             'cmp_gt': lambda a, b: a > b, 'cmp_gte': lambda a, b: a >= b,
         }
-        if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+        if (tag in comparisons and len(constants) == 2 and all(type(c) is int for c in constants)
+                and all(self.integer_operand(operand, c) for operand, c in zip(operands, constants))):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(type(c) is bool for c in constants)
+                and all(self.source_type(operand) == 'bool' for operand in operands)):
+            return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and isinstance(constants[0], ObservedByteCount)
+                and all(self.source_type(operand) == 'usize' for operand in operands)
+                and constants[0] == constants[1] and state.kind.get(constants[0].region) == 'byte-count'
+                and not constants[0].region.endswith(SUMMARY)):
+            return Value(constant=tag == 'cmp_eq')
+        if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, NullPointer) for c in constants):
+            return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
             return Value(constant=(constants[0] == constants[1]) == (tag == 'cmp_eq'))
         return Value()
+
+    def copy_alias_pattern(self, check: Instruction) -> tuple[Instruction, Instruction] | None:
+        if check.tag != 'bit_or':
+            return None
+        body = self.dispatch.body(self.active[-1])
+        compares = (body.source(check, 0), body.source(check, 1))
+        if any(compare is None or compare.tag != 'cmp_gte' for compare in compares):
+            return None
+        first, second = compares
+        bounds = (body.source(first, 1), body.source(second, 1))
+        if any(bound is None or bound.tag != 'ptr_add' or len(bound.operands) != 2 for bound in bounds):
+            return None
+        if (bounds[0].operands[0] != second.operands[0] or bounds[1].operands[0] != first.operands[0]
+                or bounds[0].operands[1] != bounds[1].operands[1]):
+            return None
+        return first, second
+
+    def copy_alias_check(self, state: State, node: Instruction, out: Value, frame: str) -> Value:
+        if not self.active or node.operands is None:
+            return out
+        if node.tag == 'cmp_gte':
+            users = self.dispatch.body(self.active[-1]).uses[node.number]
+            if len(users) != 1 or self.copy_alias_pattern(users[0][0]) is None:
+                return out
+            sides = [self.value(state, operand) for operand in node.operands]
+            if all(len(side.tokens) == 1 and not side.poison and side.initialization == 'definite' for side in sides):
+                return Value(constant=PointerOrder(*(next(iter(side.tokens)).region for side in sides)))
+            return out
+        pattern = self.copy_alias_pattern(node)
+        if pattern is None:
+            return out
+        first, second = (state.env.get(compare.number, Value()).constant for compare in pattern)
+        if not isinstance(first, PointerOrder) or not isinstance(second, PointerOrder):
+            return out
+        return Value(constant=True) if self.distinct_storage(state, first.left, first.right, frame) else out
+
+    def distinct_storage(self, state: State, left: str, right: str, frame: str) -> bool:
+        regions = (left, right)
+        if left.rsplit('#', 1)[0] == right.rsplit('#', 1)[0] or any(region not in state.kind for region in regions):
+            return False
+        classes = [state.kind[region] if state.kind[region] in ('stack', 'heap')
+                   else 'static' if state.kind[region] in ('global', 'const') else None
+                   for region in regions]
+        if None not in classes and classes[0] != classes[1]:
+            return not any(region.endswith(SUMMARY) for region, kind in zip(regions, classes) if kind != 'static')
+        if any(region.endswith(SUMMARY) or region in state.status or region in state.uncertain for region in regions):
+            return False
+        if classes == ['stack', 'stack']:
+            return all(owner == frame or frame.startswith(owner + '/')
+                       for owner in (region.removeprefix('stack:').rsplit(':', 1)[0] for region in regions))
+        return 'heap' in classes
+
+    def integer_operand(self, operand: InputOperand, number: int) -> bool:
+        name = self.source_type(operand)
+        bounds = integer_bounds(name)
+        return bounds[0] <= number <= bounds[1] if bounds is not None else name not in ('bool', None)
 
     def assume(self, state: State, ref: str, value: bool) -> bool:
         current = state.assumptions.get(ref)
@@ -711,9 +1042,21 @@ class Checker:
                 if operand.value not in state.env:
                     self.unknown('unresolved-ssa-reference')
                     return Value(poison=True)
-                return state.env[operand.value]
+                value = state.env[operand.value]
+                if isinstance(value.constant, EmptySlicePointer):
+                    return Value(poison=True)
+                if isinstance(value.constant, NamedUnionTag):
+                    return dataclasses.replace(value, constant=value.constant.number)
+                return value
             if operand.kind == 'aggregate' and isinstance(operand.value, tuple):
                 return aggregate(tuple(self.value(state, field) for field in operand.value))
+            if isinstance(operand.value, FunctionTable):
+                table = operand.value
+                if table.declaration:
+                    region = 'global:decl:' + table.declaration
+                    state.kind[region] = 'const'
+                    return Value(frozenset({Token(region, (), state.loc)}), constant=table)
+                return Value(constant=table)
             if operand.kind == 'error' and isinstance(operand.value, str):
                 return Value(constant=ErrorName(operand.value))
             if operand.kind == 'error_union_error' and isinstance(operand.value, str):
@@ -734,13 +1077,15 @@ class Checker:
                 return Value(length='zero')
             if operand.kind == 'static_address' and isinstance(operand.value, str):
                 region = 'global:decl:' + operand.value
-                state.kind[region] = 'global'
+                state.kind.setdefault(region, 'global')
                 return Value(frozenset([Token(region, (), state.loc)]))
             if operand.kind == 'unsupported':
                 self.unknown('unsupported-structured-operand')
                 return Value(poison=True)
             if operand.kind == 'constant':
-                if operand.value is None and operand_type(operand).startswith(('?', '[*c]')):
+                if operand.value is None and operand_type(operand).startswith(('?*', '?[*', '[*c]')):
+                    return Value(constant=NullPointer(operand_type(operand)))
+                if operand.value is None and operand_type(operand).startswith('?'):
                     return Value(constant=False)
                 return Value(constant=operand.value)
             return Value(poison=True)
@@ -861,8 +1206,8 @@ class Checker:
             self.unknown('missing-effect')
             return Value(poison=True), False
         receiver = next(iter(args[0].tokens))
-        debug_allocator = (args[1].constant == 'debug-allocator' and len(owners) == 1
-                           and len(args[1].tokens) == 1 and not args[1].fields
+        debug_allocator = (isinstance(args[1].constant, AllocatorHandle) and args[1].constant.marker == 'debug-allocator' and len(owners) == 1
+                           and allocation_provider(args[1]) is not None
                            and not next(iter(args[1].tokens)).path
                            and state.kind.get(next(iter(owners))) == 'stack'
                            and next(iter(owners)) not in state.status
@@ -970,16 +1315,16 @@ class Checker:
             if (state.kind.get(owner) not in ('stack', 'heap', 'global')
                     or owner in state.status or owner in state.uncertain or owner.endswith(SUMMARY)):
                 return unsupported('allocator')
+        provider = None
         if operation in ('grow', 'append', 'deinit'):
-            if len(args) < 2 or args[1].poison or args[1].initialization != 'definite':
+            provider = allocation_provider(args[1]) if len(args) > 1 else None
+            if provider is None or provider.path:
                 return unsupported('allocator')
-            supplied = handle_regions(args[1])
-            if (len(supplied) != 1 or len(args[1].tokens) != 1 or args[1].fields
-                    or next(iter(args[1].tokens)).path or (capacity and supplied != owners)):
-                return unsupported('allocator')
-            allocator = next(iter(supplied))
+            allocator = provider.region
+            supplied = frozenset({allocator})
             if (state.kind.get(allocator) not in ('stack', 'heap', 'global')
-                    or allocator in state.status or allocator in state.uncertain or allocator.endswith(SUMMARY)):
+                    or allocator in state.status or allocator in state.uncertain
+                    or (capacity and (supplied != owners or state.allocation_providers.get(storage) != provider))):
                 return unsupported('allocator')
             owners = supplied
         required = count
@@ -1021,6 +1366,7 @@ class Checker:
                 return unsupported('capacity')
             new_storage = fresh(state, heap_site('list', key))
             state.kind[new_storage] = 'heap'
+            state.allocation_providers[new_storage] = provider
             state.owner[new_storage] = owners
             state.extent[new_storage] = 'many'
             state.allocation_lengths[new_storage] = new_capacity * width
@@ -1155,11 +1501,91 @@ class Checker:
             value.origin = (t.region, t.path)
         return value
 
+    def word_write(self, state: State, address: Value, value: Value) -> tuple[str, Path, tuple[int | None, ...]] | None:
+        view = address.constant
+        if (not isinstance(view, WordRange) or address.poison or address.initialization != 'definite'
+                or len(address.tokens) != 1 or type(value.constant) is not int
+                or value.poison or value.initialization != 'definite' or value.tokens or value.fields
+                or not 0 <= value.constant <= 65535):
+            return None
+        token, = address.tokens
+        if (token.region.endswith(SUMMARY) or state.kind.get(token.region) not in ('stack', 'heap')
+                or token.region in state.status or token.region in state.uncertain):
+            return None
+        old = state.word_contents.get(token.region)
+        words = old[1] if old and old[0] == view.field and len(old[1]) == view.capacity else (None,) * view.capacity
+        end = view.start + view.length
+        return token.region, view.field, words[:view.start] + (value.constant,) * view.length + words[end:]
+
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
         value = self.memory_load(state, address)
+        view = address.constant
+        if isinstance(value.constant, ObservedByteCount) and operand_type(result_type) != 'usize':
+            return Value(poison=True)
+        if isinstance(value.constant, ActiveUnionField) and value.constant.union_type != operand_type(result_type):
+            self.unknown('union-storage-type')
+            return Value(value.tokens, poison=True)
+        if (isinstance(view, NamedCallbackSlot) and len(address.tokens) == 1 and not address.poison
+                and address.initialization == 'definite' and operand_type(result_type) == view.callback.pointer_type):
+            token, = address.tokens
+            if (token.region == 'global:decl:' + view.declaration and state.kind.get(token.region) == 'const'
+                    and token.path == (('field', view.field),) and (token.region, token.path) not in state.memory):
+                return Value(constant=view.callback)
+        if (isinstance(view, WordRange) and operand_type(result_type) == f'[{view.length}]u16'
+                and not address.poison and address.initialization == 'definite' and len(address.tokens) == 1):
+            token, = address.tokens
+            saved = state.word_contents.get(token.region)
+            if (saved and saved[0] == view.field and len(saved[1]) == view.capacity
+                    and token.region not in state.status and token.region not in state.uncertain):
+                words = saved[1][view.start:view.start + view.length]
+                if all(word is not None for word in words):
+                    return aggregate(tuple(Value(constant=word) for word in words))
+            return Value(poison=True)
+        if isinstance(value.constant, FunctionTable) and value.constant.pointer_type == operand_type(result_type):
+            return value
+        if isinstance(value.constant, NullPointer):
+            if value.constant.type_name == operand_type(result_type):
+                return value
+            return dataclasses.replace(value, poison=True, constant=None)
         if pointer_type(result_type) and not value.tokens and value.length != 'zero':
             value.poison = True
         return value
+
+    def loaded_empty_slice_pointer(self, state: State, node: Instruction, address: Value,
+                                   origin: tuple[str, Path]) -> bool:
+        if not self.active or not node.operands or not node.result_type:
+            return False
+        region, path = origin
+        if (address.poison or address.initialization != 'definite' or len(address.tokens) != 1
+                or state.kind.get(region) != 'stack' or region.endswith(SUMMARY)
+                or region in state.status or region in state.uncertain or path[-1:] != (('slice', 'ptr'),)
+                or any(step != 'field' for step, _ in path[:-1])):
+            return False
+        source = self.dispatch.body(self.active[-1]).source(node)
+        if (source is None or source.tag != 'ptr_slice_ptr_ptr' or not source.operands
+                or source.result_type != '*const ' + node.result_type
+                or self.source_type(source.operands[0]) != '*const []' + node.result_type[3:]):
+            return False
+        descriptor = path[:-1]
+        parent = state.memory.get((region, descriptor))
+        if (parent is None or parent.length != 'zero' or parent.initialization != 'definite'
+                or parent.poison or parent.tokens or parent.fields):
+            return False
+        return not any(owner == region and any(step != 'field' for step, _ in location)
+                       for owner, location in state.memory)
+
+    def empty_slice_pointer(self, state: State, node: Instruction) -> EmptySlicePointer | None:
+        if not self.active or not node.operands:
+            return None
+        source = self.dispatch.body(self.active[-1]).source(node)
+        if source is None or source.tag not in ('ptr_add', 'load'):
+            return None
+        value = state.env.get(source.number)
+        if (value is not None and value.poison and value.initialization == 'definite'
+                and not value.tokens and isinstance(value.constant, EmptySlicePointer)
+                and value.constant.pointer_type == source.result_type):
+            return value.constant
+        return None
 
     def conditional_pointer_return(self, state: State, node: Instruction) -> bool:
         if state.callers or node.operands is None or len(node.operands) != 1 or not self.active:
@@ -1185,7 +1611,40 @@ class Checker:
                 pending.extend(arm)
         return False
 
-    def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
+    def store(self, state: State, node: Instruction, address: Value, value: Value):
+        update = self.word_write(state, address, value) if (node.operands is not None
+            and self.source_type(node.operands[0]) == '*u16' and isinstance(address.constant, WordRange)
+            and address.constant.length == 1) else None
+        store_type = self.source_type(node.operands[1]) if node.operands and len(node.operands) == 2 else None
+        if store_type and self.source_type(node.operands[0]) != '*' + store_type:
+            store_type = None
+        self.memory_store(state, address, value, store_type=store_type)
+        if (node.operands is not None and len(node.operands) == 2 and self.active and self.page_source_reviewed
+                and node.operands[1].kind == 'aggregate'
+                and len(address.tokens) == 1 and not address.poison and address.initialization == 'definite'):
+            slot = self.dispatch.body(self.active[-1]).source(node)
+            token, = address.tokens
+            if (slot and slot.tag == 'alloc' and not token.path and not token.region.endswith(SUMMARY)
+                    and state.kind.get(token.region) == 'stack' and initializes_reviewed_backing(self.functions, node.operands[1], slot.result_type)):
+                state.reviewed_backings.add(token.region)
+        if update:
+            region, field, words = update
+            state.word_contents[region] = field, words
+
+    def invalidate_raw_storage(self, state: State, destination: Value):
+        regions = {token.region for token in destination.tokens}
+        slots = []
+        for (region, path), stored in state.memory.items():
+            if region in regions:
+                if isinstance(stored.constant, (ActiveUnionField, UnionPayload)):
+                    slots.append((region, path, 'union-storage-write'))
+                elif isinstance(stored.length, ObservedByteCount) or isinstance(stored.constant, ObservedByteCount):
+                    slots.append((region, path, 'byte-count-storage-write'))
+        for region, path, reason in slots:
+            self.unknown(reason)
+            write_cell(state.memory, region, path, Value(poison=True))
+
+    def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False, store_type: str | None = None):
         forget_written_bytes(state, pointer)
         def embedded_arenas(candidate: Value) -> set[str]:
             markers = {candidate.constant} if isinstance(candidate.constant, str) and candidate.constant in state.arena_slots else set()
@@ -1214,7 +1673,7 @@ class Checker:
                     state.ambiguous_arenas.add(marker)
         for arena_marker, slot in state.arena_slots.items():
             if slot is not None and any(token.region == slot[0] for token in value.tokens):
-                is_handle = value.constant == 'arena-handle:' + arena_marker
+                is_handle = isinstance(value.constant, AllocatorHandle) and value.constant.marker == arena_marker
                 local = all(token.region.startswith('stack:') and not token.path for token in pointer.tokens)
                 if not is_handle or not local or pointer.poison or len(pointer.tokens) != 1:
                     state.ambiguous_arenas.add(arena_marker)
@@ -1231,7 +1690,7 @@ class Checker:
             if (unknown_index and not definite) or len(pointer.tokens) != 1 or token.region.endswith(SUMMARY):
                 stored = dataclasses.replace(value, initialization='partial')
             if strong:
-                write_cell(state.memory, token.region, token.path, stored)
+                write_cell(state.memory, token.region, token.path, stored, store_type=store_type)
             else:
                 write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), stored]))
         if pointer.poison or not pointer.tokens:
@@ -1281,11 +1740,17 @@ class Checker:
                 self.unknown('unknown-provenance')
             elif not handle_regions(handle) or token.region not in state.owner:
                 self.unknown('allocator-handle')
+            elif token.region in state.allocation_providers and state.allocation_providers[token.region] is None:
+                self.unknown('unproven-allocation-provider')
+                continue
             elif not (state.owner[token.region] & handle_regions(handle)):
                 invalid(token.borrow, loc)
                 continue
             elif len(state.owner[token.region]) != 1 or len(handle_regions(handle)) != 1:
                 self.unknown('possible-allocator-mismatch')
+            elif token.region in state.allocation_providers and state.allocation_providers[token.region] != interface_provider(handle):
+                self.unknown('unproven-allocation-provider')
+                continue
             elif state.extent.get(token.region) != extent:
                 self.unknown('free-extent')
             if ambiguous and token.region not in state.status:
@@ -1352,14 +1817,11 @@ class Checker:
                 or state.kind.get(table) != 'heap' or state.extent.get(table) != 'many' or table.endswith(SUMMARY)
                 or table in state.status or table in state.uncertain):
             return False
-        handle = args[1]
-        owners = handle_regions(handle)
-        if (handle.poison or handle.initialization != 'definite' or len(handle.tokens) != 1 or handle.fields
-                or next(iter(handle.tokens)).path or len(owners) != 1 or state.owner.get(table) != owners):
-            return False
-        owner = next(iter(owners))
-        if (state.kind.get(owner) not in ('stack', 'heap', 'global') or owner in state.status
-                or owner in state.uncertain or owner.endswith(SUMMARY)):
+        provider = allocation_provider(args[1])
+        if (provider is None or provider.path or state.allocation_providers.get(table) != provider
+                or state.owner.get(table) != frozenset({provider.region})
+                or state.kind.get(provider.region) not in ('stack', 'heap', 'global')
+                or provider.region in state.status or provider.region in state.uncertain):
             return False
         if summary.table_shape is None:
             return False
@@ -1399,9 +1861,11 @@ class Checker:
             self.unknown('intern-table-storage')
             return Value(poison=True)
         if effect != 'swiss-get':
-            owners = handle_regions(args[1])
-            if (args[1].poison or len(owners) != 1 or
-                    (summary and any(state.owner.get(r) != owners for r in summary.tables))):
+            provider = allocation_provider(args[1]) if len(args) > 1 else None
+            if (provider is None or provider.path or state.kind.get(provider.region) not in ('stack', 'heap', 'global')
+                    or provider.region in state.status or provider.region in state.uncertain
+                    or (summary and any(state.owner.get(r) != frozenset({provider.region})
+                                        or state.allocation_providers.get(r) != provider for r in summary.tables))):
                 self.unknown('intern-table-allocator')
                 return Value(poison=True)
         if effect != 'swiss-deinit':
@@ -1423,6 +1887,9 @@ class Checker:
                 return Value(constant=found)
         if effect == 'swiss-put':
             current = state.maps[map_key]
+            if summary is None:
+                for table in current.tables:
+                    state.allocation_providers[table] = provider
             match, _, matched_index, query_bytes = comparison
             buckets, used = ((0, 0) if summary is None else
                              summary.table_shape if summary.table_shape is not None else (None, None))
@@ -1543,7 +2010,7 @@ class Checker:
         if effect != 'btree-get' and locks:
             return unsupported('locked-mutation')
 
-        if used.constant == 0 and root.constant is False:
+        if used.constant == 0 and (root.constant is False or isinstance(root.constant, NullPointer)):
             if effect in ('btree-get', 'btree-clear'):
                 return Value(constant=False) if effect == 'btree-get' else Value()
             key = args[2].constant
@@ -1602,13 +2069,14 @@ class Checker:
             return unsupported('contract-scope')
         if effect == 'sqlite-open':
             if (args[0].poison or args[0].tokens or len(args[0].fields) != 5
-                    or args[0].fields[4].constant is not False
+                    or (args[0].fields[4].constant is not False
+                        and args[0].fields[4].constant != NullPointer('?*root.Diagnostic'))
                     or args[0].fields[4].initialization != 'definite'):
                 return unsupported('open-options')
             return [(state, aggregate((fresh_value('sqlite-connection'), Value(constant=False))))]
 
         receiver = args[0]
-        if effect not in ('sqlite-column', 'sqlite-dupe'):
+        if effect != 'sqlite-column':
             if len(receiver.tokens) != 1 or receiver.poison:
                 return unsupported('receiver')
             address = next(iter(receiver.tokens))
@@ -1619,16 +2087,9 @@ class Checker:
                 if cell is None or cell.initialization != 'definite':
                     return unsupported('receiver')
             receiver = self.memory_load(state, receiver)
-        if effect == 'sqlite-owned-deinit':
-            if len(receiver.fields) != 1 or len(receiver.fields[0].fields) != 5:
-                return unsupported('owned-value')
-            self.free(state, receiver.fields[0].fields[3], args[1], 'many', state.loc)
-            self.memory_store(state, args[0], Value(poison=True))
-            return [(state, Value())]
-
         if effect in ('sqlite-prepare', 'sqlite-close'):
             kind, field = 'sqlite-connection', 0
-        elif effect in ('sqlite-column', 'sqlite-dupe'):
+        elif effect == 'sqlite-column':
             kind, field = 'sqlite-row', 0
         else:
             kind, field = 'sqlite-statement', 1
@@ -1665,19 +2126,14 @@ class Checker:
         if effect == 'sqlite-parameter-name':
             borrow = Value(frozenset({Token(region, (), state.loc)}))
             return [(clone_state(state), Value(constant=False)), (state, borrow)]
-        if effect in ('sqlite-column', 'sqlite-dupe'):
-            if effect == 'sqlite-dupe':
-                owners = handle_regions(args[1])
-                if not owners or args[1].poison:
-                    return unsupported('allocator')
-                payload = fresh_value('heap', owners)
-                allocation = next(iter(payload.tokens)).region
-                state.extent[allocation] = 'many'
-                state.byte_regions.add(allocation)
-            else:
-                payload = Value(frozenset({Token(region, (), state.loc)}))
-            value = aggregate((Value(), Value(), Value(), payload, payload))
-            return [(state, aggregate((value,)) if effect == 'sqlite-dupe' else value)]
+        if effect == 'sqlite-column':
+            observation = fresh(state, 'byte-count:' + frame + ':' + node.number)
+            state.kind[observation] = 'byte-count'
+            payload = Value(frozenset({Token(region, (), state.loc)}), length=ObservedByteCount(observation))
+            value = dataclasses.replace(aggregate((Value(), Value(), Value(), payload, payload)),
+                                        constant=UnionPayload('root.Value', '@typeInfo(root.Value).@"union".tag_type.?',
+                                                              tuple((n, n) for n in range(5))))
+            return [(state, value)]
 
         self.use(state, receiver.fields[0])
         for child, child_kind in state.kind.items():
@@ -1694,6 +2150,221 @@ class Checker:
                 (state, dataclasses.replace(aggregate((row,)), exit_kind='success')),
                 (error, Value(exit_kind='error'))]
 
+    def contract_allocate_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame = call.state, call.node, call.args, call.frame
+        size = (args[1].constant if len(args) > 1 and not args[1].poison
+                and args[1].initialization == 'definite' else None)
+        if type(size) is int and size == 0:
+            call.failure = None
+            return call.done(Value(length='zero'))
+        observed = (isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
+                    and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
+                    and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
+        if not observed and (type(size) is not int or size < 0):
+            self.unknown('allocation-length')
+            size = None
+        region = fresh(state, 'heap:' + frame + ':' + node.number)
+        state.kind[region] = 'heap'
+        state.byte_regions.add(region)
+        state.allocation_providers[region] = interface_provider(args[0])
+        state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
+                               and args[0].initialization == 'definite' else frozenset())
+        if not state.owner[region]:
+            self.unknown('allocator-handle')
+        state.extent[region] = 'many'
+        if size is not None:
+            state.allocation_lengths[region] = size
+        state.status.pop(region, None)
+        state.uncertain.discard(region)
+        return call.done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
+
+    def contract_free_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        if len(args) < 2:
+            self.unknown('missing-effect')
+            return call.done(Value())
+        memory = args[1]
+        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
+            return call.done(Value())
+        length = memory.length
+        exact_size = type(length) is int
+        if isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
+            storage, = memory.tokens
+            provider = state.allocation_providers.get(storage.region)
+            exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
+                          and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
+                          and not length.region.endswith(SUMMARY))
+        if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
+                or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
+            self.unknown('free-extent')
+            return call.done(Value())
+        owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
+        if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
+            self.unknown('allocator-handle')
+            return call.done(Value())
+        conditional = None
+        if isinstance(length, ObservedByteCount):
+            storage, = memory.tokens
+            if storage.region not in state.status:
+                conditional = storage.region
+        self.free(state, memory, args[0], 'many', state.loc)
+        if conditional is not None and conditional in state.status:
+            state.uncertain.add(conditional)
+        return call.done(Value())
+
+    def contract_allocate(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        region = fresh(state, 'heap:' + frame + ':' + node.number)
+        state.kind[region] = 'heap'
+        if byte_type(node.text if node.operands is None else node.result_type or ''):
+            state.byte_regions.add(region)
+        if node.operands is not None:
+            state.allocation_providers[region] = interface_provider(args[0])
+        state.owner[region] = handle_regions(args[0]) if args else frozenset()
+        if not state.owner[region]:
+            self.unknown('allocator-handle')
+        state.extent[region] = effect.removeprefix('allocate-')
+        state.status.pop(region, None)
+        state.uncertain.discard(region)
+        return call.done(Value(frozenset([Token(region, (), state.loc)])))
+
+    def contract_free(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        if len(args) > 1:
+            self.free(state, args[1], args[0], effect.removeprefix('free-'), state.loc)
+        else:
+            self.unknown('missing-effect')
+        return call.done(Value())
+
+    def contract_allocator_handle(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, callee, effect = call.state, call.node, call.args, call.callee, call.effect
+        handle = args[0] if args else Value(poison=True)
+        marker = ''
+        if effect == 'arena-handle':
+            slots = {token.region for token in handle.tokens}
+            markers = [marker for marker, slot in state.arena_slots.items() if slot is not None and slot[0] in slots]
+            if (len(markers) == 1 and not handle.poison and len(handle.tokens) == 1
+                    and (next(iter(handle.tokens)).region, next(iter(handle.tokens)).path) == state.arena_slots[markers[0]]):
+                marker = markers[0]
+            else:
+                state.ambiguous_arenas.update(markers)
+        if node.operands is not None:
+            handle = dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker))
+        return call.done(handle)
+
+    def contract_arena_init(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, frame = call.state, call.node, call.frame
+        marker = 'arena:' + frame + ':' + node.number
+        if marker in state.arena_slots:
+            state.ambiguous_arenas.add(marker)
+        else:
+            state.arena_slots[marker] = None
+        return call.done(Value(constant=marker))
+
+    def contract_allocator_deinit(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        handles = handle_regions(args[0]) if args else frozenset()
+        if not handles:
+            self.unknown('allocator-handle')
+        for region, owner in state.owner.items():
+            if owner & handles:
+                state.status[region] = state.loc
+                state.uncertain.discard(region)
+        return call.done(Value())
+
+    def contract_arena_release(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        receiver = args[0] if args else Value(poison=True)
+        loaded = self.memory_load(state, receiver) if effect == 'arena-reset' else receiver
+        marker = loaded.constant if isinstance(loaded.constant, str) and loaded.constant.startswith('arena:') else None
+        slot = state.arena_slots.get(marker) if marker else None
+        handles = handle_regions(receiver) if effect == 'arena-reset' else frozenset([loaded.origin[0]]) if loaded.origin else frozenset()
+        exact = (marker is not None and slot is not None and marker not in state.ambiguous_arenas
+                 and not state.merges and not loaded.poison and loaded.initialization == 'definite'
+                 and (loaded.origin == slot if effect == 'arena-deinit' else
+                      len(receiver.tokens) == 1 and not receiver.poison
+                      and (next(iter(receiver.tokens)).region, next(iter(receiver.tokens)).path) == slot))
+        if not exact:
+            self.unknown('arena-origin')
+        for region, owner in state.owner.items():
+            if owner & handles:
+                state.status[region] = state.loc
+                if exact and owner == handles:
+                    state.uncertain.discard(region)
+                else:
+                    self.unknown('arena-origin')
+                    state.uncertain.add(region)
+        return call.done(Value())
+
+    def contract_print(self, call: ContractCall) -> list[tuple[State, Value]]:
+        node = call.node
+        if node.operands is None and not print_scope(node.text):
+            self.unknown('contract-scope')
+        return self.contract_reads(call)
+
+    def contract_print_bytes(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
+                or len(args[0].fields) != 1):
+            self.unknown('print-bytes-provenance')
+        else:
+            data = args[0].fields[0]
+            self.use(state, data)
+            if not data.tokens and data.length not in ('zero', 0):
+                self.unknown('print-bytes-provenance')
+        return call.done(Value())
+
+    def contract_reads(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args = call.state, call.args
+        for arg in args:
+            self.use(state, arg)
+        return call.done(Value())
+
+    def contract_observe(self, call: ContractCall) -> list[tuple[State, Value]]:
+        return call.done(Value())
+
+    def contract_swiss(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        if node.operands is not None:
+            no_allocation = effect == 'swiss-put' and self.intern_put_no_allocation(state, args)
+            value = self.intern_table_effect(state, node, frame, effect, args)
+            if no_allocation and call.failure is not None and not value.poison:
+                call.failure = None
+                value = dataclasses.replace(value, exit_kind='success')
+            return call.done(value)
+        return call.done(self.swiss_effect(state, node, frame, effect, args))
+
+    def contract_btree(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        return call.done(self.btree_effect(state, node, frame, effect, args))
+
+    def contract_sqlite(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        outcomes = self.sqlite_effect(state, node, frame, effect, args)
+        if call.failure is not None:
+            return call.done(outcomes[0][1])
+        return outcomes
+
+    def contract_byte_list(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        value, no_allocation = self.byte_list_effect(state, effect, args)
+        if no_allocation and call.failure is not None:
+            call.failure = None
+            value = dataclasses.replace(value, exit_kind='success')
+        return call.done(value)
+
+    def contract_intern_list(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, args, effect = call.state, call.args, call.effect
+        value, no_allocation = self.intern_list_effect(state, effect, args)
+        if no_allocation and call.failure is not None:
+            call.failure = None
+            value = dataclasses.replace(value, exit_kind='success')
+        return call.done(value)
+
+    def contract_list(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
+        return call.done(self.list_effect(state, node, frame, effect, args))
+
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[tuple[State, Value]]:
         failure = None
 
@@ -1702,6 +2373,7 @@ class Checker:
                 return [(state, value)]
             return [(state, dataclasses.replace(value, exit_kind='success')), (failure, Value(exit_kind='error'))]
         if not name or len(self.functions.get(name, [])) != 1:
+            state.word_contents.clear()
             for argument in args:
                 for marker, slot in state.arena_slots.items():
                     if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
@@ -1715,199 +2387,50 @@ class Checker:
         self.reached_instances.add(name)
         callee = self.functions[name][0]
         if node.operands is None:
-            contract = contract_match(name, sqlite=self.sqlite)
+            contract = DECLARED.bind_name(name, frozenset({'sqlite'}) if self.sqlite else frozenset())
         else:
             if node.result_type is None:
                 self.unknown('missing-call-type')
+            parameters = [arg for arg in callee.body if arg.tag == 'arg']
+            callers = self.functions.get(self.active[-1], []) if self.active and len(parameters) == len(args) else []
             contract = structured_contract(
                 callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
                 print_safe=self.corpus is not None and self.corpus.print_safe,
                 reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures,
                 default_panic=self.corpus is not None and self.corpus.default_panic,
-                generated_error_return=node.tag == 'call_never_tail' and node.origin == 'error_trace_bookkeeping',
+                intern_pool=self.corpus is not None and self.corpus.intern_pool,
+                caller=callers[0] if callers else None,
+                call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
             )
-            if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
-                caller = self.functions[self.active[-1]][0]
-                parameters = tuple(arg.result_type for arg in callee.body if arg.tag == 'arg')
-                if len(parameters) == len(args):
-                    contract = intern_table_contract(caller.declaration, caller.source_digest, callee.declaration,
-                                                    callee.source_digest, node.result_type, parameters)
-                    if contract is None:
-                        contract = intern_list_contract(caller.declaration, caller.source_digest, callee.declaration,
-                                                        callee.source_digest, node.result_type, parameters)
+            if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
+                                             'allocate-byte-slice', 'free-byte-slice'):
+                provider = interface_provider(args[0]) if args else None
+                if provider is None:
+                    contract = None
+                elif provider.constructor == ALLOCATOR_INTERFACE:
+                    self.requirements.add(('allocator-interface', provider.region, (), ()))
+        if contract and node.operands is not None:
+            receiver = args[0] if args else Value()
+            if contract[1] == 'allocator-deinit':
+                if (not receiver.tokens or receiver.poison or receiver.initialization != 'definite'
+                        or any(token.path or token.region not in state.reviewed_backings for token in receiver.tokens)):
+                    self.unknown('allocator-backing')
+                    return done(Value(poison=True))
+            for argument in args:
+                if isinstance(argument.constant, AllocatorHandle):
+                    bodies = self.functions.get(argument.constant.constructor, ())
+                    if (len(bodies) == 1 and bodies[0].source_digest == DEBUG_ALLOCATOR_SOURCE
+                            and (not argument.tokens or any(token.path or token.region not in state.reviewed_backings
+                                                           for token in argument.tokens))):
+                        self.unknown('allocator-backing')
+                        return done(Value(poison=True))
         if contract:
+            state.word_contents.clear()
             identity, effect, _reason = contract
             self.contracts.add(identity)
             self.contract_instances.add(name)
-            if effect in FALLIBLE_EFFECTS and error_union_call(node):
-                failure = clone_state(state)
-            if effect == 'allocate-byte-slice':
-                size = (args[1].constant if len(args) > 1 and not args[1].poison
-                        and args[1].initialization == 'definite' else None)
-                if type(size) is int and size == 0:
-                    failure = None
-                    return done(Value(length='zero'))
-                if type(size) is not int or size < 0:
-                    self.unknown('allocation-length')
-                    size = None
-                region = fresh(state, 'heap:' + frame + ':' + node.number)
-                state.kind[region] = 'heap'
-                state.byte_regions.add(region)
-                state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
-                                       and args[0].initialization == 'definite' else frozenset())
-                if not state.owner[region]:
-                    self.unknown('allocator-handle')
-                state.extent[region] = 'many'
-                if size is not None:
-                    state.allocation_lengths[region] = size
-                state.status.pop(region, None)
-                state.uncertain.discard(region)
-                return done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
-            if effect == 'free-byte-slice':
-                if len(args) < 2:
-                    self.unknown('missing-effect')
-                    return done(Value())
-                memory = args[1]
-                if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
-                    return done(Value())
-                if (memory.poison or memory.initialization != 'definite' or type(memory.length) is not int or not memory.tokens
-                        or any(state.allocation_lengths.get(token.region) != memory.length for token in memory.tokens)):
-                    self.unknown('free-extent')
-                    return done(Value())
-                owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
-                if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
-                    self.unknown('allocator-handle')
-                    return done(Value())
-                self.free(state, memory, args[0], 'many', state.loc)
-                return done(Value())
-            if effect in ('allocate-one', 'allocate-many'):
-                region = fresh(state, 'heap:' + frame + ':' + node.number)
-                state.kind[region] = 'heap'
-                if byte_type(node.text if node.operands is None else node.result_type or ''):
-                    state.byte_regions.add(region)
-                state.owner[region] = handle_regions(args[0]) if args else frozenset()
-                if not state.owner[region]:
-                    self.unknown('allocator-handle')
-                state.extent[region] = effect.removeprefix('allocate-')
-                state.status.pop(region, None)
-                state.uncertain.discard(region)
-                return done(Value(frozenset([Token(region, (), state.loc)])))
-            if effect in ('free-one', 'free-many'):
-                if len(args) > 1:
-                    self.free(state, args[1], args[0], effect.removeprefix('free-'), state.loc)
-                else:
-                    self.unknown('missing-effect')
-                return done(Value())
-            if effect == 'allocator-handle':
-                handle = args[0] if args else Value(poison=True)
-                if callee.declaration == 'std:heap/ArenaAllocator.zig::@1050':
-                    slots = {token.region for token in handle.tokens}
-                    markers = [marker for marker, slot in state.arena_slots.items() if slot is not None and slot[0] in slots]
-                    if (len(markers) == 1 and not handle.poison and len(handle.tokens) == 1
-                            and (next(iter(handle.tokens)).region, next(iter(handle.tokens)).path) == state.arena_slots[markers[0]]):
-                        handle = dataclasses.replace(handle, constant='arena-handle:' + markers[0])
-                    else:
-                        state.ambiguous_arenas.update(markers)
-                elif (node.operands is not None and self.corpus is not None and self.corpus.reviewed_fixtures
-                      and callee.declaration == 'std:heap/debug_allocator.zig::@14227'
-                      and tuple(arg.result_type for arg in callee.body if arg.tag == 'arg') == (DEBUG_ALLOCATOR_RECEIVER,)
-                      and not handle.poison and handle.initialization == 'definite' and len(handle.tokens) == 1):
-                    token = next(iter(handle.tokens))
-                    if (state.kind.get(token.region) == 'stack' and not token.path
-                            and token.region not in state.status and token.region not in state.uncertain
-                            and not token.region.endswith(SUMMARY)):
-                        handle = dataclasses.replace(handle, constant='debug-allocator')
-                return done(handle)
-            if effect == 'arena-init':
-                marker = 'arena:' + frame + ':' + node.number
-                if marker in state.arena_slots:
-                    state.ambiguous_arenas.add(marker)
-                else:
-                    state.arena_slots[marker] = None
-                return done(Value(constant=marker))
-            if effect == 'allocator-deinit':
-                handles = handle_regions(args[0]) if args else frozenset()
-                if not handles:
-                    self.unknown('allocator-handle')
-                for region, owner in state.owner.items():
-                    if owner & handles:
-                        state.status[region] = state.loc
-                        state.uncertain.discard(region)
-                return done(Value())
-            if effect in ('arena-reset', 'arena-deinit'):
-                receiver = args[0] if args else Value(poison=True)
-                loaded = self.memory_load(state, receiver) if effect == 'arena-reset' else receiver
-                marker = loaded.constant if isinstance(loaded.constant, str) and loaded.constant.startswith('arena:') else None
-                slot = state.arena_slots.get(marker) if marker else None
-                handles = handle_regions(receiver) if effect == 'arena-reset' else frozenset([loaded.origin[0]]) if loaded.origin else frozenset()
-                exact = (marker is not None and slot is not None and marker not in state.ambiguous_arenas
-                         and not state.merges and not loaded.poison and loaded.initialization == 'definite'
-                         and (loaded.origin == slot if effect == 'arena-deinit' else
-                              len(receiver.tokens) == 1 and not receiver.poison
-                              and (next(iter(receiver.tokens)).region, next(iter(receiver.tokens)).path) == slot))
-                if not exact:
-                    self.unknown('arena-origin')
-                for region, owner in state.owner.items():
-                    if owner & handles:
-                        state.status[region] = state.loc
-                        if exact and owner == handles:
-                            state.uncertain.discard(region)
-                        else:
-                            self.unknown('arena-origin')
-                            state.uncertain.add(region)
-                return done(Value())
-            if effect == 'print' and node.operands is None and not print_scope(node.text):
-                self.unknown('contract-scope')
-            if effect == 'print-bytes':
-                if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
-                        or len(args[0].fields) != 1):
-                    self.unknown('print-bytes-provenance')
-                else:
-                    data = args[0].fields[0]
-                    self.use(state, data)
-                    if not data.tokens and data.length not in ('zero', 0):
-                        self.unknown('print-bytes-provenance')
-                return done(Value())
-            if effect in ('print', 'panic'):
-                for arg in args:
-                    self.use(state, arg)
-                return done(Value())
-            if effect == 'observe':
-                return done(Value())
-            if effect == 'reads':
-                for arg in args:
-                    self.use(state, arg)
-                return done(Value())
-            if effect in ('swiss-get', 'swiss-put', 'swiss-deinit'):
-                if node.operands is not None:
-                    no_allocation = effect == 'swiss-put' and self.intern_put_no_allocation(state, args)
-                    value = self.intern_table_effect(state, node, frame, effect, args)
-                    if no_allocation and failure is not None and not value.poison:
-                        failure = None
-                        value = dataclasses.replace(value, exit_kind='success')
-                    return done(value)
-                return done(self.swiss_effect(state, node, frame, effect, args))
-            if effect.startswith('btree-'):
-                return done(self.btree_effect(state, node, frame, effect, args))
-            if effect.startswith('sqlite-'):
-                outcomes = self.sqlite_effect(state, node, frame, effect, args)
-                if failure is not None:
-                    return done(outcomes[0][1])
-                return outcomes
-            if effect.startswith('list-byte-'):
-                value, no_allocation = self.byte_list_effect(state, effect, args)
-                if no_allocation and failure is not None:
-                    failure = None
-                    value = dataclasses.replace(value, exit_kind='success')
-                return done(value)
-            if effect.startswith('intern-names-') or effect.startswith('intern-chunks-'):
-                value, no_allocation = self.intern_list_effect(state, effect, args)
-                if no_allocation and failure is not None:
-                    failure = None
-                    value = dataclasses.replace(value, exit_kind='success')
-                return done(value)
-            if effect.startswith('list-'):
-                return done(self.list_effect(state, node, frame, effect, args))
+            failure = clone_state(state) if effect in FALLIBLE_EFFECTS and error_union_call(node) else None
+            return CONTRACT_EFFECTS[effect](self, ContractCall(state, node, args, frame, callee, effect, failure))
         for argument in args:
             for marker, slot in state.arena_slots.items():
                 if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
@@ -1920,23 +2443,59 @@ class Checker:
         if name in self.active:
             self.unknown('recursive-summary')
             return done(Value(poison=True))
+        if node.operands is not None:
+            parameters = [arg for arg in callee.body if arg.tag == 'arg']
+            if parameters and parameters[0].parameter_index is not None:
+                positions = [arg.parameter_index for arg in parameters]
+                if any(index is None or index >= len(args) for index in positions):
+                    self.unknown('call-argument-position')
+                    return done(Value(poison=True))
+                args = [args[index] for index in positions]
+            elif parameters and len(parameters) != len(args):
+                self.unknown('call-argument-position')
+                return done(Value(poison=True))
         before_loc = state.loc
         frame_id = frame + '/' + node.number
         state.callers.append(Frame(state.env, state.assumptions))
         state.env = {}
         state.assumptions = {}
         self.active.append(name)
+        self.call_sites.append(node)
         self.discharged.add(name)
         normal, errors = self.function(self.functions[name][0], state, args, frame_id)
+        self.call_sites.pop()
         self.active.pop()
         is_fallible = error_union_call(node)
         outcomes = [(self.resume(exit_state, before_loc),
                      dataclasses.replace(result, exit_kind='success') if is_fallible else result)
                     for exit_state, result in normal]
+        if (node.operands is not None and node.result_type == 'mem.Allocator'
+                and callee.declaration == 'std:heap/debug_allocator.zig::@14227'
+                and callee.source_digest == DEBUG_ALLOCATOR_SOURCE and len(parameters) == len(args) == 1):
+            outcomes = [(exit_state, self.allocator_handle_result(callee, parameters[0].result_type, args[0], exit_state, result))
+                        for exit_state, result in outcomes]
         for error in errors:
             result = error.result if error.result.exit_kind == 'error' else Value(exit_kind='error')
             outcomes.append((self.resume(error, before_loc), result))
         return outcomes
+
+    def allocator_handle_result(self, callee: Function, receiver_type: str | None, receiver: Value, state: State, result: Value) -> Value:
+        reviewed_fixture = self.corpus is not None and self.corpus.reviewed_fixtures
+        if receiver_type != DEBUG_ALLOCATOR_RECEIVER and not (reviewed_fixture and receiver_type == RETAINED_DEBUG_ALLOCATOR_RECEIVER):
+            return result
+        if (len(result.fields) != 2 or result.poison or result.initialization != 'definite' or len(receiver.tokens) != 1
+                or receiver.poison or receiver.initialization != 'definite' or result.fields[0].tokens != receiver.tokens):
+            return result
+        table = result.fields[1].constant
+        if not isinstance(table, FunctionTable) or receiver_type is None or not reviewed_debug_table(self.functions, table, receiver_type):
+            return result
+        token, = receiver.tokens
+        marker = ''
+        if (reviewed_fixture and receiver_type == DEBUG_ALLOCATOR_RECEIVER and not token.path
+                and state.kind.get(token.region) == 'stack' and token.region not in state.status
+                and token.region not in state.uncertain and not token.region.endswith(SUMMARY)):
+            marker = 'debug-allocator'
+        return dataclasses.replace(result, constant=CallbackAllocatorHandle(callee.name, marker, callbacks=table.fields))
 
     def resume(self, state: State, loc: Location) -> State:
         frame = state.callers.pop() if state.callers else Frame({})
@@ -1958,7 +2517,8 @@ class Checker:
         if fn.declaration is not None and self.live_after_cache.get(fn.name) is None:
             self.unknown('unsupported-structured-cfg')
         if fn.name not in self.summaries:
-            self.summaries[fn.name] = infer_parameter_return(fn) or infer_ordered_effects(fn)
+            self.summaries[fn.name] = ((infer_parameter_return(fn) or infer_ordered_effects(fn))
+                                       if self.summary_mode == 'patterns' else None)
         summary = self.summaries[fn.name]
         arg_index = 0
         for node in summary.parameters if summary else fn.body:
@@ -1987,13 +2547,16 @@ class Checker:
                 if isinstance(step, ReadThrough):
                     value = self.typed_load(state, value, step.result_type)
                 else:
-                    value = project_field(value, step.field, step.location, frame + ':' + step.site)
+                    value = project_field(value, step.field, step.location, frame + ':' + step.site, step.origin)
                 value = self.bound_tokens(value)
             state.env[summary.result_ref] = value
             leftover = self.instruction(state, summary.terminator, frame, baseline)
         exits = self.exit_stack.pop()
         for exit_state, _ in exits:
             discard_frame(exit_state.memory, frame)
+            for region in tuple(exit_state.word_contents):
+                if region.startswith(frame_stack(frame)):
+                    del exit_state.word_contents[region]
             exit_state.env.clear()
             exit_state.assumptions.clear()
         for remaining in leftover:
@@ -2026,16 +2589,16 @@ class Checker:
                     outcomes = self.call_outputs(current, site, arguments, effect.target, frame)
                 else:
                     if isinstance(effect, WriteEffect):
-                        self.memory_store(current, self.value(current, effect.address), self.value(current, effect.value))
+                        self.store(current, site, self.value(current, effect.address), self.value(current, effect.value))
                         result = Value()
                     elif isinstance(effect, ReadEffect):
                         result = self.typed_load(current, self.value(current, effect.address), effect.result_type)
                     elif isinstance(effect, FieldPointer):
                         result = self.field_address(current, site, self.value(current, effect.base), effect.field, frame)
                     elif isinstance(effect, LocalSlot):
-                        result = stack_address(current, frame, site.number, effect.array)
+                        result = stack_address(current, frame, site, effect.array)
                     else:
-                        result = cast_array(self.value(current, effect.source), effect.array)
+                        result = cast_array(self.value(current, effect.source), site, effect.array)
                     self.bind_result(current, site.number, result)
                     outcomes = [current]
                 for output in outcomes:
@@ -2055,7 +2618,7 @@ class Checker:
                 continue
             state.assumptions.pop(guard.branch.number, None)
             state.loc = instruction_location(guard.branch)
-            for index, seed in self.branch_states(state, guard.branch, guard.predicate):
+            for index, seed in self.branch_states(state, guard.branch, guard.predicate, frame):
                 if not self.visit():
                     continue
                 if (index == 0) == guard.returns_on_true:
@@ -2072,7 +2635,7 @@ class Checker:
             self.drop_dead_ssa(output, guard.site)
         return outputs
 
-    def branch_states(self, state: State, branch: Instruction, predicate: InputOperand | None) -> Iterable[tuple[int, State]]:
+    def branch_states(self, state: State, branch: Instruction, predicate: InputOperand | None, frame: str) -> Iterable[tuple[int, State]]:
         ref = operand_ref(predicate) if predicate is not None else None
         known = self.value(state, predicate) if predicate is not None else Value()
         truth = state.assumptions.get(ref) if ref is not None else None
@@ -2090,6 +2653,13 @@ class Checker:
                 indices = matches
             elif len(cases) < len(branch.arms):
                 indices = (len(cases),)
+        source = None
+        selector = None
+        if cases is not None and self.active:
+            selector = self.dispatch.body(self.active[-1]).source(branch)
+            if selector and selector.tag == 'get_union_tag' and selector.operands:
+                source = operand_ref(selector.operands[0])
+        value = state.env.get(source) if source is not None else None
         for index in indices:
             if conditional and truth is not None and (index == 0) != truth:
                 continue
@@ -2098,6 +2668,32 @@ class Checker:
             seed.result = Value()
             if conditional and ref and truth is None:
                 self.assume(seed, ref, index == 0)
+            if source is not None and value is not None and cases is not None:
+                group = value.constant
+                labels = cases[index] if index < len(cases) else ()
+                grouped = len(labels) > 1 or any(low != high for low, high in labels)
+                if isinstance(group, UnionPayload) and not value.poison and value.initialization == 'definite':
+                    if (selector is None or selector.result_type != group.tag_type
+                            or self.source_type(selector.operands[0]) != group.union_type):
+                        self.unknown('union-discriminant')
+                        seed.env[source] = Value(poison=True)
+                        yield index, seed
+                        continue
+                    remaining = group.in_arm(cases, index)
+                    if not remaining.members:
+                        continue
+                    seed.env[source] = remaining.restrict(value, grouped=grouped)
+                elif grouped:
+                    if isinstance(group, ActiveUnionField) and not value.poison and group.number == number:
+                        arm = branch.arms[index]
+                        capture = arm[0] if arm else None
+                        if (capture and capture.tag == 'agg_field_val' and capture.operands
+                                and operand_ref(capture.operands[0]) == source and capture.union_member is not None
+                                and any(low <= capture.union_member <= high for low, high in labels)):
+                            selected = dataclasses.replace(group, capture=(frame, source, capture.number))
+                            seed.env[source] = dataclasses.replace(value, constant=selected)
+                    else:
+                        seed.env[source] = Value(poison=True)
             yield index, seed
 
     def visit(self) -> bool:
@@ -2243,7 +2839,7 @@ class Checker:
             elif tag in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'):
                 if node.operands is None:
                     functions = re.findall(r"\(function '([^']+)'\)", node.text)
-                    contract = contract_match(functions[-1]) if functions else None
+                    contract = DECLARED.bind_name(functions[-1], frozenset()) if functions else None
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
@@ -2391,11 +2987,15 @@ class Checker:
             state.kind['internal:trace'] = 'internal'
             out = Value(frozenset([Token('internal:trace', (), state.loc)]))
         elif tag in ('alloc', 'ret_ptr'):
-            out = stack_address(state, frame, node.number, array_pointer_type(node.result_type) if tag == 'alloc' else None)
+            out = stack_address(state, frame, node, array_pointer_type(node.result_type) if tag == 'alloc' else None)
         elif tag in ('store', 'store_safe'):
-            self.memory_store(state, get(0), get(1))
+            self.store(state, node, get(0), get(1))
         elif tag == 'load':
-            out = self.typed_load(state, get(1), operands[0])
+            callback = self.dispatch.callback(self.active, self.call_sites, node)
+            out = Value(constant=callback) if callback else self.typed_load(state, get(1), operands[0])
+            if (out.poison and out.origin and not out.tokens and node.result_type in ('[*]u8', '[*]const u8')
+                    and self.loaded_empty_slice_pointer(state, node, get(1), out.origin)):
+                out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
         elif tag == 'wrap_errunion_err':
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='error') if operands else Value(exit_kind='error')
         elif tag == 'unwrap_errunion_err':
@@ -2440,21 +3040,10 @@ class Checker:
                 if (self.active and node.result_type in ('u64', 'usize') and type(integer.constant) is int
                         and 0 <= integer.constant < 2**64 and not integer.poison
                         and integer.initialization == 'definite' and not integer.tokens and not integer.fields):
-                    name = self.active[-1]
-                    if name not in self.result_types:
-                        pending = list(self.functions[name][0].body)
-                        types = {}
-                        while pending:
-                            definition = pending.pop()
-                            types[definition.number] = definition.result_type
-                            for arm in definition.arms:
-                                pending.extend(arm)
-                        self.result_types[name] = types
-                    ref = operand_ref(operands[-1])
-                    source_type = self.result_types[name].get(ref) if ref is not None else operand_type(operands[-1])
+                    source_type = self.source_type(operands[-1])
                     if source_type in ('usize', 'u64'):
                         out = Value(constant=integer.constant)
-            out = cast_array(out, array_pointer_type(node.result_type))
+            out = cast_array(out, node, array_pointer_type(node.result_type))
         elif tag == 'bit_cast':
             if pointer_type(operands[0]):
                 out = get(len(operands) - 1)
@@ -2473,10 +3062,35 @@ class Checker:
                 out = Value(poison=True)
             else:
                 out = base
+        elif node.operands is not None and (tag in ('cmp_vector', 'select', 'reduce', 'array_to_vector', 'splat')
+                                            or tag == 'sub_wrap' and (node.result_type or '').startswith('@Vector(')):
+            out = self.vector(state, node, operands)
+            if out.poison:
+                self.unknown('vector-operands')
+        elif tag == 'errunion_payload_ptr_set' and node.operands is not None:
+            base = get(0)
+            body = self.dispatch.body(self.active[-1]) if self.active else None
+            slot = body.source(node) if body else None
+            field_count = node.payload_fields
+            if (slot and slot.tag == 'ret_ptr' and field_count is not None and field_count <= REGION_LIMIT
+                    and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1
+                    and all(use is node or (use.tag in ('ret_load', 'is_err_ptr', 'is_non_err_ptr') and index == 0)
+                            for use, index in body.uses[slot.number])):
+                token, = base.tokens
+                if not token.path and not token.region.endswith(SUMMARY) and state.kind.get(token.region) == 'stack':
+                    out = Value(frozenset({dataclasses.replace(token, path=(('payload', 0),))}))
+                    undefined = Value(poison=True, initialization='partial')
+                    self.memory_store(state, base, Value(exit_kind='success', poison=True))
+                    self.memory_store(state, out, aggregate((undefined,) * field_count))
+            if not out.tokens:
+                self.unknown('error-union-payload-slot')
+                out = Value(poison=True)
         elif tag in ('ptr_cast', 'addrspace_cast', 'wrap_optional', 'optional_payload', 'optional_payload_ptr', 'error_cast', 'array_to_slice', 'slice_ptr', 'errunion_payload_ptr_set', 'optional_payload_ptr_set', 'union_init', 'splat'):
             out = get(len(operands) - 1)
         elif tag.startswith('struct_field_ptr_index_'):
             out = self.field_address(state, node, get(1), int(tag.rsplit('_', 1)[1]), frame)
+        elif tag == 'struct_field_ptr' and node.field_origin is not None:
+            out = self.field_address(state, node, get(1), node.field_origin.index, frame)
         elif tag in ('struct_field_ptr', 'ptr_elem_ptr', 'slice_elem_ptr'):
             if self.strict and node.number in state.env:
                 self.unknown('loop-borrow-reuse')
@@ -2507,6 +3121,9 @@ class Checker:
                 field = 'field'
                 base = dataclasses.replace(base, poison=base.poison or not valid)
             out = Value(frozenset(Token(t.region, t.path + ((field, index),), state.loc, frame + ':' + node.number) for t in base.tokens), poison=base.poison)
+            if (isinstance(base.constant, WordRange) and type(index) is int and 0 <= index < base.constant.length
+                    and node.result_type in ('*u16', '*const u16')):
+                out.constant = dataclasses.replace(base.constant, start=base.constant.start + index, length=1)
             if tag == 'slice_elem_ptr' and node.operands is not None and base.length == 'zero' and not base.tokens:
                 self.unknown('unknown-provenance')
                 out.poison = True
@@ -2529,7 +3146,19 @@ class Checker:
             else:
                 digits = re.findall(r'\d+', field)
                 index = int(digits[-1]) if digits else -1
-            out = base.fields[index] if 0 <= index < len(base.fields) else Value(poison=base.poison)
+            if isinstance(base.constant, ActiveUnionField):
+                active = base.constant
+                member = node.union_member
+                same_field = index == active.field.index and member == active.number
+                grouped = member is not None and active.capture == (frame, operand_ref(operands[0]), node.number)
+                if (not base.poison and node.result_type == active.field.payload_type and (same_field or grouped)
+                        and self.source_type(operands[0]) == active.union_type and active.field.index < len(base.fields)):
+                    out = base.fields[active.field.index]
+                else:
+                    self.unknown('union-payload')
+                    out = Value(poison=True)
+            else:
+                out = base.fields[index] if 0 <= index < len(base.fields) else Value(poison=base.poison)
             if base.initialization == 'partial':
                 out = dataclasses.replace(out, initialization='partial', poison=True, constant=None)
             if not base.fields:
@@ -2538,6 +3167,11 @@ class Checker:
             if node.operands is not None:
                 callee = node.operands[0] if node.operands else None
                 name = callee.value if callee and callee.kind == 'function' and isinstance(callee.value, str) else None
+                if callee and callee.kind == 'ref':
+                    target = self.value(state, callee)
+                    if (isinstance(target.constant, FunctionPointer) and not target.poison
+                            and target.initialization == 'definite' and self.source_type(callee) == target.constant.pointer_type):
+                        name = target.constant.target
                 args = [self.value(state, operand) for operand in node.operands[1:]]
             else:
                 name = None
@@ -2578,7 +3212,7 @@ class Checker:
                 self.unknown('unsupported:' + tag)
                 return [state]
             branches = []
-            for index, seed in self.branch_states(state, node, operands[0] if operands else None):
+            for index, seed in self.branch_states(state, node, operands[0] if operands else None, frame):
                 for output in self.walk([seed], node.arms[index], frame, baseline):
                     if not output.flow:
                         output.env[node.number] = Value()
@@ -2620,7 +3254,7 @@ class Checker:
             previous = None
             exits = []
             site = 'loop:' + frame + ':' + node.number
-            for _ in range(32 if limit is None else min(limit, self.visit_budget + 1)):
+            for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
                 for head_state in head:
@@ -2647,6 +3281,9 @@ class Checker:
                         break
                     if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
                         self.bound_returns(frame)
+                    head = backedges
+                    continue
+                if iteration == 0 and len(produced) == len(backedges) == 1:
                     head = backedges
                     continue
                 widen_loop(head + backedges)
@@ -2710,7 +3347,19 @@ class Checker:
             if not zero_length and not destination.tokens:
                 self.unknown('unknown-provenance')
             if not zero_length:
+                update = self.word_write(state, destination, get(1)) if (node.operands is not None
+                    and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
+                self.invalidate_raw_storage(state, destination)
                 self.use(state, destination, write=True)
+                if update:
+                    region, field, words = update
+                    view = destination.constant
+                    assert isinstance(view, WordRange)
+                    for index in range(view.start, view.start + view.length):
+                        cell = field + (('elem', index),)
+                        if (region, cell) in state.memory:
+                            write_cell(state.memory, region, cell, Value())
+                    state.word_contents[region] = field, words
             if tag in ('memset', 'memset_safe') and not zero_length:
                 for token in destination.tokens:
                     if token.region in state.byte_regions:
@@ -2722,6 +3371,18 @@ class Checker:
                     self.unknown('unknown-provenance')
                 self.use(state, source)
                 content = copied_content(state, source)
+                pending = [content]
+                while pending:
+                    part = pending.pop()
+                    if isinstance(part.constant, (ActiveUnionField, UnionPayload)):
+                        self.unknown('union-storage-copy')
+                        content = Value(content.tokens, poison=True)
+                        break
+                    if isinstance(part.constant, ObservedByteCount) or isinstance(part.length, ObservedByteCount):
+                        self.unknown('byte-count-storage-copy')
+                        content = Value(content.tokens, poison=True)
+                        break
+                    pending.extend(part.fields)
                 if ((content.poison or content.initialization == 'partial')
                         and not all(token.region in state.byte_regions for token in destination.tokens)):
                     self.unknown('memory-copy')
@@ -2740,13 +3401,40 @@ class Checker:
                 length = 'zero' if length == 0 else length
             else:
                 length = 'unknown' if node.operands is not None else out.length
-            out = Value(out.tokens, poison=out.poison, length=length)
+            view = out.constant
+            if (not isinstance(view, WordRange) or type(size.constant) is not int or size.poison
+                    or size.initialization != 'definite' or not 0 <= size.constant <= view.length
+                    or node.result_type not in ('[]u16', '[]const u16')):
+                view = None
+            else:
+                view = dataclasses.replace(view, length=size.constant)
+            out = Value(out.tokens, poison=out.poison, length=length, constant=view)
+            if (length == 'zero' and out.poison and node.result_type in ('[]u8', '[]const u8')
+                    and node.operands and len(node.operands) == 2 and self.source_type(node.operands[1]) == 'usize'
+                    and not size.tokens and not size.fields):
+                pointer = self.empty_slice_pointer(state, node)
+                if pointer and pointer.pointer_type == '[*]' + node.result_type[2:]:
+                    out = Value(length='zero')
             if byte_type(operands[0]):
                 for token in out.tokens:
                     state.byte_regions.add(token.region)
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+            if tag == 'ptr_add' and base.poison and node.operands and len(node.operands) == 2:
+                index = get(2)
+                if (type(index.constant) is int and index.constant == 0 and not index.poison
+                        and index.initialization == 'definite' and not index.tokens and not index.fields
+                        and self.source_type(node.operands[1]) == 'usize'):
+                    pointer = self.empty_slice_pointer(state, node)
+                    if pointer and pointer.pointer_type == node.result_type:
+                        out = Value(poison=True, constant=pointer)
+            if tag == 'ptr_add' and isinstance(base.constant, WordRange) and node.result_type in ('[*]u16', '[*]const u16'):
+                index = get(2)
+                view = base.constant
+                if (type(index.constant) is int and not index.poison and index.initialization == 'definite'
+                        and 0 <= index.constant <= view.length):
+                    out.constant = dataclasses.replace(view, start=view.start + index.constant, length=view.length - index.constant)
             if (tag == 'ptr_add' and node.operands is not None and node.result_type in ('[*]u8', '[*]const u8')
                     and len(base.tokens) == 1):
                 index = get(2)
@@ -2802,39 +3490,141 @@ class Checker:
             if tag == 'legalize_vec_store_elem':
                 pointer = Value(frozenset(element(t) for t in pointer.tokens), poison=pointer.poison)
             self.memory_store(state, pointer, get(2 if tag == 'legalize_vec_store_elem' else 1))
-        elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr', 'set_union_tag'):
-            self.use(state, get(0), write=tag == 'set_union_tag')
+        elif tag in ('is_err_ptr', 'is_non_err_ptr') and node.operands is not None:
+            pointer = get(0)
+            wrapped = self.memory_load(state, pointer)
+            if (not pointer.poison and pointer.initialization == 'definite' and not wrapped.poison
+                    and wrapped.initialization == 'definite' and wrapped.exit_kind in ('success', 'error')):
+                out = Value(constant=(wrapped.exit_kind == 'error') == (tag == 'is_err_ptr'))
+        elif tag == 'set_union_tag':
+            pointer = get(0)
+            field = node.union_field
+            stored = Value(poison=True)
+            if (field and field.index < REGION_LIMIT and len(pointer.tokens) == 1 and not pointer.poison
+                    and pointer.initialization == 'definite' and node.operands and node.operands[1].kind == 'constant'):
+                token, = pointer.tokens
+                literal = node.operands[1]
+                pointer_type_name = self.source_type(node.operands[0]) or ''
+                if (state.kind.get(token.region) == 'stack' and token.region not in state.status
+                        and token.region not in state.uncertain and not token.region.endswith(SUMMARY)
+                        and all(kind in ('field', 'payload') and type(index) is int for kind, index in token.path)
+                        and pointer_type_name.startswith('*') and type(literal.value) is int and literal.type_name):
+                    active = ActiveUnionField(pointer_type_name[1:], literal.value, literal.type_name, field)
+                    fields = (Value(poison=True),) * (field.index + 1)
+                    stored = Value(fields=fields, constant=active, poison=field.payload_type != 'void')
+            if stored.constant is None:
+                self.unknown('unsupported:set_union_tag')
+            self.memory_store(state, pointer, stored)
+        elif tag == 'get_union_tag' and isinstance((base := get(0)).constant, (ActiveUnionField, UnionPayload)):
+            active = base.constant
+            if (active.tag_type == node.result_type and self.source_type(operands[0]) == active.union_type
+                    and base.initialization == 'definite' and not base.poison):
+                number = active.number if isinstance(active, ActiveUnionField) else None
+                out = Value(constant=NamedUnionTag(active.tag_type, number))
+            else:
+                self.unknown('union-discriminant')
+                out = Value(poison=True)
+        elif tag == 'is_named_enum_value' and node.operands and len(node.operands) == 1 and self.active:
+            source = self.dispatch.body(self.active[-1]).source(node)
+            if source and source.tag == 'get_union_tag' and node.result_type == 'bool':
+                value = state.env.get(source.number)
+                if (value and isinstance(value.constant, NamedUnionTag) and value.constant.tag_type == source.result_type
+                        and not value.poison and value.initialization == 'definite' and not value.tokens and not value.fields):
+                    out = Value(constant=True)
+        elif tag in ('is_non_err_ptr', 'is_err_ptr', 'is_non_null_ptr', 'is_null_ptr', 'unwrap_errunion_err_ptr'):
+            self.use(state, get(0))
         elif tag == 'int_from_ptr':
-            out = Value()
+            pointer = get(0)
+            if (isinstance(pointer.constant, AddressAlignment) and pointer.tokens and not pointer.poison
+                    and pointer.initialization == 'definite' and all(not token.path for token in pointer.tokens)):
+                out = Value(constant=pointer.constant)
+        elif tag == 'field_parent_ptr' and node.field_origin is not None:
+            field = get(0)
+            witness = field.constant
+            if (isinstance(witness, ProjectedField) and witness.origin == node.field_origin and len(field.tokens) == 1
+                    and not field.poison and field.initialization == 'definite'):
+                token, = field.tokens
+                if (token.path[-1:] == (('field', witness.origin.index),) and not token.region.endswith(SUMMARY)
+                        and token not in state.suspended):
+                    out = Value(frozenset({Token(token.region, token.path[:-1], witness.parent_borrow, witness.parent_identity)}))
+            if not out.tokens:
+                self.unknown('field-parent-provenance')
+                out.poison = True
         elif tag in ('ptr_from_int', 'assembly', 'field_parent_ptr', 'atomic_rmw', 'cmpxchg_strong', 'cmpxchg_weak'):
             self.unknown('unsupported:' + tag)
             out.poison = True
         elif tag in ('add_with_overflow', 'sub_with_overflow', 'mul_with_overflow', 'shl_with_overflow'):
             out.fields = (Value(), Value())
+            shape = re.fullmatch(r'struct \{ ([ui](?:size|[0-9]{1,5})), u1 \}', node.result_type or '')
+            bounds = integer_bounds(shape[1]) if shape and tag != 'shl_with_overflow' else None
+            values = [get(0), get(1)]
+            if (bounds is not None and len(operands) == 2 and all(self.source_type(op) == shape[1] for op in operands)
+                    and all(type(v.constant) is int and v.initialization == 'definite' and not v.poison
+                            and not v.tokens and not v.fields and bounds[0] <= v.constant <= bounds[1] for v in values)):
+                arithmetic = {'add_with_overflow': operator.add, 'sub_with_overflow': operator.sub,
+                              'mul_with_overflow': operator.mul}[tag]
+                exact = arithmetic(values[0].constant, values[1].constant)
+                out = aggregate((Value(constant=wrap_integer(exact, bounds)),
+                                 Value(constant=int(not bounds[0] <= exact <= bounds[1]))))
         elif tag == 'slice_len':
             value = get(len(operands) - 1)
             if value.poison:
                 self.unknown('unknown-provenance')
             length = 0 if value.length == 'zero' else value.length
-            out = Value(constant=length if type(length) is int and not value.poison and value.initialization == 'definite' else None)
-        elif tag == 'shr' and node.operands is not None and node.result_type == 'usize':
-            left, shift = get(0), get(1)
-            if (not left.poison and not shift.poison and left.initialization == shift.initialization == 'definite'
-                    and type(left.constant) is int and type(shift.constant) is int
-                    and 0 <= left.constant < 2**64 and 0 <= shift.constant < 64):
-                out = Value(constant=left.constant >> shift.constant)
-        elif tag in ('add_safe', 'sub_safe') and node.operands is not None and node.result_type == 'usize':
-            left, right = get(0), get(1)
-            if all(type(value.constant) is int and not value.poison and value.initialization == 'definite'
-                   and 0 <= value.constant < 2**64 for value in (left, right)):
-                result = left.constant + right.constant if tag == 'add_safe' else left.constant - right.constant
-                if 0 <= result < 2**64:
-                    out = Value(constant=result)
+            out = Value(constant=length if (type(length) is int or isinstance(length, ObservedByteCount)) and not value.poison and value.initialization == 'definite' else None)
+        elif (node.operands is not None and node.result_type
+              and (tag == 'clz' or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
+                   and node.result_type.startswith('u'))):
+            widths = [unsigned_width(self.source_type(operand)) for operand in operands]
+            width = widths[0] if widths else 0
+            if tag == 'clz':
+                typed = len(widths) == 1 and node.result_type == f'u{width.bit_length()}'
+            else:
+                typed = (len(widths) == 2 and width == unsigned_width(node.result_type)
+                         and (widths[1] > 0 if tag in ('shl', 'shr') else widths[1] == width))
+            if width and typed:
+                values = [self.value(state, operand) for operand in operands]
+                limit = 1 << width
+                if all(type(v.constant) is int and v.initialization == 'definite' and not v.poison
+                       and not v.tokens and not v.fields and 0 <= v.constant < (1 << bits)
+                       for v, bits in zip(values, widths)):
+                    left = values[0].constant
+                    if tag == 'clz':
+                        out = Value(constant=width - left.bit_length())
+                    else:
+                        right = values[1].constant
+                        if tag == 'shl' and right < width:
+                            out = Value(constant=(left << right) % limit)
+                        elif tag == 'shr' and right < width:
+                            out = Value(constant=left >> right)
+                        elif tag == 'div_trunc' and right:
+                            out = Value(constant=left // right)
+                        elif tag == 'mul_safe' and left * right < limit:
+                            out = Value(constant=left * right)
+                        elif tag == 'add_safe' and left + right < limit:
+                            out = Value(constant=left + right)
+                        elif tag == 'sub_safe' and left >= right:
+                            out = Value(constant=left - right)
         elif tag in SCALAR_TAGS:
-            out = self.scalar(state, tag, operands)
+            out = self.scalar(state, tag, operands, node.result_type)
+            if tag in ('cmp_gte', 'bit_or'):
+                out = self.copy_alias_check(state, node, out, frame)
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True
+        if isinstance(out.constant, NamedCallbackSlot) and not tag.startswith('struct_field_ptr'):
+            out = dataclasses.replace(out, constant=None)
+        if (isinstance(out.constant, AddressAlignment)
+                and tag not in ('alloc', 'int_from_ptr', 'ptr_cast', 'load', 'struct_field_val', 'agg_field_val',
+                                'wrap_optional', 'optional_payload', 'wrap_errunion_payload', 'unwrap_errunion_payload')):
+            out = dataclasses.replace(out, constant=None)
+        if (isinstance(out.constant, WordRange) and not tag.startswith('struct_field_ptr')
+                and tag not in ('load', 'ptr_cast', 'ptr_add', 'ptr_elem_ptr', 'slice_elem_ptr', 'slice')):
+            out = dataclasses.replace(out, constant=None)
+        if (isinstance(out.constant, ProjectedField) and not tag.startswith('struct_field_ptr')
+                and tag not in ('load', 'ptr_cast', 'wrap_optional', 'optional_payload', 'wrap_errunion_payload',
+                                'unwrap_errunion_payload', 'struct_field_val', 'agg_field_val')):
+            out = dataclasses.replace(out, constant=None)
         self.bind_result(state, node.number, out)
         return [state]
 
@@ -2849,7 +3639,25 @@ class Checker:
     def field_address(self, state: State, node: Instruction, base: Value, field: int, frame: str) -> Value:
         if self.strict and node.number in state.env:
             self.unknown('loop-borrow-reuse')
-        return project_field(base, field, state.loc, frame + ':' + node.number)
+        projected = project_field(base, field, state.loc, frame + ':' + node.number, node.field_origin)
+        table = base.constant
+        if (isinstance(table, FunctionTable) and table.declaration and 0 <= field < len(table.fields)
+                and node.operands and self.source_type(node.operands[0]) == table.pointer_type
+                and node.result_type == '*const ' + table.fields[field].pointer_type
+                and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
+            token, = base.tokens
+            if not token.path and token.region == 'global:decl:' + table.declaration:
+                projected.constant = NamedCallbackSlot(table.declaration, field, table.fields[field])
+        array = array_pointer_type(node.result_type)
+        if (array and array[1] == 'u16' and array[0] <= 64 and self.active
+                and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
+            source = self.dispatch.body(self.active[-1]).source(node)
+            parent, = base.tokens
+            if (source and source.tag == 'alloc' and not parent.path and state.kind.get(parent.region) == 'stack'
+                    and projected.constant is None):
+                token, = projected.tokens
+                projected.constant = WordRange(token.path, array[0], 0, array[0])
+        return projected
 
     def bind_result(self, state: State, number: str, out: Value) -> None:
         if len(state.kind) > REGION_LIMIT:
@@ -2878,6 +3686,8 @@ class Checker:
         if len(states) <= 1:
             self.peak_alternatives = max(self.peak_alternatives, len(states))
             return states
+        if len(states) > self.alternatives:
+            discard_unreferenced_rows(states)
         unique = {}
         cache: CanonicalCache = {}
         for state in states:
@@ -2939,6 +3749,57 @@ class Checker:
         return result
 
 
+CONTRACT_EFFECTS = {
+    'allocate-byte-slice': Checker.contract_allocate_byte_slice,
+    'free-byte-slice': Checker.contract_free_byte_slice,
+    'allocate-one': Checker.contract_allocate,
+    'allocate-many': Checker.contract_allocate,
+    'free-one': Checker.contract_free,
+    'free-many': Checker.contract_free,
+    'allocator-handle': Checker.contract_allocator_handle,
+    'arena-handle': Checker.contract_allocator_handle,
+    'arena-init': Checker.contract_arena_init,
+    'allocator-deinit': Checker.contract_allocator_deinit,
+    'arena-reset': Checker.contract_arena_release,
+    'arena-deinit': Checker.contract_arena_release,
+    'print': Checker.contract_print,
+    'print-bytes': Checker.contract_print_bytes,
+    'panic': Checker.contract_reads,
+    'reads': Checker.contract_reads,
+    'observe': Checker.contract_observe,
+    'swiss-get': Checker.contract_swiss,
+    'swiss-put': Checker.contract_swiss,
+    'swiss-deinit': Checker.contract_swiss,
+    'btree-get': Checker.contract_btree,
+    'btree-put': Checker.contract_btree,
+    'btree-clear': Checker.contract_btree,
+    'sqlite-open': Checker.contract_sqlite,
+    'sqlite-prepare': Checker.contract_sqlite,
+    'sqlite-close': Checker.contract_sqlite,
+    'sqlite-step': Checker.contract_sqlite,
+    'sqlite-reset': Checker.contract_sqlite,
+    'sqlite-finalize': Checker.contract_sqlite,
+    'sqlite-parameter-name': Checker.contract_sqlite,
+    'sqlite-column': Checker.contract_sqlite,
+    'list-byte-append': Checker.contract_byte_list,
+    'list-byte-deinit': Checker.contract_byte_list,
+    'intern-names-grow': Checker.contract_intern_list,
+    'intern-names-push': Checker.contract_intern_list,
+    'intern-names-pop': Checker.contract_intern_list,
+    'intern-names-deinit': Checker.contract_intern_list,
+    'intern-chunks-append': Checker.contract_intern_list,
+    'intern-chunks-deinit': Checker.contract_intern_list,
+    'list-grow': Checker.contract_list,
+    'list-append': Checker.contract_list,
+    'list-add': Checker.contract_list,
+    'list-push': Checker.contract_list,
+    'list-slot': Checker.contract_list,
+    'list-pop': Checker.contract_list,
+    'list-storage': Checker.contract_list,
+    'list-deinit': Checker.contract_list,
+}
+
+
 PRINT_ARGUMENT = re.compile(r'(?:[ui]\d+|f\d+|usize|isize|bool|comptime_int|comptime_float|\[(?::0)?\](?:const )?u8|\*const \[\d+(?::0)?\]u8)')
 
 
@@ -2956,6 +3817,7 @@ type Memory = dict[tuple[str, Path], Value]
 
 
 SUMMARY = '#0'
+ALLOCATOR_INTERFACE = 'allocator-interface'
 MANY: Literal['many'] = 'many'
 CURRENT = 2
 POINTER_BYTES = 8
@@ -2976,6 +3838,8 @@ def widen_min(left: Count, right: Count) -> Count:
 
 
 def widen_loop(states: list[State]):
+    for state in states:
+        state.word_contents.clear()
     cache: CanonicalCache = {}
     keys = {key for state in states for key in state.lists}
     for key in keys:
@@ -3017,12 +3881,17 @@ def rename_token(token: Token, old: str, new: str) -> Token:
 
 
 def rename_value(value: Value, old: str, new: str) -> Value:
-    if not value.fields and not (value.origin and value.origin[0] == old) and not any(t.region == old for t in value.tokens):
+    count_changes = isinstance(value.constant, ObservedByteCount) and value.constant.region in (old, new)
+    length_changes = isinstance(value.length, ObservedByteCount) and value.length.region in (old, new)
+    if not value.fields and not (value.origin and value.origin[0] == old) and not any(t.region == old for t in value.tokens) and not count_changes and not length_changes:
         return value
     tokens = frozenset(Token(new, t.path, t.borrow, t.identity) if t.region == old else t for t in value.tokens)
     fields = tuple(rename_value(field, old, new) for field in value.fields)
     origin = (new, value.origin[1]) if value.origin and value.origin[0] == old else value.origin
-    return Value(tokens, fields, origin, value.poison, value.exit_kind, value.length, value.constant, value.initialization, value.array)
+    length = value.length
+    if length_changes:
+        length = 'unknown'
+    return Value(tokens, fields, origin, value.poison, value.exit_kind, length, None if count_changes else value.constant, value.initialization, value.array)
 
 
 def rename_region(state: State, old: str, new: str):
@@ -3071,6 +3940,14 @@ def rename_region(state: State, old: str, new: str):
         state.uncertain.add(new)
     state.status.pop(old, None)
     state.uncertain.discard(old)
+    reviewed = old in state.reviewed_backings
+    state.reviewed_backings.discard(old)
+    if existed or new.endswith(SUMMARY):
+        state.reviewed_backings.discard(new)
+    elif reviewed:
+        state.reviewed_backings.add(new)
+    state.word_contents.pop(old, None)
+    state.word_contents.pop(new, None)
     if old in state.kind:
         state.kind[new] = state.kind.pop(old)
     state.owner = {(new if region == old else region): frozenset(new if handle == old else handle for handle in handles)
@@ -3078,7 +3955,24 @@ def rename_region(state: State, old: str, new: str):
     if old in state.extent:
         extent = state.extent.pop(old)
         state.extent[new] = extent if state.extent.get(new, extent) == extent else 'mixed'
+    for region, provider in tuple(state.allocation_providers.items()):
+        if provider is None:
+            continue
+        if existed and provider.region in (old, new):
+            state.allocation_providers[region] = None
+        elif provider.region == old:
+            state.allocation_providers[region] = dataclasses.replace(provider, region=new)
+    if old in state.allocation_providers or (existed and new in state.allocation_providers):
+        provider = state.allocation_providers.pop(old, None)
+        if existed and state.allocation_providers.get(new) != provider:
+            provider = None
+        state.allocation_providers[new] = provider
+    for allocation, count in tuple(state.allocation_lengths.items()):
+        if isinstance(count, ObservedByteCount) and count.region in (old, new):
+            del state.allocation_lengths[allocation]
     old_length = state.allocation_lengths.pop(old, None)
+    if isinstance(old_length, ObservedByteCount):
+        old_length = None
     if not existed:
         if old_length is not None:
             state.allocation_lengths[new] = old_length
@@ -3185,7 +4079,7 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
         parent = load_cell(memory, region, path[:-1])
         length = 0 if parent.length == 'zero' else parent.length
         return Value(poison=parent.poison, initialization=parent.initialization,
-                     constant=length if type(length) is int and not parent.poison and parent.initialization == 'definite' else None)
+                     constant=length if (type(length) is int or isinstance(length, ObservedByteCount)) and not parent.poison and parent.initialization == 'definite' else None)
     if any(kind == 'elem' for kind, _ in path):
         cells = [value for (cell_region, cell_path), value in memory.items()
                  if cell_region == region and len(cell_path) == len(path)
@@ -3217,7 +4111,7 @@ def read_cell(memory: Memory, region: str, path: Path) -> Value:
     return aggregate(fields)
 
 
-def write_cell(memory: Memory, region: str, path: Path, value: Value):
+def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_type: str | None = None):
     for key in [key for key in memory if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path]:
         del memory[key]
     store_tree(memory, region, path, value)
@@ -3227,8 +4121,22 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value):
         if old is None:
             continue
         step = path[depth]
-        if step == ('slice', 'len'):
+        if isinstance(old.constant, ActiveUnionField):
+            active = old.constant
+            if depth == len(path) - 1 and step == ('field', active.field.index) and store_type == active.field.payload_type:
+                fields = (*old.fields[:-1], value)
+                memory[(region, ancestor)] = Value(value.tokens, fields, constant=active, poison=value.poison,
+                                                    initialization=value.initialization)
+            else:
+                fields = tuple(Value(poison=True) for _ in old.fields)
+                for key in [key for key in memory if key[0] == region and key[1][:depth] == ancestor and len(key[1]) > depth]:
+                    del memory[key]
+                store_tree(memory, region, ancestor, Value(old.tokens | value.tokens, fields, poison=True))
+        elif step == ('slice', 'len'):
             memory[(region, ancestor)] = dataclasses.replace(old, length='unknown')
+        elif step == ('payload', 0) and old.exit_kind == 'success':
+            payload = read_cell(memory, region, ancestor + (step,))
+            memory[(region, ancestor)] = dataclasses.replace(payload, exit_kind='success')
         elif step[0] == 'field' and isinstance(step[1], int) and step[1] < len(old.fields):
             fields = tuple(read_cell(memory, region, ancestor + (('field', i),)) for i in range(len(old.fields)))
             rebuilt = aggregate(fields)
@@ -3261,7 +4169,7 @@ def frame_stack(frame: str) -> tuple[str, str]:
     return ('stack:' + frame + ':', 'stack:' + frame + '/')
 
 
-def collect_unreachable_stack(state: State, pending: Value) -> None:
+def referenced_regions(state: State, pending: Value) -> set[str]:
     reachable = {region for region, _ in state.memory}
     values = [pending, state.result, *state.env.values(), *state.memory.values()]
     for frame in state.callers:
@@ -3287,15 +4195,43 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
         if summary.entries is not None:
             reachable.update(entry.token.region for entry in summary.entries if entry.token is not None)
     reachable.update(slot[0] for slot in state.arena_slots.values() if slot is not None)
+    return reachable
+
+
+def discard_unreferenced_rows(states: list[State]) -> None:
+    collected_sites: set[str] = set()
+    for state in states:
+        expired = {region for region in state.status if state.kind.get(region) == 'sqlite-row'
+                   and region not in state.uncertain and not region.endswith(SUMMARY)}
+        if expired:
+            for region in expired - referenced_regions(state, state.result):
+                del state.kind[region]
+                del state.status[region]
+                state.owner.pop(region, None)
+                state.suspended = {t: suspension for t, suspension in state.suspended.items() if t.region != region}
+                collected_sites.add(region.rsplit('#', 1)[0])
+    for source in collected_sites:
+        if any(generations(state, source) for state in states):
+            continue
+        latest = max(state.generation.get(source, 0) for state in states)
+        for state in states:
+            state.generation[source] = latest
+
+
+def collect_unreachable_stack(state: State, pending: Value) -> None:
+    reachable = referenced_regions(state, pending)
     unreachable = {region for region, kind in state.kind.items() if kind == 'stack' and region not in reachable}
     if not unreachable:
         return
     for region in unreachable:
+        state.reviewed_backings.discard(region)
+        state.word_contents.pop(region, None)
         del state.kind[region]
         state.status.pop(region, None)
         state.owner.pop(region, None)
         state.extent.pop(region, None)
         state.allocation_lengths.pop(region, None)
+        state.allocation_providers.pop(region, None)
     state.byte_regions.difference_update(unreachable)
     state.uncertain.difference_update(unreachable)
     state.suspended = {token: at for token, at in state.suspended.items() if token.region not in unreachable}
@@ -3361,6 +4297,12 @@ def join_status(states: list[State]) -> tuple[dict[str, Location], set[str]]:
         dead = [index for index, state in enumerate(states) if region in state.status]
         if len(dead) < len(states):
             slots = {slot for aliases, _ in references_by_state for slot in aliases.get(region, ())}
+            if (all(states[i].kind.get(region) == 'sqlite-statement' and region not in states[i].uncertain for i in dead)
+                    and all(region in state.status or (region not in state.kind and region not in aliases
+                                                       and not any(opaque_covers(slot, hidden) for slot in slots for hidden in opaque))
+                            for state, (aliases, opaque) in zip(states, references_by_state, strict=True))):
+                status[region] = min(states[i].status[region] for i in dead)
+                continue
             reachable = any(
                 region in references_by_state[index][0]
                 or any(opaque_covers(slot, opaque) for slot in slots for opaque in references_by_state[index][1])
@@ -3401,10 +4343,18 @@ def merge_into(target: State, other: State):
             present = left if left is not None else right
             assert present is not None
             target.memory[key] = dataclasses.replace(present, initialization='partial', constant=None)
+    for region in target.allocation_providers.keys() | other.allocation_providers.keys():
+        if region not in target.kind:
+            target.allocation_providers[region] = other.allocation_providers[region]
+        elif region in other.kind and (region not in target.allocation_providers or region not in other.allocation_providers
+                                       or target.allocation_providers[region] != other.allocation_providers[region]):
+            target.allocation_providers[region] = None
     target.kind.update(other.kind)
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     intersect_facts(target.allocation_lengths, other.allocation_lengths)
+    target.reviewed_backings.intersection_update(other.reviewed_backings)
+    intersect_facts(target.word_contents, other.word_contents)
     intersect_facts(target.byte_contents, other.byte_contents)
     intersect_facts(target.list_storage, other.list_storage)
     for site, count in other.generation.items():
@@ -3495,8 +4445,8 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
                          tuple(sorted(summary.tables)), summary.empty, repr(summary.entries),
                          repr(summary.table_shape)) for key, summary in state.maps.items()))
     return (tuple(sorted(state.status.items())), tuple(sorted(state.uncertain)), tuple(sorted(state.kind.items())),
-            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_lengths.items())),
-            tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
+            tuple(sorted((region, tuple(sorted(owner))) for region, owner in state.owner.items())), tuple(sorted(state.extent.items())), tuple(sorted(state.allocation_providers.items())), tuple(sorted(state.allocation_lengths.items())),
+            tuple(sorted(state.reviewed_backings)), tuple(sorted(state.word_contents.items())), tuple(sorted(state.byte_contents.items())), tuple(sorted(state.generation.items())),
             tuple(sorted(state.assumptions.items())) if soft else (),
             tuple(sorted(state.byte_regions)), tuple(sorted((k, repr(v)) for k, v in state.arena_slots.items())),
             tuple(sorted(state.ambiguous_arenas)), state.flow, canonical(state.result, cache),
@@ -3508,7 +4458,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
 
 FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
                               'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
-                              'sqlite-column', 'sqlite-dupe'))
+                              'sqlite-column'))
 
 
 def error_union_call(node: Instruction) -> bool:

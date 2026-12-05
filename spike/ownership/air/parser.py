@@ -20,10 +20,23 @@ class ExternalFunction:
     declaration_sha256: str
 
 
+@dataclasses.dataclass(frozen=True, order=True)
+class FunctionPointer:
+    target: str
+    pointer_type: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class FunctionTable:
+    pointer_type: str
+    fields: tuple[FunctionPointer, ...]
+    declaration: str = ''
+
+
 @dataclasses.dataclass(frozen=True)
 class Operand:
     kind: str
-    value: str | int | bool | None | ExternalFunction | tuple[Operand, ...]
+    value: str | int | bool | None | ExternalFunction | FunctionTable | tuple[Operand, ...]
     type_name: str | None = None
 
 
@@ -58,6 +71,24 @@ class IntegerCast:
 type SwitchCases = tuple[tuple[tuple[int, int], ...], ...]
 
 
+@dataclasses.dataclass(frozen=True, order=True)
+class FieldOrigin:
+    container: str
+    index: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CompareExchangeOrder:
+    success: str
+    failure: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
+class UnionField:
+    index: int
+    payload_type: str
+
+
 @dataclasses.dataclass
 class Instruction:
     number: str
@@ -71,6 +102,14 @@ class Instruction:
     origin: str | None = None
     switch_cases: SwitchCases | None = None
     integer_cast: IntegerCast | None = None
+    field_origin: FieldOrigin | None = None
+    parameter_index: int | None = None
+    payload_fields: int | None = None
+    vector_operation: str | None = None
+    alignment_bytes: int | None = None
+    atomic_order: CompareExchangeOrder | None = None
+    union_field: UnionField | None = None
+    union_member: int | None = None
 
 
 @dataclasses.dataclass
@@ -83,6 +122,7 @@ class Function:
     source_digest: str | None = None
     unsupported_identity: bool = False
     binding: DefinitionBinding | None = None
+    target: str | None = None
 
     @property
     def body(self) -> list[Instruction]:

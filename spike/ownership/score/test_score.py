@@ -89,7 +89,7 @@ class OutcomeTest(unittest.TestCase):
 class PinTest(unittest.TestCase):
     def test_an_empty_selection_fails(self) -> None:
         with self.assertRaisesRegex(score.ScoreError, 'no cases selected'):
-            score.score([], lambda case: [], 1)
+            score.score([], lambda case: [], 1, verify=score.verify_source, key=score.build_key)
 
     def test_an_empty_corpus_fails(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -118,7 +118,7 @@ class PinTest(unittest.TestCase):
             files.source.write_text('pub fn main() void { }\n')
             ran = []
             with self.assertRaisesRegex(score.ScoreError, 'source does not match its pin'):
-                score.score(cases, lambda case: ran.append(case) or [], 1)
+                score.score(cases, lambda case: ran.append(case) or [], 1, verify=score.verify_source, key=score.build_key)
             self.assertEqual(ran, [])
 
 
@@ -136,11 +136,11 @@ class RunTest(unittest.TestCase):
             def check(cases: list[score.Case]) -> list[score.Record]:
                 if cases == [independent]:
                     return [score.case_record(independent, root='main', verdict='accepted')]
-                return score.check_build(cases, compiler, files.root, 100)
+                return score.check_build(cases, score.LiveBuilds(compiler, None), files.root, 100)
 
             diagnostics = io.StringIO()
             with contextlib.redirect_stderr(diagnostics):
-                rows, summary = score.score([first, sibling, independent], check, 1)
+                rows, summary = score.score([first, sibling, independent], check, 1, verify=score.verify_source, key=score.build_key)
             self.assertEqual(diagnostics.getvalue(), '')
             self.assertEqual([(r.id, r.root, r.verdict, r.reasons) for r in rows], [
                 (first.id, '-', 'unproven', ('compile:error',)),
@@ -164,7 +164,7 @@ class RunTest(unittest.TestCase):
                 raise score.ScoreError('first case fails')
 
             with self.assertRaisesRegex(score.ScoreError, 'first case fails'):
-                score.score(cases, check, 1)
+                score.score(cases, check, 1, verify=score.verify_source, key=score.build_key)
             self.assertLess(len(started), len(cases))
 
     def test_sibling_entries_share_compilation_but_retain_individual_judgments(self) -> None:
@@ -178,7 +178,7 @@ class RunTest(unittest.TestCase):
                 builds.append([item.id for item in build])
                 return [score.case_record(item, root=item.entry, verdict='accepted') for item in build]
 
-            rows, summary = score.score(cases, check, 1)
+            rows, summary = score.score(cases, check, 1, verify=score.verify_source, key=score.build_key)
             self.assertEqual(builds, [['case', 'sibling'], ['libc']])
             self.assertEqual([row.id for row in rows], [case.id for case in cases])
             self.assertEqual(rows[1].root, 'all')
@@ -191,7 +191,7 @@ class RunTest(unittest.TestCase):
             second = dataclasses.replace(first, id='sibling')
             stream = files.root / 'facts'
             stream.write_bytes(b'{"kind":"header"}\n')
-            rows = score.check_roots([first, second], stream, files.root, 100, {'export_bytes': stream.stat().st_size})
+            rows = score.check_roots([first, second], stream, files.root, 100, {'export_bytes': stream.stat().st_size}, {}, False)
             self.assertEqual([(r.id, r.verdict, r.reasons, r.export_bytes) for r in rows],
                              [(case.id, 'unproven', ('export:invalid-stream',), stream.stat().st_size)
                               for case in (first, second)])
@@ -208,7 +208,7 @@ class RunTest(unittest.TestCase):
             observed = []
 
             def capped(argv: list[str], out: Path, err: Path) -> tuple[int, float]:
-                cases = [json.loads(line)['id'] for line in Path(argv[-2]).read_text().splitlines()]
+                cases = [json.loads(line)['id'] for line in Path(argv[argv.index('--check-export') + 2]).read_text().splitlines()]
                 observed.append(cases)
                 if first.id in cases:
                     raise score.MemoryLimitExceeded('entry exceeds limit')
@@ -216,7 +216,7 @@ class RunTest(unittest.TestCase):
                 return 0, 0.0
 
             with patch.object(score, 'run_capped', side_effect=capped):
-                records = score.check_roots([first, second], files.source, files.root, 100, {})
+                records = score.check_roots([first, second], files.source, files.root, 100, {}, {}, False)
             self.assertEqual(observed, [[first.id, second.id], [first.id], [second.id]])
             self.assertEqual([(r.id, r.reasons) for r in records],
                              [(first.id, ('checker:memory-limit',)), (second.id, ('export:no-root-instance',))])

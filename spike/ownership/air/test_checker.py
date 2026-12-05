@@ -1,7 +1,7 @@
 import unittest
 
 from checker import Checker, CheckResult, Frame, MapSummary, State, Token, Value, aggregate, canonical, merge_states, state_signature, union
-from parser import Function, Instruction, parse_body
+from parser import Function, Instruction, Operand, parse_body
 
 ALLOCATOR = {name: [Function(name, [])] for name in ('mem.Allocator.create__func_1', 'mem.Allocator.destroy__func_2', 'mem.Allocator.free__func_3', 'mem.Allocator.alloc__func_4')}
 LIST = 'array_list.Aligned(*u8,null)'
@@ -103,6 +103,25 @@ class CheckerTests(unittest.TestCase):
                         branch = f"  %4 = {form}(%3)\n  %5!= cond_br(%4, {{\n" + "  }, {\n".join(arms) + "  })\n"
                     result = self.check(prefix + branch, functions=ALLOCATOR)
                     self.assertEqual(result['verdict'], 'rejected' if invalid else 'accepted')
+
+    def test_unsigned_air_arithmetic_boundaries(self):
+        for tag, numbers, result_type, expected in (
+            ('clz', [0], 'u4', 8), ('clz', [128], 'u4', 0), ('clz', [None], 'u4', None),
+            ('clz', [0], 'u3', None), ('shl', [129, 1], 'u8', 2), ('shl', [1, 8], 'u8', None),
+            ('shr', [128, 7], 'u8', 1), ('shr', [128, 8], 'u8', None),
+            ('div_trunc', [255, 2], 'u8', 127), ('div_trunc', [2, 0], 'u8', None),
+            ('mul_safe', [16, 16], 'u8', None), ('mul_safe', [15, 17], 'u8', 255),
+        ):
+            with self.subTest(tag=tag, numbers=numbers):
+                state = State(env={str(i): Value(constant=n) for i, n in enumerate(numbers)})
+                args = [Instruction(str(i), 'arg', '', [], operands=(), result_type='u8') for i in range(len(numbers))]
+                operands = tuple(Operand('ref', arg.number) for arg in args)
+                op = Instruction('2', tag, '', [], operands=operands, result_type=result_type)
+                fn = Function('integer', [], [*args, op])
+                checker = Checker({fn.name: [fn]}, [], lambda _: '')
+                checker.active = [fn.name]
+                checker.instruction(state, op, fn.name, 1)
+                self.assertEqual(state.env['2'].constant, expected)
 
     def test_scalar_folding_cannot_prune_zig_integer_outcomes(self):
         for calculation, expected in (

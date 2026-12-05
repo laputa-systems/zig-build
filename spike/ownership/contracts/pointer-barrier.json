@@ -1,0 +1,19 @@
+{
+  "contracts": [
+    {
+      "declaration": {
+        "source": "std:mem.zig",
+        "qualified_name": "mem.doNotOptimizeAway",
+        "declaration_sha256": "9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e"
+      },
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn (*heap.ArenaAllocator) void",
+        "fn (**u8) void"
+      ],
+      "effect": "observe",
+      "reason": "empty assembly with a pointer input and a compiler memory clobber",
+      "shape": "pointer-barrier"
+    }
+  ]
+}

@@ -18,6 +18,7 @@ const Tables = value_.Tables;
 const state_ = @import("state.zig");
 const State = state_.State;
 const Join = @import("join.zig").Join;
+const Cells = @import("memory.zig").Cells;
 
 const export_text =
     \\{"kind":"header","schema":"zig-ownership-export","version":16,"compiler_build_id":"3333333333333333333333333333333333333333333333333333333333333333","inputs_sha256":"3333333333333333333333333333333333333333333333333333333333333333","target":"x86_64-linux","optimize":"debug","strip":false}
@@ -218,4 +219,23 @@ test "normalize renames generations in site order and merges colliding regions a
     state.result = try x.holding(&.{tokens[1]});
     try x.join().normalize(&state);
     try x.expectDigest("da5aff0b860b85cca01c459ab9735b3616b92a30381ffceabf2dee3031693250", &state);
+}
+
+test "read_cell keeps a field below a possibly uninitialized whole value possibly uninitialized, as the reference's covering_content does" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const cells: Cells = .{ .tables = &fixture.tables, .arena = fixture.arena() };
+    const field_1: value_.Step = .{ .kind = .field, .index = .{ .number = 1 } };
+    var memory: state_.Memory = .empty;
+    const pair = try fixture.stack(1, 0);
+    try memory.put(fixture.arena(), try fixture.place(pair, &.{}), &Value.undefined_value);
+    try memory.put(fixture.arena(), try fixture.place(pair, &.{field_0}), try fixture.integer(1));
+    const unwritten = try cells.read(&memory, pair, try fixture.tables.path(&.{field_1}));
+    try testing.expect(unwritten.poison and unwritten.initialization == .partial);
+    const written = try cells.read(&memory, pair, try fixture.tables.path(&.{field_0}));
+    try testing.expect(written.eql(try fixture.integer(1)));
+    const known = try fixture.stack(2, 0);
+    try memory.put(fixture.arena(), try fixture.place(known, &.{}), try fixture.integer(3));
+    try testing.expect((try cells.read(&memory, known, try fixture.tables.path(&.{field_1}))).isEmpty());
 }

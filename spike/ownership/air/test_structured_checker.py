@@ -2393,6 +2393,40 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.use(state, loaded.fields[1].fields[0])
         self.assertIn('unknown-provenance', checker.unproven)
 
+    def test_field_left_out_of_an_undefined_aggregate_stays_uninitialized(self):
+        source = SourceLocation('pair.zig', 1, 1)
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+        def read_right(written: tuple[int, ...], whole: Operand) -> tuple[Value, Checker]:
+            nodes = [node(0, 'alloc', (), '*Pair'), node(1, 'store_safe', (ref(0), whole))]
+            for field in written:
+                nodes += [node(10 + field, f'struct_field_ptr_index_{field}', (ref(0),), '*u8'),
+                          node(20 + field, 'store_safe', (ref(10 + field), Operand('constant', field + 1, 'u8')))]
+            nodes.append(node(30, 'struct_field_ptr_index_1', (ref(0),), '*u8'))
+            checker = Checker({}, [], lambda _: '')
+            state = State()
+            for instruction in nodes:
+                checker.instruction(state, instruction, 'main', 1)
+            loaded = checker.memory_load(state, state.env['30'])
+            checker.use(state, loaded)
+            return loaded, checker
+        undefined = Operand('undefined', None, 'Pair')
+        loaded, checker = read_right((0,), undefined)
+        self.assertEqual(loaded.initialization, 'partial')
+        self.assertTrue(loaded.poison)
+        self.assertIn('unknown-provenance', checker.unproven)
+        loaded, checker = read_right((0, 1), undefined)
+        self.assertEqual((loaded.constant, loaded.initialization, loaded.poison), (2, 'definite', False))
+        self.assertEqual(checker.unproven, set())
+        loaded, checker = read_right((), undefined)
+        self.assertEqual(loaded.initialization, 'partial')
+        self.assertIn('unknown-provenance', checker.unproven)
+        known = Operand('aggregate', (Operand('constant', 5, 'u8'), Operand('constant', 6, 'u8')), 'Pair')
+        loaded, checker = read_right((0,), known)
+        self.assertEqual((loaded.constant, loaded.initialization), (6, 'definite'))
+        self.assertEqual(checker.unproven, set())
+
     def test_error_union_literal_preserves_exit_and_payload_provenance(self):
         checker = Checker({}, [], lambda _: '')
         state = State()

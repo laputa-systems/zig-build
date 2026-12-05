@@ -6,9 +6,9 @@ from pathlib import Path
 from typing import Literal
 
 if __package__:
-    from .parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from .parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases, UnionField
 else:
-    from parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases
+    from parser import CompareExchangeOrder, DefinitionBinding, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation, SourceSpan, SwitchCases, UnionField
 
 
 INSTRUCTION_FIELDS = frozenset(('index', 'tag', 'operands', 'arms', 'source', 'result_type', 'origin'))
@@ -79,7 +79,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -356,6 +356,12 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         compare_exchange = version >= 15 and raw.get('tag') in ('cmpxchg_strong', 'cmpxchg_weak')
         if compare_exchange:
             fields = INSTRUCTION_FIELDS | {'atomic_order'}
+        union_store = version >= 17 and raw.get('tag') == 'set_union_tag'
+        if union_store:
+            fields = INSTRUCTION_FIELDS | {'union_field'}
+        projection = version >= 17 and raw.get('tag') == 'agg_field_val'
+        if projection:
+            fields = INSTRUCTION_FIELDS | {'union_member'}
         if raw.keys() != fields:
             raise ValueError('missing or unexpected instruction fields')
         index = str(_index(raw.get('index'), 'instruction index'))
@@ -382,6 +388,26 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         call = tag in {'call', 'call_always_tail', 'call_never_tail', 'call_never_inline'}
         operands = tuple(_operand(item, external_callee=version >= 6 and call and index == 0, version=version)
                          for index, item in enumerate(operands))
+        union_field = None
+        if union_store:
+            if len(operands) != 2 or arms or raw['result_type'] != 'void':
+                raise ValueError('invalid union tag store')
+            if raw['union_field'] is not None:
+                field = _object(raw['union_field'], 'union field')
+                if field.keys() != {'index', 'type'}:
+                    raise ValueError('invalid union field')
+                field_index = _index(field['index'], 'union field index')
+                if field_index > 0xffffffff or operands[1].kind not in ('constant', 'unsupported'):
+                    raise ValueError('invalid union tag field')
+                if operands[1].kind == 'constant' and (type(operands[1].value) is not int or not operands[1].type_name):
+                    raise ValueError('expected typed union tag')
+                union_field = UnionField(field_index, _string(field['type'], 'union payload type'))
+        union_member = raw['union_member'] if projection else None
+        if union_member is not None and (type(union_member) is not int or not -(1 << 63) <= union_member < 1 << 64
+                or arms or len(operands) != 2 or operands[1].kind != 'constant'
+                or type(operands[1].value) is not int or not 0 <= operands[1].value <= 0xffffffff
+                or operands[1].type_name != 'u32'):
+            raise ValueError('invalid projected union member')
         atomic_order = None
         if compare_exchange:
             orders = _object(raw['atomic_order'], 'compare-exchange order')
@@ -435,7 +461,7 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
                                 result_type=_optional_string(raw['result_type'], 'result type'), origin=origin,
                                 switch_cases=_switch_cases(raw['switch_cases'], len(arms)) if labeled_switch else None,
                                 integer_cast=_integer_cast(raw['integer_cast']) if typed_cast else None,
-                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation, alignment_bytes=alignment_bytes, atomic_order=atomic_order,
+                                parameter_index=parameter_index, payload_fields=payload_fields, vector_operation=operation, alignment_bytes=alignment_bytes, atomic_order=atomic_order, union_field=union_field, union_member=union_member,
                                 field_origin=_field_origin(raw['field_origin'], tag, operands, raw['result_type']) if field_pointer else None))
     return body
 

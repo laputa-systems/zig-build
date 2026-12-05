@@ -309,6 +309,31 @@ TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_fac
 
 It prints the first differing function and canonical line for a mismatched export, and fails on any export mismatch, any accept/reject or facts disagreement on a mutant, or a Zig rejection reason no mutant reaches. The readers can still differ in two places that depend on the Python process rather than the file. CPython's recursion limit rejects arm nesting deeper than about 995 levels, and the exact depth moves with the caller's stack; the Zig reader rejects nesting deeper than 995. CPython rejects integer literals longer than 4300 digits unless `PYTHONINTMAXSTRDIGITS` changes that limit; the Zig reader keeps 4300. `checker/facts/unicode_tables.zig` holds Python's Unicode `\w` and `str.isspace` ranges; regenerate it with `checker/parity/gen_unicode_tables.py` when the reference Python changes, and `--check` reports a stale table.
 
+## Compare summary configurations
+
+`Checker(..., summaries=...)` selects how callees are summarized. `patterns` is the default and applies the `ParameterReturn` and `OrderedEffects` shortcuts. `off` interprets every callee body in the caller's state. Any other value raises `ValueError`.
+
+`air/summary_diff.py` runs every root of a capture under two configurations, in both checker modes, with the same visit budget and alternative bound. It reads either capture format: a `structured_corpus.py --capture` directory or a `score.py --capture` directory. `--export FILE` with `--root ID` or `--source FILE` checks one raw export instead. A structured capture is verified as `--replay` verifies it, and the checker gets the same corpus capabilities. A scoreboard capture supplies its recorded root selections and no capability. The default budget is the corpus budget: 2,000,000 visits for a structured capture, 200,000 for a scoreboard capture.
+
+```sh
+python3.15 spike/ownership/air/summary_diff.py .work/capture/clients --jobs 8 --json .work/tmp/diff-clients.json
+```
+
+Each root and mode is compared on the observation set of `summary_observations.py`: verdict, violations with rule and spans, unproven, unresolved, requirements, missing, contracts, contract instances, trusted-only instances, reached instances, and the canonical normal and error return values. Every differing root falls into one class:
+
+- (a) The reference ended only on `budget:*` reasons and the candidate decided. The reference is checked again at ten times the budget unless `--no-confirm` is given, and the row reports the outcome. If the larger run lands in (b) or (c), the row takes that class.
+- (b) The candidate accepts where the reference did not, for a reason other than the budget. This is a potential unsoundness.
+- (c) The candidate rejects where the reference accepted, or the rejection rules or spans differ.
+- (d) Any other difference. The row lists the differing fields.
+
+The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. The header gives each configuration's total visits and how many instances had an inferred pattern summary, so a run where the shortcuts never apply is visible. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
+
+`air/visit_profile.py` takes the same inputs and attributes each visit to the function instance that is executing, exclusively, and to every instance on the call stack, inclusively. It also counts the calls of each instance and its distinct entry states, which bounds the reuse a per-instance summary cache could get. Entry states are compared exactly, and region names include the call path, so the distinct counts are upper bounds. It reports the distribution of visits per root, the share of all visits taken by the top 20 instances, calls against distinct entry states, and for each root that ended on `budget:visits` the callee that consumed the most. Its default budget is the scoreboard budget of 200,000 visits.
+
+```sh
+python3.15 spike/ownership/air/visit_profile.py .work/capture/clients --jobs 8 --json .work/tmp/profile-clients.json
+```
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

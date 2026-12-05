@@ -4,10 +4,7 @@ budget overrun, violation and select, and with --trace 2 the state digest after
 every instruction. A root stops at the first feature whose family the port has
 not ported yet; its record names that family and carries no result. The
 teardown analysis of a loop reads the contracts of the calls in its body, so
-such a loop needs the calls family. merge_states clears the flow of the merged
-state, so a merge of states that branch out of a block lets them fall through
-the code the branch skips; such a merge is recorded with the family
-merged-flow. A vector sum outside the
+such a loop needs the calls family. A vector sum outside the
 signed 64-bit range is recorded with the family integers, which the facts
 integer form cannot hold."""
 
@@ -113,8 +110,6 @@ class Observer(Checker):
         self.event('select', site=site, **{'in': count, 'out': len(selected)})
         if len(self.merges) != before:
             self.feature('joins')
-            if states[0].flow.startswith('br:'):
-                self.feature('merged-flow')
         return selected
 
     @override

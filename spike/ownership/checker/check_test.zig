@@ -156,3 +156,12 @@ const function_tables_results =
 test "the synthetic function_tables roots check as the reference does" {
     try expectFixtureResults(@embedFile("parity/fixtures/function-tables.jsonl"), function_tables_results);
 }
+
+const merged_flow_results =
+    \\{"alternatives":6,"contract_instances":[],"contracts":[],"discharged":[],"function":"a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7","interpreted_instance_count":1,"interpreted_instances":["a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"],"iterations":0,"merges":["branch:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:11:br:9"],"missing":[],"reached_instances":["a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"],"requirements":[["live","param:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:0",[],[]],["live","param:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:4",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["merged-alternatives:branch:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:11:br:9"],"unresolved":[],"verdict":"unproven","violations":[],"visits":36}
+    \\{"alternatives":5,"contract_instances":[],"contracts":[],"discharged":[],"function":"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2","interpreted_instance_count":1,"interpreted_instances":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],"iterations":32,"merges":["loop:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2:40:exit:br:39"],"missing":[],"reached_instances":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],"requirements":[["live","param:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2:0",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["budget:loop"],"unresolved":[],"verdict":"unproven","violations":[],"visits":2444}
+++ "\n";
+
+test "the synthetic merged-flow roots check as the reference does" {
+    try expectFixtureResults(@embedFile("parity/fixtures/merged-flow.jsonl"), merged_flow_results);
+}

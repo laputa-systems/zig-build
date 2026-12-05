@@ -4826,13 +4826,17 @@ def merge_into(target: State, other: State):
 
 
 def merge_states(states: list[State], site: str) -> State:
+    # The merged state keeps the control flow its alternatives share: a merge of
+    # alternatives that branch out of a block must still skip the code up to
+    # the block's end. Every join groups alternatives by flow before merging.
+    if any(state.flow != states[0].flow for state in states[1:]):
+        raise ValueError('merge_states requires alternatives with one control flow')
     status, uncertain = join_status(states)
     merged = clone_state(states[0])
     for other in states[1:]:
         merge_into(merged, other)
     merged.status = status
     merged.uncertain = uncertain
-    merged.flow = ''
     merged.result = union(state.result for state in states)
     merged.merges = frozenset(set().union(*(state.merges for state in states)) | {site})
     return merged

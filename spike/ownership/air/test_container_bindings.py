@@ -9,7 +9,7 @@ from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, 
 
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
-DECLARED_CONTRACTS, _ = load_contracts()
+DECLARED_CONTRACTS, _, _ = load_contracts()
 
 
 def bound(function: Function, qualified_name: str, signature: str) -> Function:

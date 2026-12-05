@@ -58,6 +58,20 @@
     },
     {
       "declaration": {
+        "source": "std:mem.zig",
+        "qualified_name": "mem.Alignment.fromByteUnits",
+        "declaration_sha256": "8a72874bf080429d0fb5553b1a31f49dca92edbb1786834e00e53a8f76772dfc",
+        "source_sha256": "db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e"
+      },
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn (usize) mem.Alignment"
+      ],
+      "effect": "alignment-units",
+      "reason": "returns the base-two logarithm of a power-of-two byte alignment; the export omits the operand of its ctz"
+    },
+    {
+      "declaration": {
         "source": "std:mem/Allocator.zig",
         "qualified_name": "mem.Allocator.create",
         "declaration_sha256": "5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a",

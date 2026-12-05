@@ -1,0 +1,271 @@
+import dataclasses
+import unittest
+
+from checker import Checker, State, Token, Value
+from declared_contracts import DECLARED
+from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
+from test_container_bindings import ALLOCATOR, bound
+
+
+INTERFACE, = DECLARED.interfaces
+TARGET = INTERFACE.target
+TABLE_TYPE = '*const mem.Allocator.VTable'
+RESULTS = {'alloc': '?[*]u8', 'resize': 'bool', 'remap': '?[*]u8', 'free': 'void'}
+
+
+def ref(number: int) -> Operand:
+    return Operand('ref', str(number))
+
+
+def usize(number: int) -> Operand:
+    return Operand('constant', number, 'usize')
+
+
+def alignment(exponent: int) -> Operand:
+    return Operand('constant', exponent, 'mem.Alignment')
+
+
+def node(number: int, tag: str, result: str | None, *operands: Operand, arms=(), file: str = 'root.zig') -> Instruction:
+    return Instruction(str(number), tag, '', [list(arm) for arm in arms], operands=operands, result_type=result,
+                       source=SourceLocation(file, number + 1, 1))
+
+
+def vtable_call(field) -> Function:
+    signature = field.pointer_type.removeprefix('*const ')
+    parameters = signature.removeprefix('fn (*anyopaque, ').rpartition(') ')[0].split(', ')
+    file = 'std:mem/Allocator.zig'
+    args = [node(0, 'arg', 'mem.Allocator', file=file),
+            *(node(index + 1, 'arg', parameter, file=file) for index, parameter in enumerate(parameters))]
+    body = [*args,
+            node(20, 'alloc', '*mem.Allocator', file=file),
+            node(21, 'store_safe', 'void', ref(20), ref(0), file=file),
+            node(22, 'struct_field_ptr_index_1', '*const ' + TABLE_TYPE, ref(20), file=file),
+            node(23, 'load', TABLE_TYPE, ref(22), file=file),
+            node(24, 'struct_field_ptr_index_%d' % field.index, '*const ' + field.pointer_type, ref(23), file=file),
+            node(25, 'load', field.pointer_type, ref(24), file=file),
+            node(26, 'struct_field_ptr_index_0', '*const *anyopaque', ref(20), file=file),
+            node(27, 'load', '*anyopaque', ref(26), file=file),
+            node(28, 'call', RESULTS[field.name], ref(25), ref(27), *(ref(index + 1) for index in range(len(parameters))), file=file),
+            node(29, 'ret_safe', 'noreturn', ref(28), file=file)]
+    return Function('raw' + field.name, [], body, 'std:mem/Allocator.zig::@%d' % (100 + field.index), 'mem/Allocator.zig',
+                    ALLOCATOR, target=TARGET)
+
+
+def implementation(name: str) -> tuple[dict[str, list[Function]], FunctionTable]:
+    functions = {}
+    pointers = []
+    for field in INTERFACE.fields:
+        target = name + '.' + field.name
+        functions[target] = [Function(target, [], [node(0, 'unparsed', None)], 'root:%s.zig::@%d' % (name, field.index),
+                                      name + '.zig', 'a' * 64, target=TARGET)]
+        pointers.append(FunctionPointer(target, field.pointer_type))
+    return functions, FunctionTable(TABLE_TYPE, tuple(pointers))
+
+
+def raw(field: str, number: int, handle: int, *operands: Operand) -> Instruction:
+    return node(number, 'call', RESULTS[field], Operand('function', 'raw' + field), ref(handle), *operands)
+
+
+def check(body: list[Instruction], tables: dict[str, FunctionTable] | None = None, functions=None, parameters=()) -> dict:
+    root = Function('root', [], [*(node(index, 'arg', parameter) for index, parameter in enumerate(parameters)), *body],
+                    'root:root.zig::main', 'root.zig', 'c' * 64, target=TARGET)
+    every = {'root': [root], **{'raw' + field.name: [vtable_call(field)] for field in INTERFACE.fields}, **(functions or {})}
+    return Checker(every, [], lambda _: '').check('root')
+
+
+VOID = Operand('constant', None, 'void')
+
+
+def ret(number: int) -> Instruction:
+    return node(number, 'ret_safe', 'noreturn', VOID)
+
+
+def free(number: int, handle: int, memory: int) -> Instruction:
+    return raw('free', number, handle, ref(memory), alignment(0), usize(0))
+
+
+def handles(table: FunctionTable, second_context: bool = False, second_table: FunctionTable | None = None) -> list[Instruction]:
+    return [node(0, 'alloc', '*u64'),
+            node(1, 'aggregate_init', 'mem.Allocator', ref(0), Operand('function_table', table, TABLE_TYPE)),
+            node(30, 'alloc', '*u64'),
+            node(31, 'aggregate_init', 'mem.Allocator', ref(30 if second_context else 0),
+                 Operand('function_table', second_table or table, TABLE_TYPE))]
+
+
+def allocated(then: list[Instruction], handle: int = 1, length: int = 16) -> list[Instruction]:
+    return [raw('alloc', 2, handle, usize(length), alignment(0), usize(0)),
+            node(3, 'is_non_null', 'bool', ref(2)),
+            node(4, 'cond_br', 'noreturn', ref(3), arms=[
+                [node(5, 'optional_payload', '[*]u8', ref(2)), node(6, 'slice', '[]u8', ref(5), usize(length)), *then],
+                [ret(9)]])]
+
+
+def remapped(then: list[Instruction]) -> list[Instruction]:
+    return [raw('remap', 11, 1, ref(6), alignment(0), usize(32), usize(0)),
+            node(12, 'is_non_null', 'bool', ref(11)),
+            node(13, 'cond_br', 'noreturn', ref(12), arms=[
+                [node(14, 'optional_payload', '[*]u8', ref(11)), *then,
+                 node(15, 'slice', '[]u8', ref(14), usize(32)), free(16, 1, 15), ret(17)],
+                [free(19, 1, 6), ret(20)]])]
+
+
+def resized(grown: list[Instruction], kept: list[Instruction]) -> list[Instruction]:
+    return [raw('resize', 11, 1, ref(6), alignment(0), usize(8), usize(0)),
+            node(12, 'cond_br', 'noreturn', ref(11), arms=[grown, kept])]
+
+
+SHRUNK = [node(13, 'slice', '[]u8', ref(5), usize(8)), free(14, 1, 13), ret(15)]
+KEPT = [free(16, 1, 6), ret(17)]
+
+
+class AllocatorInterfaceTests(unittest.TestCase):
+    def setUp(self):
+        self.functions, self.table = implementation('impl')
+        other_functions, self.other = implementation('other')
+        self.functions.update(other_functions)
+
+    def run_root(self, body: list[Instruction]) -> dict:
+        return check(body, functions=self.functions)
+
+    def assert_clean(self, result: dict):
+        self.assertEqual((result['verdict'], result['violations'], result['unproven'], result['unresolved']),
+                         ('accepted', [], [], []))
+
+    def test_alloc_and_free_through_a_known_table_trust_the_declaration_defining_it(self):
+        result = self.run_root(handles(self.table) + allocated([free(7, 1, 6), ret(8)]))
+        self.assert_clean(result)
+        self.assertEqual(result['contracts'], ['root:root.zig::main', INTERFACE.identity])
+        self.assertIn('impl.alloc', result['contract_instances'])
+        self.assertIn('impl.free', result['contract_instances'])
+
+    def test_free_with_another_extent_stays_unproven_and_keeps_the_allocation_live(self):
+        for length in (8, 32):
+            with self.subTest(length=length):
+                body = handles(self.table) + allocated([node(7, 'slice', '[]u8', ref(5), usize(length)), free(8, 1, 7),
+                                                        node(10, 'store_safe', 'void', ref(5), Operand('constant', 0, 'u8')), ret(11)])
+                result = self.run_root(body)
+                self.assertEqual((result['verdict'], result['violations'], result['unproven']), ('unproven', [], ['free-extent']))
+
+    def test_double_free_rejects_at_the_second_call_into_the_interface(self):
+        result = self.run_root(handles(self.table) + allocated([free(7, 1, 6), free(10, 1, 6), ret(8)]))
+        self.assertEqual(result['violations'], [('R2', (3, 1, 'root.zig'), (8, 1, 'root.zig'), (11, 1, 'root.zig'))])
+
+    def test_free_through_another_context_rejects(self):
+        result = self.run_root(handles(self.table, second_context=True) + allocated([free(7, 31, 6), ret(8)]))
+        self.assertEqual(result['violations'], [('R2', (3, 1, 'root.zig'), (8, 1, 'root.zig'), (8, 1, 'root.zig'))])
+
+    def test_free_through_another_table_on_the_same_context_is_unproven(self):
+        result = self.run_root(handles(self.table, second_table=self.other) + allocated([free(7, 31, 6), ret(8)]))
+        self.assertEqual((result['verdict'], result['violations'], result['unproven']),
+                         ('unproven', [], ['unproven-allocation-provider']))
+
+    def test_resize_success_records_the_new_extent_and_failure_keeps_the_old_one(self):
+        self.assert_clean(self.run_root(handles(self.table) + allocated(resized(SHRUNK, KEPT))))
+        swapped = self.run_root(handles(self.table) + allocated(resized(KEPT, SHRUNK)))
+        self.assertEqual((swapped['verdict'], swapped['violations'], swapped['unproven']), ('unproven', [], ['free-extent']))
+
+    def test_remap_exits_keep_moved_and_unmoved_memory_apart(self):
+        self.assert_clean(self.run_root(handles(self.table) + allocated(remapped([]))))
+        stale = node(18, 'store_safe', 'void', ref(5), Operand('constant', 0, 'u8'))
+        result = self.run_root(handles(self.table) + allocated(remapped([stale])))
+        self.assertEqual(result['violations'], [('R1', (3, 1, 'root.zig'), (12, 1, 'root.zig'), (19, 1, 'root.zig'))])
+
+    def test_alloc_failure_exit_returns_null(self):
+        def body(null_arm: list[Instruction]) -> list[Instruction]:
+            return handles(self.table) + [
+                raw('alloc', 2, 1, usize(16), alignment(0), usize(0)), node(3, 'is_null', 'bool', ref(2)),
+                node(4, 'cond_br', 'noreturn', ref(3), arms=[
+                    null_arm,
+                    [node(6, 'optional_payload', '[*]u8', ref(2)), node(7, 'slice', '[]u8', ref(6), usize(16)), free(8, 1, 7), ret(10)]])]
+        self.assert_clean(self.run_root(body([ret(9)])))
+        result = self.run_root(body([node(11, 'optional_payload', '[*]u8', ref(2)),
+                                     node(12, 'store_safe', 'void', ref(11), Operand('constant', 0, 'u8')), ret(9)]))
+        self.assertEqual((result['verdict'], result['unproven']), ('unproven', ['unknown-provenance']))
+
+    def test_parameter_allocator_requires_the_allocator_interface(self):
+        body = [raw('alloc', 2, 0, usize(16), alignment(0), usize(0)),
+                node(3, 'is_non_null', 'bool', ref(2)),
+                node(4, 'cond_br', 'noreturn', ref(3), arms=[
+                    [node(5, 'optional_payload', '[*]u8', ref(2)), node(6, 'slice', '[]u8', ref(5), usize(16)),
+                     free(7, 0, 6), ret(8)],
+                    [ret(9)]])]
+        result = check(body, parameters=('mem.Allocator',))
+        self.assert_clean(result)
+        self.assertEqual(result['requirements'], [('allocator-interface', 'param:root:0', (), ())])
+        self.assertEqual(result['contracts'], [INTERFACE.identity])
+
+    def test_vtable_of_another_allocator_source_binds_nothing(self):
+        functions = dict(self.functions)
+        body = handles(self.table) + allocated([free(7, 1, 6), ret(8)])
+        root = Function('root', [], body, 'root:root.zig::main', 'root.zig', 'c' * 64, target=TARGET)
+        every = {'root': [root], **functions}
+        for field in INTERFACE.fields:
+            every['raw' + field.name] = [dataclasses.replace(vtable_call(field), source_digest='f' * 64)]
+        result = Checker(every, [], lambda _: '').check('root')
+        self.assertIn('unresolved-callee', result['unproven'])
+        self.assertNotIn(INTERFACE.identity, result['contracts'])
+
+    def test_single_element_view_of_an_interface_allocation_frees_exactly(self):
+        body = handles(self.table) + allocated([
+            node(7, 'ptr_cast', '*[1]u8', ref(5)), node(8, 'array_to_slice', '[]u8', ref(7)), free(10, 1, 8), ret(11)], length=1)
+        self.assert_clean(self.run_root(body))
+
+
+class ArenaHandleTests(unittest.TestCase):
+    def setUp(self):
+        def method(offset, parameters, name, result):
+            args = [Instruction(str(index), 'arg', '', [], result_type=parameter, operands=()) for index, parameter in enumerate(parameters)]
+            return [bound(Function(str(offset), [], args, f'std:heap/ArenaAllocator.zig::@{offset}', 'heap/ArenaAllocator.zig'),
+                          'heap.ArenaAllocator.' + name, f'fn ({", ".join(parameters)}) {result}')]
+        user = Function('user', [], [Instruction('0', 'arg', '', [], result_type='mem.Allocator', operands=()),
+                                     node(1, 'ret_safe', 'noreturn', VOID)], 'root:root.zig::user', 'root.zig', 'c' * 64, target=TARGET)
+        self.checker = Checker({'init': method(1294, ('mem.Allocator',), 'init', 'heap.ArenaAllocator'),
+                                'handle': method(1050, ('*heap.ArenaAllocator',), 'allocator', 'mem.Allocator'),
+                                'deinit': method(1422, ('heap.ArenaAllocator',), 'deinit', 'void'),
+                                'user': [user]}, [], lambda _: '')
+        self.checker.active = ['root']
+        self.state = State(kind={'stack:arena': 'stack', 'stack:other': 'stack'})
+        self.arena = Value(frozenset({Token('stack:arena', (), (1, 1))}))
+        self.other = Value(frozenset({Token('stack:other', (), (1, 1))}))
+        created = self.checker.call(self.state, self.call(1, 'heap.ArenaAllocator'), [Value()], 'init', 'frame')[0][1]
+        self.checker.memory_store(self.state, self.arena, created)
+
+    def call(self, number: int, result: str) -> Instruction:
+        return Instruction(str(number), 'call', '', [], operands=(), result_type=result)
+
+    def deinit_is_ambiguous(self) -> bool:
+        self.checker.call(self.state, self.call(9, 'void'), [self.checker.memory_load(self.state, self.arena)], 'deinit', 'frame')
+        return 'arena-origin' in self.checker.unproven
+
+    def test_passing_the_arena_allocator_handle_to_an_interpreted_call_keeps_the_arena_origin(self):
+        handle = self.checker.call(self.state, self.call(2, 'mem.Allocator'), [self.arena], 'handle', 'frame')[0][1]
+        self.checker.call(self.state, self.call(3, 'void'), [handle], 'user', 'frame')
+        self.assertFalse(self.deinit_is_ambiguous())
+
+    def test_passing_the_arena_receiver_to_an_interpreted_call_loses_the_arena_origin(self):
+        self.checker.call(self.state, self.call(3, 'void'), [self.arena], 'user', 'frame')
+        self.assertTrue(self.deinit_is_ambiguous())
+
+    def test_memset_loses_the_arena_origin_only_when_it_may_write_the_arena(self):
+        for destination, ambiguous in (('other', False), ('arena', True), ('poison', True)):
+            with self.subTest(destination=destination):
+                self.setUp()
+                self.state.env['0'] = Value(poison=True) if destination == 'poison' else getattr(self, destination)
+                fill = Instruction('5', 'memset', '', [], operands=(Operand('ref', '0'), Operand('constant', 0, 'u8')))
+                self.checker.instruction(self.state, fill, 'frame', 1)
+                self.assertEqual(self.deinit_is_ambiguous(), ambiguous)
+
+
+class AlignmentUnitsTests(unittest.TestCase):
+    def test_from_byte_units_returns_the_exponent_of_a_known_power_of_two(self):
+        units = bound(Function('units', [], [], 'std:mem.zig::@1', 'mem.zig'), 'mem.Alignment.fromByteUnits', 'fn (usize) mem.Alignment')
+        checker = Checker({'units': [units]}, [], lambda _: '')
+        checker.active = ['root']
+        call = Instruction('1', 'call', '', [], operands=(), result_type='mem.Alignment')
+        for argument, exponent in ((Value(constant=1), 0), (Value(constant=8), 3), (Value(constant=6), None),
+                                   (Value(constant=0), None), (Value(), None), (Value(poison=True, constant=8), None)):
+            with self.subTest(argument=argument):
+                result = checker.call(State(), call, [argument], 'units', 'frame')[0][1]
+                self.assertEqual(result.constant, exponent)
+                self.assertFalse(result.poison)
+        self.assertEqual(checker.contracts, {'std:mem.zig::@1'})

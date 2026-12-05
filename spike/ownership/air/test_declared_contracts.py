@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import CONTRACT_EFFECTS, Checker, CorpusCapability, State, Token, Value, structured_contract
+from checker import CONTRACT_EFFECTS, INTERFACE_EFFECTS as CHECKER_INTERFACE_EFFECTS, Checker, CorpusCapability, State, Token, Value, structured_contract
 from contracts import DEBUG_ALLOCATOR_RECEIVER, contract_set_digest
-from declared_contracts import (CONTRACT_DIRECTORY, EFFECTS, CallSite, InvalidContract, contract_files, load_contracts,
+from declared_contracts import (CONTRACT_DIRECTORY, EFFECTS, INTERFACE_EFFECTS, CallSite, InvalidContract, contract_files, load_contracts,
                                 runtime_signature_parameters, signature_result)
 from parser import DefinitionBinding, Function, Instruction, Operand, SourceLocation
 from test_container_bindings import identity_changes
@@ -220,9 +220,34 @@ class DeclaredContractTests(unittest.TestCase):
                     with self.assertRaises(InvalidContract):
                         load_contracts(Path(folder))
 
+    def test_interfaces_require_four_ordered_fields_and_a_pinned_file(self):
+        interface, = json.loads((CONTRACT_DIRECTORY / 'allocator-interface.json').read_text())['interfaces']
+        fields = interface['fields']
+        declaration = interface['declaration']
+        invalid = {
+            'unpinned file': dict(interface, declaration=without(declaration, 'source_sha256')),
+            'no handle': without(interface, 'handle'),
+            'extra key': dict(interface, every_instance=True),
+            'three fields': dict(interface, fields=fields[:3]),
+            'reordered fields': dict(interface, fields=[fields[1], fields[0], *fields[2:]]),
+            'unknown effect': dict(interface, fields=[dict(fields[0], effect='allocate-one'), *fields[1:]]),
+            'not a signature': dict(interface, fields=[dict(fields[0], signature='usize'), *fields[1:]]),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'interface.json'
+            path.write_text(json.dumps({'interfaces': [interface]}))
+            loaded, = load_contracts(Path(folder))[2]
+            self.assertEqual([field.effect for field in loaded.fields], list(INTERFACE_EFFECTS))
+            for label, document in {**{key: [value] for key, value in invalid.items()}, 'repeated': [interface, interface]}.items():
+                with self.subTest(mutation=label):
+                    path.write_text(json.dumps({'interfaces': document}))
+                    with self.assertRaises(InvalidContract):
+                        load_contracts(Path(folder))
+
     def test_checker_dispatches_exactly_the_declared_effect_vocabulary(self):
         self.assertEqual(set(CONTRACT_EFFECTS), EFFECTS)
-        contracts, names = load_contracts()
+        self.assertEqual(tuple(CHECKER_INTERFACE_EFFECTS), INTERFACE_EFFECTS)
+        contracts, names, _ = load_contracts()
         self.assertTrue({contract.effect for contract in contracts} | {contract.effect for contract in names} <= EFFECTS)
 
     def test_contract_set_digest_covers_every_contract_file(self):
@@ -272,7 +297,7 @@ class DeclaredContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'contract.json'
             path.write_text(json.dumps(valid))
-            contracts, names = load_contracts(Path(folder))
+            contracts, names, _ = load_contracts(Path(folder))
             self.assertEqual((len(contracts), names), (1, ()))
             for document in invalid:
                 with self.subTest(document=document):

@@ -1,0 +1,37 @@
+{
+  "interfaces": [
+    {
+      "declaration": {
+        "source": "std:mem/Allocator.zig",
+        "qualified_name": "mem.Allocator.VTable",
+        "declaration_sha256": "b1692253eb5de024e90e534bbf0c535b77d4a90d543452f0916216550ebda696",
+        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
+      },
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "handle": "mem.Allocator",
+      "fields": [
+        {
+          "name": "alloc",
+          "signature": "fn (*anyopaque, usize, mem.Alignment, usize) ?[*]u8",
+          "effect": "allocator-alloc"
+        },
+        {
+          "name": "resize",
+          "signature": "fn (*anyopaque, []u8, mem.Alignment, usize, usize) bool",
+          "effect": "allocator-resize"
+        },
+        {
+          "name": "remap",
+          "signature": "fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8",
+          "effect": "allocator-remap"
+        },
+        {
+          "name": "free",
+          "signature": "fn (*anyopaque, []u8, mem.Alignment, usize) void",
+          "effect": "allocator-free"
+        }
+      ],
+      "reason": "every mem.Allocator implementation honors the documented alloc, resize, remap and free protocol"
+    }
+  ]
+}

@@ -12,7 +12,7 @@ else:
 CONTRACT_DIRECTORY = Path(__file__).resolve().parents[1] / 'contracts'
 
 EFFECTS = frozenset((
-    'observe', 'reads', 'print', 'panic',
+    'observe', 'reads', 'print', 'panic', 'alignment-units',
     'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-byte-slice', 'free-byte-slice',
     'allocator-handle', 'arena-handle', 'allocator-deinit', 'arena-init', 'arena-reset', 'arena-deinit',
     'list-grow', 'list-append', 'list-add', 'list-push', 'list-slot', 'list-pop', 'list-storage', 'list-deinit',
@@ -24,6 +24,7 @@ EFFECTS = frozenset((
     'sqlite-parameter-name', 'sqlite-column',
 ))
 CAPABILITIES = frozenset(('sqlite', 'reviewed_fixtures', 'intern_pool'))
+INTERFACE_EFFECTS = ('allocator-alloc', 'allocator-resize', 'allocator-remap', 'allocator-free')
 
 
 class InvalidContract(ValueError):
@@ -66,6 +67,35 @@ class Contract:
 
     def binds_signature(self, signature: str) -> bool:
         return self.signatures is None or signature in self.signatures
+
+
+@dataclasses.dataclass(frozen=True)
+class InterfaceField:
+    index: int
+    name: str
+    pointer_type: str
+    effect: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Interface:
+    declaration: Declaration
+    target: str
+    handle: str
+    fields: tuple[InterfaceField, ...]
+    reason: str
+
+    @property
+    def identity(self) -> str:
+        return self.declaration.source + '::' + self.declaration.qualified_name
+
+    def field(self, table_pointer_type: str | None, index: int, pointer_type: str | None, source_digests: frozenset[str],
+              target: str | None) -> InterfaceField | None:
+        if (table_pointer_type != '*const ' + self.declaration.qualified_name or target != self.target
+                or source_digests != {self.declaration.source_sha256} or not 0 <= index < len(self.fields)):
+            return None
+        field = self.fields[index]
+        return field if field.pointer_type == pointer_type else None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -143,6 +173,7 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
     'panic': (Requirement(), Requirement(every_instance=True)),
     'print': (Requirement(every_instance=True),),
+    'alignment-units': PLAIN,
     'allocate-one': PLAIN, 'free-one': PLAIN, 'allocate-byte-slice': PLAIN, 'free-byte-slice': PLAIN,
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
     'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
@@ -213,21 +244,42 @@ def _name_contract(value: object, label: str) -> NameContract:
     return NameContract(pattern, effect, _string(fields['reason'], label + ' reason'), capability)
 
 
+def _interface(value: object, label: str) -> Interface:
+    fields = _fields(value, label, {'declaration', 'target', 'handle', 'fields', 'reason'})
+    declaration = _declaration(fields['declaration'], label + ' declaration', file_pinned=True)
+    entries = fields['fields']
+    if type(entries) is not list or len(entries) != len(INTERFACE_EFFECTS):
+        raise InvalidContract(f'{label} fields must list {len(INTERFACE_EFFECTS)} function pointer fields')
+    members = []
+    for index, entry in enumerate(entries):
+        member = _fields(entry, f'{label} field {index}', {'name', 'signature', 'effect'})
+        signature = _string(member['signature'], f'{label} field {index} signature')
+        if signature_parameters(signature) is None or signature_result(signature) is None:
+            raise InvalidContract(f'{label} field {index} signature {signature!r} is not a function signature')
+        effect = _choice(member['effect'], f'{label} field {index} effect', frozenset(INTERFACE_EFFECTS))
+        if effect != INTERFACE_EFFECTS[index]:
+            raise InvalidContract(f'{label} field {index} must have effect {INTERFACE_EFFECTS[index]!r}')
+        members.append(InterfaceField(index, _string(member['name'], f'{label} field {index} name'), '*const ' + signature, effect))
+    return Interface(declaration, _string(fields['target'], label + ' target'), _string(fields['handle'], label + ' handle'),
+                     tuple(members), _string(fields['reason'], label + ' reason'))
+
+
 def contract_files(directory: Path = CONTRACT_DIRECTORY) -> list[Path]:
     return sorted(directory.glob('*.json'))
 
 
-def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract, ...], tuple[NameContract, ...]]:
+def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract, ...], tuple[NameContract, ...], tuple[Interface, ...]]:
     contracts: list[Contract] = []
     names: list[NameContract] = []
+    interfaces: list[Interface] = []
     for path in contract_files(directory):
         try:
             document = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
         except json.JSONDecodeError as exc:
             raise InvalidContract(f'{path.name}: {exc}') from exc
-        fields = _fields(document, path.name, set(), {'contracts', 'name_contracts'})
+        fields = _fields(document, path.name, set(), {'contracts', 'name_contracts', 'interfaces'})
         if len(fields) != 1:
-            raise InvalidContract(f'{path.name} must hold exactly one of contracts or name_contracts')
+            raise InvalidContract(f'{path.name} must hold exactly one of contracts, name_contracts or interfaces')
         (kind, entries), = fields.items()
         if type(entries) is not list or not entries:
             raise InvalidContract(f'{path.name} {kind} must be a non-empty list')
@@ -235,6 +287,8 @@ def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract
             label = f'{path.name} {kind}[{index}]'
             if kind == 'contracts':
                 contracts.append(_contract(entry, label))
+            elif kind == 'interfaces':
+                interfaces.append(_interface(entry, label))
             else:
                 names.append(_name_contract(entry, label))
     patterns = [contract.pattern for contract in names]
@@ -251,7 +305,10 @@ def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract
     for declaration, target, signature in bindings:
         if signature is not None and (declaration, target) in generic:
             raise InvalidContract(f'two contracts bind {declaration.qualified_name} {signature}')
-    return tuple(contracts), tuple(names)
+    declarations = [(interface.declaration.source, interface.declaration.qualified_name, interface.target) for interface in interfaces]
+    if len(set(declarations)) != len(declarations):
+        raise InvalidContract('two interfaces bind the same declaration')
+    return tuple(contracts), tuple(names), tuple(interfaces)
 
 
 def signature_result(signature: str) -> str | None:
@@ -332,8 +389,9 @@ SHAPES: dict[str, Callable[[Contract, Function, str, dict[str, list[Function]]],
 
 
 class ContractSet:
-    def __init__(self, contracts: tuple[Contract, ...], names: tuple[NameContract, ...]):
+    def __init__(self, contracts: tuple[Contract, ...], names: tuple[NameContract, ...], interfaces: tuple[Interface, ...]):
         self.names = names
+        self.interfaces = interfaces
         self.index: dict[tuple[str, str], list[Contract]] = {}
         for contract in contracts:
             self.index.setdefault((contract.declaration.qualified_name, contract.declaration.declaration_sha256), []).append(contract)
@@ -352,6 +410,15 @@ class ContractSet:
                     and (contract.call is None or call == contract.call)
                     and (contract.shape is None or SHAPES[contract.shape](contract, function, result_type, functions))):
                 return function.declaration, contract.effect, contract.reason
+        return None
+
+    def bind_interface(self, table_pointer_type: str | None, index: int, pointer_type: str | None,
+                       source_digests: dict[str, frozenset[str]], target: str | None) -> tuple[Interface, InterfaceField] | None:
+        for interface in self.interfaces:
+            field = interface.field(table_pointer_type, index, pointer_type,
+                                    source_digests.get(interface.declaration.source, frozenset()), target)
+            if field is not None:
+                return interface, field
         return None
 
     def bind_name(self, name: str, capabilities: frozenset[str]) -> tuple[str, str, str] | None:

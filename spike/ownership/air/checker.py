@@ -6,7 +6,7 @@ from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import match as contract_match
-    from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, declared_contract, intern_list_contract, intern_table_contract, match_declaration
     from .liveness import live_after
     from .table_dispatch import TableDispatch
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -14,7 +14,7 @@ if __package__:
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 else:
     from contracts import match as contract_match
-    from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, intern_list_contract, intern_table_contract, match_declaration
+    from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing, DEBUG_SOURCE, PANIC_MESSAGE_LENGTHS, declared_contract, intern_list_contract, intern_table_contract, match_declaration
     from liveness import live_after
     from table_dispatch import TableDispatch
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -547,6 +547,9 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
 
 def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, generated_error_return: bool = False) -> tuple[str, str, str] | None:
     parameters = tuple(node.result_type for node in function.body if node.tag == 'arg')
+    declared = declared_contract(function, result_type, parameters)
+    if declared is not None:
+        return declared
     if (default_panic and function.declaration is not None and function.declaration in PANIC_MESSAGE_LENGTHS
             and function.source_digest == DEBUG_SOURCE and result_type == 'noreturn' and not parameters):
         body = [node for node in function.body if node.tag != 'dbg_stmt']

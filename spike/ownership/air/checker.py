@@ -6,17 +6,17 @@ from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
-    from .declared_contracts import DECLARED, CallSite
+    from .declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
     from .liveness import live_after
-    from .table_dispatch import TableDispatch
+    from .table_dispatch import TableDispatch, field_index
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
-    from declared_contracts import DECLARED, CallSite
+    from declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
     from liveness import live_after
-    from table_dispatch import TableDispatch
+    from table_dispatch import TableDispatch, field_index
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
@@ -110,6 +110,12 @@ class NamedCallbackSlot:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class InterfaceSlot:
+    table: FunctionTable
+    field: int
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class ProjectedField:
     origin: FieldOrigin
     parent_borrow: Location
@@ -177,7 +183,7 @@ class PointerOrder:
     right: str
 
 
-type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | PointerOrder | None
+type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -253,6 +259,7 @@ class AllocationProvider:
     constructor: str
     region: str
     path: Path
+    callbacks: tuple[FunctionPointer, ...]
 
 
 def allocation_provider(handle: Value) -> AllocationProvider | None:
@@ -272,18 +279,26 @@ def allocation_provider(handle: Value) -> AllocationProvider | None:
     token, = handle.tokens
     if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
         return None
-    return AllocationProvider(handle.constant.constructor, token.region, token.path)
+    callbacks = handle.constant.callbacks if isinstance(handle.constant, CallbackAllocatorHandle) else ()
+    return AllocationProvider(handle.constant.constructor, token.region, token.path, callbacks)
 
 
 def interface_provider(handle: Value) -> AllocationProvider | None:
     provider = allocation_provider(handle)
-    if (provider is not None or handle.constant is not None or handle.fields or handle.poison
+    if (provider is not None or handle.constant is not None or handle.poison
             or handle.initialization != 'definite' or len(handle.tokens) != 1):
         return provider
     token, = handle.tokens
     if not token.region.startswith('param:') or token.path:
         return None
-    return AllocationProvider(ALLOCATOR_INTERFACE, token.region, ())
+    if handle.fields and handle.fields != parameter_handle(token).fields:
+        return None
+    return AllocationProvider(ALLOCATOR_INTERFACE, token.region, (), ())
+
+
+def parameter_handle(token: Token) -> Value:
+    return Value(frozenset({token}), fields=tuple(Value(frozenset({dataclasses.replace(token, path=(('field', index),))}))
+                                                  for index in range(2)))
 
 
 @dataclasses.dataclass
@@ -728,6 +743,19 @@ class Checker:
         self.functions = functions
         self.page_source_reviewed = has_reviewed_page_table(functions)
         self.dispatch = TableDispatch(functions)
+        digests: dict[str, set[str]] = {}
+        for entries in functions.values():
+            for entry in entries:
+                if entry.declaration is not None and entry.source_digest is not None:
+                    digests.setdefault(entry.declaration.rpartition('::')[0], set()).add(entry.source_digest)
+        self.source_digests = {source: frozenset(found) for source, found in digests.items()}
+        self.interface_handles = {interface.handle: interface for interface in DECLARED.interfaces
+                                  if self.source_digests.get(interface.declaration.source) == {interface.declaration.source_sha256}}
+        self.anchors = frozenset(name for name, entries in functions.items() for entry in entries
+                                 if any(entry.declaration is not None and entry.source_digest == interface.declaration.source_sha256
+                                        and entry.declaration.rpartition('::')[0] == interface.declaration.source
+                                        for interface in self.interface_handles.values()))
+        self.table_definitions: dict[FunctionTable, frozenset[str]] | None = None
         self.sqlite = sqlite
         if corpus is not None and not isinstance(corpus, CorpusCapability):
             raise ValueError('invalid structured corpus capability')
@@ -2168,14 +2196,18 @@ class Checker:
                 (state, dataclasses.replace(aggregate((row,)), exit_kind='success')),
                 (error, Value(exit_kind='error'))]
 
-    def contract_allocate_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+    def contract_allocate_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, args, frame = call.state, call.node, call.args, call.frame
+        element = slice_element(error_union_payload(node.result_type or ''))
+        if element is None or element.sentinel or element.qualified:
+            self.unknown('missing-effect')
+            return call.done(Value(poison=True))
         size = (args[1].constant if len(args) > 1 and not args[1].poison
                 and args[1].initialization == 'definite' else None)
         if type(size) is int and size == 0:
             call.failure = None
             return call.done(Value(length='zero'))
-        observed = (isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
+        observed = (element.child == 'u8' and isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
                     and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
                     and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
         if not observed and (type(size) is not int or size < 0):
@@ -2183,36 +2215,42 @@ class Checker:
             size = None
         region = fresh(state, 'heap:' + frame + ':' + node.number)
         state.kind[region] = 'heap'
-        state.byte_regions.add(region)
+        if element.child == 'u8':
+            state.byte_regions.add(region)
         state.allocation_providers[region] = interface_provider(args[0])
         state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
                                and args[0].initialization == 'definite' else frozenset())
         if not state.owner[region]:
             self.unknown('allocator-handle')
-        state.extent[region] = 'many'
+        state.extent[region] = element.extent
         if size is not None:
             state.allocation_lengths[region] = size
         state.status.pop(region, None)
         state.uncertain.discard(region)
         return call.done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
 
-    def contract_free_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+    def contract_free_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, args = call.state, call.args
-        if len(args) < 2:
+        parameters = [node.result_type for node in call.callee.body if node.tag == 'arg']
+        if len(args) < 2 or len(parameters) != 2:
             self.unknown('missing-effect')
             return call.done(Value())
+        element = slice_element(parameters[1] or '')
         memory = args[1]
-        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
+        if element is None:
+            self.unknown('missing-effect')
+            return call.done(Value())
+        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison and element.sentinel is None:
             return call.done(Value())
         length = memory.length
         exact_size = type(length) is int
-        if isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
+        if element.child == 'u8' and isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
             storage, = memory.tokens
             provider = state.allocation_providers.get(storage.region)
             exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
                           and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
                           and not length.region.endswith(SUMMARY))
-        if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
+        if (element.sentinel is not None or memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
                 or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
             self.unknown('free-extent')
             return call.done(Value())
@@ -2225,7 +2263,7 @@ class Checker:
             storage, = memory.tokens
             if storage.region not in state.status:
                 conditional = storage.region
-        self.free(state, memory, args[0], 'many', state.loc)
+        self.free(state, memory, args[0], element.extent, state.loc)
         if conditional is not None and conditional in state.status:
             state.uncertain.add(conditional)
         return call.done(Value())
@@ -2266,9 +2304,14 @@ class Checker:
                 marker = markers[0]
             else:
                 state.ambiguous_arenas.update(markers)
-        if node.operands is not None:
-            handle = dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker))
-        return call.done(handle)
+        if node.operands is None:
+            return call.done(handle)
+        table = self.dispatch.returned_table(callee, node.result_type or '', 1) if effect == 'arena-handle' else None
+        if table is None:
+            return call.done(dataclasses.replace(handle, constant=AllocatorHandle(callee.name, marker)))
+        return call.done(Value(handle.tokens, fields=(handle, Value(constant=table)), poison=handle.poison,
+                               initialization=handle.initialization,
+                               constant=CallbackAllocatorHandle(callee.name, marker, callbacks=table.fields)))
 
     def contract_arena_init(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, frame = call.state, call.node, call.frame
@@ -2313,6 +2356,14 @@ class Checker:
                     self.unknown('arena-origin')
                     state.uncertain.add(region)
         return call.done(Value())
+
+    def contract_alignment_units(self, call: ContractCall) -> list[tuple[State, Value]]:
+        units = call.args[0] if len(call.args) == 1 else Value(poison=True)
+        known = (units.constant if not units.poison and units.initialization == 'definite' and not units.tokens
+                 and not units.fields and type(units.constant) is int else None)
+        if known is None or not 0 < known < 2**64 or known & (known - 1):
+            return call.done(Value())
+        return call.done(Value(constant=known.bit_length() - 1))
 
     def contract_print(self, call: ContractCall) -> list[tuple[State, Value]]:
         node = call.node
@@ -2421,7 +2472,7 @@ class Checker:
                 call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
             )
             if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
-                                             'allocate-byte-slice', 'free-byte-slice'):
+                                             'allocate-slice', 'free-slice'):
                 provider = interface_provider(args[0]) if args else None
                 if provider is None:
                     contract = None
@@ -2451,8 +2502,8 @@ class Checker:
             return CONTRACT_EFFECTS[effect](self, ContractCall(state, node, args, frame, callee, effect, failure))
         for argument in args:
             for marker, slot in state.arena_slots.items():
-                if slot is not None and (any(token.region == slot[0] for token in argument.tokens)
-                                         or contains_arena(argument, marker)):
+                if (slot is not None and not (isinstance(argument.constant, AllocatorHandle) and argument.constant.marker == marker)
+                        and (any(token.region == slot[0] for token in argument.tokens) or contains_arena(argument, marker))):
                     state.ambiguous_arenas.add(marker)
         if callee.declaration is None and not name.startswith(self.root_prefixes):
             self.missing.add(name)
@@ -2518,6 +2569,246 @@ class Checker:
                 and token.region not in state.uncertain and not token.region.endswith(SUMMARY)):
             marker = 'debug-allocator'
         return dataclasses.replace(result, constant=CallbackAllocatorHandle(callee.name, marker, callbacks=table.fields))
+
+    def anchored_location(self, node: Instruction) -> Location:
+        if self.anchors.isdisjoint(self.active):
+            return instruction_location(node)
+        for depth in range(1, len(self.active)):
+            if self.active[depth] in self.anchors:
+                return instruction_location(self.call_sites[depth - 1])
+        return instruction_location(node)
+
+    def interface_field(self, projection: Instruction) -> tuple[Interface, InterfaceField] | None:
+        index = field_index(projection)
+        if (index is None or not self.active or not projection.operands or projection.result_type is None
+                or not projection.result_type.startswith('*const *const fn ')):
+            return None
+        entries = self.functions.get(self.active[-1])
+        if not entries:
+            return None
+        return DECLARED.bind_interface(self.source_type(projection.operands[0]), index, projection.result_type[len('*const '):],
+                                       self.source_digests, entries[0].target)
+
+    def interface_call(self, node: Instruction) -> tuple[Interface, InterfaceField] | None:
+        if not self.active or not node.operands:
+            return None
+        load = self.dispatch.body(self.active[-1]).source(node)
+        return self.interface_load(load) if load is not None and load.tag == 'load' else None
+
+    def interface_load(self, load: Instruction) -> tuple[Interface, InterfaceField] | None:
+        projection = self.dispatch.body(self.active[-1]).source(load) if self.active else None
+        if projection is None or projection.result_type != '*const ' + (load.result_type or ''):
+            return None
+        return self.interface_field(projection)
+
+    def table_definition(self, table: FunctionTable) -> str | None:
+        if table.declaration:
+            return 'global:decl:' + table.declaration
+        if self.table_definitions is None:
+            found: dict[FunctionTable, set[str]] = {}
+            for name, entries in self.functions.items():
+                pending = list(entries[0].body)
+                while pending:
+                    node = pending.pop()
+                    pending.extend(child for arm in node.arms for child in arm)
+                    operands = list(node.operands or ())
+                    while operands:
+                        operand = operands.pop()
+                        if isinstance(operand.value, FunctionTable):
+                            found.setdefault(operand.value, set()).add(name)
+                        elif isinstance(operand.value, tuple):
+                            operands.extend(operand.value)
+            self.table_definitions = {key: frozenset(names) for key, names in found.items()}
+        definers = self.table_definitions.get(table, frozenset())
+        return next(iter(definers)) if len(definers) == 1 else None
+
+    def declared_implementation(self, interface: Interface, table: FunctionTable) -> tuple[Function, Implementation] | None:
+        definer = self.table_definition(table)
+        if definer is None or definer.startswith('global:decl:'):
+            return None
+        function = self.functions[definer][0]
+        implementation = interface.implementation(function)
+        return (function, implementation) if implementation is not None else None
+
+    def parameter_context(self, state: State, context: Value) -> bool:
+        if context.poison or context.initialization != 'definite' or len(context.tokens) != 1:
+            return False
+        token, = context.tokens
+        return token.region.startswith('param:') and token.path == (('field', 0),) and state.kind.get(token.region) == 'param'
+
+    def reviewed_context(self, state: State, context: Value) -> bool:
+        return (not context.poison and context.initialization == 'definite' and len(context.tokens) == 1
+                and all(not token.path and token.region in state.reviewed_backings for token in context.tokens))
+
+    def interface_handle(self, state: State, ctx: Value, table: FunctionTable | None) -> Value | None:
+        if ctx.poison or ctx.initialization != 'definite' or len(ctx.tokens) != 1:
+            return None
+        token, = ctx.tokens
+        if table is None:
+            if self.parameter_context(state, ctx):
+                self.requirements.add((ALLOCATOR_INTERFACE, token.region, (), ()))
+                return Value(frozenset({Token(token.region, (), token.borrow, token.identity)}))
+            return None
+        definer = self.table_definition(table)
+        if definer is None:
+            return None
+        table_value = Value(constant=table)
+        return Value(ctx.tokens, fields=(ctx, table_value), constant=CallbackAllocatorHandle(definer, '', callbacks=table.fields))
+
+    def interface_effect(self, state: State, node: Instruction, interface: Interface, field: InterfaceField,
+                         table: FunctionTable | None, args: list[Value], frame: str) -> list[tuple[State, Value]]:
+        self.contracts.add(interface.identity)
+        state.word_contents.clear()
+        if args:
+            forget_context_scalars(state, args[0])
+        if table is not None:
+            target = table.fields[field.index].target
+            self.reached_instances.add(target)
+            self.contract_instances.add(target)
+            declared = self.declared_implementation(interface, table)
+            if declared is None:
+                self.unknown('unproven-allocation-provider')
+                return [(state, Value(poison=True))]
+            definer, implementation = declared
+            if definer.declaration is not None:
+                self.contracts.add(definer.declaration)
+            if implementation.context == 'reviewed-backing' and not self.reviewed_context(state, args[0] if args else Value(poison=True)):
+                self.unknown('allocator-backing')
+                return [(state, Value(poison=True))]
+        handle = self.interface_handle(state, args[0], table) if args else None
+        provider = interface_provider(handle) if handle is not None else None
+        if handle is None or provider is None:
+            self.unknown('unproven-allocation-provider')
+            result = Value(poison=True)
+            return [(state, result)]
+        return INTERFACE_EFFECTS[field.effect](self, state, node, handle, provider, args, frame)
+
+    def interface_length(self, state: State, value: Value) -> int | ObservedByteCount | None:
+        length = value.constant if not value.poison and value.initialization == 'definite' and not value.tokens and not value.fields else None
+        if type(length) is int and length > 0:
+            return length
+        if isinstance(length, ObservedByteCount) and state.kind.get(length.region) == 'byte-count' and not length.region.endswith(SUMMARY):
+            return length
+        return None
+
+    def interface_allocation(self, state: State, node: Instruction, frame: str, handle: Value, provider: AllocationProvider,
+                             length: int | ObservedByteCount | None) -> str:
+        region = fresh(state, 'heap:' + frame + ':' + node.number)
+        state.kind[region] = 'heap'
+        state.byte_regions.add(region)
+        state.allocation_providers[region] = provider
+        state.owner[region] = handle_regions(handle)
+        state.extent[region] = 'many'
+        if length is None:
+            self.unknown('allocation-length')
+        else:
+            state.allocation_lengths[region] = length
+        state.status.pop(region, None)
+        state.uncertain.discard(region)
+        return region
+
+    def interface_address(self, region: str, alignment: Value, loc: Location) -> Value:
+        exponent = alignment.constant if not alignment.poison and alignment.initialization == 'definite' else None
+        aligned = AddressAlignment(1 << exponent) if type(exponent) is int and 0 <= exponent < 64 else None
+        return Value(frozenset({Token(region, (), loc)}), constant=aligned)
+
+    def interface_alloc(self, state: State, node: Instruction, handle: Value, provider: AllocationProvider,
+                        args: list[Value], frame: str) -> list[tuple[State, Value]]:
+        if len(args) != 4:
+            self.unknown('missing-effect')
+            return [(state, Value(poison=True))]
+        failure = clone_state(state)
+        region = self.interface_allocation(state, node, frame, handle, provider, self.interface_length(state, args[1]))
+        return [(state, self.interface_address(region, args[2], state.loc)), (failure, Value(constant=NullPointer(node.result_type or '')))]
+
+    def interface_region(self, state: State, memory: Value, handle: Value) -> str | None:
+        if memory.poison or memory.initialization != 'definite' or len(memory.tokens) != 1:
+            self.unknown('unknown-provenance')
+            return None
+        token, = memory.tokens
+        if (token.path or state.kind.get(token.region) != 'heap' or token.region in state.status
+                or token.region.endswith(SUMMARY) or token.region not in state.owner):
+            return None
+        length = memory.length
+        recorded = state.allocation_lengths.get(token.region)
+        if (recorded is None or length != recorded
+                or isinstance(length, ObservedByteCount) and (state.kind.get(length.region) != 'byte-count' or length.region.endswith(SUMMARY))):
+            self.unknown('free-extent')
+            return ''
+        return token.region
+
+    def interface_free(self, state: State, node: Instruction, handle: Value, provider: AllocationProvider,
+                       args: list[Value], frame: str) -> list[tuple[State, Value]]:
+        if len(args) != 4:
+            self.unknown('missing-effect')
+            return [(state, Value())]
+        memory = args[1]
+        region = self.interface_region(state, memory, handle)
+        if region != '':
+            self.free(state, memory, handle, state.extent.get(region, 'many') if region else 'many', state.loc)
+        return [(state, Value())]
+
+    def interface_retained(self, state: State, memory: Value, handle: Value) -> str | None:
+        self.use(state, memory)
+        region = self.interface_region(state, memory, handle)
+        if not region:
+            if region is None:
+                self.unknown('allocation-resize')
+            return None
+        if (not (state.owner.get(region, frozenset()) & handle_regions(handle)) or len(state.owner[region]) != 1
+                or state.allocation_providers.get(region) != interface_provider(handle)):
+            self.unknown('unproven-allocation-provider')
+            return None
+        return region
+
+    def resized(self, state: State, region: str, length: int | ObservedByteCount | None):
+        old = state.allocation_lengths.get(region)
+        shrinks = length is None or type(old) is not int or type(length) is not int or length < old
+        if shrinks:
+            for value in [*state.env.values(), *state.memory.values(), *(frame.env[key] for frame in state.callers for key in frame.env)]:
+                if any(token.region == region and token.path and byte_offset(token) != 0 for token in value.tokens):
+                    self.unknown('allocation-tail')
+                    break
+        forget_written_bytes(state, Value(frozenset({Token(region, (), state.loc)})))
+        if length is None:
+            self.unknown('allocation-length')
+            state.allocation_lengths.pop(region, None)
+        else:
+            state.allocation_lengths[region] = length
+
+    def interface_resize(self, state: State, node: Instruction, handle: Value, provider: AllocationProvider,
+                         args: list[Value], frame: str) -> list[tuple[State, Value]]:
+        if len(args) != 5:
+            self.unknown('missing-effect')
+            return [(state, Value(poison=True))]
+        region = self.interface_retained(state, args[1], handle)
+        if region is None:
+            return [(state, Value(poison=True))]
+        unchanged = clone_state(state)
+        self.resized(state, region, self.interface_length(state, args[3]))
+        return [(state, Value(constant=True)), (unchanged, Value(constant=False))]
+
+    def interface_remap(self, state: State, node: Instruction, handle: Value, provider: AllocationProvider,
+                        args: list[Value], frame: str) -> list[tuple[State, Value]]:
+        if len(args) != 5:
+            self.unknown('missing-effect')
+            return [(state, Value(poison=True))]
+        region = self.interface_retained(state, args[1], handle)
+        if region is None:
+            return [(state, Value(poison=True))]
+        length = self.interface_length(state, args[3])
+        unchanged = clone_state(state)
+        moved = clone_state(state)
+        self.resized(state, region, length)
+        in_place = self.interface_address(region, args[2], state.loc)
+        target = self.interface_allocation(moved, node, frame, handle, provider, length)
+        for (stored, path), value in list(moved.memory.items()):
+            if stored == region:
+                moved.memory[(target, path)] = value
+        moved.status[region] = moved.loc
+        moved.uncertain.discard(region)
+        moved_address = self.interface_address(target, args[2], moved.loc)
+        return [(state, in_place), (moved, moved_address), (unchanged, Value(constant=NullPointer(node.result_type or '')))]
 
     def resume(self, state: State, loc: Location) -> State:
         frame = state.callers.pop() if state.callers else Frame({})
@@ -2868,7 +3159,7 @@ class Checker:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
                     contract = structured_contract(entries[0], node.result_type, self.functions, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
-                if contract and contract[1] == 'free-byte-slice':
+                if contract and contract[1] == 'free-slice':
                     return None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
@@ -2982,7 +3273,7 @@ class Checker:
             operands = tuple(parts(text))
         else:
             operands = node.operands
-            state.loc = instruction_location(node)
+            state.loc = self.anchored_location(node)
             if node.source is None and tag in SOURCE_TAGS and node.origin != 'error_trace_bookkeeping':
                 self.unknown('missing-source')
             if any(operand.kind == 'unsupported' for operand in node.operands):
@@ -3015,8 +3306,16 @@ class Checker:
         elif tag in ('store', 'store_safe'):
             self.store(state, node, get(0), get(1))
         elif tag == 'load':
-            callback = self.dispatch.callback(self.active, self.call_sites, node)
-            out = Value(constant=callback) if callback else self.typed_load(state, get(1), operands[0])
+            address = get(1)
+            callback = None if isinstance(address.constant, InterfaceSlot) else self.dispatch.callback(self.active, self.call_sites, node)
+            if isinstance(address.constant, InterfaceSlot):
+                out = Value(constant=address.constant)
+            elif callback:
+                out = Value(constant=callback)
+            elif self.interface_load(node):
+                out = Value()
+            else:
+                out = self.typed_load(state, address, operands[0])
             if (out.poison and out.origin and not out.tokens and node.result_type in ('[*]u8', '[*]const u8')
                     and self.loaded_empty_slice_pointer(state, node, get(1), out.origin)):
                 out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
@@ -3067,14 +3366,20 @@ class Checker:
                     source_type = self.source_type(operands[-1])
                     if source_type in ('usize', 'u64'):
                         out = Value(constant=integer.constant)
-            out = cast_array(out, node, array_pointer_type(node.result_type))
+            array = array_pointer_type(node.result_type)
+            if (tag == 'ptr_cast' and array is not None and out.array is None and not out.poison
+                    and out.initialization == 'definite' and len(out.tokens) == 1
+                    and self.source_type(operands[-1]) in ('[*]' + array[1], '[*]const ' + array[1])
+                    and all(state.kind.get(token.region) in ('stack', 'heap', 'param') and not token.path for token in out.tokens)):
+                out = dataclasses.replace(out, array=array)
+            out = cast_array(out, node, array)
         elif tag == 'bit_cast':
             if pointer_type(operands[0]):
                 out = get(len(operands) - 1)
         elif tag == 'array_to_slice' and node.operands is not None:
             base = get(len(operands) - 1)
             supported = (base.array is not None and base.array[2] == 'pointer' and len(base.tokens) == 1
-                         and all(t.region.startswith('stack:') and not t.path for t in base.tokens))
+                         and all((t.region.startswith('stack:') or state.kind.get(t.region) in ('heap', 'param')) and not t.path for t in base.tokens))
             length = base.array[0] if supported and base.array is not None else None
             out = dataclasses.replace(base, poison=base.poison or not supported,
                                       length='zero' if length == 0 else length if length is not None else 'unknown',
@@ -3193,6 +3498,17 @@ class Checker:
                 name = callee.value if callee and callee.kind == 'function' and isinstance(callee.value, str) else None
                 if callee and callee.kind == 'ref':
                     target = self.value(state, callee)
+                    bound = self.interface_call(node)
+                    args = [self.value(state, operand) for operand in node.operands[1:]] if bound is not None else []
+                    if bound is not None and (isinstance(target.constant, InterfaceSlot)
+                                              or (not isinstance(target.constant, FunctionPointer) and args
+                                                  and self.parameter_context(state, args[0]))):
+                        interface, field = bound
+                        table = target.constant.table if isinstance(target.constant, InterfaceSlot) else None
+                        outcomes = self.interface_effect(state, node, interface, field, table, args, frame)
+                        for outcome, result in outcomes:
+                            outcome.env[node.number] = result
+                        return [outcome for outcome, _ in outcomes]
                     if (isinstance(target.constant, FunctionPointer) and not target.poison
                             and target.initialization == 'definite' and self.source_type(callee) == target.constant.pointer_type):
                         name = target.constant.target
@@ -3369,7 +3685,10 @@ class Checker:
                         source_bytes = known_bytes(state, dataclasses.replace(source, length=destination_span[2]))
                 forget_written_bytes(state, destination, destination_span)
             if not zero_length and state.arena_slots:
-                state.ambiguous_arenas.update(state.arena_slots)
+                touched = [destination] if tag in ('memset', 'memset_safe') else [destination, get(1)]
+                regions = {slot[0] for slot in state.arena_slots.values() if slot is not None}
+                if any(value.poison or not value.tokens or any(token.region in regions for token in value.tokens) for value in touched):
+                    state.ambiguous_arenas.update(state.arena_slots)
             if not zero_length and not destination.tokens:
                 self.unknown('unknown-provenance')
             if not zero_length:
@@ -3640,6 +3959,8 @@ class Checker:
             out.poison = True
         if isinstance(out.constant, NamedCallbackSlot) and not tag.startswith('struct_field_ptr'):
             out = dataclasses.replace(out, constant=None)
+        if isinstance(out.constant, InterfaceSlot) and not tag.startswith('struct_field_ptr') and tag != 'load':
+            out = dataclasses.replace(out, constant=None)
         if (isinstance(out.constant, AddressAlignment)
                 and tag not in ('alloc', 'int_from_ptr', 'ptr_cast', 'load', 'struct_field_val', 'agg_field_val',
                                 'wrap_optional', 'optional_payload', 'wrap_errunion_payload', 'unwrap_errunion_payload')):
@@ -3681,6 +4002,10 @@ class Checker:
             token, = base.tokens
             if not token.path and token.region == 'global:decl:' + table.declaration:
                 projected.constant = NamedCallbackSlot(table.declaration, field, table.fields[field])
+        bound = (self.interface_field(node) if isinstance(table, FunctionTable) and 0 <= field < len(table.fields)
+                 and not base.poison and base.initialization == 'definite' else None)
+        if bound is not None and isinstance(table, FunctionTable) and self.declared_implementation(bound[0], table) is not None:
+            projected.constant = InterfaceSlot(table, field)
         array = array_pointer_type(node.result_type)
         if (array and array[1] == 'u16' and array[0] <= 64 and self.active
                 and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
@@ -3764,7 +4089,10 @@ class Checker:
                 state.kind[region] = 'param'
                 arg_type = node.text if node.operands is None else node.result_type or ''
                 loc = (source_line(self.source_for(name), name), 1) if node.operands is None else instruction_location(node)
-                args.append(Value(frozenset([Token(region, (), loc)])) if pointer_type(arg_type) or 'mem.Allocator' in arg_type else Value())
+                if arg_type in self.interface_handles:
+                    args.append(parameter_handle(Token(region, (), loc)))
+                else:
+                    args.append(Value(frozenset([Token(region, (), loc)])) if pointer_type(arg_type) or 'mem.Allocator' in arg_type else Value())
         if fn.unsupported_identity:
             self.unknown('unsupported:instance-identity')
         else:
@@ -3782,9 +4110,17 @@ class Checker:
         return result
 
 
+INTERFACE_EFFECTS = {
+    'allocator-alloc': Checker.interface_alloc,
+    'allocator-resize': Checker.interface_resize,
+    'allocator-remap': Checker.interface_remap,
+    'allocator-free': Checker.interface_free,
+}
+
+
 CONTRACT_EFFECTS = {
-    'allocate-byte-slice': Checker.contract_allocate_byte_slice,
-    'free-byte-slice': Checker.contract_free_byte_slice,
+    'allocate-slice': Checker.contract_allocate_slice,
+    'free-slice': Checker.contract_free_slice,
     'allocate-one': Checker.contract_allocate,
     'allocate-many': Checker.contract_allocate,
     'free-one': Checker.contract_free,
@@ -3796,6 +4132,7 @@ CONTRACT_EFFECTS = {
     'arena-reset': Checker.contract_arena_release,
     'arena-deinit': Checker.contract_arena_release,
     'print': Checker.contract_print,
+    'alignment-units': Checker.contract_alignment_units,
     'panic': Checker.contract_read_arguments,
     'reads': Checker.contract_reads,
     'observe': Checker.contract_observe,
@@ -4196,6 +4533,53 @@ def overlap(a: tuple[tuple[str, int | str], ...], b: tuple[tuple[str, int | str]
     return 'definite'
 
 
+@dataclasses.dataclass(frozen=True)
+class SliceElement:
+    child: str
+    sentinel: str | None
+    qualified: bool
+
+    @property
+    def extent(self) -> str:
+        return 'many' if self.child == 'u8' else 'many:' + self.child
+
+
+def slice_element(type_name: str) -> SliceElement | None:
+    match = re.fullmatch(r'\[(?::([^\]]+))?\]((?:(?:const|volatile|allowzero) |align\(\d+\) )*)(.+)', type_name)
+    if match is None or match.group(3).startswith(('const ', 'volatile ', 'allowzero ', 'align(')):
+        return None
+    return SliceElement(match.group(3), match.group(1), bool(match.group(2)))
+
+
+def error_union_payload(type_name: str) -> str:
+    return type_name.partition('!')[2] if '!' in type_name else type_name
+
+
+def forget_context_scalars(state: State, context: Value):
+    pending = [context]
+    regions: set[str] = set()
+    while pending:
+        value = pending.pop()
+        pending.extend(value.fields)
+        for token in value.tokens:
+            if token.region not in regions:
+                regions.add(token.region)
+                pending.extend(stored for (region, _), stored in state.memory.items() if region == token.region)
+    for key, stored in list(state.memory.items()):
+        if key[0] in regions:
+            state.memory[key] = forget_scalars(stored)
+    for region in regions:
+        forget_written_bytes(state, Value(frozenset({Token(region, (), state.loc)})))
+
+
+def forget_scalars(value: Value) -> Value:
+    if not value.tokens and not value.fields and type(value.constant) in (int, bool):
+        return Value(initialization=value.initialization)
+    if not value.fields:
+        return value
+    return dataclasses.replace(value, fields=tuple(forget_scalars(field) for field in value.fields))
+
+
 def handle_regions(handle: Value) -> frozenset[str]:
     identity = handle.fields[0] if handle.fields else handle
     return frozenset(t.region for t in identity.tokens)
@@ -4495,7 +4879,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             state.trace)
 
 
-FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
+FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
                               'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
                               'sqlite-column'))
 

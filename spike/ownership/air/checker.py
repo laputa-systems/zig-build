@@ -365,7 +365,7 @@ def clone_frame(frame: Frame) -> Frame:
 
 
 def clone_state(state: State) -> State:
-    return State(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
+    return type(state)(env=dict(state.env), memory=dict(state.memory), status=dict(state.status), uncertain=set(state.uncertain),
                  kind=dict(state.kind), owner=dict(state.owner), extent=dict(state.extent), allocation_providers=dict(state.allocation_providers), allocation_lengths=dict(state.allocation_lengths), byte_contents=dict(state.byte_contents), word_contents=dict(state.word_contents), reviewed_backings=set(state.reviewed_backings), generation=dict(state.generation), suspended=dict(state.suspended),
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),

@@ -5,10 +5,12 @@ from dataclasses import dataclass, field
 if __package__:
     from . import checker as C
     from . import summary as S
+    from . import summary_consult as K
     from . import summary_infer as I
 else:
     import checker as C
     import summary as S
+    import summary_consult as K
     import summary_infer as I
 
 DEBUG_ALLOCATOR_DECLARATION = 'std:heap/debug_allocator.zig::@14227'
@@ -30,40 +32,69 @@ class Memo:
     entries: dict[str, Entry] = field(default_factory=dict)
 
 
-def bare(state: C.State, region: str, text: str) -> bool:
-    if (region in state.allocation_lengths or region in state.reviewed_backings or region in state.word_contents
-            or (region in state.byte_regions and not C.byte_type(text))):
+def shaped(value: C.Value, shape: str) -> bool:
+    if (K.peek(value, 'poison') or K.peek(value, 'initialization') != 'definite' or K.peek(value, 'exit_kind') != 'normal'
+            or K.peek(value, 'array') is not None or isinstance(K.peek(value, 'constant'), K.DISPATCHED)):
         return False
-    if any(key[0] == region for key in state.byte_contents) or any(token.region == region for token in state.suspended):
-        return False
-    for key in (*state.maps, *state.lists, *state.list_storage):
-        if any(cell[0] == region for cell in key):
-            return False
-    if region in state.list_storage.values() or any(region in summary.tables for summary in state.maps.values()):
-        return False
-    return not any(slot is not None and slot[0] == region for slot in state.arena_slots.values())
-
-
-def equivalent(state: C.State, value: C.Value, shape: str, kind: str, text: str) -> bool:
-    if (value.fields or value.constant is not None or value.poison or value.initialization != 'definite'
-            or value.length != 'unknown' or value.array is not None or value.exit_kind != 'normal'):
-        return False
+    tokens, fields = K.peek(value, 'tokens'), K.peek(value, 'fields')
     if shape == 'scalar':
-        return not value.tokens
-    if len(value.tokens) != 1:
+        return not tokens and not fields
+    if len(tokens) != 1:
         return False
-    token, = value.tokens
-    if token.region.endswith(C.SUMMARY) or any(index == '?' for _, index in token.path) or not bare(state, token.region, text):
+    token, = tokens
+    if token.region.endswith(C.SUMMARY) or any(index == '?' for _, index in token.path):
         return False
-    return kind != 'provider' or token.region.startswith('param:')
+    return not fields or [K.raw(field) for field in fields] == [K.raw(field) for field in C.parameter_handle(token).fields]
+
+
+def table(state: C.State, name: str, region: str):
+    facts = object.__getattribute__(state, name)
+    if isinstance(facts, (K.FactDict, K.FactSet)):
+        facts.consults.read_key(name, region)
+        return facts.items if isinstance(facts, K.FactSet) else dict(dict.items(facts))
+    return facts
+
+
+def table_concrete(state: C.State, name: str, region: str, seen_kind: str, byte_regions: frozenset[str]) -> bool:
+    facts = table(state, name, region)
+    match name:
+        case 'kind':
+            kind = facts.get(region)
+            return kind not in (None, 'global', 'const') if seen_kind is None else kind != seen_kind
+        case 'owner' | 'allocation_providers' | 'extent' | 'allocation_lengths' | 'status' | 'word_contents' | 'reviewed_backings' | 'uncertain':
+            return region in facts
+        case 'byte_regions':
+            return region in facts and region not in byte_regions
+        case 'ambiguous_arenas':
+            return region in facts
+        case 'suspended':
+            return any(token.region == region for token in facts)
+        case 'byte_contents':
+            return any(key[0] == region for key in facts)
+        case 'maps':
+            return any(cell[0] == region for key in facts for cell in key) or any(region in summary.tables for summary in facts.values())
+        case 'lists':
+            return any(cell[0] == region for key in facts for cell in key)
+        case 'list_storage':
+            return any(cell[0] == region for key in facts for cell in key) or region in facts.values()
+        case 'arena_slots':
+            return region in facts or any(slot is not None and slot[0] == region for slot in facts.values())
+    raise S.SummaryError(f'not a fact table: {name}')
 
 
 class Actuals:
     def __init__(self, state: C.State, args: list[C.Value], entry: I.Inferred, recorder: I.Recorder | None):
         self.state = state
         self.args = args
-        self.inputs = {item.path: item for item in entry.inputs}
         self.cache: dict[S.Path, S.Resolution] = {}
+        self.byte_regions = frozenset(token.region for index in entry.byte_params if index < len(args)
+                                      for token in K.peek(args[index], 'tokens'))
+        self.values = dict(entry.values)
+        self.tables = dict(entry.tables)
+        self.pointees = dict(entry.pointees)
+        self.context = entry.context
+        self.seen_kinds = {self.pointees[index]: kind for index, kind in entry.context.kinds}
+        self.seen_constants = {S.Path(S.Param(index)): constant for index, constant in entry.context.constants}
         self.lazy: dict[tuple[str, C.Path], C.Value] = {}
         if recorder is not None:
             for item in sorted(entry.inputs, key=lambda item: (item.path.depth(), S.path_key(item.path))):
@@ -143,10 +174,58 @@ class Actuals:
     def callee_error(self, site: str) -> str | None | S.Unknown:
         return S.UNKNOWN
 
+    def regions(self, path: S.Path) -> frozenset[str] | None:
+        places = self.resolve(path)
+        if places is S.UNKNOWN:
+            return None
+        out = set()
+        for place in places:
+            token = place.token
+            if isinstance(token, tuple):
+                if place.steps:
+                    return None
+                out |= {token.region for token in K.peek(self.args[token[1]], 'tokens')}
+            else:
+                out.add(token if isinstance(token, str) else token.region)
+        return frozenset(out)
+
     def concrete(self, item: S.Sensitivity) -> bool:
-        known = self.inputs.get(item.path)
-        value = self.value_at(item.path)
-        return known is None or value is None or not equivalent(self.state, value, known.shape, known.kind, known.text)
+        attributes = self.values.get(item.path, K.VALUE_KINDS)
+        if item.kind in ('constant', 'length'):
+            value = self.value_at(item.path)
+            if item.kind == 'constant':
+                return value is None or ('constant' in attributes and value.constant != self.seen_constants.get(item.path)) or (
+                    'origin' in attributes and value.origin is not None)
+            if value is not None and 'length' in attributes and value.length != 'unknown':
+                return True
+        regions = self.regions(item.path)
+        if regions is None:
+            return True
+        if item.kind == 'constant':
+            return False
+        names = [name for name in self.tables.get(item.path, K.TABLE_KINDS) if K.TABLE_KINDS[name] == item.kind]
+        seen = self.seen_kinds.get(item.path, None if isinstance(item.path.root, S.Global) else 'param')
+        return any(table_concrete(self.state, name, region, seen, self.byte_regions) for name in names for region in regions)
+
+    def specialization(self) -> 'I.Context':
+        kinds, constants = dict(self.context.kinds), dict(self.context.constants)
+        for index, path in self.pointees.items():
+            if 'kind' in self.tables.get(path, ()):
+                regions = self.regions(path)
+                if regions is not None and len(regions) == 1:
+                    region, = regions
+                    kind = table(self.state, 'kind', region).get(region)
+                    if kind in ('stack', 'heap'):
+                        kinds[index] = kind
+            if 'constant' in self.values.get(S.Path(S.Param(index)), ()) and index < len(self.args):
+                constant = self.args[index].constant
+                if isinstance(constant, C.AddressAlignment):
+                    constants[index] = constant
+        return I.Context(tuple(sorted(kinds.items())), tuple(sorted(constants.items())))
+
+
+def interface_memory(args: list[C.Value]) -> C.Value:
+    return args[1] if len(args) == 4 else C.Value()
 
 
 def step_paths(step: I.Step) -> list[S.Path]:
@@ -159,6 +238,8 @@ def step_paths(step: I.Step) -> list[S.Path]:
             paths = []
     if isinstance(step, (I.FreeStep, I.StoreStep)) and isinstance(step.value.origin, S.Path):
         paths.append(step.value.origin)
+    if isinstance(step, (I.FreeStep, I.StoreStep)) and step.value.source is not None:
+        paths.append(step.value.source)
     return paths
 
 
@@ -168,14 +249,18 @@ class Engine:
         self.memo = memo if memo is not None else Memo()
         self.depth = depth
         self.counts: Counter[str] = Counter()
+        self.applied: Counter[str] = Counter()
+        self.anchor: C.Location | None = None
 
-    def entry(self, name: str) -> Entry:
-        if name not in self.memo.entries:
-            self.memo.entries[name] = IN_PROGRESS
-            self.memo.entries[name] = self.infer(name)
-        return self.memo.entries[name]
+    def entry(self, name: str, context: 'I.Context | None' = None) -> Entry:
+        context = context or I.Context()
+        key = name + context.key()
+        if key not in self.memo.entries:
+            self.memo.entries[key] = IN_PROGRESS
+            self.memo.entries[key] = self.infer(name, context)
+        return self.memo.entries[key]
 
-    def infer(self, name: str) -> I.Inferred | I.Opaque:
+    def infer(self, name: str, context_facts: I.Context) -> I.Inferred | I.Opaque:
         base = self.checker
         context = C.Checker(base.functions, list(base.root_prefixes), base.source_for, base.strict, base.visit_budget,
                             base.alternatives, sqlite=base.sqlite, corpus=base.corpus, summaries='general')
@@ -183,14 +268,60 @@ class Engine:
         fn = base.functions[name][0]
         if fn.unsupported_identity:
             return I.Opaque('instance-identity')
-        recorder = I.Recorder(context, fn)
+        recorder = I.Recorder(context, fn, context_facts)
         context.inference = recorder
         context.active = [name]
         context.reached_instances = {name}
-        state, args = recorder.entry()
-        entry_state = C.clone_state(state)
-        normal, errors = context.function(fn, state, args, name)
+        consults = recorder.consults
+        external = recorder.external
+        unknown = context.unknown
+        context.unknown = lambda reason: None if consults.replaying() else unknown(reason)
+        if name in context.anchors:
+            context.anchored_location = lambda node: I.ANCHOR
+        interface_effect = context.interface_effect
+        context.interface_effect = lambda *args: recorder.observe_call(lambda: interface_effect(*args))
+        context.use = K.Primitive(consults, context.use, external, 'use', lambda args: args[1], lambda args: [])
+        context.free = K.Primitive(consults, context.free, external, 'free', lambda args: args[1], lambda args: [args[1], args[2]])
+        context.memory_store = K.Primitive(consults, context.memory_store, external, 'store', lambda args: args[1], lambda args: [args[2]])
+        union, replace, forget = C.union, dataclasses.replace, C.forget_written_bytes
+        interface_free = C.INTERFACE_EFFECTS['allocator-free']
+        C.union, dataclasses.replace = K.recording_union(union), K.recording_replace(replace)
+        C.forget_written_bytes = K.Primitive(consults, forget, external, 'forget', lambda args: args[1], lambda args: [])
+        C.INTERFACE_EFFECTS['allocator-free'] = K.Primitive(consults, interface_free, external, 'interface-free',
+                                                            lambda args: interface_memory(args[5]) if args[0] is context else C.Value(),
+                                                            lambda args: [interface_memory(args[5]), args[3]])
+        try:
+            state, args = recorder.entry()
+            entry_state = C.clone_state(state)
+            normal, errors = context.function(fn, state, args, name)
+        finally:
+            C.union, dataclasses.replace, C.forget_written_bytes = union, replace, forget
+            C.INTERFACE_EFFECTS['allocator-free'] = interface_free
+            consults.recording = False
         return I.read_off(recorder, entry_state, normal, errors)
+
+    def anchored(self, node: C.Instruction, name: str) -> C.Location | None:
+        checker = self.checker
+        if checker.inference is not None and checker.inference.name in checker.anchors:
+            return I.ANCHOR
+        stack = checker.active + [name]
+        for depth in range(1, len(stack)):
+            if stack[depth] in checker.anchors:
+                return C.instruction_location(checker.call_sites[depth - 1] if depth - 1 < len(checker.call_sites) else node)
+        return None
+
+    def at(self, loc):
+        return self.anchor if self.anchor is not None and loc is not None and loc != I.INPUT_BORROW else loc
+
+    def entry_for(self, name: str, context: I.Context) -> I.Inferred | str:
+        if name + context.key() not in self.memo.entries and self.depth >= INFERENCE_DEPTH:
+            return 'inference-depth'
+        entry = self.entry(name, context)
+        if isinstance(entry, InProgress):
+            return 'recursive'
+        if isinstance(entry, I.Opaque):
+            return 'opaque:' + entry.reason
+        return entry
 
     def fall(self, state: C.State, reason: str) -> list[tuple[C.State, C.Value]] | None:
         self.counts['fallback:' + reason] += 1
@@ -207,19 +338,28 @@ class Engine:
             return self.fall(state, 'allocator-handle')
         for parameter, argument in zip((node for node in callee.body if node.tag == 'arg'), args):
             text = parameter.text if parameter.operands is None else parameter.result_type or ''
-            shape = 'token' if C.pointer_type(text) or 'mem.Allocator' in text else 'scalar'
-            if text != 'bool' and not equivalent(state, argument, shape, I.input_kind(text), text):
+            if not shaped(argument, 'token' if C.pointer_type(text) or 'mem.Allocator' in text else 'scalar'):
                 return self.fall(state, 'sensitivity')
-        if name not in self.memo.entries and self.depth >= INFERENCE_DEPTH:
-            return self.fall(state, 'inference-depth')
-        entry = self.entry(name)
-        if isinstance(entry, InProgress):
-            return self.fall(state, 'recursive')
-        if isinstance(entry, I.Opaque):
-            return self.fall(state, 'opaque:' + entry.reason)
+        entry = self.entry_for(name, I.Context())
+        if isinstance(entry, str):
+            return self.fall(state, entry)
         if len(args) != entry.summary.parameters:
             return self.fall(state, 'sensitivity')
         actuals = Actuals(state, args, entry, checker.inference)
+        context = actuals.specialization()
+        if context != entry.context:
+            entry = self.entry_for(name, context)
+            if isinstance(entry, str):
+                return self.fall(state, entry)
+            actuals = Actuals(state, args, entry, checker.inference)
+        if entry.growth is not None:
+            facts = object.__getattribute__(state, 'kind')
+            if isinstance(facts, K.FactDict):
+                facts.consults.read_size(dict.__len__(facts) + entry.growth)
+            if dict.__len__(facts) + entry.growth > C.REGION_LIMIT:
+                return self.fall(state, 'sensitivity')
+        if any(actuals.concrete(item) for item in entry.residual):
+            return self.fall(state, 'sensitivity')
         outcome = S.applicability(entry.summary, actuals, strict=checker.strict)
         if isinstance(outcome, S.Fallback):
             return self.fall(state, outcome.reason)
@@ -227,6 +367,7 @@ class Engine:
         if reason is not None:
             return self.fall(state, reason)
         self.counts['applied'] += 1
+        self.applied[name] += 1
         if checker.inference is not None:
             checker.inference.dependencies.add(S.Dependency(name, entry.digest))
         return self.replay(state, node, args, name, frame, entry, actuals)
@@ -262,6 +403,8 @@ class Engine:
                     places = actuals.resolve(rebuild.origin)
                     if places is S.UNKNOWN or len(places) != 1:
                         return 'sensitivity'
+                if rebuild.source is not None and actuals.value_at(rebuild.source) is None:
+                    return 'sensitivity'
         for place in entry.byte_places:
             if actuals.resolve(place) is S.UNKNOWN:
                 return 'sensitivity'
@@ -276,11 +419,11 @@ class Engine:
             if isinstance(token, tuple):
                 raise S.SummaryError(f'{path!r} names an argument value, not storage')
             if isinstance(token, str):
-                region, base, borrow, identity = token, (), meta.borrow, meta.identity or ''
+                region, base, borrow, identity = token, (), self.at(meta.borrow), meta.identity or ''
             else:
                 region, base, borrow, identity = token.region, token.path, token.borrow, token.identity
             if meta.borrow is not None:
-                borrow = meta.borrow
+                borrow = self.at(meta.borrow)
             if meta.identity is not None:
                 identity = frame_id + meta.identity if meta.relative else meta.identity
             out.add(C.Token(region, base + I.checker_steps(place.steps), borrow, identity))
@@ -290,7 +433,7 @@ class Engine:
         tokens: set[C.Token] = set()
         for atom in rebuild.atoms:
             if atom.fresh is not None:
-                tokens.add(C.Token(regions[atom.fresh], (), atom.meta.borrow or (0, 0), atom.meta.identity or ''))
+                tokens.add(C.Token(regions[atom.fresh], (), self.at(atom.meta.borrow) or (0, 0), atom.meta.identity or ''))
             else:
                 tokens |= self.tokens(atom.path, atom.meta, frame_id, actuals)
         origin = None
@@ -301,7 +444,14 @@ class Engine:
             if places is S.UNKNOWN or len(places) != 1:
                 raise S.SummaryError(f'origin {rebuild.origin!r} does not resolve to one place')
             origin = actuals.cell(next(iter(places)))
-        return C.Value(frozenset(tokens), origin=origin, length=rebuild.length, constant=rebuild.constant, poison=rebuild.poison)
+        built = C.Value(frozenset(tokens), origin=origin, length=rebuild.length, constant=rebuild.constant, poison=rebuild.poison,
+                        array=rebuild.array)
+        if rebuild.source is None:
+            return built
+        actual = actuals.value_at(rebuild.source)
+        assert actual is not None
+        built = dataclasses.replace(built, **{name: K.peek(actual, name) for name in rebuild.copied})
+        return K.retaint(built, actual, rebuild.copied)
 
     def handle(self, path: S.Path, actuals: Actuals) -> C.Value:
         value = actuals.value_at(path)
@@ -335,7 +485,7 @@ class Engine:
             for relative, status, uncertain in replay.internal:
                 region = regions[relative]
                 if status is not None:
-                    state.status[region] = status
+                    state.status[region] = self.at(status)
                 if uncertain:
                     state.uncertain.add(region)
             result = self.build(replay.result, frame_id, regions, actuals)
@@ -353,7 +503,7 @@ class Engine:
                 state.kind[region] = 'stack'
             case I.AllocStep(event, relative, handle, byte, length, provided):
                 provider = self.handle(handle, actuals)
-                state.loc = event.at
+                state.loc = self.at(event.at)
                 region = C.fresh(state, I.local_site(relative, frame_id))
                 regions[relative] = region
                 state.kind[region] = 'heap'
@@ -368,18 +518,23 @@ class Engine:
                 state.status.pop(region, None)
                 state.uncertain.discard(region)
             case I.UseStep(event, meta):
-                state.loc = event.at
+                state.loc = self.at(event.at)
                 checker.use(state, C.Value(self.tokens(event.path, meta, frame_id, actuals)), event.write)
-            case I.FreeStep(event, meta, value):
-                state.loc = event.at
+            case I.FreeStep(event, meta, value, interface):
+                state.loc = self.at(event.at)
                 freed = dataclasses.replace(self.build(value, frame_id, regions, actuals),
                                             tokens=self.tokens(event.path, meta, frame_id, actuals))
-                checker.free(state, freed, self.handle(event.provider.path, actuals), event.extent, event.at)
+                handle = self.handle(event.provider.path, actuals)
+                if not interface:
+                    checker.free(state, freed, handle, event.extent, self.at(event.at))
+                    return
+                C.INTERFACE_EFFECTS['allocator-free'](checker, state, None, handle, None, [C.Value(), freed, C.Value(), C.Value()], frame_id)
             case I.StoreStep(event, meta, value, store_type, definite):
-                state.loc = event.at
+                state.loc = self.at(event.at)
                 pointer = C.Value(self.tokens(event.dst, meta, frame_id, actuals))
                 checker.memory_store(state, pointer, self.build(value, frame_id, regions, actuals), definite=definite, store_type=store_type)
             case I.EventStep(S.Diag(rule, borrow, invalidated, use)):
+                borrow, invalidated, use = self.at(borrow), self.at(invalidated), self.at(use)
                 if rule in ('R1', 'R2'):
                     checker.reject(state, (rule, borrow, invalidated, use))
                 else:
@@ -395,6 +550,7 @@ class Engine:
         checker = self.checker
         frame_id = frame + '/' + node.number
         before = state.loc
+        self.anchor = self.anchored(node, name)
         replays = self.alternatives(entry, actuals)
         assert not isinstance(replays, str)
         observed = entry.observations

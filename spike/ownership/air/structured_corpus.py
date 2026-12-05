@@ -60,13 +60,12 @@ def select_case(paths: list[Path], root: Path, kind: str, case: str | None) -> l
     return selected
 
 
-def corpus_capability(export_digest: str, kind: str, label: str, modules, print_safe: bool) -> CorpusCapability | None:
+def corpus_capability(export_digest: str, kind: str, label: str, modules, reviewed: bool) -> CorpusCapability | None:
     sqlite = 'sqlite' in modules
-    if not (sqlite or print_safe):
+    if not (sqlite or reviewed):
         return None
-    return CorpusCapability(export_digest, sqlite, print_safe=print_safe, default_panic=print_safe,
-                            reviewed_fixtures=print_safe and kind == 'fixtures',
-                            intern_pool=print_safe and kind == 'clients' and 'stdx' in modules
+    return CorpusCapability(export_digest, sqlite, reviewed_fixtures=reviewed and kind == 'fixtures',
+                            intern_pool=reviewed and kind == 'clients' and 'stdx' in modules
                             and label in ('intern_growth_valid', 'intern_destroy_invalid'))
 
 
@@ -235,11 +234,11 @@ def run_corpus(compiler: Path, kind: str, bpoz: Path | None, case: str | None, c
                         raise ValueError('SQLite module is outside the pinned checkout')
                 if bpoz is not None and kind == 'clients':
                     validate_bpoz_checkout(bpoz)
-                print_safe = (inventory == reviewed_inventory
+                reviewed = (inventory == reviewed_inventory
                               and fixture_inventory(inventory_paths, inventory_root) == inventory)
                 with export.open('rb') as stream:
                     export_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
-                capability = corpus_capability(export_digest, kind, label, modules, print_safe)
+                capability = corpus_capability(export_digest, kind, label, modules, reviewed)
                 if capability is not None:
                     checker_seconds, checker_rss = measured_corpus_check(
                         export, compiler_digest, path, kind == 'clients', strip, capability, result_file, Path(directory) / 'checker.stderr')
@@ -299,7 +298,7 @@ def replay_check(export: Path, compiler_digest: str, source: Path, client: bool,
     return elapsed, peak
 
 
-def replay_case(bundle: Path, manifest: dict, entry: dict, path: Path, kind: str, print_safe: bool, scratch: Path,
+def replay_case(bundle: Path, manifest: dict, entry: dict, path: Path, kind: str, reviewed: bool, scratch: Path,
                 stop: threading.Event) -> tuple:
     with tempfile.TemporaryDirectory(prefix='structured-replay-', dir=scratch) as directory:
         export = Path(directory) / 'facts.jsonl'
@@ -308,7 +307,7 @@ def replay_case(bundle: Path, manifest: dict, entry: dict, path: Path, kind: str
                 raise RuntimeError('replay cancelled')
         restore_export(bundle / export_name(entry['export_sha256']), export, entry['export_sha256'],
                        f'{entry["case"]} strip={entry["strip"]}', cancelled)
-        capability = corpus_capability(entry['export_sha256'], kind, entry['case'], entry['modules'], print_safe)
+        capability = corpus_capability(entry['export_sha256'], kind, entry['case'], entry['modules'], reviewed)
         result_file = Path(directory) / 'checker.json'
         checker_seconds, checker_rss = replay_check(export, manifest['compiler_sha256'], path, kind == 'clients', entry['strip'],
                                                     capability, result_file, Path(directory) / 'checker.stderr', stop)
@@ -351,7 +350,7 @@ def replay(bundle: Path, kind: str, case: str | None, check: bool, jobs: int) ->
         compressed = bundle / export_name(entries[(label, strip)]['export_sha256'])
         if not compressed.is_file():
             raise ValueError(f'{bundle}: missing export for {label} strip={strip}: {compressed.name}')
-    print_safe = inventory == reviewed_inventory
+    reviewed = inventory == reviewed_inventory
     checker_digest, contracts_digest = implementation_digests()
     scratch = ROOT / '.work/tmp'
     scratch.mkdir(parents=True, exist_ok=True)
@@ -361,7 +360,7 @@ def replay(bundle: Path, kind: str, case: str | None, check: bool, jobs: int) ->
     stop = threading.Event()
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         try:
-            futures = [pool.submit(replay_case, bundle, manifest, entry, path, kind, print_safe, scratch, stop)
+            futures = [pool.submit(replay_case, bundle, manifest, entry, path, kind, reviewed, scratch, stop)
                        for path, entry in jobs_in_order]
             for (path, entry), future in zip(jobs_in_order, futures):
                 digest, roots, modes, exported_instance_count, checker_seconds, checker_rss = future.result()

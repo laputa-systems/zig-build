@@ -13,7 +13,7 @@ def check(stream: Path, source: Path) -> None:
     root, = select_roots(functions, source, b'export fn copyWithRefusingAllocator(')
     for strict in (False, True):
         checker = Checker(functions, [], lambda _: '', strict, 200000, 64,
-                          corpus=CorpusCapability(digest, sqlite=True, default_panic=True))
+                          corpus=CorpusCapability(digest, sqlite=True))
         checker.active = [root]
         exits, _ = checker.function(functions[root][0], State(), [], root)
         if checker.contracts & {'dep/sqlite:root.zig::@22272', 'dep/sqlite:root.zig::@17109'}:
@@ -30,14 +30,15 @@ def check_reviewed_copy(stream: Path, source: Path) -> None:
     expected = {'root.Row.dupe', 'mem.Allocator.dupe', 'root.OwnedValue.deinit'}
     for strict in (False, True):
         checker = Checker(functions, [], lambda _: '', strict, 200000, 4,
-                          corpus=CorpusCapability(digest, sqlite=True, default_panic=True, print_safe=True))
+                          corpus=CorpusCapability(digest, sqlite=True))
         report = checker.check(root)
         bodies = {functions[key][0].binding.qualified_name for key in checker.interpreted_instances
                   if functions[key][0].binding is not None}
         if report['verdict'] != 'accepted' or not expected <= bodies:
             raise ValueError(f'owned SQLite copy or release body failed: {report["unproven"]}, {expected - bodies}')
-        if checker.contracts & {'dep/sqlite:root.zig::@22272', 'dep/sqlite:root.zig::@17109',
-                                'std:debug.zig::@8186', 'std:debug.zig::@8814'}:
+        reached = {functions[key][0].declaration for key in checker.reached_instances}
+        if (checker.contracts & {'dep/sqlite:root.zig::@22272', 'dep/sqlite:root.zig::@17109'}
+                or reached & {'std:debug.zig::@8186', 'std:debug.zig::@8814'}):
             raise ValueError('copy or release required a wrapper contract or reached a corrupt-tag or length-mismatch panic')
 
 

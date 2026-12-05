@@ -1,14 +1,48 @@
 import dataclasses
 import unittest
 
-from container_bindings import match_container_binding
-from checker import AllocatorHandle, CallbackAllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, allocation_provider, clone_state, merge_states, rename_state, state_signature
+from checker import AllocatorHandle, CallbackAllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, allocation_provider, clone_state, merge_states, rename_state, state_signature, structured_contract
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
+from declared_contracts import load_contracts, runtime_signature_parameters
 from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
 
 
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
+DECLARED_CONTRACTS, _ = load_contracts()
+
+
+def bound(function: Function, qualified_name: str, signature: str) -> Function:
+    contract, = (contract for contract in DECLARED_CONTRACTS
+                 if contract.declaration.qualified_name == qualified_name and signature in contract.signatures)
+    binding = DefinitionBinding(qualified_name, signature, contract.declaration.declaration_sha256)
+    body = function.body
+    if not any(node.tag == 'arg' for node in body):
+        body = [*(Instruction(str(index), 'arg', '', [], operands=(), result_type=parameter)
+                  for index, parameter in enumerate(runtime_signature_parameters(signature))), *body]
+    return dataclasses.replace(function, _body=body, binding=binding, target=contract.target,
+                               source_digest=contract.declaration.source_sha256 or function.source_digest)
+
+
+def bound_caller(function: Function, qualified_name: str, signature: str) -> Function:
+    declaration, = {caller for contract in DECLARED_CONTRACTS for caller in contract.callers
+                    if caller.qualified_name == qualified_name}
+    return dataclasses.replace(function, binding=DefinitionBinding(qualified_name, signature, declaration.declaration_sha256),
+                               source_digest=declaration.source_sha256)
+
+
+def identity_changes(function: Function) -> dict[str, Function]:
+    binding = function.binding
+    signature = binding.signature.replace('fn (', 'fn (u32' if binding.signature.startswith('fn ()') else 'fn (u32, ', 1)
+    extra = Instruction(str(len(function.body)), 'arg', '', [], operands=(), result_type='u8')
+    return {
+        'declaration_sha256': dataclasses.replace(function, binding=dataclasses.replace(binding, declaration_sha256='f' * 64)),
+        'source_digest': dataclasses.replace(function, source_digest='f' * 64),
+        'module': dataclasses.replace(function, declaration='root:' + function.declaration.split(':', 1)[1]),
+        'signature': dataclasses.replace(function, binding=dataclasses.replace(binding, signature=signature)),
+        'parameters': dataclasses.replace(function, _body=[extra, *function.body]),
+        'target': dataclasses.replace(function, target='aarch64-macos.15.0...15.0-none'),
+    }
 
 
 def debug_provider_functions(identity: str, digest: str = DEBUG_ALLOCATOR_SOURCE) -> dict[str, list[Function]]:
@@ -143,8 +177,10 @@ class ContainerBindingsTests(unittest.TestCase):
             return Function(identity, [], args, declaration=declaration, source_digest=digest)
         functions = {
             **debug_provider_functions(debug_id),
-            append_id: [function(append_id, 'std:array_list.zig::@47740', ARRAY_LIST,
-                                 ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8'))],
+            append_id: [bound(function(append_id, 'std:array_list.zig::@47740', ARRAY_LIST,
+                                       ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8')),
+                              'array_list.Aligned(u8,null).append',
+                              'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void')],
         }
         checker = Checker(functions, [], lambda _: '', corpus=CorpusCapability('test', reviewed_fixtures=True))
         checker.active = ['root']
@@ -197,7 +233,9 @@ class ContainerBindingsTests(unittest.TestCase):
         append_id = 'f' * 64
         args = [Instruction(str(i), 'arg', '', [], result_type=ty) for i, ty in enumerate(
             ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8'))]
-        function = Function(append_id, [], args, declaration='std:array_list.zig::@47740', source_digest=ARRAY_LIST)
+        function = bound(Function(append_id, [], args, declaration='std:array_list.zig::@47740', source_digest=ARRAY_LIST),
+                         'array_list.Aligned(u8,null).append',
+                         'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void')
         append = Instruction('2', 'call', '', [], operands=(Operand('function', append_id),), result_type='error{OutOfMemory}!void')
         for capacity, new_capacity, moves in ((323, 614, True), (1050, 1704, False)):
             with self.subTest(capacity=capacity):
@@ -383,36 +421,41 @@ class ContainerBindingsTests(unittest.TestCase):
 
     def test_only_reviewed_byte_slice_and_array_list_specializations_match(self):
         cases = (
-            ('std:mem/Allocator.zig::@7994', ALLOCATOR, ('mem.Allocator', 'usize'), 'error{OutOfMemory}![]u8', 'allocate-byte-slice'),
-            ('std:mem/Allocator.zig::@17875', ALLOCATOR, ('mem.Allocator', '[]u8'), 'void', 'free-byte-slice'),
+            ('std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8',
+             'error{OutOfMemory}![]u8', 'allocate-byte-slice'),
+            ('std:mem/Allocator.zig::@17875', 'mem.Allocator.free', 'fn (mem.Allocator, []u8) void', 'void', 'free-byte-slice'),
         )
-        for decl, digest, args, result, effect in cases:
+        for decl, name, signature, result, effect in cases:
             with self.subTest(decl=decl):
-                self.assertEqual(match_container_binding(decl, digest, result, args)[1], effect)
-                self.assertIsNone(match_container_binding(decl, '0' * 64, result, args))
-                self.assertIsNone(match_container_binding(decl.replace('std:', 'root:'), digest, result, args))
-                self.assertIsNone(match_container_binding(decl, digest, 'void!' + result, args))
-                self.assertIsNone(match_container_binding(decl, digest, result, args + ('u8',)))
-                changed = tuple(arg.replace('u8', 'u16') for arg in args)
-                if changed != args:
-                    self.assertIsNone(match_container_binding(decl, digest, result, changed))
-        for decl, args, result, effect in (
-            ('std:array_list.zig::@47740', ('*array_list.Aligned(u8,null)', 'mem.Allocator', 'u8'), 'error{OutOfMemory}!void', 'list-byte-append'),
-            ('std:array_list.zig::@31869', ('*array_list.Aligned(u8,null)', 'mem.Allocator'), 'void', 'list-byte-deinit'),
+                function = bound(Function(name, [], [], decl, decl.split(':', 1)[1].split('::')[0]), name, signature)
+                self.assertEqual(structured_contract(function, result, {})[1], effect)
+                for changed in identity_changes(function).values():
+                    self.assertIsNone(structured_contract(changed, result, {}))
+                self.assertIsNone(structured_contract(function, 'void!' + result, {}))
+                widened = dataclasses.replace(function.binding, signature=signature.replace('u8', 'u16'))
+                self.assertIsNone(structured_contract(dataclasses.replace(function, binding=widened), result.replace('u8', 'u16'), {}))
+        for decl, name, signature, result, effect in (
+            ('std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
+             'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void', 'error{OutOfMemory}!void', 'list-byte-append'),
+            ('std:array_list.zig::@31869', 'array_list.Aligned(u8,null).deinit',
+             'fn (*array_list.Aligned(u8,null), mem.Allocator) void', 'void', 'list-byte-deinit'),
         ):
-            self.assertIsNone(match_container_binding(decl, ARRAY_LIST, result, args))
-            self.assertEqual(match_container_binding(decl, ARRAY_LIST, result, args, array_list_u8=True)[1], effect)
-            self.assertIsNone(match_container_binding(decl, '0' * 64, result, args, array_list_u8=True))
-            self.assertIsNone(match_container_binding(decl, ARRAY_LIST, result, args + ('u8',), array_list_u8=True))
+            function = bound(Function(name, [], [], decl, 'array_list.zig'), name, signature)
+            self.assertIsNone(structured_contract(function, result, {}))
+            self.assertEqual(structured_contract(function, result, {}, reviewed_fixtures=True)[1], effect)
+            for changed in identity_changes(function).values():
+                self.assertIsNone(structured_contract(changed, result, {}, reviewed_fixtures=True))
 
     def test_byte_slice_allocation_and_free_require_full_known_extent(self):
         alloc_id, free_id = 'a' * 64, 'b' * 64
-        def function(identity, declaration, types):
+        def function(identity, declaration, types, name, signature):
             args = [Instruction(str(i), 'arg', '', [], result_type=ty, operands=()) for i, ty in enumerate(types)]
-            return Function(identity, [], args, declaration=declaration, source_digest=ALLOCATOR)
+            return bound(Function(identity, [], args, declaration=declaration, source_digest=ALLOCATOR), name, signature)
         functions = {
-            alloc_id: [function(alloc_id, 'std:mem/Allocator.zig::@7994', ('mem.Allocator', 'usize'))],
-            free_id: [function(free_id, 'std:mem/Allocator.zig::@17875', ('mem.Allocator', '[]u8'))],
+            alloc_id: [function(alloc_id, 'std:mem/Allocator.zig::@7994', ('mem.Allocator', 'usize'),
+                                'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8')],
+            free_id: [function(free_id, 'std:mem/Allocator.zig::@17875', ('mem.Allocator', '[]u8'),
+                               'mem.Allocator.free', 'fn (mem.Allocator, []u8) void')],
         }
         checker = Checker(functions, [], lambda _: '')
         checker.active = ['root']

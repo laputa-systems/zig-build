@@ -1,7 +1,7 @@
 import dataclasses
 import unittest
 
-from checker import Checker, State, Token, Value
+from checker import AllocatorHandle, Checker, State, Token, Value
 from declared_contracts import DECLARED
 from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
@@ -269,3 +269,43 @@ class AlignmentUnitsTests(unittest.TestCase):
                 self.assertEqual(result.constant, exponent)
                 self.assertFalse(result.poison)
         self.assertEqual(checker.contracts, {'std:mem.zig::@1'})
+
+
+class SliceWrapperTests(unittest.TestCase):
+    def run_pair(self, child: str, parameter: str, length: int = 4) -> tuple[Checker, State, str]:
+        def function(identity, offset, types, name, signature):
+            args = [Instruction(str(index), 'arg', '', [], result_type=type_name, operands=()) for index, type_name in enumerate(types)]
+            return [bound(Function(identity, [], args, declaration=f'std:mem/Allocator.zig::@{offset}', source_digest=ALLOCATOR),
+                          name, signature)]
+        checker = Checker({'alloc': function('alloc', 7994, ('mem.Allocator', 'usize'), 'mem.Allocator.alloc',
+                                             f'fn (mem.Allocator, usize) error{{OutOfMemory}}![]{child}'),
+                           'free': function('free', 17875, ('mem.Allocator', parameter), 'mem.Allocator.free',
+                                            f'fn (mem.Allocator, {parameter}) void')}, [], lambda _: '')
+        checker.active = ['root']
+        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}), constant=AllocatorHandle('impl'))
+        state = State(kind={'stack:allocator': 'stack'})
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'alloc'),), result_type=f'error{{OutOfMemory}}![]{child}')
+        state, allocated = checker.call(state, call, [handle, Value(constant=4)], 'alloc', 'root')[0]
+        region, = (token.region for token in allocated.tokens)
+        release = Instruction('2', 'call', '', [], operands=(Operand('function', 'free'),), result_type='void')
+        checker.call(state, release, [handle, Value(allocated.tokens, length=length)], 'free', 'root')
+        return checker, state, region
+
+    def test_free_of_the_allocated_child_type_ends_the_allocation(self):
+        for child, parameter in (('u32', '[]u32'), ('u32', '[]const u32'), ('u8', '[]align(8) u8'), ('u8', '[]const u8')):
+            with self.subTest(parameter=parameter):
+                checker, state, region = self.run_pair(child, parameter)
+                self.assertEqual(checker.unproven, set())
+                self.assertIn(region, state.status)
+                self.assertEqual(state.extent[region], 'many' if child == 'u8' else 'many:u32')
+
+    def test_free_of_another_child_type_or_length_is_unproven(self):
+        for child, parameter, length in (('u32', '[]u8', 4), ('u8', '[]u16', 4), ('u32', '[]u32', 2)):
+            with self.subTest(parameter=parameter, length=length):
+                checker, _, _ = self.run_pair(child, parameter, length)
+                self.assertIn('free-extent', checker.unproven)
+
+    def test_sentinel_free_keeps_the_allocation_live(self):
+        checker, state, region = self.run_pair('u8', '[:0]u8')
+        self.assertEqual(checker.unproven, {'free-extent'})
+        self.assertNotIn(region, state.status)

@@ -13,7 +13,7 @@ CONTRACT_DIRECTORY = Path(__file__).resolve().parents[1] / 'contracts'
 
 EFFECTS = frozenset((
     'observe', 'reads', 'print', 'panic', 'alignment-units',
-    'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-byte-slice', 'free-byte-slice',
+    'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-slice', 'free-slice',
     'allocator-handle', 'arena-handle', 'allocator-deinit', 'arena-init', 'arena-reset', 'arena-deinit',
     'list-grow', 'list-append', 'list-add', 'list-push', 'list-slot', 'list-pop', 'list-storage', 'list-deinit',
     'list-byte-append', 'list-byte-deinit',
@@ -174,7 +174,8 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'panic': (Requirement(), Requirement(every_instance=True)),
     'print': (Requirement(every_instance=True),),
     'alignment-units': PLAIN,
-    'allocate-one': PLAIN, 'free-one': PLAIN, 'allocate-byte-slice': PLAIN, 'free-byte-slice': PLAIN,
+    'allocate-one': PLAIN, 'free-one': PLAIN,
+    'allocate-slice': (Requirement(every_instance=True),), 'free-slice': (Requirement(every_instance=True),),
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
     'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
     'list-byte-append': (Requirement('reviewed_fixtures'),), 'list-byte-deinit': (Requirement('reviewed_fixtures'),),

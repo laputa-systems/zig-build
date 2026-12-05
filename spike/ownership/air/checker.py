@@ -2181,14 +2181,18 @@ class Checker:
                 (state, dataclasses.replace(aggregate((row,)), exit_kind='success')),
                 (error, Value(exit_kind='error'))]
 
-    def contract_allocate_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+    def contract_allocate_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, args, frame = call.state, call.node, call.args, call.frame
+        element = slice_element(error_union_payload(node.result_type or ''))
+        if element is None or element.sentinel or element.qualified:
+            self.unknown('missing-effect')
+            return call.done(Value(poison=True))
         size = (args[1].constant if len(args) > 1 and not args[1].poison
                 and args[1].initialization == 'definite' else None)
         if type(size) is int and size == 0:
             call.failure = None
             return call.done(Value(length='zero'))
-        observed = (isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
+        observed = (element.child == 'u8' and isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
                     and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
                     and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
         if not observed and (type(size) is not int or size < 0):
@@ -2196,36 +2200,42 @@ class Checker:
             size = None
         region = fresh(state, 'heap:' + frame + ':' + node.number)
         state.kind[region] = 'heap'
-        state.byte_regions.add(region)
+        if element.child == 'u8':
+            state.byte_regions.add(region)
         state.allocation_providers[region] = interface_provider(args[0])
         state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
                                and args[0].initialization == 'definite' else frozenset())
         if not state.owner[region]:
             self.unknown('allocator-handle')
-        state.extent[region] = 'many'
+        state.extent[region] = element.extent
         if size is not None:
             state.allocation_lengths[region] = size
         state.status.pop(region, None)
         state.uncertain.discard(region)
         return call.done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
 
-    def contract_free_byte_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
+    def contract_free_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, args = call.state, call.args
-        if len(args) < 2:
+        parameters = [node.result_type for node in call.callee.body if node.tag == 'arg']
+        if len(args) < 2 or len(parameters) != 2:
             self.unknown('missing-effect')
             return call.done(Value())
+        element = slice_element(parameters[1] or '')
         memory = args[1]
-        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison:
+        if element is None:
+            self.unknown('missing-effect')
+            return call.done(Value())
+        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison and element.sentinel is None:
             return call.done(Value())
         length = memory.length
         exact_size = type(length) is int
-        if isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
+        if element.child == 'u8' and isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
             storage, = memory.tokens
             provider = state.allocation_providers.get(storage.region)
             exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
                           and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
                           and not length.region.endswith(SUMMARY))
-        if (memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
+        if (element.sentinel is not None or memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
                 or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
             self.unknown('free-extent')
             return call.done(Value())
@@ -2238,7 +2248,7 @@ class Checker:
             storage, = memory.tokens
             if storage.region not in state.status:
                 conditional = storage.region
-        self.free(state, memory, args[0], 'many', state.loc)
+        self.free(state, memory, args[0], element.extent, state.loc)
         if conditional is not None and conditional in state.status:
             state.uncertain.add(conditional)
         return call.done(Value())
@@ -2447,7 +2457,7 @@ class Checker:
                 call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
             )
             if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
-                                             'allocate-byte-slice', 'free-byte-slice'):
+                                             'allocate-slice', 'free-slice'):
                 provider = interface_provider(args[0]) if args else None
                 if provider is None:
                     contract = None
@@ -3107,7 +3117,7 @@ class Checker:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
                     contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
-                if contract and contract[1] == 'free-byte-slice':
+                if contract and contract[1] == 'free-slice':
                     return None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
@@ -4053,8 +4063,8 @@ INTERFACE_EFFECTS = {
 
 
 CONTRACT_EFFECTS = {
-    'allocate-byte-slice': Checker.contract_allocate_byte_slice,
-    'free-byte-slice': Checker.contract_free_byte_slice,
+    'allocate-slice': Checker.contract_allocate_slice,
+    'free-slice': Checker.contract_free_slice,
     'allocate-one': Checker.contract_allocate,
     'allocate-many': Checker.contract_allocate,
     'free-one': Checker.contract_free,
@@ -4463,6 +4473,28 @@ def overlap(a: tuple[tuple[str, int | str], ...], b: tuple[tuple[str, int | str]
     return 'definite'
 
 
+@dataclasses.dataclass(frozen=True)
+class SliceElement:
+    child: str
+    sentinel: str | None
+    qualified: bool
+
+    @property
+    def extent(self) -> str:
+        return 'many' if self.child == 'u8' else 'many:' + self.child
+
+
+def slice_element(type_name: str) -> SliceElement | None:
+    match = re.fullmatch(r'\[(?::([^\]]+))?\]((?:(?:const|volatile|allowzero) |align\(\d+\) )*)(.+)', type_name)
+    if match is None or match.group(3).startswith(('const ', 'volatile ', 'allowzero ', 'align(')):
+        return None
+    return SliceElement(match.group(3), match.group(1), bool(match.group(2)))
+
+
+def error_union_payload(type_name: str) -> str:
+    return type_name.partition('!')[2] if '!' in type_name else type_name
+
+
 def handle_regions(handle: Value) -> frozenset[str]:
     identity = handle.fields[0] if handle.fields else handle
     return frozenset(t.region for t in identity.tokens)
@@ -4759,7 +4791,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             tuple(sorted((tuple(sorted(place_key(item) for item in key)), region) for key, region in state.list_storage.items())))
 
 
-FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
+FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
                               'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
                               'sqlite-column'))
 

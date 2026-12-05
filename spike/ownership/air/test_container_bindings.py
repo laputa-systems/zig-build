@@ -419,11 +419,11 @@ class ContainerBindingsTests(unittest.TestCase):
                     self.assertIn('list-pointer-stability', checker.unproven)
                     self.assertFalse(state.status)
 
-    def test_only_reviewed_byte_slice_and_array_list_specializations_match(self):
+    def test_slice_wrappers_bind_every_instance_and_array_lists_only_reviewed_ones(self):
         cases = (
             ('std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8',
-             'error{OutOfMemory}![]u8', 'allocate-byte-slice'),
-            ('std:mem/Allocator.zig::@17875', 'mem.Allocator.free', 'fn (mem.Allocator, []u8) void', 'void', 'free-byte-slice'),
+             'error{OutOfMemory}![]u8', 'allocate-slice'),
+            ('std:mem/Allocator.zig::@17875', 'mem.Allocator.free', 'fn (mem.Allocator, []u8) void', 'void', 'free-slice'),
         )
         for decl, name, signature, result, effect in cases:
             with self.subTest(decl=decl):
@@ -432,8 +432,8 @@ class ContainerBindingsTests(unittest.TestCase):
                 for changed in identity_changes(function).values():
                     self.assertIsNone(structured_contract(changed, result, {}))
                 self.assertIsNone(structured_contract(function, 'void!' + result, {}))
-                widened = dataclasses.replace(function.binding, signature=signature.replace('u8', 'u16'))
-                self.assertIsNone(structured_contract(dataclasses.replace(function, binding=widened), result.replace('u8', 'u16'), {}))
+                widened = bound(Function(name, [], [], decl, function.source_file), name, signature.replace('u8', 'u16'))
+                self.assertEqual(structured_contract(widened, result.replace('u8', 'u16'), {})[1], effect)
         for decl, name, signature, result, effect in (
             ('std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
              'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void', 'error{OutOfMemory}!void', 'list-byte-append'),

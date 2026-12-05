@@ -78,11 +78,9 @@
         "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator, usize) error{OutOfMemory}![]u8"
-      ],
-      "effect": "allocate-byte-slice",
-      "reason": "reviewed u8 slice allocation"
+      "every_instance": true,
+      "effect": "allocate-slice",
+      "reason": "allocates n elements of the slice's child type; its body multiplies the length with math.mul, whose overflow-builtin operands the export omits"
     },
     {
       "declaration": {
@@ -92,12 +90,9 @@
         "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator, []u8) void",
-        "fn (mem.Allocator, []const u8) void"
-      ],
-      "effect": "free-byte-slice",
-      "reason": "reviewed u8 slice deallocation"
+      "every_instance": true,
+      "effect": "free-slice",
+      "reason": "frees a whole allocation of the slice's child type; its body reaches the interface only through mem.Alignment.fromByteUnits and the allocator's table, which would add both to every client's trust"
     },
     {
       "declaration": {

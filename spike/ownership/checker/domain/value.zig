@@ -145,16 +145,48 @@ pub const Constant = union(enum) {
     word_range: WordRange,
     /// PointerOrder(left, right)
     pointer_order: PointerOrder,
+    /// ActiveUnionField(union_type, number, tag_type, field) without a
+    /// capture, which only switch arms add.
+    active_union_field: ActiveUnionField,
+    /// NamedUnionTag(tag_type, number)
+    named_union_tag: NamedUnionTag,
 
     pub fn eql(a: Constant, b: Constant) bool {
         return switch (a) {
             .integer => |x| b == .integer and x.eql(b.integer),
+            .active_union_field => |x| b == .active_union_field and x.eql(b.active_union_field),
+            .named_union_tag => |x| b == .named_union_tag and x.eql(b.named_union_tag),
             else => std.meta.eql(a, b),
         };
     }
 };
 
 pub const Int = @import("integer.zig").Int;
+
+/// The variant a set_union_tag stored in a union.
+pub const ActiveUnionField = struct {
+    union_type: TextId,
+    number: Int,
+    tag_type: facts.StringId,
+    field: facts.UnionField,
+
+    pub fn eql(a: ActiveUnionField, b: ActiveUnionField) bool {
+        return a.union_type == b.union_type and a.number.eql(b.number) and a.tag_type == b.tag_type and
+            std.meta.eql(a.field, b.field);
+    }
+};
+
+/// The tag get_union_tag read from an active union field.
+pub const NamedUnionTag = struct {
+    tag_type: facts.StringId,
+    number: ?Int,
+
+    pub fn eql(a: NamedUnionTag, b: NamedUnionTag) bool {
+        if (a.tag_type != b.tag_type) return false;
+        if (a.number == null or b.number == null) return a.number == null and b.number == null;
+        return a.number.?.eql(b.number.?);
+    }
+};
 
 /// The regions of the two sides of a pointer comparison of the copy alias
 /// check.
@@ -293,6 +325,11 @@ pub fn join(arena: Allocator, input: []const *const Value) Allocator.Error!*cons
         poison = poison or value.poison;
         partial = partial or value.initialization == .partial;
         kinds.insert(value.exit_kind);
+    }
+    if (absent or !same_constant) {
+        for (values) |value| {
+            if (value.constant == .active_union_field) return make(arena, .{ .tokens = try tokenUnion(arena, values), .poison = true });
+        }
     }
     var fields: []const *const Value = &.{};
     if (same_shape and first.fields.len != 0) {

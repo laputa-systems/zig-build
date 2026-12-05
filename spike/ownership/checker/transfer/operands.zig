@@ -66,10 +66,18 @@ fn evaluateReal(c: *Checker, state: *State, operand: facts.Operand) Error!*const
     switch (operand.value) {
         .ref => |number| {
             const ref = @import("Body.zig").narrow(number).?;
-            return state.env.get(ref) orelse {
+            const bound = state.env.get(ref) orelse {
                 try c.unknown("unresolved-ssa-reference");
                 return &Value.poisoned;
             };
+            switch (bound.constant) {
+                .named_union_tag => |tag| {
+                    var copy = bound.*;
+                    copy.constant = if (tag.number) |tag_number| .{ .integer = tag_number } else .none;
+                    return value_.make(arena, copy);
+                },
+                else => return bound,
+            }
         },
         .aggregate => |range| {
             const fields = try arena.alloc(*const Value, range.len);

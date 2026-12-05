@@ -160,6 +160,13 @@ pub fn memoryLoad(c: *Checker, state: *State, pointer: *const Value) Error!*cons
 
 pub fn typedLoad(c: *Checker, state: *State, address: *const Value, result_type: []const u8) Error!*const Value {
     var loaded = (try memoryLoad(c, state, address)).*;
+    switch (loaded.constant) {
+        .active_union_field => |active| if (!std.mem.eql(u8, c.tables.string(active.union_type), result_type)) {
+            try c.unknown("union-storage-type");
+            return value_.make(c.arena, .{ .tokens = loaded.tokens, .poison = true });
+        },
+        else => {},
+    }
     switch (address.constant) {
         .word_range => |view| {
             var name: [32]u8 = undefined;
@@ -208,6 +215,12 @@ pub fn recordsWords(c: *Checker, state: *const State, real: []const facts.Operan
 }
 
 pub fn memoryStore(c: *Checker, state: *State, pointer: *const Value, v: *const Value, definite: bool) Error!void {
+    return memoryStoreAs(c, state, pointer, v, definite, null);
+}
+
+/// memory_store with the store_type that store() passes: the type of the
+/// stored operand when the address operand points to it.
+pub fn memoryStoreAs(c: *Checker, state: *State, pointer: *const Value, v: *const Value, definite: bool, store_type: ?[]const u8) Error!void {
     try use(c, state, pointer, true);
     for (pointer.tokens) |token| {
         const steps = c.tables.steps(token.path);
@@ -223,7 +236,7 @@ pub fn memoryStore(c: *Checker, state: *State, pointer: *const Value, v: *const 
             stored = try value_.make(c.arena, partial);
         }
         if (strong) {
-            try c.writeCell(&state.memory, token.region, token.path, stored);
+            try c.writeCellAs(&state.memory, token.region, token.path, stored, store_type);
         } else {
             const old = try c.readCell(&state.memory, token.region, token.path);
             try c.writeCell(&state.memory, token.region, token.path, try value_.join(c.arena, &.{ old, stored }));

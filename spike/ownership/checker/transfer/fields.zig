@@ -28,7 +28,7 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
             else => elementPointer(c, state, position, node, ops, tag),
         },
         .aggregate_init => aggregateInit(c, state, ops),
-        .agg_field_val => aggregateField(c, state, ops),
+        .agg_field_val => aggregateField(c, state, position, node, ops),
         .field_parent_ptr => fieldParent(c, state, node, ops),
         else => unreachable,
     };
@@ -161,7 +161,7 @@ fn aggregateInit(c: *Checker, state: *State, ops: Operands) Error!*const Value {
     return value_.aggregate(c.arena, fields);
 }
 
-fn aggregateField(c: *Checker, state: *State, ops: Operands) Error!*const Value {
+fn aggregateField(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Operands) Error!*const Value {
     const base = try operands_.get(c, state, ops, 0);
     if (ops.len() == 0) return c.portMissing(.@"reference-raises");
     const index: ?usize = switch (ops.at(ops.len() - 1)) {
@@ -177,10 +177,13 @@ fn aggregateField(c: *Checker, state: *State, ops: Operands) Error!*const Value 
         },
         .type_prefix => null,
     };
-    var out: *const Value = if (index != null and index.? < base.fields.len)
-        base.fields[index.?]
-    else
-        try value_.make(c.arena, .{ .poison = base.poison });
+    var out: *const Value = switch (base.constant) {
+        .active_union_field => |active| try unionPayload(c, position, node, ops, base, active, index),
+        else => if (index != null and index.? < base.fields.len)
+            base.fields[index.?]
+        else
+            try value_.make(c.arena, .{ .poison = base.poison }),
+    };
     if (base.initialization == .partial) {
         var copy = out.*;
         copy.initialization = .partial;
@@ -190,6 +193,23 @@ fn aggregateField(c: *Checker, state: *State, ops: Operands) Error!*const Value 
     }
     if (base.fields.len == 0) try c.unknown("aggregate-field");
     return out;
+}
+
+/// The payload of the active union field, when the projection names that
+/// field as the union's own type.
+fn unionPayload(c: *Checker, position: u32, node: Body.Node, ops: Operands, base: *const Value, active: value_.ActiveUnionField, index: ?usize) Error!*const Value {
+    const member: ?value_.Int = switch (node.detail) {
+        .union_member => |n| if (std.math.cast(i64, n)) |small| .{ .small = small } else try .fromUnsigned(c.arena, @intCast(n)),
+        else => null,
+    };
+    const same_field = index != null and index.? == active.field.index and member != null and member.?.eql(active.number);
+    const result_type = c.body.resultType(position) orelse "";
+    const union_type = @import("casts.zig").sourceType(c, ops.at(0)) orelse "";
+    if (!base.poison and same_field and std.mem.eql(u8, result_type, c.tables.f.string(active.field.payload_type)) and
+        std.mem.eql(u8, union_type, c.tables.string(active.union_type)) and active.field.index < base.fields.len)
+        return base.fields[active.field.index];
+    try c.unknown("union-payload");
+    return &Value.poisoned;
 }
 
 fn fieldParent(c: *Checker, state: *State, node: Body.Node, ops: Operands) Error!*const Value {

@@ -120,9 +120,15 @@ pub const Cells = struct {
         }
     }
 
-    /// The reference's write_cell without union storage: replaces the place
+    /// The reference's write_cell without a store type: replaces the place
     /// and everything below it, then rebuilds each stored ancestor.
     pub fn write(c: Cells, memory: *Memory, region: RegionId, path: PathId, v: *const Value) Error!void {
+        return c.writeAs(memory, region, path, v, null);
+    }
+
+    /// The reference's write_cell. An ancestor holding an active union
+    /// field keeps it only for a store of the payload type into that field.
+    pub fn writeAs(c: Cells, memory: *Memory, region: RegionId, path: PathId, v: *const Value, store_type: ?[]const u8) Error!void {
         try c.removeBelow(memory, region, path);
         try c.storeTree(memory, region, path, v);
         const steps = c.tables.steps(path);
@@ -133,7 +139,31 @@ pub const Cells = struct {
             const key: Place = .{ .region = region, .path = ancestor };
             const old = memory.get(key) orelse continue;
             const step = steps[depth];
-            if (step.kind == .slice and step.index == .len) {
+            if (old.constant == .active_union_field) {
+                const active = old.constant.active_union_field;
+                const payload_store = if (store_type) |name| std.mem.eql(u8, name, c.tables.f.string(active.field.payload_type)) else false;
+                if (depth == steps.len - 1 and step.kind == .field and step.index == .number and step.index.number == active.field.index and payload_store) {
+                    const fields = try c.arena.alloc(*const Value, if (old.fields.len == 0) 1 else old.fields.len);
+                    @memcpy(fields[0 .. fields.len - 1], old.fields[0 .. fields.len - 1]);
+                    fields[fields.len - 1] = v;
+                    try memory.put(c.arena, key, try value_.make(c.arena, .{
+                        .tokens = v.tokens,
+                        .fields = fields,
+                        .constant = old.constant,
+                        .poison = v.poison,
+                        .initialization = v.initialization,
+                    }));
+                } else {
+                    const fields = try c.arena.alloc(*const Value, old.fields.len);
+                    @memset(fields, &Value.poisoned);
+                    try c.removeBelow(memory, region, ancestor);
+                    try c.storeTree(memory, region, ancestor, try value_.make(c.arena, .{
+                        .tokens = try value_.tokenUnion(c.arena, &.{ old, v }),
+                        .fields = fields,
+                        .poison = true,
+                    }));
+                }
+            } else if (step.kind == .slice and step.index == .len) {
                 var copy = old.*;
                 copy.length = .unknown;
                 try memory.put(c.arena, key, try value_.make(c.arena, copy));

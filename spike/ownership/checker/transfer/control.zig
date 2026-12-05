@@ -566,8 +566,12 @@ pub const Checker = struct {
     }
 
     pub fn writeCell(c: *Checker, cells: *state_.Memory, region: value_.RegionId, path: value_.PathId, v: *const Value) Error!void {
+        return c.writeCellAs(cells, region, path, v, null);
+    }
+
+    pub fn writeCellAs(c: *Checker, cells: *state_.Memory, region: value_.RegionId, path: value_.PathId, v: *const Value, store_type: ?[]const u8) Error!void {
         const model: Cells = .{ .tables = c.tables, .arena = c.arena };
-        return model.write(cells, region, path, v) catch |err| switch (err) {
+        return model.writeAs(cells, region, path, v, store_type) catch |err| switch (err) {
             error.IntegerRange => c.portMissing(.integers),
             error.OutOfMemory => error.OutOfMemory,
         };
@@ -649,7 +653,12 @@ pub const Checker = struct {
                 const stored = try operands_.get(c, state, ops, 1);
                 if (real.len == 0) return c.portMissing(.@"reference-raises");
                 const records_words = memory.recordsWords(c, state, real, address, stored);
-                try memory.memoryStore(c, state, address, stored, false);
+                var store_type: ?[]const u8 = if (real.len == 2) casts.sourceType(c, .{ .real = real[1] }) else null;
+                if (store_type) |name| if (name.len != 0) {
+                    const pointer_type = casts.sourceType(c, .{ .real = real[0] }) orelse "";
+                    if (pointer_type.len != name.len + 1 or pointer_type[0] != '*' or !std.mem.eql(u8, pointer_type[1..], name)) store_type = null;
+                };
+                try memory.memoryStoreAs(c, state, address, stored, false, store_type);
                 if (records_words) return c.portMissing(.@"library-state");
             },
             .load => {
@@ -693,6 +702,7 @@ pub const Checker = struct {
             .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .agg_field_val, .aggregate_init, .field_parent_ptr => out = try fields.transfer(c, state, position, node, ops, tag),
             .array_to_slice, .slice_ptr, .slice_elem_ptr, .ptr_elem_ptr, .slice, .ptr_add, .ptr_sub, .ptr_slice_ptr_ptr, .ptr_slice_len_ptr, .slice_elem_val, .array_elem_val, .slice_len => out = try slices.transfer(c, state, position, node, ops, tag),
             .wrap_optional, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .is_null, .is_non_null, .is_non_null_ptr => out = try optionals.transfer(c, state, ops, tag, c.body.resultType(position)),
+            .set_union_tag, .get_union_tag, .is_named_enum_value, .tag_name, .union_init => out = try unions.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
         const kept = switch (out.constant) {
@@ -763,6 +773,7 @@ const summaries = @import("summaries.zig");
 const casts = @import("casts.zig");
 const slices = @import("slices.zig");
 const optionals = @import("optionals.zig");
+const unions = @import("unions.zig");
 const fields = @import("fields.zig");
 const scalars = @import("scalars.zig");
 const Dataflow = @import("dataflow.zig");

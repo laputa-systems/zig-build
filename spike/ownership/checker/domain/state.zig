@@ -26,6 +26,9 @@
 //!            | ["ProjectedField", [CONTAINER, INT], LOCATION, IDENTITY]
 //!            | ["WordRange", PATH, INT, INT, INT]
 //!            | ["PointerOrder", REGION, REGION]
+//!            | ["ActiveUnionField", STR, INT, STR, [INT, STR], CAPTURE]
+//!            | ["NamedUnionTag", STR, null | INT]
+//!   CAPTURE = null | [FRAME, REF, REF], always null in the port
 //!   TOKEN = [REGION, PATH, LOCATION, IDENTITY]
 //!   PATH = [[STEP, INDEX]...], INDEX an integer or a string
 //!   LOCATION = the reference's Location tuple as an array of 2, 3, 4 or 6
@@ -346,6 +349,24 @@ const Emitter = struct {
                 try tables.writeRegionJson(w, order.left);
                 try w.writeByte(',');
                 try tables.writeRegionJson(w, order.right);
+                try w.writeByte(']');
+            },
+            .active_union_field => |active| {
+                try w.writeAll("[\"ActiveUnionField\",");
+                try pyjson.writeString(w, tables.string(active.union_type));
+                try w.writeByte(',');
+                try active.number.write(w);
+                try w.writeByte(',');
+                try pyjson.writeString(w, tables.f.string(active.tag_type));
+                try w.print(",[{d},", .{active.field.index});
+                try pyjson.writeString(w, tables.f.string(active.field.payload_type));
+                try w.writeAll("],null]");
+            },
+            .named_union_tag => |tag| {
+                try w.writeAll("[\"NamedUnionTag\",");
+                try pyjson.writeString(w, tables.f.string(tag.tag_type));
+                try w.writeByte(',');
+                if (tag.number) |number| try number.write(w) else try w.writeAll("null");
                 try w.writeByte(']');
             },
             .word_range => |view| {

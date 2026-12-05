@@ -424,6 +424,28 @@ class StructuredCheckerTests(unittest.TestCase):
                 _, reasons = evaluate(offset, length, **options)
                 self.assertIn('unknown-provenance', reasons)
 
+    def test_reconstructed_empty_slice_does_not_lend_its_pointer(self):
+        def node(number: int, tag: str, result: str, *operands: Operand) -> Instruction:
+            return Instruction(str(number), tag, '', [], operands=operands, result_type=result,
+                               source=SourceLocation('empty.zig', number + 1, 1))
+
+        ref = lambda number: Operand('ref', str(number))
+        zero = Operand('constant', 0, 'usize')
+        body = [node(0, 'arg', '*const []u8'),
+                node(1, 'ptr_slice_ptr_ptr', '*const [*]u8', ref(0)),
+                node(2, 'load', '[*]u8', ref(1)),
+                node(3, 'ptr_add', '[*]u8', ref(2), zero),
+                node(4, 'slice', '[]u8', ref(3), zero),
+                node(5, 'slice_ptr', '[*]u8', ref(4)),
+                node(6, 'ptr_elem_val', 'u8', ref(5), zero),
+                node(7, 'ret_safe', 'noreturn', ref(6))]
+        fn = Function('escape', [], body)
+        checker = Checker({fn.name: [fn]}, [], lambda _: '')
+        checker.active = [fn.name]
+        state = State(kind={'storage': 'stack'}, memory={('storage', ()): Value(length='zero')})
+        checker.function(fn, state, [Value(frozenset({Token('storage', (), (1, 1))}))], fn.name)
+        self.assertIn('unknown-provenance', checker.unproven)
+
     def test_inferred_field_view_uses_the_callers_receiver(self):
         def instruction(index: int, tag: str, result: str, *refs: int) -> Instruction:
             return Instruction(str(index), tag, '', [], operands=tuple(Operand('ref', str(ref)) for ref in refs),

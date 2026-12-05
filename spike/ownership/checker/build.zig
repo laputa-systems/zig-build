@@ -1,0 +1,28 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const checker = b.addModule("ownership_checker", .{
+        .root_source_file = b.path("root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "ownership-facts",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ownership_checker", .module = checker }},
+        }),
+        .use_llvm = true,
+    });
+    b.installArtifact(exe);
+
+    const tests = b.addTest(.{ .root_module = checker, .use_llvm = true });
+    const run_tests = b.addRunArtifact(tests);
+    b.step("test", "Run the checker library tests").dependOn(&run_tests.step);
+}

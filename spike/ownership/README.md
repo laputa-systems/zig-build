@@ -284,6 +284,31 @@ The scoreboard compiles about 3,700 builds: 1,321 Juliet builds for 2,642 cases,
 
 After you change a corpus, regenerate its `cases.jsonl` with the corpus's own script, then run `corpora/pin.py <corpus>` to record the new manifest digest. While you change the checker, read held-out results as counts and reason codes, not case sources.
 
+## Read exports with the Zig checker library
+
+`checker/` is the Zig side of the checker, starting with the facts reader: `facts.zig` defines the facts IR, `facts/jsonl.zig` reads an export into it with the same acceptance rules as `air/structured.py`, and `canonical.zig` serializes the IR into the canonical facts stream that `checker/parity/facts_digest.py` also writes from the Python reader's objects. Equal SHA-256 digests of that stream mean the two readers returned the same facts.
+
+Build and test with Zig 0.17.1 from the repository root:
+
+```sh
+TMPDIR="$PWD/.work/tmp" make ownership-checker-test
+ZIG_LOCAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/local-cache" \
+ZIG_GLOBAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/global-cache" \
+    zig build --build-file spike/ownership/checker/build.zig -Doptimize=ReleaseSafe \
+    --prefix "$PWD/.work/tmp/ownership-checker/release"
+```
+
+`ownership-facts EXPORT` prints `facts HEX`; `--functions` adds one digest per function, `--canonical` prints the stream and `--function=NAME` prints one function's block. It exits 1 for a rejected export and names the rejection reason.
+
+Compare both readers over every `*.jsonl` under the given directories and over about 51,000 malformed mutants of small valid exports for every header version from 4 to 17:
+
+```sh
+TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_facts.py \
+    --exports DIR... --checker .work/tmp/ownership-checker/release/bin/ownership-facts --jobs 8
+```
+
+It prints the first differing function and canonical line for a mismatched export, and fails on any export mismatch, any accept/reject or facts disagreement on a mutant, or a Zig rejection reason no mutant reaches. The readers can still differ in two places that depend on the Python process rather than the file. CPython's recursion limit rejects arm nesting deeper than about 995 levels, and the exact depth moves with the caller's stack; the Zig reader rejects nesting deeper than 995. CPython rejects integer literals longer than 4300 digits unless `PYTHONINTMAXSTRDIGITS` changes that limit; the Zig reader keeps 4300. `checker/facts/unicode_tables.zig` holds Python's Unicode `\w` and `str.isspace` ranges; regenerate it with `checker/parity/gen_unicode_tables.py` when the reference Python changes, and `--check` reports a stale table.
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

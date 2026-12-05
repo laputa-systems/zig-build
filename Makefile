@@ -6,7 +6,7 @@ QUALIFIED_LOCK ?= $(CURDIR)/qualified.lock.json
 OUT_DIR ?= $(CURDIR)/dist/release
 TARGET ?= $(shell uname -m)-linux-musl
 
-.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test ownership-test ownership-score verify release-check
+.PHONY: build build-stage1 clean fetch lint package qualify qualify-extracted repro test ownership-test ownership-checker-test ownership-score verify release-check
 .DEFAULT_GOAL := build
 
 build:
@@ -52,6 +52,10 @@ ownership-test:
 	mkdir -p "$(TMPDIR)"
 	$(PYTHON) -m unittest discover -s spike/ownership/air
 	$(PYTHON) -m unittest discover -s spike/ownership/score
+
+ownership-checker-test:
+	mkdir -p "$(TMPDIR)"
+	cd spike/ownership/checker && ZIG_LOCAL_CACHE_DIR="$(TMPDIR)/ownership-checker/local-cache" ZIG_GLOBAL_CACHE_DIR="$(TMPDIR)/ownership-checker/global-cache" zig build test --summary all
 
 ownership-score:
 	@test -n "$(OWNERSHIP_ZIG)$(OWNERSHIP_REPLAY)" || { echo 'ownership-score: set OWNERSHIP_ZIG to the ownership-export compiler, or OWNERSHIP_REPLAY to a capture directory' >&2; exit 2; }

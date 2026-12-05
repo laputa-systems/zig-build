@@ -12,6 +12,7 @@ if __package__:
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from .structured import TYPE_PREFIX_TAGS
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
     from declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
@@ -20,6 +21,7 @@ else:
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from structured import TYPE_PREFIX_TAGS
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -3625,7 +3627,7 @@ class Checker:
                 self.unknown('unknown-provenance')
             if not zero_length:
                 update = self.word_write(state, destination, get(1)) if (node.operands is not None
-                    and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
+                    and tag in ('memset', 'memset_safe') and len(operands) > 1 and self.source_type(operands[1]) == 'u16') else None
                 self.invalidate_raw_storage(state, destination)
                 self.use(state, destination, write=True)
                 if update:
@@ -4756,13 +4758,17 @@ def merge_into(target: State, other: State):
 
 
 def merge_states(states: list[State], site: str) -> State:
+    # The merged state keeps the control flow its alternatives share: a merge of
+    # alternatives that branch out of a block must still skip the code up to
+    # the block's end. Every join groups alternatives by flow before merging.
+    if any(state.flow != states[0].flow for state in states[1:]):
+        raise ValueError('merge_states requires alternatives with one control flow')
     status, uncertain = join_status(states)
     merged = clone_state(states[0])
     for other in states[1:]:
         merge_into(merged, other)
     merged.status = status
     merged.uncertain = uncertain
-    merged.flow = ''
     merged.result = union(state.result for state in states)
     merged.merges = frozenset(set().union(*(state.merges for state in states)) | {site})
     return merged
@@ -4823,9 +4829,6 @@ def error_union_call(node: Instruction) -> bool:
     return '!' in signature.rsplit(') ', 1)[-1]
 
 
-TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'int_cast', 'int_cast_safe', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
-                              'slice_elem_ptr', 'aggregate_init', 'slice', 'ptr_add', 'ptr_sub',
-                              'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr'))
 SOURCE_TAGS = frozenset(('alloc', 'ret_ptr', 'load', 'store', 'store_safe', 'ptr_elem_val', 'slice_elem_val',
                          'call', 'call_never_tail', 'call_always_tail', 'call_never_inline', 'ret_load',
                          'memcpy', 'memmove', 'memset', 'memset_safe'))

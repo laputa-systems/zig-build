@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const facts = @import("../facts.zig");
 const intern = @import("../intern.zig");
 const json = @import("json.zig");
+const air_tags = @import("tags.zig");
 const unicode_tables = @import("unicode_tables.zig");
 
 const Value = json.Value;
@@ -90,6 +91,7 @@ pub const Reason = enum {
     alloc_alignment,
     instruction_fields,
     duplicate_index,
+    field_pointer_tag,
     instruction_origin,
     trace_restore,
     operands_arms_arrays,
@@ -108,6 +110,7 @@ pub const Reason = enum {
     compiler_error_return_call,
     branch_reference,
     call_callee,
+    operand_arity,
     unterminated_record,
     record_after_complete,
     missing_binding,
@@ -502,6 +505,7 @@ const Reader = struct {
         const index_entry = try r.indices.getOrPut(r.gpa, number);
         if (index_entry.found_existing) return r.fail(.duplicate_index);
         const tag = try r.expectString(get(raw, "tag"), "instruction tag");
+        if (std.mem.startsWith(u8, tag, "struct_field_ptr_index_") and !air_tags.isDirectFieldTag(tag)) return r.fail(.field_pointer_tag);
         const result_type_value = get(raw, "result_type").?;
         const result_type_text: ?[]const u8 = switch (result_type_value) {
             .string => |text| text,
@@ -624,6 +628,7 @@ const Reader = struct {
             return r.fail(.branch_reference);
         }
         if (std.mem.startsWith(u8, tag, "call") and parsed.len == 0) return r.fail(.call_callee);
+        if (!hasOperandArity(tag, parsed)) return r.fail(.operand_arity);
         try r.collectReferences(operands);
         if (field_pointer) {
             if (try r.fieldOrigin(get(raw, "field_origin").?, tag, parsed, result_type_text)) |field_origin| {
@@ -1158,6 +1163,16 @@ fn isTraceBookkeepingTag(tag: []const u8) bool {
     };
     for (names) |name| if (std.mem.eql(u8, tag, name)) return true;
     return false;
+}
+
+/// Whether an instruction carries the operands air_tags.minimumOperands gives its
+/// tag. One unsupported operand is the exporter's marker for an instruction
+/// whose operands it does not serialize, and stands for all of them.
+fn hasOperandArity(tag: []const u8, operands: []const facts.Operand) bool {
+    if (operands.len == 1 and operands[0].value == .unsupported) return true;
+    var count = operands.len;
+    if (count != 0 and air_tags.typePrefix(tag) and operands[0].value == .type) count -= 1;
+    return count >= air_tags.minimumOperands(tag);
 }
 
 fn isCallTag(tag: []const u8) bool {

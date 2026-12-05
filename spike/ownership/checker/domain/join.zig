@@ -32,15 +32,18 @@ pub const Join = struct {
 
     /// The reference's merge_states: a clone of the first state with every
     /// other state merged into it in order, the status of join_status, and
-    /// the union of the results. Assumes states is not empty.
+    /// the union of the results. The merged state keeps the control flow the
+    /// states share, so alternatives that branch out of a block still skip
+    /// the code up to its end. Asserts states is not empty and that every
+    /// state has the first one's flow; joins group states by flow.
     pub fn mergeStates(j: Join, states: []const *State, site: TextId) Allocator.Error!*State {
         std.debug.assert(states.len != 0);
+        for (states[1..]) |other| std.debug.assert(std.meta.eql(other.flow, states[0].flow));
         const joined = try j.joinStatus(states);
         const merged = try states[0].clone(j.arena);
         for (states[1..]) |other| try j.mergeInto(merged, other);
         merged.status = joined.status;
         merged.uncertain = joined.uncertain;
-        merged.flow = .next;
         const results = try j.arena.alloc(*const Value, states.len);
         for (results, states) |*slot, state| slot.* = state.result;
         merged.result = try value_.join(j.arena, results);

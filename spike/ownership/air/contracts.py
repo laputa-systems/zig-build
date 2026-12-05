@@ -92,4 +92,3 @@ def initializes_reviewed_backing(functions: dict[str, list[Function]], value: Op
             functions, table.value, 'heap.PageAllocator', PAGE_ALLOCATOR_SOURCE, 'std:heap/PageAllocator.zig', methods)
 
     return table.kind == 'static_address' and table.value == PAGE_TABLE
-

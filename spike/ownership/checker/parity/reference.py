@@ -8,7 +8,9 @@ reference-raises and the error. The teardown analysis of a loop reads the
 contracts of the calls in its body, so such a loop needs the calls family.
 merge_states clears the flow of the merged state, so a merge of states that
 branch out of a block lets them fall through the code the branch skips; such a
-merge is recorded with the family merged-flow."""
+merge is recorded with the family merged-flow. A vector sum outside the
+signed 64-bit range is recorded with the family integers, which the facts
+integer form cannot hold."""
 
 import argparse
 import json
@@ -171,6 +173,13 @@ class Observer(Checker):
         if isinstance(getattr(operand, 'value', None), FunctionTable):
             self.feature('function-tables')
         return super().value(state, operand)
+
+    @override
+    def vector(self, state: State, node: Instruction, operands: tuple) -> Value:
+        out = super().vector(state, node, operands)
+        if type(out.constant) is int and not -2**63 <= out.constant < 2**63:
+            self.feature('integers')
+        return out
 
     @override
     def bind_result(self, state: State, number: str, out: Value) -> None:

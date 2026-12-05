@@ -756,6 +756,7 @@ pub const Checker = struct {
             },
             .int_cast, .int_cast_safe, .trunc, .bit_cast, .bit_cast_safe, .ptr_cast, .int_from_ptr => out = try casts.transfer(c, state, position, node, ops, tag),
             .memset, .memset_safe, .memcpy, .memmove => try memops.transfer(c, state, ops, tag),
+            .cmp_vector, .select, .reduce, .array_to_vector, .splat, .shuffle_one => out = try vectors.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
         if (out.constant == .alignment and !keepsAlignment(tag)) {
@@ -820,6 +821,7 @@ const summaries = @import("summaries.zig");
 const branches = @import("branches.zig");
 const loops = @import("loops.zig");
 const memops = @import("memops.zig");
+const vectors = @import("vectors.zig");
 const casts = @import("casts.zig");
 
 fn sourceTag(tag: facts.AirTag) bool {

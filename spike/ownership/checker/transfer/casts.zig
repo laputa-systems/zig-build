@@ -132,7 +132,7 @@ fn intCast(c: *Checker, state: *State, ops: Operands, truncate: bool) Error!*con
 
 /// Checker.source_type: the result type of a referenced instruction, or
 /// the operand's own type.
-fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
+pub fn sourceType(c: *Checker, operand: Operand) ?[]const u8 {
     switch (operand) {
         .real => |real| if (Body.ref(real)) |number| {
             const position = c.body.definition(number) orelse return null;

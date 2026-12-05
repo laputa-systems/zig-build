@@ -159,6 +159,9 @@ pub fn memoryLoad(c: *Checker, state: *State, pointer: *const Value) Error!*cons
 pub fn typedLoad(c: *Checker, state: *State, address: *const Value, result_type: []const u8) Error!*const Value {
     var loaded = (try memoryLoad(c, state, address)).*;
     switch (loaded.constant) {
+        .function_table => |table| {
+            if (std.mem.eql(u8, c.tables.f.string(table.pointer_type), result_type)) return value_.make(c.arena, loaded);
+        },
         .null_pointer => |name| {
             if (std.mem.eql(u8, c.tables.f.string(name), result_type)) return value_.make(c.arena, loaded);
             loaded.poison = true;

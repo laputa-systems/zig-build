@@ -20,6 +20,17 @@ CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
 CONSTRUCTOR_ID = 'f' * 64
 
+def typed_integers(type_name: str, *numbers: int) -> tuple[Operand, ...]:
+    return tuple(Operand('constant', number, type_name) for number in numbers)
+
+
+def integer_fold(tag: str, result_type: str, *operands: Operand) -> object:
+    checker = Checker({}, [], lambda _: '')
+    state = State()
+    checker.instruction(state, Instruction('1', tag, '', [], operands=operands, result_type=result_type), 'root', 1)
+    return state.env['1'].constant
+
+
 def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
     context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
     checker = Checker(debug_provider_functions(identity), [], lambda _: '',
@@ -597,8 +608,8 @@ class StructuredCheckerTests(unittest.TestCase):
         checker = Checker({}, [], lambda _: '')
         c_null = Operand('constant', None, '[*c]u8')
         absent = Operand('constant', None, '?*anyopaque')
-        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent)).constant, True)
-        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,)).constant, False)
+        self.assertIs(checker.scalar(State(), 'cmp_eq', (c_null, absent), 'bool').constant, True)
+        self.assertIs(checker.scalar(State(), 'is_non_null', (c_null,), 'bool').constant, False)
 
     def test_vector_reduction_keeps_uncertain_or_mismatched_lanes_unproven(self):
         for lanes, expected in (
@@ -667,18 +678,18 @@ class StructuredCheckerTests(unittest.TestCase):
                 state = State()
                 checker.memory_store(state, field, checker.value(state, stored))
                 state.env['0'] = checker.typed_load(state, field, Operand('type', load_type))
-                self.assertIs(checker.scalar(state, 'is_null', (Operand('ref', '0'),)).constant, expected)
+                self.assertIs(checker.scalar(state, 'is_null', (Operand('ref', '0'),), 'bool').constant, expected)
 
     def test_optional_integer_zero_is_distinct_from_absence(self):
         checker = Checker({}, [], lambda _: '')
         ref = Operand('ref', '0')
         absent = State(env={'0': checker.value(State(), Operand('constant', None, '?usize'))})
         zero = State(env={'0': Value(constant=0)})
-        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,)).constant, False)
-        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,)).constant, True)
+        self.assertIs(checker.scalar(absent, 'is_non_null', (ref,), 'bool').constant, False)
+        self.assertIs(checker.scalar(zero, 'is_non_null', (ref,), 'bool').constant, True)
         self.assertEqual(len(checker.select([absent, zero], 'optional')), 2)
         merged = merge_states([absent, zero], 'optional')
-        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,)).constant)
+        self.assertIsNone(checker.scalar(merged, 'is_non_null', (ref,), 'bool').constant)
 
     def test_compiler_integer_operations_preserve_only_representable_indices(self):
         checker = Checker({}, [], lambda _: '')
@@ -703,6 +714,217 @@ class StructuredCheckerTests(unittest.TestCase):
         state.env['1'] = Value(constant=1, initialization='partial')
         checker.instruction(state, node, 'root', 1)
         self.assertEqual(next(iter(state.env['2'].tokens)).path, (('elem', '?'),))
+
+    def test_checked_arithmetic_overflow_is_illegal_behavior_not_a_constant(self):
+        # Zig langref "Integer Overflow": +, -, * overflowing the result type is detectable illegal behavior.
+        for tag, result_type, numbers, expected in (
+            ('add', 'u8', (200, 100), None), ('add_safe', 'i8', (100, 100), None),
+            ('sub', 'u8', (1, 2), None), ('sub_safe', 'i8', (-100, 100), None),
+            ('mul', 'u8', (16, 16), None), ('mul_safe', 'i32', (2**16, 2**15), None),
+            ('add', 'usize', (2**64 - 1, 1), None), ('add', 'u8', (256, 0), None),
+            ('add', 'i8', (-3, 5), 2), ('mul_safe', 'i8', (-8, 16), -128), ('sub', 'u32', (7, 7), 0),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+
+    def test_wrapping_arithmetic_wraps_to_the_result_width(self):
+        # Zig langref "Wrapping Operations": +%, -%, *% wrap in two's complement at the result width.
+        for tag, result_type, numbers, expected in (
+            ('add_wrap', 'u8', (200, 100), 44), ('sub_wrap', 'u8', (0, 1), 255),
+            ('mul_wrap', 'i8', (64, 2), -128), ('sub_wrap', 'i8', (-128, 1), 127),
+            ('add_wrap', 'usize', (2**64 - 1, 2), 1), ('add_wrap', 'u8', (256, 0), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+
+    def test_bitwise_min_max_and_comparisons_keep_operands_in_their_types(self):
+        # Zig langref "Operators": &, |, ^, @min and @max of in-range operands stay in the operand type.
+        for tag, result_type, numbers, expected in (
+            ('bit_and', 'i8', (-1, 5), 5), ('bit_or', 'i8', (-128, 1), -127), ('xor', 'u8', (255, 1), 254),
+            ('min', 'u8', (3, 9), 3), ('max', 'i8', (-3, -9), -3), ('bit_or', 'u8', (256, 1), None),
+            ('max', 'u8', (300, 1), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, numbers=numbers):
+                self.assertEqual(integer_fold(tag, result_type, *typed_integers(result_type, *numbers)), expected)
+        for operand_type, numbers, expected in (('u8', (300, 255), None), ('i8', (-129, 0), None),
+                                                ('u8', (255, 254), True), ('i8', (-128, 127), False)):
+            with self.subTest(operand_type=operand_type, numbers=numbers):
+                self.assertEqual(integer_fold('cmp_gt', 'bool', *typed_integers(operand_type, *numbers)), expected)
+
+    def test_booleans_are_not_integer_operands(self):
+        # Zig langref "Primitive Types": bool is not an integer; arithmetic and ordering reject it and
+        # @intFromBool is the conversion. Boolean and/or/xor/== stay boolean.
+        true, false, one = Operand('constant', True, 'bool'), Operand('constant', False, 'bool'), Operand('constant', 1, 'u1')
+        for tag, result_type, operands, expected in (
+            ('add', 'u8', (true, true), None), ('sub', 'u1', (true, false), None),
+            ('cmp_eq', 'bool', (true, one), None), ('cmp_lt', 'bool', (false, true), None),
+            ('max', 'u1', (true, false), None), ('bit_or', 'u1', (true, one), None),
+            ('bit_or', 'bool', (true, false), True), ('bit_and', 'bool', (true, false), False),
+            ('xor', 'bool', (true, true), False), ('cmp_eq', 'bool', (true, true), True),
+            ('cmp_neq', 'bool', (true, false), True), ('int_from_bool', 'u1', (true,), 1),
+        ):
+            with self.subTest(tag=tag, operands=operands):
+                self.assertIs(integer_fold(tag, result_type, *operands), expected)
+
+    def test_signed_truncating_division_overflow_is_not_folded(self):
+        # Zig langref "@divTrunc": minInt / -1 overflows (Sema.zirDivTrunc adds addDivIntOverflowSafety).
+        self.assertIsNone(integer_fold('div_trunc', 'i8', *typed_integers('i8', -128, -1)))
+        self.assertEqual(integer_fold('div_trunc', 'i8', *typed_integers('i8', -127, -1)), 127)
+        self.assertEqual(integer_fold('rem', 'i8', *typed_integers('i8', -7, 2)), -1)
+        self.assertIsNone(integer_fold('div_trunc', 'u8', *typed_integers('u8', 512, 2)))
+
+    def test_saturating_arithmetic_clamps_to_the_result_type(self):
+        # Zig langref "Saturating Arithmetic": +| and -| clamp to the result type's minimum and maximum.
+        true = Operand('constant', True, 'bool')
+        for tag, result_type, operands, expected in (
+            ('add_sat', 'u8', typed_integers('u8', 200, 100), 255), ('add_sat', 'i8', typed_integers('i8', 100, 100), 127),
+            ('add_sat', 'i8', typed_integers('i8', -100, -100), -128), ('sub_sat', 'u8', typed_integers('u8', 1, 2), 0),
+            ('sub_sat', 'i8', typed_integers('i8', -100, 100), -128), ('add_sat', 'usize', typed_integers('usize', 2, 3), 5),
+            ('sub_sat', 'i16', typed_integers('i16', -5, -7), 2), ('add_sat', 'u8', typed_integers('u8', 256, 0), None),
+            ('add_sat', 'u1', (true, true), None),
+        ):
+            with self.subTest(tag=tag, result_type=result_type, operands=operands):
+                self.assertEqual(integer_fold(tag, result_type, *operands), expected)
+
+    def test_overflow_builtins_return_the_wrapped_value_and_the_exact_overflow_bit(self):
+        # Zig langref "@addWithOverflow", "@subWithOverflow", "@mulWithOverflow": the result is
+        # struct { T, u1 } holding the wrapped result and 1 exactly when the true result does not fit T.
+        def fields(tag, result_type, *operands):
+            checker = Checker({}, [], lambda _: '')
+            state = State()
+            node = Instruction('1', tag, '', [], operands=operands, result_type=result_type)
+            checker.instruction(state, node, 'root', 1)
+            return tuple(field.constant for field in state.env['1'].fields)
+
+        for tag, operand_type, numbers, expected in (
+            ('add_with_overflow', 'u8', (200, 100), (44, 1)), ('add_with_overflow', 'u8', (1, 2), (3, 0)),
+            ('sub_with_overflow', 'u8', (0, 1), (255, 1)), ('sub_with_overflow', 'i8', (-128, 1), (127, 1)),
+            ('mul_with_overflow', 'usize', (2**32, 2**32), (0, 1)), ('mul_with_overflow', 'i8', (-8, 16), (-128, 0)),
+            ('mul_with_overflow', 'u64', (2**32 - 1, 2**32 + 1), (2**64 - 1, 0)),
+            ('add_with_overflow', 'u8', (256, 0), (None, None)), ('shl_with_overflow', 'u8', (1, 3), (None, None)),
+        ):
+            with self.subTest(tag=tag, operand_type=operand_type, numbers=numbers):
+                result_type = f'struct {{ {operand_type}, u1 }}'
+                self.assertEqual(fields(tag, result_type, *typed_integers(operand_type, *numbers)), expected)
+        true = Operand('constant', True, 'bool')
+        self.assertEqual(fields('add_with_overflow', 'struct { u16, u1 }', *typed_integers('u8', 1, 2)), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u8, u1 }', *typed_integers('u8', 1)), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u1, u1 }', true, true), (None, None))
+        self.assertEqual(fields('add_with_overflow', 'struct { u8, u1 }', Operand('unsupported', 'instruction')), (None, None))
+
+        def math_mul(a, b):
+            body = [Instruction('1', 'mul_with_overflow', '', [], operands=typed_integers('usize', a, b),
+                                result_type='struct { usize, u1 }'),
+                    Instruction('2', 'struct_field_val', '', [], operands=(Operand('ref', '1'), Operand('constant', 1, 'u32')),
+                                result_type='u1'),
+                    Instruction('3', 'cmp_neq', '', [], operands=(Operand('ref', '2'), Operand('constant', 0, 'u1')),
+                                result_type='bool'),
+                    Instruction('4', 'struct_field_val', '', [], operands=(Operand('ref', '1'), Operand('constant', 0, 'u32')),
+                                result_type='usize')]
+            checker = Checker({'mul': [Function('mul', [], body)]}, [], lambda _: '')
+            checker.active = ['mul']
+            state = State()
+            for node in body:
+                checker.instruction(state, node, 'mul', 1)
+            return state.env['3'].constant, state.env['4'].constant
+
+        self.assertEqual(math_mul(5, 2**62), (True, 2**62))
+        self.assertEqual(math_mul(24, 16), (False, 384))
+
+    def test_memcpy_alias_check_folds_only_for_provably_distinct_storage(self):
+        # Sema.zirMemcpy (Zig 0.17.1 src/Sema.zig:24871-24878) guards @memcpy with
+        # bit_or(cmp_gte(dest, src + len), cmp_gte(src, dest + len)) before calling panic.memcpyAlias.
+        kinds = {'stack:copy:a#1': 'stack', 'stack:copy:a#2': 'stack', 'stack:copy:a#0': 'stack', 'stack:copy:d#2': 'stack',
+                 'stack:copy/3:d#1': 'stack', 'stack:copy/9:e#1': 'stack', 'stack:cop:e#1': 'stack',
+                 'heap:copy:b#1': 'heap', 'heap:copy:b#2': 'heap', 'heap:copy:b#0': 'heap', 'heap:copy:c#1': 'heap',
+                 'global:table': 'global', 'global:other': 'global', 'global:literal-bytes#0': 'const',
+                 'param:copy:2': 'param', 'param:copy:3': 'param', 'sqlite-row:copy:7#1': 'sqlite-row'}
+
+        def check(dest, source, *, status=(), uncertain=(), first_base='2', second_base='1', second_length=None,
+                  first_bound='ptr_add', first_compare='cmp_gte', user='bit_or', extra_use=False, frame='copy'):
+            length = Operand('constant', 4, 'usize')
+            def node(number, tag, result_type, *operands):
+                return Instruction(str(number), tag, '', [], operands=operands, result_type=result_type)
+            body = [node(0, 'arg', '[*]u32'), node(1, 'arg', '[*]u32'), node(2, 'arg', '[*]const u32'),
+                    node(3, first_bound, '[*]const u32', Operand('ref', first_base), length),
+                    node(4, 'ptr_add', '[*]u32', Operand('ref', second_base), second_length or length),
+                    node(5, first_compare, 'bool', Operand('ref', '1'), Operand('ref', '3')),
+                    node(6, 'cmp_gte', 'bool', Operand('ref', '2'), Operand('ref', '4')),
+                    node(7, user, 'bool', Operand('ref', '5'), Operand('ref', '6'))]
+            if extra_use:
+                body.append(node(8, 'bool_not', 'bool', Operand('ref', '6')))
+            checker = Checker({'copy': [Function('copy', [], body)]}, [], lambda _: '')
+            checker.active = ['copy']
+            state = State(env={'0': pointer('heap:copy:c#1'), '1': dest, '2': source}, kind=dict(kinds),
+                          status={region: (1, 1) for region in status}, uncertain=set(uncertain))
+            for instruction in body[3:]:
+                checker.instruction(state, instruction, frame, 1)
+            witnesses = [type(state.env[ref].constant).__name__ for ref in ('5', '6')]
+            return state.env['7'].constant, witnesses
+
+        def pointer(*regions, path=(), **fields):
+            return Value(frozenset(Token(region, path, (1, 1)) for region in regions), **fields)
+
+        stack, heap = pointer('stack:copy:a#1'), pointer('heap:copy:b#1')
+        param, row, table = pointer('param:copy:2'), pointer('sqlite-row:copy:7#1'), pointer('global:table')
+        literal = pointer('global:literal-bytes#0')
+        self.assertEqual(check(stack, heap), (True, ['PointerOrder', 'PointerOrder']))
+        for label, arguments, options in (
+            ('heap into stack', (heap, stack), {}),
+            ('two stack slots of one frame', (stack, pointer('stack:copy:d#2')), {}),
+            ('stack slot of a caller frame', (stack, pointer('stack:copy/3:d#1')), {'frame': 'copy/3'}),
+            ('two live heap allocations', (pointer('heap:copy:c#1'), heap), {}),
+            ('fresh heap from caller storage', (heap, param), {}),
+            ('fresh heap from external row bytes', (heap, row), {}),
+            ('caller storage into fresh heap', (param, heap), {}),
+            ('freed heap and a stack slot', (stack, heap), {'status': ('heap:copy:b#1',)}),
+            ('possibly freed heap and a stack slot', (stack, heap), {'uncertain': ('heap:copy:b#1',)}),
+            ('exited stack slot and heap', (pointer('stack:copy/9:e#1'), heap), {}),
+            ('stack slot and a global', (stack, table), {}),
+            ('heap and the literal bytes summary', (heap, literal), {}),
+        ):
+            with self.subTest(label):
+                self.assertIs(check(*arguments, **options)[0], True)
+        for label, arguments, options in (
+            ('same region', (stack, pointer('stack:copy:a#1', path=(('elem', 8),))), {}),
+            ('stack summary and heap', (pointer('stack:copy:a#0'), heap), {}),
+            ('heap summary and caller storage', (pointer('heap:copy:b#0'), param), {}),
+            ('heap summary and a heap allocation', (pointer('heap:copy:b#0'), pointer('heap:copy:c#1')), {}),
+            ('literal bytes summary and caller storage', (literal, param), {}),
+            ('two destination tokens', (pointer('stack:copy:a#1', 'heap:copy:c#1'), heap), {}),
+            ('two source tokens', (stack, pointer('heap:copy:b#1', 'heap:copy:c#1')), {}),
+            ('poisoned destination', (pointer('stack:copy:a#1', poison=True), heap), {}),
+            ('poisoned source', (stack, pointer('heap:copy:b#1', poison=True)), {}),
+            ('partially initialized source', (stack, pointer('heap:copy:b#1', initialization='partial')), {}),
+            ('partially initialized destination', (pointer('stack:copy:a#1', initialization='partial'), heap), {}),
+            ('unknown destination provenance', (Value(), heap), {}),
+            ('unknown source provenance', (stack, Value()), {}),
+            ('freed heap and another heap allocation', (pointer('heap:copy:c#1'), heap), {'status': ('heap:copy:b#1',)}),
+            ('possibly freed heap and another heap allocation', (pointer('heap:copy:c#1'), heap), {'uncertain': ('heap:copy:b#1',)}),
+            ('freed heap and caller storage', (heap, param), {'status': ('heap:copy:b#1',)}),
+            ('heap and freed caller storage', (heap, param), {'status': ('param:copy:2',)}),
+            ('heap and possibly freed row bytes', (heap, row), {'uncertain': ('sqlite-row:copy:7#1',)}),
+            ('two caller regions', (param, pointer('param:copy:3')), {}),
+            ('two globals', (table, pointer('global:other')), {}),
+            ('stack slot and caller storage', (stack, param), {}),
+            ('global and caller storage', (table, param), {}),
+            ('unrecorded region', (pointer('heap:copy:z#1'), heap), {}),
+            ('two generations of one heap site', (pointer('heap:copy:b#2'), heap), {}),
+            ('two generations of one stack slot', (stack, pointer('stack:copy:a#2')), {}),
+            ('stack slot of an exited frame', (pointer('stack:copy/9:e#1'), stack), {}),
+            ('stack slot of a sibling frame', (stack, pointer('stack:cop:e#1')), {}),
+            ('different lengths', (stack, heap), {'second_length': Operand('constant', 5, 'usize')}),
+            ('first bound built from a third pointer', (stack, heap), {'first_base': '0'}),
+            ('second bound built from the source', (stack, heap), {'second_base': '2'}),
+            ('bound below the source', (stack, heap), {'first_bound': 'ptr_sub'}),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(check(*arguments, **options)[0])
+        for label, options, witnesses in (('strict comparison', {'first_compare': 'cmp_gt'}, ['NoneType', 'NoneType']),
+                                          ('conjunction', {'user': 'bit_and'}, ['NoneType', 'NoneType']),
+                                          ('comparison with another user', {'extra_use': True}, ['PointerOrder', 'NoneType'])):
+            with self.subTest(label):
+                self.assertEqual(check(stack, heap, **options), (None, witnesses))
 
     def test_region_budget_counts_stack_slots_that_can_still_be_reached(self):
         from checker import Frame
@@ -1761,9 +1983,9 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         left, right = (Operand('ref', arg.number) for arg in args)
         state.env['0'] = state.env['1'] = Value(constant=first)
-        self.assertIs(checker.scalar(state, 'cmp_eq', (left, right)).constant, True)
+        self.assertIs(checker.scalar(state, 'cmp_eq', (left, right), 'bool').constant, True)
         state.env['1'] = Value(constant=second)
-        self.assertIsNone(checker.scalar(state, 'cmp_eq', (left, right)).constant)
+        self.assertIsNone(checker.scalar(state, 'cmp_eq', (left, right), 'bool').constant)
         address = Value(frozenset({Token('slot', (), (1, 1))}))
         checker.memory_store(state, address, Value(length=first))
         checker.invalidate_raw_storage(state, address)

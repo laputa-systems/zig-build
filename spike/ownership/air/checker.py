@@ -174,7 +174,13 @@ class ActiveUnionField:
     capture: tuple[str, str, str] | None = None
 
 
-type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
+@dataclasses.dataclass(frozen=True, order=True)
+class PointerOrder:
+    left: str
+    right: str
+
+
+type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -389,6 +395,21 @@ def unsigned_width(name: str | None) -> int:
         return 64
     match = re.fullmatch(r'u([0-9]{1,4})', name or '')
     return int(match[1]) if match and int(match[1]) <= 4096 else 0
+
+
+def integer_bounds(name: str | None) -> tuple[int, int] | None:
+    match = re.fullmatch(r'([ui])(size|[0-9]{1,5})', name or '')
+    if not match or (match[2] != 'size' and int(match[2]) > 65535):
+        return None
+    bits = 64 if match[2] == 'size' else int(match[2])
+    if match[1] == 'u':
+        return 0, (1 << bits) - 1
+    return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if bits else (0, 0)
+
+
+def wrap_integer(number: int, bounds: tuple[int, int]) -> int:
+    low, high = bounds
+    return (number - low) % (high - low + 1) + low
 
 
 def pointer_type(operand: InputOperand) -> bool:
@@ -863,10 +884,13 @@ class Checker:
                     return aggregate(tuple(Value(constant=compare(a.constant, b.constant)) for a, b in pairs))
         return Value(poison=True)
 
-    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand]) -> Value:
+    def scalar(self, state: State, tag: str, operands: Iterable[InputOperand], result_type: str | None) -> Value:
         operands = tuple(operands)
         values = [self.value(state, operand) for operand in operands]
         constants = [value.constant if not value.poison and value.initialization == 'definite' else None for value in values]
+        bounds = integer_bounds(result_type)
+        integers = (bounds is not None and len(constants) == 2
+                    and all(type(c) is int and bounds[0] <= c <= bounds[1] for c in constants))
         if tag in ('bool_not', 'not') and len(constants) == 1 and isinstance(constants[0], bool):
             return Value(constant=not constants[0])
         if tag in ('is_non_null', 'is_null') and values:
@@ -889,17 +913,21 @@ class Checker:
                 else operand.kind == 'constant' and re.fullmatch(r'[ui](?:size|[0-9]+)', operand_type(operand))
                 for operand in operands
             )
-            if integer_literals and type(numerator) is int and type(denominator) is int and denominator:
+            if integer_literals and integers and denominator:
                 quotient = abs(numerator) // abs(denominator)
                 if (numerator < 0) != (denominator < 0):
                     quotient = -quotient
-                return Value(constant=quotient if tag == 'div_trunc' else numerator - quotient * denominator)
+                result = quotient if tag == 'div_trunc' else numerator - quotient * denominator
+                if bounds[0] <= result <= bounds[1]:
+                    return Value(constant=result)
             return Value()
         binary = {
-            'add': lambda a, b: a + b, 'sub': lambda a, b: a - b, 'mul': lambda a, b: a * b,
-            'bit_and': lambda a, b: a & b, 'bit_or': lambda a, b: a | b, 'xor': lambda a, b: a ^ b,
-            'min': min, 'max': max,
+            'add': operator.add, 'add_safe': operator.add, 'sub': operator.sub, 'sub_safe': operator.sub,
+            'mul': operator.mul, 'mul_safe': operator.mul, 'bit_and': operator.and_, 'bit_or': operator.or_,
+            'xor': operator.xor, 'min': min, 'max': max,
         }
+        wrapping = {'add_wrap': operator.add, 'sub_wrap': operator.sub, 'mul_wrap': operator.mul}
+        saturating = {'add_sat': operator.add, 'sub_sat': operator.sub}
         if tag == 'bit_and' and len(constants) == 2:
             for address, mask in ((0, 1), (1, 0)):
                 alignment = constants[address]
@@ -907,15 +935,26 @@ class Checker:
                 if (isinstance(alignment, AddressAlignment) and not values[address].tokens
                         and type(bits) is int and 0 <= bits < alignment.bytes):
                     return Value(constant=0)
-        if tag in binary and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+        if tag in binary and integers:
             result = binary[tag](constants[0], constants[1])
-            return Value() if result is None else Value(constant=result)
+            return Value(constant=result) if bounds[0] <= result <= bounds[1] else Value()
+        if tag in wrapping and integers:
+            return Value(constant=wrap_integer(wrapping[tag](constants[0], constants[1]), bounds))
+        if tag in saturating and integers:
+            return Value(constant=min(max(saturating[tag](constants[0], constants[1]), bounds[0]), bounds[1]))
+        if (tag in ('bit_and', 'bit_or', 'xor') and result_type == 'bool' and len(constants) == 2
+                and all(type(c) is bool for c in constants)):
+            return Value(constant=binary[tag](constants[0], constants[1]))
         comparisons = {
             'cmp_eq': lambda a, b: a == b, 'cmp_neq': lambda a, b: a != b,
             'cmp_lt': lambda a, b: a < b, 'cmp_lte': lambda a, b: a <= b,
             'cmp_gt': lambda a, b: a > b, 'cmp_gte': lambda a, b: a >= b,
         }
-        if tag in comparisons and len(constants) >= 2 and all(isinstance(constant, int) for constant in constants[:2]):
+        if (tag in comparisons and len(constants) == 2 and all(type(c) is int for c in constants)
+                and all(self.integer_operand(operand, c) for operand, c in zip(operands, constants))):
+            return Value(constant=comparisons[tag](constants[0], constants[1]))
+        if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(type(c) is bool for c in constants)
+                and all(self.source_type(operand) == 'bool' for operand in operands)):
             return Value(constant=comparisons[tag](constants[0], constants[1]))
         if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and isinstance(constants[0], ObservedByteCount)
                 and all(self.source_type(operand) == 'usize' for operand in operands)
@@ -927,6 +966,62 @@ class Checker:
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
             return Value(constant=(constants[0] == constants[1]) == (tag == 'cmp_eq'))
         return Value()
+
+    def copy_alias_pattern(self, check: Instruction) -> tuple[Instruction, Instruction] | None:
+        if check.tag != 'bit_or':
+            return None
+        body = self.dispatch.body(self.active[-1])
+        compares = (body.source(check, 0), body.source(check, 1))
+        if any(compare is None or compare.tag != 'cmp_gte' for compare in compares):
+            return None
+        first, second = compares
+        bounds = (body.source(first, 1), body.source(second, 1))
+        if any(bound is None or bound.tag != 'ptr_add' or len(bound.operands) != 2 for bound in bounds):
+            return None
+        if (bounds[0].operands[0] != second.operands[0] or bounds[1].operands[0] != first.operands[0]
+                or bounds[0].operands[1] != bounds[1].operands[1]):
+            return None
+        return first, second
+
+    def copy_alias_check(self, state: State, node: Instruction, out: Value, frame: str) -> Value:
+        if not self.active or node.operands is None:
+            return out
+        if node.tag == 'cmp_gte':
+            users = self.dispatch.body(self.active[-1]).uses[node.number]
+            if len(users) != 1 or self.copy_alias_pattern(users[0][0]) is None:
+                return out
+            sides = [self.value(state, operand) for operand in node.operands]
+            if all(len(side.tokens) == 1 and not side.poison and side.initialization == 'definite' for side in sides):
+                return Value(constant=PointerOrder(*(next(iter(side.tokens)).region for side in sides)))
+            return out
+        pattern = self.copy_alias_pattern(node)
+        if pattern is None:
+            return out
+        first, second = (state.env.get(compare.number, Value()).constant for compare in pattern)
+        if not isinstance(first, PointerOrder) or not isinstance(second, PointerOrder):
+            return out
+        return Value(constant=True) if self.distinct_storage(state, first.left, first.right, frame) else out
+
+    def distinct_storage(self, state: State, left: str, right: str, frame: str) -> bool:
+        regions = (left, right)
+        if left.rsplit('#', 1)[0] == right.rsplit('#', 1)[0] or any(region not in state.kind for region in regions):
+            return False
+        classes = [state.kind[region] if state.kind[region] in ('stack', 'heap')
+                   else 'static' if state.kind[region] in ('global', 'const') else None
+                   for region in regions]
+        if None not in classes and classes[0] != classes[1]:
+            return not any(region.endswith(SUMMARY) for region, kind in zip(regions, classes) if kind != 'static')
+        if any(region.endswith(SUMMARY) or region in state.status or region in state.uncertain for region in regions):
+            return False
+        if classes == ['stack', 'stack']:
+            return all(owner == frame or frame.startswith(owner + '/')
+                       for owner in (region.removeprefix('stack:').rsplit(':', 1)[0] for region in regions))
+        return 'heap' in classes
+
+    def integer_operand(self, operand: InputOperand, number: int) -> bool:
+        name = self.source_type(operand)
+        bounds = integer_bounds(name)
+        return bounds[0] <= number <= bounds[1] if bounds is not None else name not in ('bool', None)
 
     def assume(self, state: State, ref: str, value: bool) -> bool:
         current = state.assumptions.get(ref)
@@ -3453,6 +3548,17 @@ class Checker:
             out.poison = True
         elif tag in ('add_with_overflow', 'sub_with_overflow', 'mul_with_overflow', 'shl_with_overflow'):
             out.fields = (Value(), Value())
+            shape = re.fullmatch(r'struct \{ ([ui](?:size|[0-9]{1,5})), u1 \}', node.result_type or '')
+            bounds = integer_bounds(shape[1]) if shape and tag != 'shl_with_overflow' else None
+            values = [get(0), get(1)]
+            if (bounds is not None and len(operands) == 2 and all(self.source_type(op) == shape[1] for op in operands)
+                    and all(type(v.constant) is int and v.initialization == 'definite' and not v.poison
+                            and not v.tokens and not v.fields and bounds[0] <= v.constant <= bounds[1] for v in values)):
+                arithmetic = {'add_with_overflow': operator.add, 'sub_with_overflow': operator.sub,
+                              'mul_with_overflow': operator.mul}[tag]
+                exact = arithmetic(values[0].constant, values[1].constant)
+                out = aggregate((Value(constant=wrap_integer(exact, bounds)),
+                                 Value(constant=int(not bounds[0] <= exact <= bounds[1]))))
         elif tag == 'slice_len':
             value = get(len(operands) - 1)
             if value.poison:
@@ -3493,7 +3599,9 @@ class Checker:
                         elif tag == 'sub_safe' and left >= right:
                             out = Value(constant=left - right)
         elif tag in SCALAR_TAGS:
-            out = self.scalar(state, tag, operands)
+            out = self.scalar(state, tag, operands, node.result_type)
+            if tag in ('cmp_gte', 'bit_or'):
+                out = self.copy_alias_check(state, node, out, frame)
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True

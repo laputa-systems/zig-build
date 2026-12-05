@@ -301,7 +301,7 @@ Each root and mode is compared on the observation set of `summary_observations.p
 - (c) The candidate rejects where the reference accepted, or the rejection rules or spans differ.
 - (d) Any other difference. The row lists the differing fields.
 
-The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
+The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. The header gives each configuration's total visits and how many instances had an inferred pattern summary, so a run where the shortcuts never apply is visible. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
 
 `air/visit_profile.py` takes the same inputs and attributes each visit to the function instance that is executing, exclusively, and to every instance on the call stack, inclusively. It also counts the calls of each instance and its distinct entry states, which bounds the reuse a per-instance summary cache could get. Entry states are compared exactly, and region names include the call path, so the distinct counts are upper bounds. It reports the distribution of visits per root, the share of all visits taken by the top 20 instances, calls against distinct entry states, and for each root that ended on `budget:visits` the callee that consumed the most. Its default budget is the scoreboard budget of 200,000 visits.
 

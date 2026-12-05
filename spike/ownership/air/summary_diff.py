@@ -1,9 +1,11 @@
 import argparse
+import collections
 import dataclasses
 import hashlib
 import json
 import sys
 import tempfile
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -131,20 +133,29 @@ def export_bundle(export: Path, roots: Sequence[str], source: Path | None) -> Bu
                   {'bundle': str(export), 'format': 'export', 'export_sha256': digest})
 
 
-def restore_all(exports: Iterable[Export], scratch: Path, jobs: int) -> dict[str, Path]:
-    targets = {}
-    work = []
-    for export in exports:
-        if not export.compressed:
-            targets[export.digest] = export.stored
-        elif export.digest not in targets:
-            targets[export.digest] = scratch / f'{export.digest}.jsonl'
-            work.append(export)
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for future in [pool.submit(restore_export, export.stored, targets[export.digest], export.digest, export.label,
-                                   check_interrupted) for export in work]:
-            future.result()
-    return targets
+class Restored:
+    def __init__(self, exports: Iterable[Export], requests: Sequence[dict], scratch: Path) -> None:
+        self.exports = {export.digest: export for export in exports}
+        self.paths = {digest: scratch / f'{digest}.jsonl' if export.compressed else export.stored
+                      for digest, export in self.exports.items()}
+        self.pending = collections.Counter(request['digest'] for request in requests)
+        self.locks = {digest: threading.Lock() for digest in self.pending}
+        self.ready: set[str] = set()
+
+    def acquire(self, digest: str) -> Path:
+        export = self.exports[digest]
+        with self.locks[digest]:
+            if export.compressed and digest not in self.ready:
+                restore_export(export.stored, self.paths[digest], digest, export.label, check_interrupted)
+                self.ready.add(digest)
+        return self.paths[digest]
+
+    def release(self, digest: str) -> None:
+        with self.locks[digest]:
+            self.pending[digest] -= 1
+            if not self.pending[digest] and self.exports[digest].compressed:
+                self.paths[digest].unlink(missing_ok=True)
+                self.ready.discard(digest)
 
 
 def worker_request(export: Export, strict: bool, budget: int, alternatives: int, configuration: str,
@@ -171,10 +182,18 @@ def run_worker(script: Path, export: Path, request: dict, work: Path) -> list[di
     return [json.loads(line) for line in output.read_text().splitlines()]
 
 
-def run_requests(script: Path, targets: Mapping[str, Path], requests: Sequence[dict], scratch: Path, jobs: int) -> list[list[dict] | str]:
+def run_requests(script: Path, exports: Iterable[Export], requests: Sequence[dict], scratch: Path, jobs: int) -> list[list[dict] | str]:
+    scratch.mkdir()
+    restored = Restored(exports, requests, scratch)
+
+    def run_one(request: dict, work: Path) -> list[dict] | str:
+        try:
+            return run_worker(script, restored.acquire(request['digest']), request, work)
+        finally:
+            restored.release(request['digest'])
+
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(run_worker, script, targets[request['digest']], request, scratch / f'job-{index}')
-                   for index, request in enumerate(requests)]
+        futures = [pool.submit(run_one, request, scratch / f'job-{index}') for index, request in enumerate(requests)]
         try:
             return [future.result() for future in futures]
         except BaseException:
@@ -289,15 +308,13 @@ def collect(jobs: Sequence[tuple[Export, dict]], results: Sequence[list[dict] | 
 def diff(bundle: Bundle, reference: str, candidate: str, budget: int, alternatives: int, jobs: int, confirm: bool,
          scratch: Path) -> dict:
     script = Path(__file__).resolve()
-    targets = restore_all(bundle.exports, scratch, jobs)
-    observed = []
-    for configuration in (reference, candidate):
-        work = [(export, worker_request(export, strict, budget, alternatives, configuration))
-                for export in bundle.exports for strict, _ in MODES]
-        observed.append(work)
-    flat = [request for work in observed for _, request in work]
-    results = run_requests(script, targets, flat, scratch / 'runs', jobs)
-    observed = [collect(observed[0], results[:len(observed[0])]), collect(observed[1], results[len(observed[0]):])]
+    configurations = (reference, candidate)
+    work = [(configuration, export, worker_request(export, strict, budget, alternatives, configuration))
+            for export in bundle.exports for configuration in configurations for strict, _ in MODES]
+    results = run_requests(script, bundle.exports, [request for _, _, request in work], scratch / 'runs', jobs)
+    observed = [collect([(export, request) for name, export, request in work if name == configuration],
+                        [result for (name, _, _), result in zip(work, results, strict=True) if name == configuration])
+                for configuration in configurations]
     if observed[0].keys() != observed[1].keys():
         raise RuntimeError('the two configurations observed different root sets')
     rows = compare(*observed)
@@ -306,7 +323,7 @@ def diff(bundle: Bundle, reference: str, candidate: str, budget: int, alternativ
         exports = {export.label: export for export in bundle.exports}
         retries = [worker_request(exports[row['export']], row['mode'] == 'strict', budget * CONFIRM_FACTOR, alternatives,
                                   reference, [row['root']]) for row in pending]
-        for row, result in zip(pending, run_requests(script, targets, retries, scratch / 'confirm', jobs), strict=True):
+        for row, result in zip(pending, run_requests(script, bundle.exports, retries, scratch / 'confirm', jobs), strict=True):
             if isinstance(result, str):
                 row['confirmation'] = {'budget': budget * CONFIRM_FACTOR, 'outcome': result}
                 continue
@@ -345,7 +362,8 @@ def table(summary: Mapping) -> str:
     for configuration, modes in summary['visits'].items():
         used = summary['summarized'][configuration]
         lines.append(f'{configuration}: total visits ' + ', '.join(f'{mode} {count}' for mode, count in modes.items())
-                     + f'; pattern summaries on {used["instances"]} instances (per export), reached by {used["roots"]} root/mode checks')
+                     + f'; {used["instances"]} instances (counted per export) had an inferred pattern summary, '
+                     f'in {used["roots"]} root/mode checks')
     lines.append('')
     for kind, description in (*CLASSES.items(), ('incomplete', 'a checker process did not finish (memory limit)')):
         label = f'({kind})' if len(kind) == 1 else kind

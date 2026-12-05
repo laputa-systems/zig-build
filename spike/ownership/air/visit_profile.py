@@ -131,10 +131,9 @@ def aggregate(lines: Sequence[Mapping]) -> dict:
 
 
 def profile(bundle: Bundle, budget: int, alternatives: int, configuration: str, jobs: int, scratch: Path) -> dict:
-    targets = summary_diff.restore_all(bundle.exports, scratch, jobs)
     work = [(export, summary_diff.worker_request(export, strict, budget, alternatives, configuration))
-            for strict, _ in MODES for export in bundle.exports]
-    results = summary_diff.run_requests(Path(__file__).resolve(), targets, [request for _, request in work], scratch / 'runs', jobs)
+            for export in bundle.exports for strict, _ in MODES]
+    results = summary_diff.run_requests(Path(__file__).resolve(), bundle.exports, [request for _, request in work], scratch / 'runs', jobs)
     modes = {}
     incomplete = []
     for strict, mode in MODES:

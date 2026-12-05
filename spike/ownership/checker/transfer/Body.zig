@@ -15,6 +15,15 @@ function: value_.FunctionIndex,
 top: facts.Range,
 /// Instruction position of every instruction number in the body.
 positions: std.AutoHashMapUnmanaged(Inst, u32),
+/// The sequence that holds each instruction position.
+containers: std.AutoHashMapUnmanaged(u32, Container),
+
+pub const Container = struct {
+    /// The first position of the sequence.
+    start: u32,
+    /// The instruction whose arm the sequence is; null for the top body.
+    owner: ?u32,
+};
 
 pub const Node = struct {
     number: Inst,
@@ -29,23 +38,24 @@ pub const Node = struct {
 
 /// NumberRange: an instruction number or reference does not fit Inst.
 pub fn init(arena: Allocator, f: *const facts.Facts, function: value_.FunctionIndex) (Allocator.Error || error{NumberRange})!Body {
-    var body: Body = .{ .f = f, .function = function, .top = f.functions[function].body, .positions = .empty };
-    try body.index(arena, body.top);
+    var body: Body = .{ .f = f, .function = function, .top = f.functions[function].body, .positions = .empty, .containers = .empty };
+    try body.index(arena, body.top, null);
     return body;
 }
 
-fn index(body: *Body, arena: Allocator, range: facts.Range) (Allocator.Error || error{NumberRange})!void {
+fn index(body: *Body, arena: Allocator, range: facts.Range, owner: ?u32) (Allocator.Error || error{NumberRange})!void {
     const numbers = body.f.instructions.items(.number);
     const all_arms = body.f.instructions.items(.arms);
     const all_operands = body.f.instructions.items(.operands);
     for (range.start..range.end()) |position| {
         const number = narrow(numbers[position]) orelse return error.NumberRange;
         try body.positions.put(arena, number, @intCast(position));
+        try body.containers.put(arena, @intCast(position), .{ .start = range.start, .owner = owner });
         for (body.f.operands[all_operands[position].start..all_operands[position].end()]) |operand| {
             if (operand.value == .ref and narrow(operand.value.ref) == null) return error.NumberRange;
         }
         const arms = all_arms[position];
-        for (body.f.bodies[arms.start..arms.end()]) |nested| try body.index(arena, nested);
+        for (body.f.bodies[arms.start..arms.end()]) |nested| try body.index(arena, nested, @intCast(position));
     }
 }
 
@@ -111,6 +121,28 @@ pub fn branchTarget(body: *const Body, position: u32) ?Inst {
 
 pub fn definition(body: *const Body, number: Inst) ?u32 {
     return body.positions.get(number);
+}
+
+/// The reference's FunctionBody.before: earlier sits in a sequence that
+/// encloses later, ahead of the instruction that leads to later.
+pub fn before(body: *const Body, earlier: u32, later: u32) bool {
+    const target = body.containers.get(earlier).?.start;
+    var step = later;
+    while (true) {
+        const container = body.containers.get(step).?;
+        if (container.start == target) return earlier < step;
+        step = container.owner orelse return false;
+    }
+}
+
+/// The reference's FunctionBody.source: the instruction that defines the
+/// use's operand at index, when it comes before the use.
+pub fn source(body: *const Body, use: u32, index_: usize) ?u32 {
+    const all = body.operands(use);
+    if (index_ >= all.len) return null;
+    const number = ref(all[index_]) orelse return null;
+    const position = body.definition(number) orelse return null;
+    return if (body.before(position, use)) position else null;
 }
 
 pub fn resultType(body: *const Body, position: u32) ?[]const u8 {

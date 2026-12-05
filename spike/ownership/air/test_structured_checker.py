@@ -7,7 +7,7 @@ from pathlib import Path
 
 from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
-from declared_contracts import CallSite, signature_result
+from declared_contracts import DECLARED, CallSite, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
 from parser import DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, bound, bound_caller, debug_provider_functions, identity_changes
@@ -261,6 +261,56 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertTrue(load(state).poison)
         self.assertIn(('R1', token.borrow, (6, 3), state.loc), checker.violations)
 
+
+    def test_word_window_in_a_heap_node_survives_only_disjoint_writes(self):
+        checker = Checker({'node': [Function('node', [], [])]}, [], lambda _: '')
+        checker.active = ['node']
+        field = (('field', 2),)
+        words = tuple(range(1, 9))
+        projection = Instruction('1', 'struct_field_ptr_index_2', '', [], operands=(Operand('ref', '0'),), result_type='*[8]u16')
+        for region in ('heap:node#0', 'heap:node#1'):
+            base = Value(frozenset({Token(region, (), (1, 1))}))
+            window = checker.field_address(State(kind={region: 'heap'}), projection, base, 2, 'node').constant
+            self.assertEqual(window, None if region.endswith('#0') else WordRange(field, 8, 0, 8))
+        region = 'heap:node#1'
+        pointer = Value(frozenset({Token(region, field, (1, 1))}), constant=WordRange(field, 8, 0, 8))
+        def scenario(*path):
+            state = State(kind={region: 'heap'}, word_contents={region: (field, words)})
+            if path != (None,):
+                checker.memory_store(state, Value(frozenset({Token(region, path, (2, 1))})), Value(constant=7))
+            return state
+        def load(state):
+            return checker.typed_load(state, pointer, '[8]u16')
+        for path in ((None,), (('field', 3), ('elem', 0), ('field', 1)), (('field', 1),)):
+            with self.subTest(kept=path):
+                self.assertEqual(tuple(word.constant for word in load(scenario(*path)).fields), words)
+        for path in ((('field', 2), ('elem', '?')), (('field', 2), ('elem', 3)), (), (('elem', 4),), (('slice', 'ptr'),)):
+            with self.subTest(dropped=path):
+                self.assertTrue(load(scenario(*path)).poison)
+        freed = scenario(None)
+        freed.status[region] = (3, 1)
+        self.assertTrue(load(freed).poison)
+        poisoned = scenario(None)
+        checker.memory_store(poisoned, Value(poison=True), Value(constant=7))
+        self.assertTrue(load(poisoned).poison)
+
+    def test_span_anchor_reports_the_call_that_entered_the_anchored_file(self):
+        anchor, = (item for item in DECLARED.span_anchors if item.source == 'dep/stdx:btree/map.zig')
+        def at(file, line):
+            return SourceLocation(file, line, 3, end_line=line, end_column=9)
+        def library(name, digest=anchor.source_sha256):
+            return Function(name, [], [], anchor.source + '::@' + str(len(name)), 'btree/map.zig', digest, target=anchor.target)
+        entry = Instruction('1', 'call', '', [], source=at('root.zig', 16))
+        nested = Instruction('2', 'call', '', [], source=at('btree/map.zig', 340))
+        inside = Instruction('3', 'load', '', [], source=at('btree/map.zig', 1245))
+        for digest, expected in ((anchor.source_sha256, (16, 3, 'root.zig', '', 16, 9)), ('b' * 64, (1245, 3, 'btree/map.zig', '', 1245, 9))):
+            with self.subTest(anchored=digest == anchor.source_sha256):
+                functions = {'root': [Function('root', [], [], 'root:root.zig::@1', 'root.zig', 'a' * 64, target=anchor.target)],
+                             'get': [library('get', digest)], 'search': [library('search', digest)]}
+                checker = Checker(functions, [], lambda _: '')
+                checker.active, checker.call_sites = ['root', 'get', 'search'], [entry, nested]
+                self.assertEqual(checker.anchored_location(inside), expected)
+                self.assertNotIn(anchor.source, ' '.join(checker.contracts))
     def test_recovered_parent_retains_lifetime_and_borrow_identity(self):
         origin = FieldOrigin('e' * 64, 1)
         field = Instruction('1', 'struct_field_ptr_index_1', '', [], operands=(Operand('ref', '0'),),
@@ -1621,36 +1671,28 @@ class StructuredCheckerTests(unittest.TestCase):
                     self.assertIsNone(structured_contract(changed, result, {}))
                 self.assertIsNone(structured_contract(function, 'u32', {}))
 
-    def test_btree_contracts_require_pinned_declaration_and_exact_specialization(self):
+    def test_btree_map_methods_bind_no_contract_and_are_interpreted(self):
         tree = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
         put_result = '@typeInfo(@typeInfo(@TypeOf(' + tree + '.put)).@"fn".return_type.?).error_union.error_set!void'
         bindings = (
-            (13535, 'getPtr', f'fn (*const {tree}, u32) ?*u32', 'btree-get'),
-            (17098, 'put', f'fn (*{tree}, mem.Allocator, u32, u32) {put_result}', 'btree-put'),
-            (19603, 'clearAndFree', f'fn (*{tree}, mem.Allocator) void', 'btree-clear'),
+            (13535, 'getPtr', f'fn (*const {tree}, u32) ?*u32', '646e434f43f359de70eca25c6226c71332147c0da2d47eb5b1c33f72fdbeab30'),
+            (17098, 'put', f'fn (*{tree}, mem.Allocator, u32, u32) {put_result}',
+             'd9e515aa72eca11b2988d40b9f6d1bdfbb34d82f54e5a16fae1def84eb1d7fe3'),
+            (19603, 'clearAndFree', f'fn (*{tree}, mem.Allocator) void', '9105362faefde5342e9e367ae12ec3236017b65848dab9dec88a76d73f121cd5'),
         )
-        def method(offset, name, signature, digest=None):
+        def method(offset, name, signature, digest):
             function = Function(name, [], [], f'dep/stdx:btree/map.zig::@{offset}', 'btree/map.zig')
-            if digest is None:
-                return bound(function, f'{tree}.{name}', signature)
-            return Function(name, [], [Instruction('0', 'arg', '', [], operands=(), result_type='*' + tree)],
-                            function.declaration, function.source_file,
+            arguments = [Instruction(str(index), 'arg', '', [], operands=(), result_type=parameter)
+                         for index, parameter in enumerate(runtime_signature_parameters(signature))]
+            return Function(name, [], arguments, function.declaration, function.source_file,
                             '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce',
                             binding=DefinitionBinding(f'{tree}.{name}', signature, digest), target='x86_64-linux.5.10...7.2-musl')
         for offset, name, digest in ((12844, 'lockPointers', 'eedefb061571089e62a381e4f297e4dcff6232b891b5596bfcb8074f62e266fd'),
                                      (12997, 'unlockPointers', 'f5b6002642e9bf59f13484f689e7ea53f9eec1cd42680a101042663dfbee6313')):
             self.assertIsNone(structured_contract(method(offset, name, f'fn (*{tree}) void', digest), 'void', {}))
-        for offset, name, signature, effect in bindings:
-            function = method(offset, name, signature)
-            result = signature_result(signature)
-            with self.subTest(effect=effect):
-                self.assertEqual(structured_contract(function, result, {})[1], effect)
-                for changed in identity_changes(function).values():
-                    self.assertIsNone(structured_contract(changed, result, {}))
-                self.assertIsNone(structured_contract(function, 'u32', {}))
-                wide = dataclasses.replace(function.binding, qualified_name=function.binding.qualified_name.replace('u32', 'u64'),
-                                           signature=signature.replace('u32', 'u64'))
-                self.assertIsNone(structured_contract(dataclasses.replace(function, binding=wide), result.replace('u32', 'u64'), {}))
+        for offset, name, signature, digest in bindings:
+            with self.subTest(method=name):
+                self.assertIsNone(structured_contract(method(offset, name, signature, digest), signature_result(signature), {}))
 
     def test_debug_print_reads_every_pointer_in_its_argument_tuple(self):
         parameter = Instruction('0', 'arg', '', [], operands=(), result_type='struct { []const u8, *const root.Node }')

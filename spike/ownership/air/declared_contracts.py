@@ -19,7 +19,7 @@ EFFECTS = frozenset((
     'list-byte-append', 'list-byte-deinit',
     'intern-names-grow', 'intern-names-push', 'intern-names-pop', 'intern-names-deinit',
     'intern-chunks-append', 'intern-chunks-deinit',
-    'swiss-get', 'swiss-put', 'swiss-deinit', 'btree-get', 'btree-put', 'btree-clear',
+    'swiss-get', 'swiss-put', 'swiss-deinit',
     'sqlite-open', 'sqlite-prepare', 'sqlite-close', 'sqlite-step', 'sqlite-reset', 'sqlite-finalize',
     'sqlite-parameter-name', 'sqlite-column',
 ))
@@ -118,6 +118,18 @@ class Interface:
 
 
 @dataclasses.dataclass(frozen=True)
+class SpanAnchor:
+    source: str
+    source_sha256: str
+    target: str
+    reason: str
+
+    def covers(self, function: Function) -> bool:
+        return (function.declaration is not None and function.declaration.rpartition('::')[0] == self.source
+                and function.source_digest == self.source_sha256 and function.target == self.target)
+
+
+@dataclasses.dataclass(frozen=True)
 class NameContract:
     pattern: str
     effect: str
@@ -200,7 +212,6 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'intern-names-grow': INTERN_POOL, 'intern-names-push': INTERN_POOL, 'intern-names-pop': INTERN_POOL,
     'intern-names-deinit': INTERN_POOL, 'intern-chunks-append': INTERN_POOL, 'intern-chunks-deinit': INTERN_POOL,
     'swiss-get': INTERN_POOL, 'swiss-put': INTERN_POOL, 'swiss-deinit': INTERN_POOL,
-    'btree-get': PLAIN, 'btree-put': PLAIN, 'btree-clear': PLAIN,
     'sqlite-open': PLAIN, 'sqlite-prepare': PLAIN, 'sqlite-close': PLAIN, 'sqlite-step': PLAIN,
     'sqlite-reset': PLAIN, 'sqlite-finalize': PLAIN, 'sqlite-parameter-name': PLAIN, 'sqlite-column': PLAIN,
 }
@@ -297,27 +308,54 @@ def _interface(value: object, label: str) -> Interface:
                      tuple(members), tuple(declared), _string(fields['reason'], label + ' reason'))
 
 
+def _span_anchor(value: object, label: str) -> SpanAnchor:
+    fields = _fields(value, label, {'source', 'source_sha256', 'target', 'reason'})
+    source = _string(fields['source'], label + ' source')
+    if not re.fullmatch(r'(?:root|std|dep(?:/[A-Za-z0-9_-]+)+):[^:]+', source):
+        raise InvalidContract(f'{label} source must name a module file')
+    return SpanAnchor(source, _digest(fields['source_sha256'], label + ' source_sha256'),
+                      _string(fields['target'], label + ' target'), _string(fields['reason'], label + ' reason'))
+
+
 def contract_files(directory: Path = CONTRACT_DIRECTORY) -> list[Path]:
     return sorted(directory.glob('*.json'))
+
+
+def contract_documents(directory: Path) -> list[tuple[str, str, list[object]]]:
+    documents = []
+    for path in contract_files(directory):
+        try:
+            document = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
+        except json.JSONDecodeError as exc:
+            raise InvalidContract(f'{path.name}: {exc}') from exc
+        fields = _fields(document, path.name, set(), {'contracts', 'name_contracts', 'interfaces', 'span_anchors'})
+        if len(fields) != 1:
+            raise InvalidContract(f'{path.name} must hold exactly one of contracts, name_contracts, interfaces or span_anchors')
+        (kind, entries), = fields.items()
+        if type(entries) is not list or not entries:
+            raise InvalidContract(f'{path.name} {kind} must be a non-empty list')
+        documents.append((path.name, kind, entries))
+    return documents
+
+
+def load_span_anchors(directory: Path = CONTRACT_DIRECTORY) -> tuple[SpanAnchor, ...]:
+    anchors = [_span_anchor(entry, f'{name} {kind}[{index}]')
+               for name, kind, entries in contract_documents(directory) if kind == 'span_anchors'
+               for index, entry in enumerate(entries)]
+    if len({(anchor.source, anchor.target) for anchor in anchors}) != len(anchors):
+        raise InvalidContract('two span anchors name the same file')
+    return tuple(anchors)
 
 
 def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract, ...], tuple[NameContract, ...], tuple[Interface, ...]]:
     contracts: list[Contract] = []
     names: list[NameContract] = []
     interfaces: list[Interface] = []
-    for path in contract_files(directory):
-        try:
-            document = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
-        except json.JSONDecodeError as exc:
-            raise InvalidContract(f'{path.name}: {exc}') from exc
-        fields = _fields(document, path.name, set(), {'contracts', 'name_contracts', 'interfaces'})
-        if len(fields) != 1:
-            raise InvalidContract(f'{path.name} must hold exactly one of contracts, name_contracts or interfaces')
-        (kind, entries), = fields.items()
-        if type(entries) is not list or not entries:
-            raise InvalidContract(f'{path.name} {kind} must be a non-empty list')
+    for name, kind, entries in contract_documents(directory):
+        if kind == 'span_anchors':
+            continue
         for index, entry in enumerate(entries):
-            label = f'{path.name} {kind}[{index}]'
+            label = f'{name} {kind}[{index}]'
             if kind == 'contracts':
                 contracts.append(_contract(entry, label))
             elif kind == 'interfaces':
@@ -422,9 +460,11 @@ SHAPES: dict[str, Callable[[Contract, Function, str, dict[str, list[Function]]],
 
 
 class ContractSet:
-    def __init__(self, contracts: tuple[Contract, ...], names: tuple[NameContract, ...], interfaces: tuple[Interface, ...]):
+    def __init__(self, contracts: tuple[Contract, ...], names: tuple[NameContract, ...], interfaces: tuple[Interface, ...],
+                 span_anchors: tuple[SpanAnchor, ...] = ()):
         self.names = names
         self.interfaces = interfaces
+        self.span_anchors = span_anchors
         self.index: dict[tuple[str, str], list[Contract]] = {}
         for contract in contracts:
             self.index.setdefault((contract.declaration.qualified_name, contract.declaration.declaration_sha256), []).append(contract)
@@ -461,4 +501,4 @@ class ContractSet:
         return None
 
 
-DECLARED = ContractSet(*load_contracts())
+DECLARED = ContractSet(*load_contracts(), span_anchors=load_span_anchors())

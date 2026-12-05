@@ -754,7 +754,8 @@ class Checker:
         self.anchors = frozenset(name for name, entries in functions.items() for entry in entries
                                  if any(entry.declaration is not None and entry.source_digest == interface.declaration.source_sha256
                                         and entry.declaration.rpartition('::')[0] == interface.declaration.source
-                                        for interface in self.interface_handles.values()))
+                                        for interface in self.interface_handles.values())
+                                 or any(anchor.covers(entry) for anchor in DECLARED.span_anchors))
         self.table_definitions: dict[FunctionTable, frozenset[str]] | None = None
         self.sqlite = sqlite
         if corpus is not None and not isinstance(corpus, CorpusCapability):
@@ -818,7 +819,9 @@ class Checker:
                 state.word_contents.clear()
             else:
                 for token in value.tokens:
-                    state.word_contents.pop(token.region, None)
+                    saved = state.word_contents.get(token.region)
+                    if saved is not None and overlap(token.path, saved[0]):
+                        del state.word_contents[token.region]
         if write:
             regions = {token.region for token in value.tokens}
             for key, summary in state.maps.items():
@@ -2027,75 +2030,6 @@ class Checker:
         state.maps.pop(map_key, None)
         return Value()
 
-    def btree_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
-        def unsupported(reason: str) -> Value:
-            self.unknown('btree-' + reason)
-            return Value(poison=True)
-
-        if not args or args[0].poison or len(args[0].tokens) != 1 or state.merges:
-            return unsupported('receiver')
-        receiver = args[0]
-        tree = self.memory_load(state, receiver)
-        if tree.poison or len(tree.fields) != 7:
-            return unsupported('shape')
-        used, root, stability, *_ = tree.fields
-        token = next(iter(receiver.tokens))
-
-        if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
-            return unsupported('receiver')
-
-        def store_tree_fields(used: Value, root: Value, prefix: Value, lowest: Value, highest: Value):
-            self.memory_store(state, receiver, aggregate((used, root, stability, prefix, lowest, highest, tree.fields[6])))
-
-        if len(stability.fields) != 1:
-            return unsupported('lock-depth')
-        lock_state = stability.fields[0].constant
-        locks = 0 if lock_state == '.unlocked' else lock_state
-        if type(locks) is not int or locks < 0:
-            return unsupported('lock-depth')
-        if effect != 'btree-get' and locks:
-            return unsupported('locked-mutation')
-
-        if used.constant == 0 and (root.constant is False or isinstance(root.constant, NullPointer)):
-            if effect in ('btree-get', 'btree-clear'):
-                return Value(constant=False) if effect == 'btree-get' else Value()
-            key = args[2].constant
-            owners = handle_regions(args[1])
-            if type(key) is not int or not owners or args[1].poison:
-                return unsupported('insertion')
-            region = fresh(state, 'btree-leaf:' + frame + ':' + node.number)
-            state.kind[region] = 'heap'
-            state.owner[region] = owners
-            state.extent[region] = 'one'
-            write_cell(state.memory, region, (('field', 0),), Value(constant=key))
-            write_cell(state.memory, region, (('field', 1),), args[3])
-            leaf = Value(frozenset({Token(region, (), state.loc)}))
-            store_tree_fields(Value(constant=1), leaf, Value(), Value(constant=key), Value(constant=key))
-            return Value()
-
-        if used.constant != 1 or root.poison or len(root.tokens) != 1:
-            return unsupported('shape')
-        leaf = next(iter(root.tokens))
-        if not leaf.region.startswith('btree-leaf:') or leaf.region.endswith(SUMMARY) or leaf.path:
-            return unsupported('leaf')
-        self.use(state, root)
-        if leaf.region in state.status:
-            return Value(poison=True)
-        if effect == 'btree-get':
-            key = args[1].constant
-            stored_key = read_cell(state.memory, leaf.region, (('field', 0),)).constant
-            if type(key) is not int or type(stored_key) is not int:
-                return unsupported('key')
-            if key != stored_key:
-                return Value(constant=False)
-            return Value(frozenset({Token(leaf.region, (('field', 1),), state.loc, frame + ':' + node.number)}))
-        if effect != 'btree-clear':
-            return unsupported('multi-entry-mutation')
-        self.free(state, root, args[1], 'one', state.loc)
-        store_tree_fields(Value(constant=0), Value(constant=False), Value(constant=0),
-                          Value(constant=False), Value(constant=False))
-        return Value()
-
     def sqlite_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> list[tuple[State, Value]]:
         def fresh_value(kind: str, owners: frozenset[str] = frozenset()) -> Value:
             region = fresh(state, kind + ':' + frame + ':' + node.number)
@@ -2404,10 +2338,6 @@ class Checker:
                 value = dataclasses.replace(value, exit_kind='success')
             return call.done(value)
         return call.done(self.swiss_effect(state, node, frame, effect, args))
-
-    def contract_btree(self, call: ContractCall) -> list[tuple[State, Value]]:
-        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
-        return call.done(self.btree_effect(state, node, frame, effect, args))
 
     def contract_sqlite(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
@@ -4020,10 +3950,9 @@ class Checker:
         array = array_pointer_type(node.result_type)
         if (array and array[1] == 'u16' and array[0] <= 64 and self.active
                 and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
-            source = self.dispatch.body(self.active[-1]).source(node)
             parent, = base.tokens
-            if (source and source.tag == 'alloc' and not parent.path and state.kind.get(parent.region) == 'stack'
-                    and projected.constant is None):
+            if (not parent.path and not parent.region.endswith(SUMMARY) and state.kind.get(parent.region) in ('stack', 'heap')
+                    and (projected.constant is None or isinstance(projected.constant, ProjectedField))):
                 token, = projected.tokens
                 projected.constant = WordRange(token.path, array[0], 0, array[0])
         return projected
@@ -4150,9 +4079,6 @@ CONTRACT_EFFECTS = {
     'swiss-get': Checker.contract_swiss,
     'swiss-put': Checker.contract_swiss,
     'swiss-deinit': Checker.contract_swiss,
-    'btree-get': Checker.contract_btree,
-    'btree-put': Checker.contract_btree,
-    'btree-clear': Checker.contract_btree,
     'sqlite-open': Checker.contract_sqlite,
     'sqlite-prepare': Checker.contract_sqlite,
     'sqlite-close': Checker.contract_sqlite,
@@ -4891,7 +4817,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
 
 
 FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
-                              'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
+                              'swiss-put', 'sqlite-open', 'sqlite-prepare',
                               'sqlite-column'))
 
 

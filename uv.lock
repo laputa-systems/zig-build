@@ -12,10 +12,10 @@ supported-markers = [
 
 [[package]]
 name = "laputa-buildlib"
-version = "0.9.0"
+version = "0.10.0"
 source = { registry = "https://pypi.17166969.xyz/current/simple/" }
 wheels = [
-    { url = "https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.9.0-py3-none-any.whl", hash = "sha256:e5fe20d55d867b87eb21272ea2a51527d3d1b5b233dc1813ccb1f3aaa75e20f0" },
+    { url = "https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.10.0-py3-none-any.whl", hash = "sha256:9265054b6ae6fa9fb5255c3a0404ee00df070dc65c94516879594bfc4dd6cced" },
 ]
 
 [[package]]
@@ -73,7 +73,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "laputa-buildlib", specifier = "==0.9.0" }]
+requires-dist = [{ name = "laputa-buildlib", specifier = "==0.10.0" }]
 
 [package.metadata.requires-dev]
 dev = [

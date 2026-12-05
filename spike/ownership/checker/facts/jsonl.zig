@@ -18,7 +18,7 @@ const Member = json.Member;
 const Range = facts.Range;
 
 pub const min_version = 4;
-pub const max_version = 17;
+pub const max_version = 18;
 
 /// The deepest arm nesting the reference reader accepts when called from a
 /// shallow Python stack: CPython's default recursion limit of 1000 frames
@@ -67,6 +67,23 @@ pub const Reason = enum {
     error_union_payload_error_set,
     static_address_type,
     static_address_offset,
+    float_bits,
+    large_integer,
+    byte_storage_length,
+    optional_type,
+    optional_payload_type,
+    bitpack_backing,
+    union_value_fields,
+    slice_value,
+    slice_parts,
+    pointer_value,
+    pointer_offset,
+    pointer_base,
+    pointer_declaration_offset,
+    integer_address,
+    pointer_parent,
+    pointer_parent_index,
+    derived_pointer_base,
     undefined_marker,
     aggregate_elements,
     operand_fields,
@@ -180,6 +197,7 @@ const Reader = struct {
     instructions: std.MultiArrayList(facts.Instruction) = .empty,
     operands: std.ArrayList(facts.Operand) = .empty,
     function_pointers: std.ArrayList(facts.FunctionPointer) = .empty,
+    constant_pointers: std.ArrayList(facts.ConstantPointer) = .empty,
     sources: std.ArrayList(facts.SourceLocation) = .empty,
     inline_calls: std.ArrayList(facts.SourceSpan) = .empty,
     switch_cases: std.ArrayList(Range) = .empty,
@@ -200,6 +218,7 @@ const Reader = struct {
         r.instructions.deinit(gpa);
         r.operands.deinit(gpa);
         r.function_pointers.deinit(gpa);
+        r.constant_pointers.deinit(gpa);
         r.sources.deinit(gpa);
         r.inline_calls.deinit(gpa);
         r.switch_cases.deinit(gpa);
@@ -230,6 +249,8 @@ const Reader = struct {
         errdefer gpa.free(operands);
         const function_pointers = try r.function_pointers.toOwnedSlice(gpa);
         errdefer gpa.free(function_pointers);
+        const constant_pointers = try r.constant_pointers.toOwnedSlice(gpa);
+        errdefer gpa.free(constant_pointers);
         const sources = try r.sources.toOwnedSlice(gpa);
         errdefer gpa.free(sources);
         const inline_calls = try r.inline_calls.toOwnedSlice(gpa);
@@ -255,6 +276,7 @@ const Reader = struct {
             .instructions = r.instructions.toOwnedSlice(),
             .operands = operands,
             .function_pointers = function_pointers,
+            .constant_pointers = constant_pointers,
             .sources = sources,
             .inline_calls = inline_calls,
             .switch_cases = switch_cases,
@@ -474,7 +496,7 @@ const Reader = struct {
             .string => |text| text,
             else => null,
         } else null;
-        const labeled_switch = version >= 8 and isText(tag_text, "switch_br");
+        const labeled_switch = version >= 8 and isText(tag_text, "switch_br") or version >= 18 and isText(tag_text, "loop_switch_br");
         const typed_cast = version >= 8 and (isText(tag_text, "bit_cast") or isText(tag_text, "bit_cast_safe"));
         var extra_field: ?[]const u8 = if (labeled_switch) "switch_cases" else if (typed_cast) "integer_cast" else null;
         if (version >= 10 and tag_value != null and (tag_value.? == .array or tag_value.? == .object)) {
@@ -486,7 +508,8 @@ const Reader = struct {
         if (indexed_arg) extra_field = "parameter_index";
         const payload_slot = version >= 12 and isText(tag_text, "errunion_payload_ptr_set");
         if (payload_slot) extra_field = "payload_fields";
-        const vector_op = version >= 13 and (isText(tag_text, "cmp_vector") or isText(tag_text, "reduce"));
+        const vector_op = version >= 13 and (isText(tag_text, "cmp_vector") or isText(tag_text, "reduce")) or
+            version >= 18 and (isText(tag_text, "cmp_vector_optimized") or isText(tag_text, "reduce_optimized"));
         if (vector_op) extra_field = "vector_operation";
         var alignment_bytes: ?u64 = null;
         if (version >= 14 and isText(tag_text, "alloc")) {
@@ -554,7 +577,7 @@ const Reader = struct {
                 if (!keysEqual(field, &.{ "index", "type" })) return r.fail(.union_field);
                 const field_index = try r.expectIndex(get(field, "index"), 0, "union field index");
                 const tag_operand = parsed[1];
-                if (field_index.to(u32) == null or (tag_operand.value != .constant and tag_operand.value != .unsupported)) {
+                if (field_index.to(u32) == null or (tag_operand.value != .constant and tag_operand.value != .unsupported and tag_operand.value != .integer)) {
                     return r.fail(.union_tag_field);
                 }
                 if (tag_operand.value == .constant and (tag_operand.value.constant != .integer or tag_operand.type_name == null)) {
@@ -599,7 +622,7 @@ const Reader = struct {
         }
         if (vector_op) {
             const text = try r.expectString(get(raw, "vector_operation"), "vector operation");
-            const comparison = std.mem.eql(u8, tag, "cmp_vector");
+            const comparison = std.mem.eql(u8, tag, "cmp_vector") or std.mem.eql(u8, tag, "cmp_vector_optimized");
             const operation = std.meta.stringToEnum(facts.VectorOperation, text) orelse return r.fail(.vector_operation);
             const is_comparison = @intFromEnum(operation) <= @intFromEnum(facts.VectorOperation.gte);
             if (is_comparison != comparison or arm_values.len != 0 or parsed.len != @as(usize, if (comparison) 2 else 1)) {
@@ -622,7 +645,8 @@ const Reader = struct {
         {
             return r.fail(.compiler_error_return_call);
         }
-        if ((std.mem.eql(u8, tag, "br") or std.mem.eql(u8, tag, "repeat") or std.mem.eql(u8, tag, "try")) and
+        if ((std.mem.eql(u8, tag, "br") or std.mem.eql(u8, tag, "repeat") or std.mem.eql(u8, tag, "try") or
+            version >= 18 and std.mem.eql(u8, tag, "switch_dispatch")) and
             (parsed.len == 0 or parsed[0].value != .ref))
         {
             return r.fail(.branch_reference);
@@ -683,8 +707,13 @@ const Reader = struct {
                     }
                 },
                 .aggregate => |items| try r.collectReferences(items),
-                .void_variant, .error_union_payload => |child| try r.collectReferences(.{ .start = @intFromEnum(child), .len = 1 }),
-                .type, .constant, .unsupported, .external, .undefined, .static_address, .@"error", .error_union_error, .byte_slice, .empty_mutable_slice => {},
+                .void_variant, .error_union_payload, .optional, .bitpack => |child| try r.collectReferences(.{ .start = @intFromEnum(child), .len = 1 }),
+                .@"union", .slice => |items| try r.collectReferences(items),
+                .pointer => |pointer| switch (r.constant_pointers.items[pointer].target) {
+                    .operand => |child| try r.collectReferences(.{ .start = @intFromEnum(child), .len = 1 }),
+                    .none, .declaration => {},
+                },
+                .type, .constant, .unsupported, .external, .undefined, .static_address, .@"error", .error_union_error, .byte_slice, .empty_mutable_slice, .float, .integer, .bytes => {},
             }
         }
     }
@@ -723,6 +752,7 @@ const Reader = struct {
         var has_type = false;
         for (fields) |member| {
             const member_kind = std.meta.stringToEnum(OperandKind, member.key) orelse continue;
+            if (version < 18 and member_kind.isConstant()) continue;
             if (member_kind == .type) {
                 has_type = true;
                 continue;
@@ -775,7 +805,7 @@ const Reader = struct {
         switch (kind) {
             .void_variant => {
                 const tag = try r.parseOperand(item, depth + 1, false);
-                if (tag.value == .unsupported) return tag;
+                if (tag.value == .unsupported or tag.value == .integer) return tag;
                 if (tag.value != .constant or tag.value.constant != .integer) return r.fail(.void_variant_tag);
                 return .{ .value = .{ .void_variant = try r.appendOperand(tag) }, .type_name = type_name };
             },
@@ -837,8 +867,135 @@ const Reader = struct {
                 }
                 return .{ .value = .{ .aggregate = elements }, .type_name = type_name };
             },
+            .optional, .float, .integer, .bytes, .@"union", .bitpack, .pointer, .slice => return r.parseConstant(kind, item, type_text, type_name, depth),
             .ref, .type, .constant, .function, .unsupported => unreachable,
         }
+    }
+
+    fn parseConstant(r: *Reader, kind: OperandKind, item: Value, type_text: []const u8, type_name: facts.StringId, depth: u32) Error!facts.Operand {
+        switch (kind) {
+            .float => {
+                const bits = try r.expectString(item, "float bits");
+                const digits_ok = switch (bits.len) {
+                    4, 8, 16, 20, 32 => true,
+                    else => false,
+                };
+                if (!digits_ok) return r.fail(.float_bits);
+                for (bits) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return r.fail(.float_bits);
+                return .{ .value = .{ .float = try r.internString(bits) }, .type_name = type_name };
+            },
+            .integer => {
+                const digits = try r.expectString(item, "large integer");
+                if (!isDecimal(digits)) return r.fail(.large_integer);
+                const magnitude = if (digits[0] == '-') digits[1..] else digits;
+                if (magnitude.len <= 20) {
+                    const number = std.fmt.parseInt(i128, digits, 10) catch unreachable;
+                    if (number >= std.math.minInt(i64) and number <= std.math.maxInt(u64)) return r.fail(.large_integer);
+                }
+                return .{ .value = .{ .integer = try r.internString(digits) }, .type_name = type_name };
+            },
+            .bytes => {
+                const length = try r.expectIndex(item, 0, "byte storage length");
+                return .{ .value = .{ .bytes = length.to(u64) orelse return r.fail(.byte_storage_length) }, .type_name = type_name };
+            },
+            .optional => {
+                if (!std.mem.startsWith(u8, type_text, "?")) return r.fail(.optional_type);
+                const payload = try r.parseOperand(item, depth + 1, false);
+                if (payload.value != .unsupported) {
+                    const payload_type = if (payload.type_name) |id| r.strings.get(id) else return r.fail(.optional_payload_type);
+                    if (!std.mem.eql(u8, payload_type, type_text[1..])) return r.fail(.optional_payload_type);
+                }
+                return .{ .value = .{ .optional = try r.appendOperand(payload) }, .type_name = type_name };
+            },
+            .bitpack => {
+                const backing = try r.parseOperand(item, depth + 1, false);
+                switch (backing.value) {
+                    .constant, .integer, .undefined, .unsupported => {},
+                    else => return r.fail(.bitpack_backing),
+                }
+                return .{ .value = .{ .bitpack = try r.appendOperand(backing) }, .type_name = type_name };
+            },
+            .@"union" => {
+                const fields = try r.expectObject(item, "union");
+                if (!keysEqual(fields, &.{ "tag", "payload" })) return r.fail(.union_value_fields);
+                const tag_value = get(fields, "tag").?;
+                const parts = try r.reserveOperands(if (tag_value == .null) 1 else 2);
+                const payload = try r.parseOperand(get(fields, "payload").?, depth + 1, false);
+                r.operands.items[parts.end() - 1] = payload;
+                if (tag_value != .null) {
+                    const tag = try r.parseOperand(tag_value, depth + 1, false);
+                    r.operands.items[parts.start] = tag;
+                }
+                return .{ .value = .{ .@"union" = parts }, .type_name = type_name };
+            },
+            .slice => {
+                const fields = try r.expectObject(item, "slice");
+                if (!keysEqual(fields, &.{ "pointer", "length" }) or
+                    !(std.mem.startsWith(u8, type_text, "[]") or std.mem.startsWith(u8, type_text, "[:")))
+                {
+                    return r.fail(.slice_value);
+                }
+                const parts = try r.reserveOperands(2);
+                const pointer = try r.parseOperand(get(fields, "pointer").?, depth + 1, false);
+                r.operands.items[parts.start] = pointer;
+                const length = try r.parseOperand(get(fields, "length").?, depth + 1, false);
+                r.operands.items[parts.start + 1] = length;
+                const pointer_ok = switch (pointer.value) {
+                    .pointer, .undefined, .unsupported => true,
+                    else => false,
+                };
+                const length_ok = switch (length.value) {
+                    .constant, .undefined, .unsupported => true,
+                    else => false,
+                };
+                if (!pointer_ok or !length_ok) return r.fail(.slice_parts);
+                return .{ .value = .{ .slice = parts }, .type_name = type_name };
+            },
+            .pointer => return r.constantPointer(item, type_text, type_name, depth),
+            else => unreachable,
+        }
+    }
+
+    fn constantPointer(r: *Reader, item: Value, type_text: []const u8, type_name: facts.StringId, depth: u32) Error!facts.Operand {
+        const fields = try r.expectObject(item, "pointer");
+        const prefixes = [_][]const u8{ "*", "[*", "?*", "?[*" };
+        const typed = for (prefixes) |prefix| {
+            if (std.mem.startsWith(u8, type_text, prefix)) break true;
+        } else false;
+        if (!keysEqual(fields, &.{ "base", "offset" }) or !typed) return r.fail(.pointer_value);
+        const offset = (try r.expectIndex(get(fields, "offset"), 0, "pointer offset")).to(u64) orelse return r.fail(.pointer_offset);
+        const base_fields = try r.expectObject(get(fields, "base"), "pointer base");
+        if (base_fields.len != 1) return r.fail(.pointer_base);
+        const base = std.meta.stringToEnum(facts.ConstantPointer.Base, base_fields[0].key) orelse return r.fail(.pointer_base);
+        const target_value = base_fields[0].value;
+        var pointer: facts.ConstantPointer = .{ .base = base, .target = .none, .index = null, .offset = offset };
+        switch (base) {
+            .declaration => {
+                const declaration = try r.declarationText(target_value, null);
+                if (!declarationIsOffset(declaration)) return r.fail(.pointer_declaration_offset);
+                pointer.target = .{ .declaration = try r.internString(declaration) };
+            },
+            .integer => if (!(target_value == .bool and target_value.bool)) return r.fail(.integer_address),
+            .anonymous, .comptime_field => pointer.target = .{ .operand = try r.appendOperand(try r.parseOperand(target_value, depth + 1, false)) },
+            .error_union_payload, .optional_payload, .field, .element => {
+                var parent_value = target_value;
+                if (base == .field or base == .element) {
+                    const parent = try r.expectObject(target_value, @tagName(base));
+                    if (!keysEqual(parent, &.{ "base", "index" })) return r.fail(.pointer_parent);
+                    const index = try r.expectIndex(get(parent, "index"), 0, "pointer parent index");
+                    pointer.index = index.to(u64) orelse return r.fail(.pointer_parent_index);
+                    parent_value = get(parent, "base").?;
+                }
+                const parent_operand = try r.parseOperand(parent_value, depth + 1, false);
+                switch (parent_operand.value) {
+                    .pointer, .undefined, .unsupported => {},
+                    else => return r.fail(.derived_pointer_base),
+                }
+                pointer.target = .{ .operand = try r.appendOperand(parent_operand) };
+            },
+        }
+        try r.constant_pointers.append(r.gpa, pointer);
+        return .{ .value = .{ .pointer = @intCast(r.constant_pointers.items.len - 1) }, .type_name = type_name };
     }
 
     fn functionTable(r: *Reader, fields: []const Member) Error!facts.Operand {
@@ -1083,14 +1240,37 @@ const OperandKind = enum {
     byte_slice,
     void_variant,
     empty_mutable_slice,
+    optional,
+    float,
+    integer,
+    bytes,
+    @"union",
+    bitpack,
+    pointer,
+    slice,
 
     fn isLiteral(kind: OperandKind) bool {
         return switch (kind) {
             .aggregate, .undefined, .static_address, .@"error", .error_union, .byte_slice, .void_variant, .empty_mutable_slice => true,
+            .optional, .float, .integer, .bytes, .@"union", .bitpack, .pointer, .slice => true,
             .ref, .type, .constant, .function, .unsupported => false,
         };
     }
+
+    fn isConstant(kind: OperandKind) bool {
+        return switch (kind) {
+            .optional, .float, .integer, .bytes, .@"union", .bitpack, .pointer, .slice => true,
+            else => false,
+        };
+    }
 };
+
+fn isDecimal(text: []const u8) bool {
+    const digits = if (std.mem.startsWith(u8, text, "-")) text[1..] else text;
+    if (digits.len == 0 or (digits[0] == '0' and digits.len != 1)) return false;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
 
 fn get(fields: []const Member, key: []const u8) ?Value {
     for (fields) |member| {

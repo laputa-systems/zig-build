@@ -56,7 +56,7 @@ pub fn transfer(c: *Checker, state: *State, ops: Operands, tag: facts.AirTag) Er
         }
     }
     const covered: ?u64 = switch (destination.length) {
-        .count => |count| (count + pointer_bytes - 1) / pointer_bytes,
+        .count => |count| count / pointer_bytes + @intFromBool(count % pointer_bytes != 0),
         else => null,
     };
     for (destination.tokens) |token| try copyInto(c, &state.memory, token, content, covered);

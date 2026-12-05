@@ -25,7 +25,7 @@ const fields = @import("fields.zig");
 
 pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Operands, tag: facts.AirTag) Error!*const Value {
     const result_type = c.body.resultType(position);
-    if (tag == .sub_wrap and std.mem.startsWith(u8, result_type orelse "", "@Vector(")) return c.portMissing(.vectors);
+    if (tag == .sub_wrap and std.mem.startsWith(u8, result_type orelse "", "@Vector(")) return @import("vectors.zig").transfer(c, state, position, node, ops, tag);
     switch (tag) {
         .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => return withOverflow(c, state, ops, tag, result_type orelse ""),
         else => {},

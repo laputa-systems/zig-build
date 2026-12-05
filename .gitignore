@@ -2,3 +2,4 @@ dist/
 zig-out/
 .zig-cache/
 zig-cache/
+__pycache__/

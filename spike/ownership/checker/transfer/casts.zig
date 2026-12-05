@@ -34,7 +34,7 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
     }
     const result_type = c.body.resultType(position) orelse "";
     switch (tag) {
-        .ptr_cast => return castArray(c, try last(c, state, ops), tag, result_type),
+        .ptr_cast => return castArray(c, try attachArray(c, state, ops, try last(c, state, ops), result_type), tag, result_type),
         .bit_cast => {
             var out = try last(c, state, ops);
             if (!types.isPointer(operands_.typeName(c.tables.f, ops.at(0)))) {
@@ -66,6 +66,23 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
         },
         else => unreachable,
     }
+}
+
+/// A single-token many-pointer at the start of a stack or parameter region
+/// (heap regions, which the reference also accepts, only calls create), cast to a pointer to an array of its element type, points to
+/// that array.
+fn attachArray(c: *Checker, state: *State, ops: Operands, v: *const Value, result_type: []const u8) Error!*const Value {
+    const shape = (types.arrayPointer(result_type) catch return v) orelse return v;
+    if (v.array != null or v.poison or v.initialization != .definite or v.tokens.len != 1) return v;
+    const source = sourceType(c, ops.at(ops.len() - 1)) orelse return v;
+    const many = if (std.mem.startsWith(u8, source, "[*]const ")) source["[*]const ".len..] else if (std.mem.startsWith(u8, source, "[*]")) source["[*]".len..] else return v;
+    if (!std.mem.eql(u8, many, shape.element)) return v;
+    const token = v.tokens[0];
+    const kind = state.kind.get(token.region);
+    if (token.path != .empty or !(kind == .stack or kind == .param)) return v;
+    var out = v.*;
+    out.array = .{ .count = shape.count, .element = try c.tables.intern(shape.element), .kind = .pointer };
+    return value_.make(c.arena, out);
 }
 
 /// get(len(operands) - 1), which raises IndexError in the reference when

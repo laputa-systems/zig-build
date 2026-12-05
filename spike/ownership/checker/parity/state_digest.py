@@ -11,10 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
 from checker import (ActiveUnionField, AddressAlignment, ErrorName, NamedUnionTag, NullPointer, PointerOrder, ProjectedField,
                      State, Token, Value, WordRange)
+from parser import FunctionTable
 
 UNPORTED_FIELDS = ('allocation_providers', 'allocation_lengths', 'reviewed_backings', 'word_contents',
                    'byte_contents', 'arena_slots', 'ambiguous_arenas', 'maps', 'lists', 'list_storage',
-                   'callers', 'owner', 'extent', 'merges')
+                   'callers', 'owner', 'extent')
 
 
 def text(item: object) -> str:
@@ -59,6 +60,9 @@ def constant(item: object) -> list | None:
                 None if item.capture is None else list(item.capture)]
     if isinstance(item, NamedUnionTag):
         return ['NamedUnionTag', item.tag_type, item.number]
+    if isinstance(item, FunctionTable):
+        return ['FunctionTable', item.pointer_type, [[field.target, field.pointer_type] for field in item.fields],
+                item.declaration]
     raise ValueError(f'no canonical form for constant {type(item).__name__}')
 
 
@@ -89,12 +93,15 @@ def canonical(state: State, *, signature: bool = False) -> str:
         'generation': ordered([[site, count] for site, count in state.generation.items()]),
         'kind': ordered([[region, kind] for region, kind in state.kind.items()]),
         'memory': ordered([[[region, path(steps)], value(item)] for (region, steps), item in state.memory.items()]),
+        'merges': ordered(list(state.merges)),
         'result': value(state.result),
         'status': ordered([[region, list(location)] for region, location in state.status.items()]),
         'suspended': ordered([[token(item), [certainty, list(location)]] for item, (certainty, location) in state.suspended.items()]),
         'uncertain': ordered(list(state.uncertain)),
     }
-    if not signature:
+    if signature:
+        del document['merges']
+    else:
         document['assumptions'] = ordered([[ref, truth] for ref, truth in state.assumptions.items()])
     return text(document)
 

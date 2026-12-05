@@ -145,11 +145,12 @@ pub const Constant = union(enum) {
     word_range: WordRange,
     /// PointerOrder(left, right)
     pointer_order: PointerOrder,
-    /// ActiveUnionField(union_type, number, tag_type, field) without a
-    /// capture, which only switch arms add.
+    /// ActiveUnionField(union_type, number, tag_type, field, capture)
     active_union_field: ActiveUnionField,
     /// NamedUnionTag(tag_type, number)
     named_union_tag: NamedUnionTag,
+    /// FunctionTable(pointer_type, fields, declaration)
+    function_table: FunctionTable,
 
     pub fn eql(a: Constant, b: Constant) bool {
         return switch (a) {
@@ -169,10 +170,18 @@ pub const ActiveUnionField = struct {
     number: Int,
     tag_type: facts.StringId,
     field: facts.UnionField,
+    /// The switch arm whose first instruction projects the payload.
+    capture: ?Capture = null,
+
+    pub const Capture = struct {
+        frame: FunctionIndex,
+        source: Inst,
+        projection: Inst,
+    };
 
     pub fn eql(a: ActiveUnionField, b: ActiveUnionField) bool {
         return a.union_type == b.union_type and a.number.eql(b.number) and a.tag_type == b.tag_type and
-            std.meta.eql(a.field, b.field);
+            std.meta.eql(a.field, b.field) and std.meta.eql(a.capture, b.capture);
     }
 };
 
@@ -209,6 +218,14 @@ pub const WordRange = struct {
     capacity: u64,
     start: u64,
     length: u64,
+};
+
+/// A function table by content: canonical is the interned text of its
+/// canonical constant form, ["FunctionTable", POINTER_TYPE, [[TARGET,
+/// POINTER_TYPE]...], DECLARATION], so equal tables are equal constants.
+pub const FunctionTable = struct {
+    canonical: TextId,
+    pointer_type: facts.StringId,
 };
 
 pub const Length = union(enum) {

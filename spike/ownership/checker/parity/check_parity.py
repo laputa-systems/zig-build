@@ -1,6 +1,6 @@
 """Runs the reference checker and the Zig port over every root of every given
-export, and of the synthetic exports under parity/fixtures, and compares them
-root by root.
+export, and of the synthetic exports under fixtures/, and compares them root
+by root. The synthetic exports exercise rules that no captured root reaches.
 
 A root is in scope when the reference reaches the end of its check without a
 feature of a family the port lacks. For every in-scope root the canonical
@@ -175,7 +175,7 @@ def compare_export(runner: Runner, item: Export, args: argparse.Namespace, famil
             port_source = ['--bundle', str(item.bundle), '--digest', item.digest]
         common = ['--budget', str(args.budget), '--alternatives', str(args.alternatives), '--mode', args.mode]
         port = read_port(runner.run([str(args.checker), 'check', *port_source, '--all-roots', '--trace', str(args.trace), *common]))
-        reference_command = [sys.executable, str(REFERENCE), '--export', str(plain), '--families', str(families),
+        reference_command = [sys.executable, '-B', str(REFERENCE), '--export', str(plain), '--families', str(families),
                              '--all-roots', '--trace', str(args.trace), *common]
         seeds = [read_reference(runner.run(reference_command, {**os.environ, 'PYTHONHASHSEED': seed})) for seed in SEEDS]
         report = compare(item, port, seeds)
@@ -192,7 +192,7 @@ def measure(runner: Runner, args: argparse.Namespace, plain: Path, port_source: 
     selected = [part for root in roots for part in ('--root', root)]
     port_seconds, port_rss = runner.measure([str(args.checker), 'check', *port_source, *selected, *common])
     reference_seconds, reference_rss = runner.measure(
-        [sys.executable, str(REFERENCE), '--export', str(plain), '--families', str(families), *selected, *common],
+        [sys.executable, '-B', str(REFERENCE), '--export', str(plain), '--families', str(families), *selected, *common],
         {**os.environ, 'PYTHONHASHSEED': SEEDS[0]})
     return {'port_seconds': port_seconds, 'port_rss': port_rss,
             'reference_seconds': reference_seconds, 'reference_rss': reference_rss}
@@ -341,7 +341,7 @@ def main() -> int:
 
     exports: list[Export] = []
     seen: set[str] = set()
-    for path in [*sorted(FIXTURES.glob('*.jsonl')), *args.export]:
+    for path in [*args.export, *sorted(FIXTURES.glob('*.jsonl'))]:
         digest = file_digest(path)
         if digest not in seen:
             seen.add(digest)

@@ -9,7 +9,7 @@ from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, 
 
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
-DECLARED_CONTRACTS, _ = load_contracts()
+DECLARED_CONTRACTS, _, (DECLARED_INTERFACE,) = load_contracts()
 
 
 def bound(function: Function, qualified_name: str, signature: str) -> Function:
@@ -71,8 +71,11 @@ def debug_provider_functions(identity: str, digest: str = DEBUG_ALLOCATOR_SOURCE
             node(3, 'ptr_cast', '*anyopaque', ref(0)), node(4, 'store_safe', 'void', ref(2), ref(3)),
             node(5, 'struct_field_ptr_index_1', '*' + table_type, ref(1)),
             node(6, 'store_safe', 'void', ref(5), table), node(7, 'ret_load', 'noreturn', ref(1))]
+    implementation = DECLARED_INTERFACE.implementations[0]
+    binding = DefinitionBinding(implementation.declaration.qualified_name, f'fn ({DEBUG_ALLOCATOR_RECEIVER}) mem.Allocator',
+                                implementation.declaration.declaration_sha256)
     functions[identity] = [Function(identity, [], body, 'std:heap/debug_allocator.zig::@14227',
-                                    'heap/debug_allocator.zig', digest)]
+                                    'heap/debug_allocator.zig', digest, binding=binding, target=implementation.target)]
     return functions
 
 
@@ -419,11 +422,11 @@ class ContainerBindingsTests(unittest.TestCase):
                     self.assertIn('list-pointer-stability', checker.unproven)
                     self.assertFalse(state.status)
 
-    def test_only_reviewed_byte_slice_and_array_list_specializations_match(self):
+    def test_slice_wrappers_bind_every_instance_and_array_lists_only_reviewed_ones(self):
         cases = (
             ('std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8',
-             'error{OutOfMemory}![]u8', 'allocate-byte-slice'),
-            ('std:mem/Allocator.zig::@17875', 'mem.Allocator.free', 'fn (mem.Allocator, []u8) void', 'void', 'free-byte-slice'),
+             'error{OutOfMemory}![]u8', 'allocate-slice'),
+            ('std:mem/Allocator.zig::@17875', 'mem.Allocator.free', 'fn (mem.Allocator, []u8) void', 'void', 'free-slice'),
         )
         for decl, name, signature, result, effect in cases:
             with self.subTest(decl=decl):
@@ -432,8 +435,8 @@ class ContainerBindingsTests(unittest.TestCase):
                 for changed in identity_changes(function).values():
                     self.assertIsNone(structured_contract(changed, result, {}))
                 self.assertIsNone(structured_contract(function, 'void!' + result, {}))
-                widened = dataclasses.replace(function.binding, signature=signature.replace('u8', 'u16'))
-                self.assertIsNone(structured_contract(dataclasses.replace(function, binding=widened), result.replace('u8', 'u16'), {}))
+                widened = bound(Function(name, [], [], decl, function.source_file), name, signature.replace('u8', 'u16'))
+                self.assertEqual(structured_contract(widened, result.replace('u8', 'u16'), {})[1], effect)
         for decl, name, signature, result, effect in (
             ('std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
              'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void', 'error{OutOfMemory}!void', 'list-byte-append'),

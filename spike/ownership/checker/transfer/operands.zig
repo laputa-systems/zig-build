@@ -5,6 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const facts = @import("../facts.zig");
+const pyjson = @import("../pyjson.zig");
 const value_ = @import("../domain/value.zig");
 const Value = value_.Value;
 const State = @import("../domain/state.zig").State;
@@ -84,7 +85,15 @@ fn evaluateReal(c: *Checker, state: *State, operand: facts.Operand) Error!*const
             for (fields, f.operands[range.start..range.end()]) |*slot, item| slot.* = try evaluateReal(c, state, item);
             return value_.aggregate(arena, fields);
         },
-        .function_table => return c.portMissing(.@"function-tables"),
+        .function_table => |table| {
+            const constant: value_.Constant = .{ .function_table = .{ .canonical = try functionTableText(c, table), .pointer_type = table.pointer_type } };
+            const declaration = table.declaration orelse return value_.make(arena, .{ .constant = constant });
+            const region = try c.tables.region(.{ .global_decl = declaration });
+            try state.kind.put(arena, region, .@"const");
+            const tokens = try arena.alloc(value_.Token, 1);
+            tokens[0] = .{ .region = region, .path = .empty, .borrow = state.loc, .identity = null };
+            return value_.make(arena, .{ .tokens = tokens, .constant = constant });
+        },
         .@"error" => |name| return value_.make(arena, .{ .constant = .{ .error_name = name } }),
         .error_union_error => |name| return value_.make(arena, .{ .exit_kind = .@"error", .constant = .{ .error_name = name } }),
         .error_union_payload => |payload| {
@@ -133,6 +142,29 @@ fn evaluateReal(c: *Checker, state: *State, operand: facts.Operand) Error!*const
         },
         .type, .function, .external => return &Value.poisoned,
     }
+}
+
+/// The canonical constant form of a function table, interned.
+fn functionTableText(c: *Checker, table: facts.FunctionTable) Error!value_.TextId {
+    const f = c.tables.f;
+    var out: std.Io.Writer.Allocating = .init(c.arena);
+    const w = &out.writer;
+    write: {
+        w.writeAll("[\"FunctionTable\",") catch break :write;
+        pyjson.writeString(w, f.string(table.pointer_type)) catch break :write;
+        w.writeAll(",[") catch break :write;
+        for (f.function_pointers[table.fields.start..table.fields.end()], 0..) |field, index| {
+            if (index != 0) w.writeByte(',') catch break :write;
+            w.print("[\"{s}\",", .{&std.fmt.bytesToHex(f.digest(field.target).*, .lower)}) catch break :write;
+            pyjson.writeString(w, f.string(field.pointer_type)) catch break :write;
+            w.writeByte(']') catch break :write;
+        }
+        w.writeAll("],") catch break :write;
+        pyjson.writeString(w, if (table.declaration) |declaration| f.string(declaration) else "") catch break :write;
+        w.writeByte(']') catch break :write;
+        return c.tables.intern(out.written());
+    }
+    return error.OutOfMemory;
 }
 
 /// The reference's instruction_location.

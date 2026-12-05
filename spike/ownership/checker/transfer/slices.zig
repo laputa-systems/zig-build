@@ -20,7 +20,7 @@ const fields = @import("fields.zig");
 
 pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Operands, tag: facts.AirTag) Error!*const Value {
     return switch (tag) {
-        .array_to_slice => arrayToSlice(c, try last(c, state, ops)),
+        .array_to_slice => arrayToSlice(c, state, try last(c, state, ops)),
         .slice_ptr => slicePointer(c, try last(c, state, ops)),
         .slice_elem_ptr, .ptr_elem_ptr => fields.elementPointer(c, state, position, node, ops, tag),
         .slice => slice(c, state, position, ops),
@@ -40,9 +40,12 @@ fn last(c: *Checker, state: *State, ops: Operands) Error!*const Value {
     return operands_.get(c, state, ops, ops.len() - 1);
 }
 
-fn arrayToSlice(c: *Checker, base: *const Value) Error!*const Value {
+fn arrayToSlice(c: *Checker, state: *const State, base: *const Value) Error!*const Value {
     var supported = base.array != null and base.array.?.kind == .pointer and base.tokens.len == 1;
-    for (base.tokens) |token| supported = supported and c.tables.regionKey(token.region) == .stack and token.path == .empty;
+    for (base.tokens) |token| {
+        const kind = state.kind.get(token.region);
+        supported = supported and (c.tables.regionKey(token.region) == .stack or kind == .param) and token.path == .empty;
+    }
     var out = base.*;
     out.poison = base.poison or !supported;
     if (supported) {

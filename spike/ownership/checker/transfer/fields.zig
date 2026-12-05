@@ -203,9 +203,14 @@ fn unionPayload(c: *Checker, position: u32, node: Body.Node, ops: Operands, base
         else => null,
     };
     const same_field = index != null and index.? == active.field.index and member != null and member.?.eql(active.number);
+    const grouped = member != null and active.capture != null and active.capture.?.frame == c.root and
+        active.capture.?.projection == node.number and switch (ops.at(0)) {
+        .real => |real| Body.ref(real) == active.capture.?.source,
+        .type_prefix => false,
+    };
     const result_type = c.body.resultType(position) orelse "";
     const union_type = @import("casts.zig").sourceType(c, ops.at(0)) orelse "";
-    if (!base.poison and same_field and std.mem.eql(u8, result_type, c.tables.f.string(active.field.payload_type)) and
+    if (!base.poison and (same_field or grouped) and std.mem.eql(u8, result_type, c.tables.f.string(active.field.payload_type)) and
         std.mem.eql(u8, union_type, c.tables.string(active.union_type)) and active.field.index < base.fields.len)
         return base.fields[active.field.index];
     try c.unknown("union-payload");

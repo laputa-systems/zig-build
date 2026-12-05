@@ -23,6 +23,7 @@ from process import check_interrupted, run_cli
 CONFIGURATIONS: dict[str, dict[str, str]] = {
     'off': {'summaries': 'off'},
     'patterns': {'summaries': 'patterns'},
+    'general': {'summaries': 'general'},
 }
 OBSERVED = ('verdict', 'violations', 'unproven', 'unresolved', 'requirements', 'missing', 'contracts',
             'contract_instances', 'trusted_only_instances', 'reached_instances', 'returned', 'failed')
@@ -231,6 +232,7 @@ def instance_name(functions: Mapping, identity: str) -> str:
 
 def observe_worker(export: Path, request: dict) -> None:
     from checker import Checker, canonical
+    from summary_infer import Inferred
 
     class Observer(Checker):
         def function(self, fn, state, args, frame):
@@ -247,9 +249,15 @@ def observe_worker(export: Path, request: dict) -> None:
         report = checker.check(root)
         observed = {key: report.get(key) for key in OBSERVED if key not in ('returned', 'failed')}
         observed.update(returned=checker.returned, failed=checker.failed)
-        summarized = sorted(identity for identity, summary in checker.summaries.items() if summary is not None)
+        if checker.engine is None:
+            summarized = sorted(identity for identity, summary in checker.summaries.items() if summary is not None)
+            calls = {}
+        else:
+            summarized = sorted(identity for identity, entry in checker.engine.memo.entries.items() if isinstance(entry, Inferred))
+            calls = dict(checker.engine.counts)
         print(json.dumps({'root': root, 'name': instance_name(functions, root), 'visits': report['visits'],
-                          'summarized': summarized, 'observed': observed}, default=dataclasses.asdict, sort_keys=True), flush=True)
+                          'summarized': summarized, 'calls': calls, 'observed': observed}, default=dataclasses.asdict,
+                         sort_keys=True), flush=True)
 
 
 def budget_only(observed: Mapping) -> bool:
@@ -348,10 +356,17 @@ def diff(bundle: Bundle, reference: str, candidate: str, budget: int, alternativ
         'instances': len({(label, identity) for (label, _, _), line in rows_of.items() if not isinstance(line, str)
                           for identity in line['summarized']})}
         for configuration, rows_of in zip((reference, candidate), observed, strict=True)}
+    calls = {}
+    for configuration, rows_of in zip((reference, candidate), observed, strict=True):
+        total: collections.Counter[str] = collections.Counter()
+        for line in rows_of.values():
+            if not isinstance(line, str):
+                total.update(line['calls'])
+        calls[configuration] = dict(sorted(total.items()))
     return bundle.identity | {
         'reference': reference, 'candidate': candidate, 'visit_budget': budget, 'alternative_bound': alternatives,
         'exports': len(bundle.exports), 'observations': len(observed[0]), 'visits': visits, 'summarized': summarized,
-        'counts': counts, 'failed': any(row['class'] in FAILING or row['class'] == 'incomplete' for row in rows),
+        'calls': calls, 'counts': counts, 'failed': any(row['class'] in FAILING or row['class'] == 'incomplete' for row in rows),
         'differences': rows}
 
 
@@ -362,8 +377,10 @@ def table(summary: Mapping) -> str:
     for configuration, modes in summary['visits'].items():
         used = summary['summarized'][configuration]
         lines.append(f'{configuration}: total visits ' + ', '.join(f'{mode} {count}' for mode, count in modes.items())
-                     + f'; {used["instances"]} instances (counted per export) had an inferred pattern summary, '
+                     + f'; {used["instances"]} instances (counted per export) had an inferred summary, '
                      f'in {used["roots"]} root/mode checks')
+        if summary['calls'][configuration]:
+            lines.append(f'{configuration}: calls ' + ', '.join(f'{reason} {count}' for reason, count in summary['calls'][configuration].items()))
     lines.append('')
     for kind, description in (*CLASSES.items(), ('incomplete', 'a checker process did not finish (memory limit)')):
         label = f'({kind})' if len(kind) == 1 else kind

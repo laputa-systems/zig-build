@@ -261,6 +261,38 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertTrue(load(state).poison)
         self.assertIn(('R1', token.borrow, (6, 3), state.loc), checker.violations)
 
+
+    def test_word_window_in_a_heap_node_survives_only_disjoint_writes(self):
+        checker = Checker({'node': [Function('node', [], [])]}, [], lambda _: '')
+        checker.active = ['node']
+        field = (('field', 2),)
+        words = tuple(range(1, 9))
+        projection = Instruction('1', 'struct_field_ptr_index_2', '', [], operands=(Operand('ref', '0'),), result_type='*[8]u16')
+        for region in ('heap:node#0', 'heap:node#1'):
+            base = Value(frozenset({Token(region, (), (1, 1))}))
+            window = checker.field_address(State(kind={region: 'heap'}), projection, base, 2, 'node').constant
+            self.assertEqual(window, None if region.endswith('#0') else WordRange(field, 8, 0, 8))
+        region = 'heap:node#1'
+        pointer = Value(frozenset({Token(region, field, (1, 1))}), constant=WordRange(field, 8, 0, 8))
+        def scenario(*path):
+            state = State(kind={region: 'heap'}, word_contents={region: (field, words)})
+            if path != (None,):
+                checker.memory_store(state, Value(frozenset({Token(region, path, (2, 1))})), Value(constant=7))
+            return state
+        def load(state):
+            return checker.typed_load(state, pointer, '[8]u16')
+        for path in ((None,), (('field', 3), ('elem', 0), ('field', 1)), (('field', 1),)):
+            with self.subTest(kept=path):
+                self.assertEqual(tuple(word.constant for word in load(scenario(*path)).fields), words)
+        for path in ((('field', 2), ('elem', '?')), (('field', 2), ('elem', 3)), (), (('elem', 4),), (('slice', 'ptr'),)):
+            with self.subTest(dropped=path):
+                self.assertTrue(load(scenario(*path)).poison)
+        freed = scenario(None)
+        freed.status[region] = (3, 1)
+        self.assertTrue(load(freed).poison)
+        poisoned = scenario(None)
+        checker.memory_store(poisoned, Value(poison=True), Value(constant=7))
+        self.assertTrue(load(poisoned).poison)
     def test_recovered_parent_retains_lifetime_and_borrow_identity(self):
         origin = FieldOrigin('e' * 64, 1)
         field = Instruction('1', 'struct_field_ptr_index_1', '', [], operands=(Operand('ref', '0'),),

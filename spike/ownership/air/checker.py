@@ -818,7 +818,9 @@ class Checker:
                 state.word_contents.clear()
             else:
                 for token in value.tokens:
-                    state.word_contents.pop(token.region, None)
+                    saved = state.word_contents.get(token.region)
+                    if saved is not None and overlap(token.path, saved[0]):
+                        del state.word_contents[token.region]
         if write:
             regions = {token.region for token in value.tokens}
             for key, summary in state.maps.items():
@@ -4009,10 +4011,9 @@ class Checker:
         array = array_pointer_type(node.result_type)
         if (array and array[1] == 'u16' and array[0] <= 64 and self.active
                 and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
-            source = self.dispatch.body(self.active[-1]).source(node)
             parent, = base.tokens
-            if (source and source.tag == 'alloc' and not parent.path and state.kind.get(parent.region) == 'stack'
-                    and projected.constant is None):
+            if (not parent.path and not parent.region.endswith(SUMMARY) and state.kind.get(parent.region) in ('stack', 'heap')
+                    and (projected.constant is None or isinstance(projected.constant, ProjectedField))):
                 token, = projected.tokens
                 projected.constant = WordRange(token.path, array[0], 0, array[0])
         return projected

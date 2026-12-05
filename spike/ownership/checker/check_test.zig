@@ -142,3 +142,13 @@ const vectors_results =
 test "the synthetic vectors roots check as the reference does" {
     try expectFixtureResults(@embedFile("parity/fixtures/vectors.jsonl"), vectors_results);
 }
+
+const atomics_results =
+    \\{"alternatives":1,"contract_instances":[],"contracts":[],"discharged":[],"function":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1","interpreted_instance_count":1,"interpreted_instances":["e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"],"iterations":0,"merges":[],"missing":[],"reached_instances":["e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":[],"unresolved":[],"verdict":"accepted","violations":[],"visits":6}
+    \\{"alternatives":1,"contract_instances":[],"contracts":[],"discharged":[],"function":"e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2","interpreted_instance_count":1,"interpreted_instances":["e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2"],"iterations":0,"merges":[],"missing":[],"reached_instances":["e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2"],"requirements":[["live","param:e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2:0",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":[],"unresolved":[],"verdict":"rejected","violations":[["R3",[499,5,"root:main.zig"],[501,5,"root:main.zig"],[501,5,"root:main.zig"]]],"visits":4}
+    \\{"alternatives":1,"contract_instances":[],"contracts":[],"discharged":[],"function":"e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3","interpreted_instance_count":1,"interpreted_instances":["e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"],"iterations":0,"merges":[],"missing":[],"reached_instances":["e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3"],"requirements":[],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["unsupported:atomic_rmw","unsupported:cmpxchg_strong","unsupported:cmpxchg_weak"],"unresolved":[],"verdict":"unproven","violations":[],"visits":6}
+++ "\n";
+
+test "the synthetic atomics roots check as the reference does" {
+    try expectFixtureResults(@embedFile("parity/fixtures/atomics.jsonl"), atomics_results);
+}

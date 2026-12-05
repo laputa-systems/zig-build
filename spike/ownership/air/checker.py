@@ -2627,6 +2627,8 @@ class Checker:
                          table: FunctionTable | None, args: list[Value], frame: str) -> list[tuple[State, Value]]:
         self.contracts.add(interface.identity)
         state.word_contents.clear()
+        if args:
+            forget_context_scalars(state, args[0])
         if table is not None:
             target = table.fields[field.index].target
             self.reached_instances.add(target)
@@ -4493,6 +4495,31 @@ def slice_element(type_name: str) -> SliceElement | None:
 
 def error_union_payload(type_name: str) -> str:
     return type_name.partition('!')[2] if '!' in type_name else type_name
+
+
+def forget_context_scalars(state: State, context: Value):
+    pending = [context]
+    regions: set[str] = set()
+    while pending:
+        value = pending.pop()
+        pending.extend(value.fields)
+        for token in value.tokens:
+            if token.region not in regions:
+                regions.add(token.region)
+                pending.extend(stored for (region, _), stored in state.memory.items() if region == token.region)
+    for key, stored in list(state.memory.items()):
+        if key[0] in regions:
+            state.memory[key] = forget_scalars(stored)
+    for region in regions:
+        forget_written_bytes(state, Value(frozenset({Token(region, (), state.loc)})))
+
+
+def forget_scalars(value: Value) -> Value:
+    if not value.tokens and not value.fields and type(value.constant) in (int, bool):
+        return Value(initialization=value.initialization)
+    if not value.fields:
+        return value
+    return dataclasses.replace(value, fields=tuple(forget_scalars(field) for field in value.fields))
 
 
 def handle_regions(handle: Value) -> frozenset[str]:

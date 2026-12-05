@@ -211,6 +211,21 @@ class AllocatorInterfaceTests(unittest.TestCase):
         self.assert_clean(self.run_root(body))
 
 
+    def test_an_implementation_may_change_scalars_reachable_from_its_context(self):
+        def returned(call: bool) -> set:
+            body = [node(0, 'alloc', '*u64'), node(40, 'store_safe', 'void', ref(0), Operand('constant', 7, 'u64')),
+                    node(1, 'aggregate_init', 'mem.Allocator', ref(0), Operand('function_table', self.table, TABLE_TYPE)),
+                    *([raw('alloc', 2, 1, usize(16), alignment(0), usize(0))] if call else []),
+                    node(41, 'load', 'u64', ref(0)), node(42, 'ret_safe', 'noreturn', ref(41))]
+            root = Function('root', [], body, 'root:root.zig::main', 'root.zig', 'c' * 64, target=TARGET)
+            every = {'root': [root], **{'raw' + field.name: [vtable_call(field)] for field in INTERFACE.fields}, **self.functions}
+            checker = Checker(every, [], lambda _: '')
+            checker.active = ['root']
+            exits, _ = checker.function(root, State(), [], 'root')
+            return {value.constant for _, value in exits}
+        self.assertEqual(returned(False), {7})
+        self.assertEqual(returned(True), {None})
+
 class ArenaHandleTests(unittest.TestCase):
     def setUp(self):
         def method(offset, parameters, name, result):

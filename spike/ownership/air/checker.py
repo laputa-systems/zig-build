@@ -1024,16 +1024,23 @@ class Checker:
         first, second = (state.env.get(compare.number, Value()).constant for compare in pattern)
         if not isinstance(first, PointerOrder) or not isinstance(second, PointerOrder):
             return out
-        regions = (first.left, first.right)
-        if (first.left.rsplit('#', 1)[0] == first.right.rsplit('#', 1)[0]
-                or any(state.kind.get(region) not in ('stack', 'heap') or region.endswith(SUMMARY)
-                       or region in state.status or region in state.uncertain for region in regions)):
-            return out
-        for region in regions:
-            owner = region.removeprefix('stack:').rsplit(':', 1)[0]
-            if state.kind[region] == 'stack' and owner != frame and not frame.startswith(owner + '/'):
-                return out
-        return Value(constant=True)
+        return Value(constant=True) if self.distinct_storage(state, first.left, first.right, frame) else out
+
+    def distinct_storage(self, state: State, left: str, right: str, frame: str) -> bool:
+        regions = (left, right)
+        if left.rsplit('#', 1)[0] == right.rsplit('#', 1)[0] or any(region not in state.kind for region in regions):
+            return False
+        classes = [state.kind[region] if state.kind[region] in ('stack', 'heap')
+                   else 'static' if state.kind[region] in ('global', 'const') else None
+                   for region in regions]
+        if None not in classes and classes[0] != classes[1]:
+            return not any(region.endswith(SUMMARY) for region, kind in zip(regions, classes) if kind != 'static')
+        if any(region.endswith(SUMMARY) or region in state.status or region in state.uncertain for region in regions):
+            return False
+        if classes == ['stack', 'stack']:
+            return all(owner == frame or frame.startswith(owner + '/')
+                       for owner in (region.removeprefix('stack:').rsplit(':', 1)[0] for region in regions))
+        return 'heap' in classes
 
     def integer_operand(self, operand: InputOperand, number: int) -> bool:
         name = self.source_type(operand)

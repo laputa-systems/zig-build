@@ -41,7 +41,7 @@ def python_side(path: str) -> tuple[Outcome, dict[str, list] | None, list[tuple[
 
 
 def zig_side(checker: str, path: str, *arguments: str) -> tuple[Outcome, list[tuple[str, str]]]:
-    result = subprocess.run([checker, *arguments, path], capture_output=True)
+    result = subprocess.run([checker, 'facts', *arguments, path], capture_output=True)
     stderr = result.stderr.decode(errors='replace').strip()
     if result.returncode == 1 and stderr.startswith('rejected: '):
         return Outcome('reject', stderr.removeprefix('rejected: ')), []
@@ -80,7 +80,7 @@ def compare_export(checker: str, path: str) -> tuple[bool, str]:
         if name not in python_digests or name not in zig_digests:
             side = 'python' if name in python_digests else 'zig'
             return False, f'MISMATCH {path}: function {name} only in {side}'
-        zig_block = subprocess.run([checker, f'--function={name}', path], capture_output=True, check=True).stdout
+        zig_block = subprocess.run([checker, 'facts', f'--function={name}', path], capture_output=True, check=True).stdout
         python_block = facts_digest.function_block(name, functions[name])
         return False, f'MISMATCH {path}: function {name}, first differing line:\n    {first_difference(python_block, zig_block)}'
     return False, f'MISMATCH {path}: header differs: python {python.detail}, zig {zig.detail}'
@@ -123,7 +123,7 @@ def zig_reason(outcome: Outcome) -> str | None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description='Compare the Zig facts reader with the reference reader.')
     parser.add_argument('--exports', nargs='+', required=True, type=Path, help='directories searched for *.jsonl exports')
-    parser.add_argument('--checker', required=True, help='the ownership-facts binary')
+    parser.add_argument('--checker', required=True, help='the ownership-checker binary')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     options = parser.parse_args(argv)
     checker = str(Path(options.checker).resolve())

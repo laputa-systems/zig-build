@@ -309,6 +309,23 @@ TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_fac
 
 It prints the first differing function and canonical line for a mismatched export, and fails on any export mismatch, any accept/reject or facts disagreement on a mutant, or a Zig rejection reason no mutant reaches. The readers can still differ in two places that depend on the Python process rather than the file. CPython's recursion limit rejects arm nesting deeper than about 995 levels, and the exact depth moves with the caller's stack; the Zig reader rejects nesting deeper than 995. CPython rejects integer literals longer than 4300 digits unless `PYTHONINTMAXSTRDIGITS` changes that limit; the Zig reader keeps 4300. `checker/facts/unicode_tables.zig` holds Python's Unicode `\w` and `str.isspace` ranges; regenerate it with `checker/parity/gen_unicode_tables.py` when the reference Python changes, and `--check` reports a stale table.
 
+## Contract data in the Zig checker
+
+The checker library reads the contracts of `contracts/*.json` from `checker/contracts/files.zig`, which holds the bytes of every contract file, so the standalone executable and the compiler entry read the same data without reading files at run time. `checker/contracts/set.zig` loads them with the validation of `air/declared_contracts.py` and skips the name contracts, which only the textual checker uses. After editing a contract file, regenerate the embedded copy; `make ownership-checker-test` fails while it is stale:
+
+```sh
+python3.15 -B spike/ownership/checker/parity/gen_contract_data.py
+```
+
+`ownership-checker contracts` prints the digest of the embedded contracts as `contracts HEX`, and `ownership-checker contracts DIR` that of the files in `DIR`; `checker/parity/contract_digest.py` prints the same digest from the reference's loaded contracts, and `check_parity.py` fails when the two differ. Compare the loaders' acceptance over about 5,000 single-node mutants of the contract files:
+
+```sh
+TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_contracts.py \
+    --checker .work/tmp/ownership-checker/release/bin/ownership-checker --work .work/tmp/contract-mutants
+```
+
+A root parameter whose type is the handle of a bound interface (`mem.Allocator` while every exported instance of `std:mem/Allocator.zig` carries the pinned digest) is an interface handle: the parameter's token with the context and table fields as its two fields, as `parameter_handle` binds it in the reference.
+
 ## Check roots with the Zig checker
 
 `ownership-checker check --export FILE --root ID` checks one exported function instance as `air/checker.py` checks a root and prints its result as canonical JSON, byte for byte what `json.dumps(result, sort_keys=True, separators=(',', ':'))` prints for the reference's `CheckResult`. `--bundle DIR --digest SHA256` reads the export from a capture bundle and verifies it against the manifest; `--all-roots` checks every instance; `--trace 1` prints the unknown reasons, violations, selects and budget events before each result, and `--trace 2` adds the state digest that `checker/domain/state.zig` specifies after every instruction. The port covers bookkeeping, memory, control, branch, loop, cast, field, scalar, slice, optional, union, error-union, vector, atomic and memset/memcpy/memmove instructions and function table operands, and merges alternatives past the bound at joins. Loops run to a fixpoint or the iteration bound; a loop whose body calls needs the call family. A root that needs anything else ends with the unproven reason `port-missing:FAMILY`; `ownership-checker families` prints the tag-to-family table.

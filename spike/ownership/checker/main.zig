@@ -14,6 +14,7 @@ const usage =
     \\                               (--root ID... | --all-roots) [--mode default|strict]
     \\                               [--budget N] [--alternatives K] [--trace 0|1|2]
     \\       ownership-checker families
+    \\       ownership-checker contracts [DIR]
     \\
     \\facts prints the export's facts digest as "facts HEX".
     \\  --canonical      print the canonical facts serialization instead
@@ -26,6 +27,9 @@ const usage =
     \\  SHA256 of a capture bundle and verifies it against the manifest.
     \\  Defaults: --mode default --budget 2000000 --alternatives 4 --trace 0.
     \\families prints the tag to family table and the ported families as JSON.
+    \\contracts prints the digest of the contracts compiled into the checker as
+    \\  "contracts HEX", or of the contract files *.json in DIR; it exits 1 and
+    \\  names the reason when the contracts are invalid.
     \\Example: ownership-checker check --export facts.jsonl --all-roots --trace 1
     \\Exit status: 0 done, 1 rejected export, 2 usage or I/O failure.
     \\
@@ -58,6 +62,8 @@ pub fn main(init: std.process.Init) !u8 {
         try factsCommand(gpa, io, rest, stdout, stderr)
     else if (std.mem.eql(u8, command, "check"))
         try checkCommand(gpa, io, rest, stdout, stderr)
+    else if (std.mem.eql(u8, command, "contracts") and rest.len <= 1)
+        try contractsCommand(gpa, io, if (rest.len == 1) rest[0] else null, stdout, stderr)
     else if (std.mem.eql(u8, command, "families") and rest.len == 0) blk: {
         try checker.families.writeJson(stdout);
         break :blk 0;
@@ -67,6 +73,40 @@ pub fn main(init: std.process.Init) !u8 {
     };
     try stdout.flush();
     return status;
+}
+
+fn contractsCommand(gpa: Allocator, io: Io, directory_path: ?[]const u8, stdout: *Io.Writer, stderr: *Io.Writer) !u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var documents: []const checker.contracts.files.File = &checker.contracts.files.files;
+    if (directory_path) |path| {
+        var directory = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+        defer directory.close(io);
+        var read: std.ArrayList(checker.contracts.files.File) = .empty;
+        var entries = directory.iterate();
+        while (try entries.next(io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+            const name = try arena.dupe(u8, entry.name);
+            try read.append(arena, .{ .name = name, .text = try directory.readFileAlloc(io, name, arena, .limited(1 << 24)) });
+        }
+        std.mem.sort(checker.contracts.files.File, read.items, {}, struct {
+            fn less(_: void, a: checker.contracts.files.File, b: checker.contracts.files.File) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.less);
+        documents = read.items;
+    }
+    var diagnostic: checker.contracts.Diagnostic = .{};
+    const set = checker.contracts.load(arena, documents, &diagnostic) catch |err| switch (err) {
+        error.InvalidContract => {
+            try stderr.print("ownership-checker: invalid contracts: {s}\n", .{diagnostic.message});
+            return 1;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try stdout.print("contracts {s}\n", .{&try checker.contracts.digest(set, arena)});
+    return 0;
 }
 
 const FactsMode = union(enum) {
@@ -256,7 +296,7 @@ fn checkCommand(gpa: Allocator, io: Io, args: []const [:0]const u8, stdout: *Io.
 
     var tables = try checker.value.Tables.init(gpa, &export_facts);
     defer tables.deinit();
-    var run = checker.control.Checker.init(gpa, &tables, options, stdout);
+    var run = try checker.control.Checker.init(gpa, &tables, options, stdout);
     defer run.deinit();
     for (selected.items) |root| {
         const result = try run.check(root);

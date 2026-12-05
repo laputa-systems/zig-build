@@ -27,6 +27,7 @@ const memory = @import("memory.zig");
 const operands_ = @import("operands.zig");
 const Operands = operands_.Operands;
 const pyjson = @import("../pyjson.zig");
+const contracts_ = @import("../contracts/set.zig");
 
 pub const region_limit = 4096;
 pub const token_limit = 64;
@@ -76,6 +77,12 @@ pub const Checker = struct {
     trace_out: ?*Writer,
     root_arena: std.heap.ArenaAllocator,
     scratch_arena: std.heap.ArenaAllocator,
+    /// Owns the contract set and what init derives from it.
+    contract_arena: std.heap.ArenaAllocator,
+    contracts: contracts_.Set,
+    /// The interfaces whose handle type a root parameter can have: every
+    /// exported instance of the interface's file carries its pinned digest.
+    interface_handles: []const *const contracts_.Interface,
 
     arena: Allocator = undefined,
     root: value_.FunctionIndex = undefined,
@@ -94,7 +101,16 @@ pub const Checker = struct {
     merges: std.AutoArrayHashMapUnmanaged(value_.TextId, void) = .empty,
     iterations: u64 = 0,
 
-    pub fn init(gpa: Allocator, tables: *Tables, options: Options, trace_out: ?*Writer) Checker {
+    pub const InitError = Allocator.Error || error{InvalidContract};
+
+    /// Loads the contracts compiled into the library; InvalidContract means
+    /// the embedded data does not pass the loader's validation.
+    pub fn init(gpa: Allocator, tables: *Tables, options: Options, trace_out: ?*Writer) InitError!Checker {
+        var contract_arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer contract_arena.deinit();
+        var diagnostic: contracts_.Diagnostic = .{};
+        const set = try contracts_.embedded(contract_arena.allocator(), &diagnostic);
+        const handles = try boundInterfaces(contract_arena.allocator(), tables.f, set);
         return .{
             .gpa = gpa,
             .tables = tables,
@@ -102,12 +118,16 @@ pub const Checker = struct {
             .trace_out = trace_out,
             .root_arena = .init(gpa),
             .scratch_arena = .init(gpa),
+            .contract_arena = contract_arena,
+            .contracts = set,
+            .interface_handles = handles,
         };
     }
 
     pub fn deinit(c: *Checker) void {
         c.root_arena.deinit();
         c.scratch_arena.deinit();
+        c.contract_arena.deinit();
         c.* = undefined;
     }
 
@@ -162,7 +182,9 @@ pub const Checker = struct {
             try state.kind.put(c.arena, region, .param);
             const arg_type = c.body.resultType(position) orelse "";
             const loc = try operands_.location(c, node.source);
-            if (types.isPointer(arg_type) or std.mem.indexOf(u8, arg_type, "mem.Allocator") != null) {
+            if (c.interfaceHandle(arg_type) != null) {
+                try args.append(c.arena, try parameterHandle(c, .{ .region = region, .path = .empty, .borrow = loc, .identity = null }));
+            } else if (types.isPointer(arg_type) or std.mem.indexOf(u8, arg_type, "mem.Allocator") != null) {
                 const tokens = try c.arena.alloc(value_.Token, 1);
                 tokens[0] = .{ .region = region, .path = .empty, .borrow = loc, .identity = null };
                 try args.append(c.arena, try value_.make(c.arena, .{ .tokens = tokens }));
@@ -171,6 +193,13 @@ pub const Checker = struct {
             }
         }
         try c.functionRoot(state, args.items);
+    }
+
+    pub fn interfaceHandle(c: *const Checker, type_name: []const u8) ?*const contracts_.Interface {
+        for (c.interface_handles) |interface| {
+            if (std.mem.eql(u8, interface.handle, type_name)) return interface;
+        }
+        return null;
     }
 
     fn functionRoot(c: *Checker, state: *State, args: []const *const Value) Error!void {
@@ -920,4 +949,42 @@ fn keepsAlignment(tag: facts.AirTag) bool {
         .alloc, .int_from_ptr, .ptr_cast, .load, .agg_field_val, .wrap_optional, .optional_payload, .wrap_errunion_payload, .unwrap_errunion_payload => true,
         else => false,
     };
+}
+
+/// The module file of a declaration key: the text before its last "::".
+pub fn declarationSource(declaration: []const u8) []const u8 {
+    const split = std.mem.lastIndexOf(u8, declaration, "::") orelse return "";
+    return declaration[0..split];
+}
+
+fn boundInterfaces(arena: Allocator, f: *const facts.Facts, set: contracts_.Set) Allocator.Error![]const *const contracts_.Interface {
+    var bound: std.ArrayList(*const contracts_.Interface) = .empty;
+    for (set.interfaces) |*interface| {
+        const pinned = interface.declaration.source_sha256.?;
+        var seen = false;
+        const uniform = for (f.functions) |function| {
+            const digest = function.source_digest orelse continue;
+            if (!std.mem.eql(u8, declarationSource(f.string(function.declaration)), interface.declaration.source)) continue;
+            seen = true;
+            const hex = std.fmt.bytesToHex(f.digest(digest).*, .lower);
+            if (!std.mem.eql(u8, &hex, pinned)) break false;
+        } else true;
+        if (seen and uniform) try bound.append(arena, interface);
+    }
+    return bound.items;
+}
+
+/// The reference's parameter_handle: the parameter's token, with the
+/// context and function table fields of the handle as its two fields.
+fn parameterHandle(c: *Checker, token: value_.Token) Allocator.Error!*const Value {
+    const tokens = try c.arena.alloc(value_.Token, 1);
+    tokens[0] = token;
+    const handle_fields = try c.arena.alloc(*const Value, 2);
+    for (handle_fields, 0..) |*slot, index| {
+        const field_tokens = try c.arena.alloc(value_.Token, 1);
+        field_tokens[0] = token;
+        field_tokens[0].path = try c.tables.path(&.{.{ .kind = .field, .index = .{ .number = @intCast(index) } }});
+        slot.* = try value_.make(c.arena, .{ .tokens = field_tokens });
+    }
+    return value_.make(c.arena, .{ .tokens = tokens, .fields = handle_fields });
 }

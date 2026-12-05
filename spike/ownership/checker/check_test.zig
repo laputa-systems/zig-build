@@ -43,7 +43,7 @@ test "a stack address stored through a parameter and a folded block value check 
     defer tables.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var run = control.Checker.init(testing.allocator, &tables, .{ .visit_budget = 200_000, .trace = .states }, &out.writer);
+    var run = try control.Checker.init(testing.allocator, &tables, .{ .visit_budget = 200_000, .trace = .states }, &out.writer);
     defer run.deinit();
     for (0..export_facts.functions.len) |root| {
         const result = try run.check(@intCast(root));
@@ -79,7 +79,7 @@ fn expectFixtureResults(export_bytes: []const u8, expected_results: []const u8) 
     defer tables.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var run = control.Checker.init(testing.allocator, &tables, .{ .visit_budget = 200_000 }, null);
+    var run = try control.Checker.init(testing.allocator, &tables, .{ .visit_budget = 200_000 }, null);
     defer run.deinit();
     for (0..export_facts.functions.len) |root| {
         const result = try run.check(@intCast(root));

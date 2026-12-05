@@ -104,7 +104,7 @@ fn inRanges(table: []const [2]u21, point: u21) bool {
     return false;
 }
 
-fn isSpace(point: u21) bool {
+pub fn isSpace(point: u21) bool {
     return inRanges(&unicode_tables.space, point);
 }
 

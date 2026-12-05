@@ -15,6 +15,7 @@ pub const join = @import("domain/join.zig");
 pub const result = @import("result.zig");
 pub const control = @import("transfer/control.zig");
 pub const families = @import("transfer/families.zig");
+pub const contracts = @import("contracts/set.zig");
 
 test {
     _ = @import("facts/json.zig");
@@ -26,4 +27,5 @@ test {
     _ = @import("check_test.zig");
     _ = @import("fixture_test.zig");
     _ = @import("domain/join_test.zig");
+    _ = @import("contracts/set.zig");
 }

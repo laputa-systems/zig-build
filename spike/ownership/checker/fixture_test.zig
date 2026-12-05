@@ -37,7 +37,7 @@ test "each fixture checks as the reference does" {
         defer tables.deinit();
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
-        var run = control.Checker.init(testing.allocator, &tables, .{ .trace = .states }, &out.writer);
+        var run = try control.Checker.init(testing.allocator, &tables, .{ .trace = .states }, &out.writer);
         defer run.deinit();
         for (0..export_facts.functions.len) |root| {
             const result = try run.check(@intCast(root));

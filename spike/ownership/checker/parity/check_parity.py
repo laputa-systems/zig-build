@@ -9,7 +9,9 @@ events that share an instruction and a visit count compared as a set, since
 the reference visits tokens in frozenset order. With --trace 2 the logs also
 carry the state digest after every instruction (checker/domain/state.zig). The reference runs under two
 PYTHONHASHSEED values; any difference between them is a reference defect and
-is listed, not counted against the port.
+is listed, not counted against the port. The digest of the contracts the port
+embeds must equal that of the contracts the reference loads
+(contract_digest.py).
 
 Ctrl-C stops the run after terminating the running children and removing the
 exports it restored; it exits by SIGINT (130 in a shell). Exit status: 0 when
@@ -31,6 +33,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
 from export_bundle import export_name, restore_export
+from contract_digest import digest as contract_digest
 
 REFERENCE = Path(__file__).resolve().parent / 'reference.py'
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
@@ -357,6 +360,9 @@ def main() -> int:
     families.write_text(runner.run([str(args.checker), 'families']))
     reports: list[dict] = []
     failures: list[str] = []
+    port_contracts = runner.run([str(args.checker), 'contracts']).strip().removeprefix('contracts ')
+    if port_contracts != contract_digest():
+        failures.append(f'contracts: the port embeds digest {port_contracts}, the reference loads {contract_digest()}')
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs)
     try:
         futures = {pool.submit(compare_export, runner, item, args, families): item for item in exports}

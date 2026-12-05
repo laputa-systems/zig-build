@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
 from checker import AddressAlignment, ErrorName, NullPointer, State, Token, Value
+from parser import FunctionTable
 
 UNPORTED_FIELDS = ('allocation_providers', 'allocation_lengths', 'reviewed_backings', 'word_contents',
                    'byte_contents', 'arena_slots', 'ambiguous_arenas', 'maps', 'lists', 'list_storage',
@@ -47,6 +48,9 @@ def constant(item: object) -> list | None:
         return ['ErrorName', item.name]
     if isinstance(item, AddressAlignment):
         return ['AddressAlignment', item.bytes]
+    if isinstance(item, FunctionTable):
+        return ['FunctionTable', item.pointer_type, [[field.target, field.pointer_type] for field in item.fields],
+                item.declaration]
     raise ValueError(f'no canonical form for constant {type(item).__name__}')
 
 

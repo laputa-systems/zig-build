@@ -24,6 +24,7 @@
 //!   CONSTANT = null | ["bool", BOOL] | ["int", INT] | ["str", STR]
 //!            | ["NullPointer", STR] | ["ErrorName", STR]
 //!            | ["AddressAlignment", INT]
+//!            | ["FunctionTable", STR, [[DIGEST, STR]...], STR]
 //!   TOKEN = [REGION, PATH, LOCATION, IDENTITY]
 //!   PATH = [[STEP, INDEX]...], INDEX an integer or a string
 //!   LOCATION = the reference's Location tuple as an array of 2, 3, 4 or 6
@@ -347,6 +348,7 @@ const Emitter = struct {
                 try w.writeByte(']');
             },
             .alignment => |bytes| try w.print("[\"AddressAlignment\",{d}]", .{bytes}),
+            .function_table => |table| try w.writeAll(tables.string(table.canonical)),
         }
         try w.writeAll(",\"exit_kind\":");
         try pyjson.writeString(w, @tagName(v.exit_kind));

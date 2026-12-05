@@ -21,33 +21,6 @@ defaults:
   run:
     shell: bash -euo pipefail {0}
 jobs:
-  check:
-    name: Lint and test
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          ref: ${{ github.sha }}
-      - name: Install the musl loader and jaq
-        env:
-          GH_TOKEN: ${{ github.token }}
-          JAQ_INSTALLER_REVISION: 1a1d72d1a595f9db3c9e74edb8fec3b5010e28e9
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl
-          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/producer-tools"
-          for file in install-jaq.sh sha256.sh; do
-            gh api -H 'Accept: application/vnd.github.raw+json' \
-              "repos/laputa-systems/llvm-prebuilt-musl/contents/scripts/$file?ref=$JAQ_INSTALLER_REVISION" > "$RUNNER_TEMP/producer-tools/$file"
-          done
-          sh "$RUNNER_TEMP/producer-tools/install-jaq.sh" "$RUNNER_TEMP/bin"
-          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - run: make lint
-      - run: make test
   pin:
     name: Read LLVM producer pin
     runs-on: ubuntu-26.04

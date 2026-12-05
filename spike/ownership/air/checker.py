@@ -6,20 +6,22 @@ from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
-    from .declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
+    from .declared_contracts import DECLARED, BoundContract, CallSite, Implementation, Interface, InterfaceField, TablePolicy
     from .liveness import live_after
     from .table_dispatch import TableDispatch, field_index
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from .structured import TYPE_PREFIX_TAGS
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
-    from declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
+    from declared_contracts import DECLARED, BoundContract, CallSite, Implementation, Interface, InterfaceField, TablePolicy
     from liveness import live_after
     from table_dispatch import TableDispatch, field_index
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
     from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from structured import TYPE_PREFIX_TAGS
 
 
 type Location = (tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, str]
@@ -296,6 +298,15 @@ def interface_provider(handle: Value) -> AllocationProvider | None:
     return AllocationProvider(ALLOCATOR_INTERFACE, token.region, (), ())
 
 
+KEY_TABLE_STORAGE = 'key-table-storage'
+
+
+def key_table_receiver(token: Token) -> bool:
+    """A key table's receiver is one named stack cell: a frame region, not a summary, reached through fields only."""
+    return (token.region.startswith('stack:') and not token.region.endswith(SUMMARY)
+            and all(step[0] == 'field' and type(step[1]) is int for step in token.path))
+
+
 def parameter_handle(token: Token) -> Value:
     return Value(frozenset({token}), fields=tuple(Value(frozenset({dataclasses.replace(token, path=(('field', index),))}))
                                                   for index in range(2)))
@@ -306,12 +317,12 @@ class MapSummary:
     keys: frozenset[Token] = frozenset()
     tables: frozenset[str] = frozenset()
     empty: bool = True
-    entries: tuple['InternEntry', ...] | None = None
+    entries: tuple['KeyEntry', ...] | None = None
     table_shape: tuple[int, int] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
-class InternEntry:
+class KeyEntry:
     token: Token | None
     length: SliceLength
     value: int | None
@@ -725,6 +736,7 @@ class ContractCall:
     callee: Function
     effect: str
     failure: State | None
+    policy: TablePolicy | None = None
 
     def done(self, value: Value) -> list[tuple[State, Value]]:
         if self.failure is None:
@@ -754,7 +766,8 @@ class Checker:
         self.anchors = frozenset(name for name, entries in functions.items() for entry in entries
                                  if any(entry.declaration is not None and entry.source_digest == interface.declaration.source_sha256
                                         and entry.declaration.rpartition('::')[0] == interface.declaration.source
-                                        for interface in self.interface_handles.values()))
+                                        for interface in self.interface_handles.values())
+                                 or any(anchor.covers(entry) for anchor in DECLARED.span_anchors))
         self.table_definitions: dict[FunctionTable, frozenset[str]] | None = None
         self.sqlite = sqlite
         if corpus is not None and not isinstance(corpus, CorpusCapability):
@@ -818,7 +831,9 @@ class Checker:
                 state.word_contents.clear()
             else:
                 for token in value.tokens:
-                    state.word_contents.pop(token.region, None)
+                    saved = state.word_contents.get(token.region)
+                    if saved is not None and overlap(token.path, saved[0]):
+                        del state.word_contents[token.region]
         if write:
             regions = {token.region for token in value.tokens}
             for key, summary in state.maps.items():
@@ -1217,7 +1232,7 @@ class Checker:
                 or struct.fields[1].constant != capacity):
             self.unknown('list-state')
             return Value(poison=True), False
-        if effect == 'list-byte-deinit' or count >= capacity:
+        if count >= capacity:
             if (len(struct.fields) < 3 or struct.fields[2].poison
                     or struct.fields[2].initialization != 'definite' or len(struct.fields[2].fields) != 1
                     or struct.fields[2].fields[0].poison or struct.fields[2].fields[0].initialization != 'definite'
@@ -1235,13 +1250,6 @@ class Checker:
                     or state.owner.get(storage) != owners):
                 self.unknown('list-storage')
                 return Value(poison=True), False
-        if effect == 'list-byte-deinit':
-            if capacity:
-                self.free(state, self.memory_load(state, pointer), args[1], 'many', state.loc)
-            state.lists.pop(key, None)
-            state.list_storage.pop(key, None)
-            self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
-            return Value(), False
         if len(args) < 3:
             self.unknown('missing-effect')
             return Value(poison=True), False
@@ -1809,7 +1817,7 @@ class Checker:
                 else:
                     state.uncertain.discard(token.region)
 
-    def intern_key_comparison(self, state: State, key: Value, entries: tuple[InternEntry, ...] | None) -> tuple[str, int | None, int | None, bytes | None]:
+    def key_table_comparison(self, state: State, key: Value, entries: tuple[KeyEntry, ...] | None) -> tuple[str, int | None, int | None, bytes | None]:
         def read(value: Value) -> tuple[bool, bytes | None, int | None]:
             span = live_byte_span(state, value)
             if span is None:
@@ -1844,12 +1852,11 @@ class Checker:
         index = matched[0]
         return 'hit', entries[index].value, index, query_bytes
 
-    def intern_put_no_allocation(self, state: State, args: list[Value]) -> bool:
-        if len(args) < 3 or state.merges or args[0].poison or args[0].initialization != 'definite' or len(args[0].tokens) != 1:
+    def key_table_put_fits(self, state: State, args: list[Value], policy: TablePolicy | None) -> bool:
+        if policy is None or len(args) < 3 or state.merges or args[0].poison or args[0].initialization != 'definite' or len(args[0].tokens) != 1:
             return False
         receiver = next(iter(args[0].tokens))
-        if (not receiver.region.startswith('stack:') or receiver.region.endswith(SUMMARY)
-                or state.kind.get(receiver.region) != 'stack' or receiver.path != (('field', 3),)
+        if (not key_table_receiver(receiver) or state.kind.get(receiver.region) != 'stack'
                 or receiver.region in state.status or receiver.region in state.uncertain):
             return False
         key = frozenset({(receiver.region, receiver.path)})
@@ -1858,7 +1865,7 @@ class Checker:
             return False
         table = next(iter(summary.tables))
         stored = load_cell(state.memory, receiver.region, receiver.path)
-        if (stored.constant != 'intern-table-storage' or stored.initialization != 'definite' or len(stored.tokens) != 1
+        if (stored.constant != KEY_TABLE_STORAGE or stored.initialization != 'definite' or len(stored.tokens) != 1
                 or {t.region for t in stored.tokens} != summary.tables or next(iter(stored.tokens)).path
                 or state.kind.get(table) != 'heap' or state.extent.get(table) != 'many' or table.endswith(SUMMARY)
                 or table in state.status or table in state.uncertain):
@@ -1872,24 +1879,25 @@ class Checker:
         if summary.table_shape is None:
             return False
         buckets, used = summary.table_shape
-        if (type(buckets) is not int or buckets < 8 or buckets >= 1 << 64 or buckets & (buckets - 1)
-                or type(used) is not int or not 0 <= used <= buckets // 8 * 7):
+        if (type(buckets) is not int or buckets == 0 or buckets >= 1 << 64 or not policy.reachable(buckets)
+                or type(used) is not int or not 0 <= used <= policy.capacity(buckets)):
             return False
         if (live_byte_span(state, args[2]) is None or summary.entries is None or len(summary.entries) != used
                 or any(live_byte_span(state, Value(frozenset({entry.token}) if entry.token is not None else frozenset(),
                                                   length=entry.length)) is None for entry in summary.entries)):
             return False
-        match, _, _, _ = self.intern_key_comparison(state, args[2], summary.entries)
-        return match == 'hit' or used < buckets // 8 * 7
+        match, _, _, _ = self.key_table_comparison(state, args[2], summary.entries)
+        return match == 'hit' or used < policy.capacity(buckets)
 
-    def intern_table_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
+    def key_table_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value],
+                         policy: TablePolicy | None = None) -> Value:
         if (not args or len(args[0].tokens) != 1 or args[0].poison or
                 args[0].initialization != 'definite' or state.merges):
-            self.unknown('intern-table-receiver')
+            self.unknown('key-table-receiver')
             return Value(poison=True)
         receiver = next(iter(args[0].tokens))
-        if not receiver.region.startswith('stack:') or receiver.region.endswith(SUMMARY) or receiver.path != (('field', 3),):
-            self.unknown('intern-table-receiver')
+        if not key_table_receiver(receiver):
+            self.unknown('key-table-receiver')
             return Value(poison=True)
         map_key = frozenset([(receiver.region, receiver.path)])
         summary = state.maps.get(map_key)
@@ -1899,39 +1907,39 @@ class Checker:
             if (stored.poison or len(fields) != 6 or any(f.poison or f.initialization != 'definite' for f in fields)
                     or any(f.length != 'zero' for f in fields[:3])
                     or any(type(f.constant) is not int or f.constant != 0 for f in fields[3:5])):
-                self.unknown('intern-table-initialization')
+                self.unknown('key-table-initialization')
                 return Value(poison=True)
-        elif (stored.constant != 'intern-table-storage' or len(summary.tables) != 1
+        elif (stored.constant != KEY_TABLE_STORAGE or len(summary.tables) != 1
               or {t.region for t in stored.tokens} != summary.tables
               or any(r in state.status or r in state.uncertain for r in summary.tables)):
-            self.unknown('intern-table-storage')
+            self.unknown('key-table-storage')
             return Value(poison=True)
-        if effect != 'swiss-get':
+        if effect != 'key-table-get':
             provider = allocation_provider(args[1]) if len(args) > 1 else None
             if (provider is None or provider.path or state.kind.get(provider.region) not in ('stack', 'heap', 'global')
                     or provider.region in state.status or provider.region in state.uncertain
                     or (summary and any(state.owner.get(r) != frozenset({provider.region})
                                         or state.allocation_providers.get(r) != provider for r in summary.tables))):
-                self.unknown('intern-table-allocator')
+                self.unknown('key-table-allocator')
                 return Value(poison=True)
-        if effect != 'swiss-deinit':
-            key = args[1 if effect == 'swiss-get' else 2]
+        if effect != 'key-table-deinit':
+            key = args[1 if effect == 'key-table-get' else 2]
             if key.poison or key.initialization != 'definite' or (not key.tokens and key.length != 'zero'):
-                self.unknown('intern-key-provenance')
+                self.unknown('key-table-key-provenance')
                 return Value(poison=True)
-            if effect == 'swiss-put' and summary:
+            if effect == 'key-table-put' and summary:
                 for token in summary.keys:
                     self.use(state, Value(frozenset([token])))
         entries = () if summary is None else summary.entries
-        comparison = self.intern_key_comparison(state, key, entries) if effect != 'swiss-deinit' else None
-        value = self.swiss_effect(state, node, frame, effect, args)
-        if effect == 'swiss-get' and comparison is not None:
+        comparison = self.key_table_comparison(state, key, entries) if effect != 'key-table-deinit' else None
+        value = self.key_table_storage_effect(state, node, frame, effect, args)
+        if effect == 'key-table-get' and comparison is not None:
             match, found, _, _ = comparison
             if match == 'miss':
                 return Value(constant=False)
             if match == 'hit' and found is not None:
                 return Value(constant=found)
-        if effect == 'swiss-put':
+        if effect == 'key-table-put':
             current = state.maps[map_key]
             if summary is None:
                 for table in current.tables:
@@ -1942,7 +1950,7 @@ class Checker:
             if summary is None:
                 match = 'miss'
             if match == 'unknown':
-                self.unknown('intern-key-insertion')
+                self.unknown('key-table-insertion')
                 current.entries = None
             elif match == 'hit':
                 current.keys = summary.keys if summary is not None else frozenset()
@@ -1956,33 +1964,32 @@ class Checker:
                 scalar = args[3].constant if len(args) > 3 and not args[3].poison and args[3].initialization == 'definite' else None
                 scalar = scalar if type(scalar) is int and 0 <= scalar < 1 << 32 else None
                 token = next(iter(key.tokens)) if key.tokens else None
-                current.entries = entries + (InternEntry(token, key.length, scalar, query_bytes),)
-            if (type(buckets) is not int or type(used) is not int or buckets < 0 or buckets >= 1 << 64
-                    or (buckets != 0 and (buckets < 8 or buckets & (buckets - 1)))
-                    or not 0 <= used <= buckets // 8 * 7):
+                current.entries = entries + (KeyEntry(token, key.length, scalar, query_bytes),)
+            if (policy is None or type(buckets) is not int or type(used) is not int or buckets < 0 or buckets >= 1 << 64
+                    or not policy.reachable(buckets) or not 0 <= used <= policy.capacity(buckets)):
                 buckets, used = None, None
             elif match == 'miss':
-                if used == buckets // 8 * 7:
-                    buckets = 8 if buckets == 0 else buckets * 2
+                if used == policy.capacity(buckets):
+                    buckets = policy.grown(buckets)
                 if buckets >= 1 << 64:
                     buckets, used = None, None
                 else:
                     used += 1
             elif match == 'unknown':
-                if used == buckets // 8 * 7:
+                if used == policy.capacity(buckets):
                     buckets = None
                 used = None
             tables = current.tables
-            stamp = Value(frozenset(Token(r, (), state.loc) for r in tables), constant='intern-table-storage', poison=True)
+            stamp = Value(frozenset(Token(r, (), state.loc) for r in tables), constant=KEY_TABLE_STORAGE, poison=True)
             retained_entries = current.entries
             self.memory_store(state, args[0], stamp)
             current.entries = retained_entries
             current.table_shape = (buckets, used) if buckets is not None and used is not None else None
-        elif effect == 'swiss-deinit':
+        elif effect == 'key-table-deinit':
             self.memory_store(state, args[0], Value(poison=True, initialization='partial'))
         return value
 
-    def swiss_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
+    def key_table_storage_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
         if not args or not args[0].tokens or args[0].poison:
             self.unknown('unknown-provenance')
             for arg in args:
@@ -1991,7 +1998,7 @@ class Checker:
         map_key = frozenset((token.region, token.path) for token in args[0].tokens)
         summary = state.maps.get(map_key, MapSummary())
         handle = args[1] if len(args) > 1 else Value(poison=True)
-        if effect == 'swiss-get':
+        if effect == 'key-table-get':
             key = args[1] if len(args) > 1 else Value(poison=True)
             self.use(state, args[0])
             self.use(state, key)
@@ -2000,7 +2007,7 @@ class Checker:
             for token in summary.keys:
                 self.use(state, Value(frozenset([token])))
             return Value()
-        if effect == 'swiss-put':
+        if effect == 'key-table-put':
             key = args[2] if len(args) > 2 else Value(poison=True)
             if key.poison or not key.tokens:
                 self.unknown('unknown-provenance')
@@ -2025,75 +2032,6 @@ class Checker:
         for table in summary.tables:
             self.free(state, Value(frozenset([Token(table, (), state.loc)])), handle, 'many', state.loc)
         state.maps.pop(map_key, None)
-        return Value()
-
-    def btree_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> Value:
-        def unsupported(reason: str) -> Value:
-            self.unknown('btree-' + reason)
-            return Value(poison=True)
-
-        if not args or args[0].poison or len(args[0].tokens) != 1 or state.merges:
-            return unsupported('receiver')
-        receiver = args[0]
-        tree = self.memory_load(state, receiver)
-        if tree.poison or len(tree.fields) != 7:
-            return unsupported('shape')
-        used, root, stability, *_ = tree.fields
-        token = next(iter(receiver.tokens))
-
-        if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
-            return unsupported('receiver')
-
-        def store_tree_fields(used: Value, root: Value, prefix: Value, lowest: Value, highest: Value):
-            self.memory_store(state, receiver, aggregate((used, root, stability, prefix, lowest, highest, tree.fields[6])))
-
-        if len(stability.fields) != 1:
-            return unsupported('lock-depth')
-        lock_state = stability.fields[0].constant
-        locks = 0 if lock_state == '.unlocked' else lock_state
-        if type(locks) is not int or locks < 0:
-            return unsupported('lock-depth')
-        if effect != 'btree-get' and locks:
-            return unsupported('locked-mutation')
-
-        if used.constant == 0 and (root.constant is False or isinstance(root.constant, NullPointer)):
-            if effect in ('btree-get', 'btree-clear'):
-                return Value(constant=False) if effect == 'btree-get' else Value()
-            key = args[2].constant
-            owners = handle_regions(args[1])
-            if type(key) is not int or not owners or args[1].poison:
-                return unsupported('insertion')
-            region = fresh(state, 'btree-leaf:' + frame + ':' + node.number)
-            state.kind[region] = 'heap'
-            state.owner[region] = owners
-            state.extent[region] = 'one'
-            write_cell(state.memory, region, (('field', 0),), Value(constant=key))
-            write_cell(state.memory, region, (('field', 1),), args[3])
-            leaf = Value(frozenset({Token(region, (), state.loc)}))
-            store_tree_fields(Value(constant=1), leaf, Value(), Value(constant=key), Value(constant=key))
-            return Value()
-
-        if used.constant != 1 or root.poison or len(root.tokens) != 1:
-            return unsupported('shape')
-        leaf = next(iter(root.tokens))
-        if not leaf.region.startswith('btree-leaf:') or leaf.region.endswith(SUMMARY) or leaf.path:
-            return unsupported('leaf')
-        self.use(state, root)
-        if leaf.region in state.status:
-            return Value(poison=True)
-        if effect == 'btree-get':
-            key = args[1].constant
-            stored_key = read_cell(state.memory, leaf.region, (('field', 0),)).constant
-            if type(key) is not int or type(stored_key) is not int:
-                return unsupported('key')
-            if key != stored_key:
-                return Value(constant=False)
-            return Value(frozenset({Token(leaf.region, (('field', 1),), state.loc, frame + ':' + node.number)}))
-        if effect != 'btree-clear':
-            return unsupported('multi-entry-mutation')
-        self.free(state, root, args[1], 'one', state.loc)
-        store_tree_fields(Value(constant=0), Value(constant=False), Value(constant=0),
-                          Value(constant=False), Value(constant=False))
         return Value()
 
     def sqlite_effect(self, state: State, node: Instruction, frame: str, effect: str, args: list[Value]) -> list[tuple[State, Value]]:
@@ -2394,20 +2332,16 @@ class Checker:
     def contract_observe(self, call: ContractCall) -> list[tuple[State, Value]]:
         return call.done(Value())
 
-    def contract_swiss(self, call: ContractCall) -> list[tuple[State, Value]]:
+    def contract_key_table(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
         if node.operands is not None:
-            no_allocation = effect == 'swiss-put' and self.intern_put_no_allocation(state, args)
-            value = self.intern_table_effect(state, node, frame, effect, args)
+            no_allocation = effect == 'key-table-put' and self.key_table_put_fits(state, args, call.policy)
+            value = self.key_table_effect(state, node, frame, effect, args, call.policy)
             if no_allocation and call.failure is not None and not value.poison:
                 call.failure = None
                 value = dataclasses.replace(value, exit_kind='success')
             return call.done(value)
-        return call.done(self.swiss_effect(state, node, frame, effect, args))
-
-    def contract_btree(self, call: ContractCall) -> list[tuple[State, Value]]:
-        state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
-        return call.done(self.btree_effect(state, node, frame, effect, args))
+        return call.done(self.key_table_storage_effect(state, node, frame, effect, args))
 
     def contract_sqlite(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
@@ -2499,7 +2433,8 @@ class Checker:
             self.contracts.add(identity)
             self.contract_instances.add(name)
             failure = clone_state(state) if effect in FALLIBLE_EFFECTS and error_union_call(node) else None
-            return CONTRACT_EFFECTS[effect](self, ContractCall(state, node, args, frame, callee, effect, failure))
+            policy = contract.table_policy if isinstance(contract, BoundContract) else None
+            return CONTRACT_EFFECTS[effect](self, ContractCall(state, node, args, frame, callee, effect, failure, policy))
         for argument in args:
             for marker, slot in state.arena_slots.items():
                 if (slot is not None and not (isinstance(argument.constant, AllocatorHandle) and argument.constant.marker == marker)
@@ -2554,7 +2489,7 @@ class Checker:
 
     def allocator_handle_result(self, callee: Function, receiver_type: str | None, receiver: Value, state: State, result: Value) -> Value:
         reviewed_fixture = self.corpus is not None and self.corpus.reviewed_fixtures
-        if receiver_type != DEBUG_ALLOCATOR_RECEIVER and not (reviewed_fixture and receiver_type == RETAINED_DEBUG_ALLOCATOR_RECEIVER):
+        if receiver_type not in (DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER):
             return result
         if (len(result.fields) != 2 or result.poison or result.initialization != 'definite' or len(receiver.tokens) != 1
                 or receiver.poison or receiver.initialization != 'definite' or result.fields[0].tokens != receiver.tokens):
@@ -2571,12 +2506,15 @@ class Checker:
         return dataclasses.replace(result, constant=CallbackAllocatorHandle(callee.name, marker, callbacks=table.fields))
 
     def anchored_location(self, node: Instruction) -> Location:
+        return self.anchored(instruction_location(node))
+
+    def anchored(self, location: Location) -> Location:
         if self.anchors.isdisjoint(self.active):
-            return instruction_location(node)
+            return location
         for depth in range(1, len(self.active)):
             if self.active[depth] in self.anchors:
                 return instruction_location(self.call_sites[depth - 1])
-        return instruction_location(node)
+        return location
 
     def interface_field(self, projection: Instruction) -> tuple[Interface, InterfaceField] | None:
         index = field_index(projection)
@@ -2856,7 +2794,7 @@ class Checker:
             self.interpreted_instances.add(fn.name)
             value = state.env[summary.parameter]
             for step in summary.path:
-                state.loc = step.location
+                state.loc = self.anchored(step.location)
                 if isinstance(step, ReadThrough):
                     value = self.typed_load(state, value, step.result_type)
                 else:
@@ -2895,7 +2833,7 @@ class Checker:
             for current in states:
                 if not self.visit():
                     return []
-                current.loc = instruction_location(site)
+                current.loc = self.anchored_location(site)
                 current.assumptions.pop(site.number, None)
                 if isinstance(effect, CallEffect):
                     arguments = [self.value(current, operand) for operand in effect.arguments]
@@ -2930,7 +2868,7 @@ class Checker:
             if not self.visit():
                 continue
             state.assumptions.pop(guard.branch.number, None)
-            state.loc = instruction_location(guard.branch)
+            state.loc = self.anchored_location(guard.branch)
             for index, seed in self.branch_states(state, guard.branch, guard.predicate, frame):
                 if not self.visit():
                     continue
@@ -3386,7 +3324,10 @@ class Checker:
                                       array=(base.array[0], base.array[1], 'slice') if supported and base.array is not None else None)
         elif tag == 'slice_ptr' and node.operands is not None:
             base = get(len(operands) - 1)
-            if base.length == 'zero' and not base.tokens:
+            if (base.length == 'zero' and not base.tokens and not base.poison and base.initialization == 'definite'
+                    and node.result_type is not None and node.result_type.startswith('[*]')):
+                out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
+            elif base.length == 'zero' and not base.tokens:
                 self.unknown('unknown-provenance')
                 out = Value(poison=True)
             else:
@@ -3674,6 +3615,9 @@ class Checker:
                 or (isinstance(operands[2], Operand) and operands[2].kind == 'constant' and operands[2].value == 0)
             )
             destination = get(0)
+            if (node.operands is not None and len(node.operands) == 2 and destination.length == 'zero'
+                    and not destination.poison and destination.initialization == 'definite'):
+                zero_length = True
             source_bytes = None
             destination_span = None
             if node.operands is not None and not zero_length:
@@ -3693,7 +3637,7 @@ class Checker:
                 self.unknown('unknown-provenance')
             if not zero_length:
                 update = self.word_write(state, destination, get(1)) if (node.operands is not None
-                    and tag in ('memset', 'memset_safe') and self.source_type(operands[1]) == 'u16') else None
+                    and tag in ('memset', 'memset_safe') and len(operands) > 1 and self.source_type(operands[1]) == 'u16') else None
                 self.invalidate_raw_storage(state, destination)
                 self.use(state, destination, write=True)
                 if update:
@@ -3766,6 +3710,11 @@ class Checker:
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+            offset = get(2) if node.operands is not None and len(node.operands) == 2 else Value(poison=True)
+            if (base.tokens and not base.poison and base.initialization == 'definite' and type(offset.constant) is int
+                    and offset.constant == 0 and not offset.poison and offset.initialization == 'definite'
+                    and not offset.tokens and not offset.fields):
+                out = dataclasses.replace(base, length='unknown', array=None)
             if tag == 'ptr_add' and base.poison and node.operands and len(node.operands) == 2:
                 index = get(2)
                 if (type(index.constant) is int and index.constant == 0 and not index.poison
@@ -4009,10 +3958,9 @@ class Checker:
         array = array_pointer_type(node.result_type)
         if (array and array[1] == 'u16' and array[0] <= 64 and self.active
                 and not base.poison and base.initialization == 'definite' and len(base.tokens) == 1):
-            source = self.dispatch.body(self.active[-1]).source(node)
             parent, = base.tokens
-            if (source and source.tag == 'alloc' and not parent.path and state.kind.get(parent.region) == 'stack'
-                    and projected.constant is None):
+            if (not parent.path and not parent.region.endswith(SUMMARY) and state.kind.get(parent.region) in ('stack', 'heap')
+                    and (projected.constant is None or isinstance(projected.constant, ProjectedField))):
                 token, = projected.tokens
                 projected.constant = WordRange(token.path, array[0], 0, array[0])
         return projected
@@ -4136,12 +4084,9 @@ CONTRACT_EFFECTS = {
     'panic': Checker.contract_read_arguments,
     'reads': Checker.contract_reads,
     'observe': Checker.contract_observe,
-    'swiss-get': Checker.contract_swiss,
-    'swiss-put': Checker.contract_swiss,
-    'swiss-deinit': Checker.contract_swiss,
-    'btree-get': Checker.contract_btree,
-    'btree-put': Checker.contract_btree,
-    'btree-clear': Checker.contract_btree,
+    'key-table-get': Checker.contract_key_table,
+    'key-table-put': Checker.contract_key_table,
+    'key-table-deinit': Checker.contract_key_table,
     'sqlite-open': Checker.contract_sqlite,
     'sqlite-prepare': Checker.contract_sqlite,
     'sqlite-close': Checker.contract_sqlite,
@@ -4151,7 +4096,6 @@ CONTRACT_EFFECTS = {
     'sqlite-parameter-name': Checker.contract_sqlite,
     'sqlite-column': Checker.contract_sqlite,
     'list-byte-append': Checker.contract_byte_list,
-    'list-byte-deinit': Checker.contract_byte_list,
     'intern-names-grow': Checker.contract_intern_list,
     'intern-names-push': Checker.contract_intern_list,
     'intern-names-pop': Checker.contract_intern_list,
@@ -4824,13 +4768,17 @@ def merge_into(target: State, other: State):
 
 
 def merge_states(states: list[State], site: str) -> State:
+    # The merged state keeps the control flow its alternatives share: a merge of
+    # alternatives that branch out of a block must still skip the code up to
+    # the block's end. Every join groups alternatives by flow before merging.
+    if any(state.flow != states[0].flow for state in states[1:]):
+        raise ValueError('merge_states requires alternatives with one control flow')
     status, uncertain = join_status(states)
     merged = clone_state(states[0])
     for other in states[1:]:
         merge_into(merged, other)
     merged.status = status
     merged.uncertain = uncertain
-    merged.flow = ''
     merged.result = union(state.result for state in states)
     merged.merges = frozenset(set().union(*(state.merges for state in states)) | {site})
     return merged
@@ -4880,7 +4828,7 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
 
 
 FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
-                              'swiss-put', 'btree-put', 'sqlite-open', 'sqlite-prepare',
+                              'key-table-put', 'sqlite-open', 'sqlite-prepare',
                               'sqlite-column'))
 
 
@@ -4891,9 +4839,6 @@ def error_union_call(node: Instruction) -> bool:
     return '!' in signature.rsplit(') ', 1)[-1]
 
 
-TYPE_PREFIX_TAGS = frozenset(('load', 'bit_cast', 'intcast', 'int_cast', 'int_cast_safe', 'trunc', 'struct_field_ptr', 'ptr_elem_ptr',
-                              'slice_elem_ptr', 'aggregate_init', 'slice', 'ptr_add', 'ptr_sub',
-                              'ptr_slice_ptr_ptr', 'ptr_slice_len_ptr'))
 SOURCE_TAGS = frozenset(('alloc', 'ret_ptr', 'load', 'store', 'store_safe', 'ptr_elem_val', 'slice_elem_val',
                          'call', 'call_never_tail', 'call_always_tail', 'call_never_inline', 'ret_load',
                          'memcpy', 'memmove', 'memset', 'memset_safe'))

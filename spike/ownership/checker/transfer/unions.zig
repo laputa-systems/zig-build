@@ -29,7 +29,7 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
         .is_named_enum_value => return namedEnumValue(c, state, position, ops),
         .tag_name => return scalars.scalar(c, state, ops, tag, c.body.resultType(position)),
         .union_init => {
-            if (ops.len() == 0) return c.portMissing(.@"reference-raises");
+            std.debug.assert(ops.len() != 0);
             return operands_.get(c, state, ops, ops.len() - 1);
         },
         else => unreachable,
@@ -47,7 +47,7 @@ fn setTag(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Opera
     if (field) |union_field| if (union_field.index < control.region_limit and pointer.tokens.len == 1 and !pointer.poison and
         pointer.initialization == .definite and real.len != 0)
     {
-        if (real.len < 2) return c.portMissing(.@"reference-raises");
+        std.debug.assert(real.len >= 2);
         if (real[1].value == .constant) {
             const token = pointer.tokens[0];
             const literal = real[1];

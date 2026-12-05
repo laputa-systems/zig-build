@@ -3,6 +3,8 @@ import hashlib
 import json
 from collections.abc import Iterator, Sequence
 
+from structured import FIELD_TAGS, OPERAND_ARITY, TYPE_PREFIX_TAGS
+
 type Json = None | bool | int | float | str | list['Json'] | dict[str, 'Json']
 type Path = tuple[str | int, ...]
 
@@ -31,6 +33,7 @@ STRINGS = [
     'error_trace_bookkeeping', 'call', 'call_frobnicate', 'br', 'repeat', 'try', 'arg', 'alloc', 'switch_br',
     'bit_cast', 'struct_field_ptr', 'struct_field_ptr_index_2', 'field_parent_ptr', 'errunion_payload_ptr_set',
     'cmp_vector', 'reduce', 'cmpxchg_weak', 'set_union_tag', 'agg_field_val', 'err_return_trace', 'call_never_tail',
+    'struct_field_ptr_index_4', 'struct_field_ptr_index_', 'load', 'ptr_cast',
     'ret', '\ud800', '\udc00\ud800', '\U0001f600', 'x\ny', '"\\', 'header', 'func', 'complete',
     'unsupported_identity', 'zig-ownership-export',
 ]
@@ -376,10 +379,45 @@ def structural_mutants() -> Iterator[tuple[str, bytes]]:
         yield f'v17/aggregate-depth:{depth}', finish([*lines[:3], record_line(record), *lines[4:]])
 
 
+ARITY_VERSIONS = (4, 17)
+TAG_FIELDS: dict[str, tuple[int, str, Json]] = {
+    'switch_br': (8, 'switch_cases', None), 'bit_cast': (8, 'integer_cast', None), 'bit_cast_safe': (8, 'integer_cast', None),
+    **{tag: (10, 'field_origin', None) for tag in FIELD_TAGS},
+    'errunion_payload_ptr_set': (12, 'payload_fields', None), 'cmp_vector': (13, 'vector_operation', 'lt'),
+    'reduce': (13, 'vector_operation', 'Add'), 'cmpxchg_strong': (15, 'atomic_order', {'success': 'seq_cst', 'failure': 'acquire'}),
+    'cmpxchg_weak': (15, 'atomic_order', {'success': 'seq_cst', 'failure': 'acquire'}),
+    'set_union_tag': (17, 'union_field', None), 'agg_field_val': (17, 'union_member', None),
+}
+
+
+def arity_mutants() -> Iterator[tuple[str, bytes]]:
+    """Every tag with an operand arity, with too few operands, exactly enough,
+    one unsupported operand, and a leading type operand where the tag takes
+    one; the readers must agree on each, and on the arity reason."""
+    for version in ARITY_VERSIONS:
+        for tag, minimum in sorted(OPERAND_ARITY.items()):
+            reference: Json = {'ref': 0}
+            lists = {'none': [], 'short': [reference] * (minimum - 1), 'exact': [reference] * minimum,
+                     'opaque': [{'unsupported': 'instruction'}]}
+            if tag in TYPE_PREFIX_TAGS:
+                lists['typed-short'] = [{'type': 'u8'}, *[reference] * (minimum - 1)]
+                lists['typed-exact'] = [{'type': 'u8'}, *[reference] * minimum]
+            for name, operands in lists.items():
+                body = [inst(version, 0, 'alloc', result_type='*u8', gated=(14, 'alignment_bytes', 8)),
+                        inst(version, 1, tag, operands, result_type='*u8', gated=TAG_FIELDS.get(tag)),
+                        inst(version, 2, 'ret', [{'constant': None, 'type': 'void'}])]
+                record: dict[str, Json] = {'kind': 'func', 'id': FUNCTION_A, 'decl': 'root:main.zig::main',
+                                           'file': 'main.zig', 'body': body}
+                if version >= 7:
+                    record['binding'] = None
+                yield f'v{version}/arity:{tag}:{name}', finish([record_line(header(version)), record_line(record)])
+
+
 def mutants() -> Iterator[tuple[str, bytes]]:
     for version in VERSIONS:
         yield f'v{version}/base', base_export(version)
     yield from structural_mutants()
     yield from version_mutants()
+    yield from arity_mutants()
     for version in NODE_MUTANT_VERSIONS:
         yield from node_mutants(version, strings=version in TEXT_MUTANT_VERSIONS)

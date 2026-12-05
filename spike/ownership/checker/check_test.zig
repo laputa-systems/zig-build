@@ -60,20 +60,12 @@ const raising_export =
     \\{"kind":"complete","functions":2,"sha256":"3cbcbe4562e3d1e5d677a890980039c8dd860abfb65c6d60d4c8b54ff7c5f74c"}
 ++ "\n";
 
-test "a pointer cast or a store without operands ends the root where the reference raises" {
+test "the reader rejects a pointer cast or a store without operands" {
     var input: std.Io.Reader = .fixed(raising_export);
     var diagnostic: jsonl.Diagnostic = .{};
-    var export_facts = try jsonl.read(testing.allocator, &input, &diagnostic);
-    defer export_facts.deinit();
-    var tables = try value.Tables.init(testing.allocator, &export_facts);
-    defer tables.deinit();
-    var run = control.Checker.init(testing.allocator, &tables, .{}, null);
-    defer run.deinit();
-    for (0..export_facts.functions.len) |root| {
-        const result = try run.check(@intCast(root));
-        try testing.expectEqual(@as(usize, 1), result.unproven.len);
-        try testing.expectEqualStrings("port-missing:reference-raises", result.unproven[0]);
-    }
+    try testing.expectError(error.InvalidExport, jsonl.read(testing.allocator, &input, &diagnostic));
+    try testing.expectEqual(jsonl.Reason.operand_arity, diagnostic.reason);
+    try testing.expectEqual(@as(u64, 2), diagnostic.line);
 }
 
 /// Checks every root of a synthetic parity export and compares the result
@@ -163,4 +155,13 @@ const function_tables_results =
 
 test "the synthetic function_tables roots check as the reference does" {
     try expectFixtureResults(@embedFile("parity/fixtures/function-tables.jsonl"), function_tables_results);
+}
+
+const merged_flow_results =
+    \\{"alternatives":6,"contract_instances":[],"contracts":[],"discharged":[],"function":"a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7","interpreted_instance_count":1,"interpreted_instances":["a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"],"iterations":0,"merges":["branch:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:11:br:9"],"missing":[],"reached_instances":["a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7"],"requirements":[["live","param:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:0",[],[]],["live","param:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:4",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["merged-alternatives:branch:a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7:11:br:9"],"unresolved":[],"verdict":"unproven","violations":[],"visits":36}
+    \\{"alternatives":5,"contract_instances":[],"contracts":[],"discharged":[],"function":"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2","interpreted_instance_count":1,"interpreted_instances":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],"iterations":32,"merges":["loop:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2:40:exit:br:39"],"missing":[],"reached_instances":["b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"],"requirements":[["live","param:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2:0",[],[]]],"trusted_instance_count":0,"trusted_only_instance_count":0,"trusted_only_instances":[],"unproven":["budget:loop"],"unresolved":[],"verdict":"unproven","violations":[],"visits":2444}
+++ "\n";
+
+test "the synthetic merged-flow roots check as the reference does" {
+    try expectFixtureResults(@embedFile("parity/fixtures/merged-flow.jsonl"), merged_flow_results);
 }

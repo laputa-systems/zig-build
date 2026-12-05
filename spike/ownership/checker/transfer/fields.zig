@@ -163,7 +163,7 @@ fn aggregateInit(c: *Checker, state: *State, ops: Operands) Error!*const Value {
 
 fn aggregateField(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Operands) Error!*const Value {
     const base = try operands_.get(c, state, ops, 0);
-    if (ops.len() == 0) return c.portMissing(.@"reference-raises");
+    std.debug.assert(ops.len() != 0);
     const index: ?usize = switch (ops.at(ops.len() - 1)) {
         .real => |field| switch (field.value) {
             .constant => |constant| switch (constant) {

@@ -308,7 +308,7 @@ fn copyAliasCheck(c: *Checker, state: *State, position: u32, node: Body.Node, ou
         for (sides) |side| {
             if (side.tokens.len != 1 or side.poison or side.initialization != .definite) return out;
         }
-        if (sides.len != 2) return c.portMissing(.@"reference-raises");
+        std.debug.assert(sides.len == 2);
         return value_.make(c.arena, .{ .constant = .{ .pointer_order = .{ .left = sides[0].tokens[0].region, .right = sides[1].tokens[0].region } } });
     }
     const pattern = copyAliasPattern(c, position) orelse return out;

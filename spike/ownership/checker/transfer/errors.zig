@@ -58,10 +58,10 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
     }
 }
 
-/// get(len(operands) - 1), which raises IndexError in the reference when
-/// there is no operand.
+/// get(len(operands) - 1). Asserts an operand: the export reader rejects an
+/// instruction without the operands OPERAND_ARITY gives its tag.
 fn last(c: *Checker, state: *State, ops: Operands) Error!*const Value {
-    if (ops.len() == 0) return c.portMissing(.@"reference-raises");
+    std.debug.assert(ops.len() != 0);
     return operands_.get(c, state, ops, ops.len() - 1);
 }
 

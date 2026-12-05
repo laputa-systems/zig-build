@@ -1,46 +1,10 @@
 {
-  "contracts": [
+  "span_anchors": [
     {
-      "declaration": {
-        "source": "dep/stdx:btree/map.zig",
-        "qualified_name": "btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }).getPtr",
-        "declaration_sha256": "646e434f43f359de70eca25c6226c71332147c0da2d47eb5b1c33f72fdbeab30",
-        "source_sha256": "46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce"
-      },
+      "source": "dep/stdx:btree/map.zig",
+      "source_sha256": "46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce",
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (*const btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }), u32) ?*u32"
-      ],
-      "effect": "btree-get",
-      "reason": "reviewed single-leaf B-tree lifetime effect"
-    },
-    {
-      "declaration": {
-        "source": "dep/stdx:btree/map.zig",
-        "qualified_name": "btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }).put",
-        "declaration_sha256": "d9e515aa72eca11b2988d40b9f6d1bdfbb34d82f54e5a16fae1def84eb1d7fe3",
-        "source_sha256": "46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (*btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }), mem.Allocator, u32, u32) @typeInfo(@typeInfo(@TypeOf(btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }).put)).@\"fn\".return_type.?).error_union.error_set!void"
-      ],
-      "effect": "btree-put",
-      "reason": "reviewed single-leaf B-tree lifetime effect"
-    },
-    {
-      "declaration": {
-        "source": "dep/stdx:btree/map.zig",
-        "qualified_name": "btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }).clearAndFree",
-        "declaration_sha256": "9105362faefde5342e9e367ae12ec3236017b65848dab9dec88a76d73f121cd5",
-        "source_sha256": "46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (*btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null }), mem.Allocator) void"
-      ],
-      "effect": "btree-clear",
-      "reason": "reviewed single-leaf B-tree lifetime effect"
+      "reason": "reviewed library file interpreted from its bodies; a finding inside it reports the client call that entered the file"
     }
   ]
 }

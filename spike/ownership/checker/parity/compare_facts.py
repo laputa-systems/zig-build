@@ -21,6 +21,9 @@ from structured import InvalidExport, read_export
 
 READER_SOURCE = Path(__file__).resolve().parents[1] / 'facts' / 'jsonl.zig'
 MUTANT_BATCH = 200
+# Zig rejection reasons and the text of the matching reference rejection: a
+# mutant both readers reject must name the reason on both sides or on neither.
+MATCHED_REASONS = {'operand_arity': 'requires at least', 'field_pointer_tag': 'no field pointer tag'}
 
 
 @dataclass(frozen=True)
@@ -120,6 +123,13 @@ def zig_reason(outcome: Outcome) -> str | None:
     return match[1] if outcome.verdict == 'reject' and match else None
 
 
+def reasons_disagree(python: Outcome, zig: Outcome) -> bool:
+    if python.verdict != 'reject' or zig.verdict != 'reject':
+        return False
+    reason = zig_reason(zig)
+    return any((reason == name) != (text in python.detail) for name, text in MATCHED_REASONS.items())
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description='Compare the Zig facts reader with the reference reader.')
     parser.add_argument('--exports', nargs='+', required=True, type=Path, help='directories searched for *.jsonl exports')
@@ -149,7 +159,8 @@ def main(argv: list[str]) -> int:
             shutil.rmtree(directory)
 
     disagreements = [(name, python, zig) for name, python, zig in outcomes
-                     if python.verdict != zig.verdict or python.detail != zig.detail and python.verdict == 'accept']
+                     if python.verdict != zig.verdict or python.detail != zig.detail and python.verdict == 'accept'
+                     or reasons_disagree(python, zig)]
     python_rejects = sum(python.verdict == 'reject' for _, python, _ in outcomes)
     python_crashes = [(name, python) for name, python, _ in outcomes if python.detail.startswith('raises ')]
     zig_rejects = sum(zig.verdict == 'reject' for _, _, zig in outcomes)

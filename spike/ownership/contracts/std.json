@@ -176,8 +176,7 @@
         "fn (*heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = true, .retain_metadata = true, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 })) heap.Check"
       ],
       "effect": "allocator-deinit",
-      "reason": "reviewed allocator backing teardown",
-      "capability": "reviewed_fixtures"
+      "reason": "reviewed allocator backing teardown"
     },
     {
       "declaration": {
@@ -192,21 +191,6 @@
       ],
       "effect": "list-byte-append",
       "reason": "reviewed u8 list append on x86_64",
-      "capability": "reviewed_fixtures"
-    },
-    {
-      "declaration": {
-        "source": "std:array_list.zig",
-        "qualified_name": "array_list.Aligned(u8,null).deinit",
-        "declaration_sha256": "a0f29d3f204653eb5641691a5966e17534ab53e72e1dbfc7e7e6a60a739fcd97",
-        "source_sha256": "28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (*array_list.Aligned(u8,null), mem.Allocator) void"
-      ],
-      "effect": "list-byte-deinit",
-      "reason": "reviewed u8 list deinit on x86_64",
       "capability": "reviewed_fixtures"
     }
   ]

@@ -562,7 +562,6 @@ pub const Checker = struct {
         const join_model: Join = .{ .tables = c.tables, .arena = c.arena };
         const merged = try join_model.mergeStates(ordered, name);
         try c.traceSelect(site, states.len, 1);
-        if (states[0].flow == .br) return c.portMissing(.@"merged-flow");
         return c.single(merged);
     }
 
@@ -733,7 +732,6 @@ pub const Checker = struct {
             .store, .store_safe => {
                 const address = try operands_.get(c, state, ops, 0);
                 const stored = try operands_.get(c, state, ops, 1);
-                if (real.len == 0) return c.portMissing(.@"reference-raises");
                 const records_words = memory.recordsWords(c, state, real, address, stored);
                 var store_type: ?[]const u8 = if (real.len == 2) casts.sourceType(c, .{ .real = real[1] }) else null;
                 if (store_type) |name| if (name.len != 0) {

@@ -69,7 +69,7 @@ runs:
       run: |
         gh api -H 'Accept: application/vnd.github.raw+json' "repos/laputa-systems/llvm-prebuilt-musl/contents/docker/build.Dockerfile?ref=$PRODUCER" > source/.work/tmp/build.Dockerfile
         docker build -f source/.work/tmp/build.Dockerfile -t zig-build-producer source/.work/tmp
-        printf 'FROM zig-build-producer\nRUN apk add --no-cache curl=8.23.0-r0\n' |
+        printf 'FROM zig-build-producer\nADD --checksum=sha256:720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub /etc/apk/keys/stuff-078fd572.rsa.pub\nRUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community curl=8.23.0-r0\n' |
           docker build -t zig-build-linux -
         cd source
         docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" \

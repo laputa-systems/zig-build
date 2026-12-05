@@ -8,7 +8,7 @@ from pathlib import Path
 def load_producer_revision(path: Path) -> str | None:
     document: object = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
-        raise ValueError("qualified.lock.json must contain an object")
+        raise ValueError("qualified.lock.json must contain an object")  # noqa: TRY004 - JSON shape, not an argument type
     revision: object = document.get("producer_revision")
     if revision is None or revision == "":
         return None

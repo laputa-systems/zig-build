@@ -56,10 +56,10 @@
     },
     {
       "name": "laputa-buildlib",
-      "version": "0.3.2",
-      "url": "https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.3.2-py3-none-any.whl",
-      "sha256": "fb42251cc9ba6c9dd74e1d1050e66bde2571de8307e27be40cb66f026ef92024",
-      "size": 33576,
+      "version": "0.9.0",
+      "url": "https://pypi.17166969.xyz/current/wheels/laputa_buildlib-0.9.0-py3-none-any.whl",
+      "sha256": "e5fe20d55d867b87eb21272ea2a51527d3d1b5b233dc1813ccb1f3aaa75e20f0",
+      "size": 45151,
       "role": "build",
       "license": "Apache-2.0",
       "purpose": "Shared lock validation, downloads, and owned-tool acquisition."

@@ -24,9 +24,9 @@ def stage2(build: Path) -> tuple[Path, dict[str, str]]:
     fields = subprocess.check_output(
         [
             "jaq", "-er", "--arg", "sha256", actual,
-            "select(.schema_version == 1 and .build.stage == \"stage2\" and .compiler_sha256 == $sha256) "
-            "| [.upstream.version, .host.target, .downstream.revision, .downstream.sources_lock_sha256, "
-            ".build_id, .compiler_sha256, (.downstream.dirty | tostring)] | @tsv",
+            ("select(.schema_version == 1 and .build.stage == \"stage2\" and .compiler_sha256 == $sha256) "
+             "| [.upstream.version, .host.target, .downstream.revision, .downstream.sources_lock_sha256, "
+             ".build_id, .compiler_sha256, (.downstream.dirty | tostring)] | @tsv"),
             identity,
         ],
         text=True,
@@ -107,11 +107,11 @@ def verify(
             "--arg", "revision", identity["revision"], "--arg", "source_lock", identity["source_lock"],
             "--arg", "compiler_sha256", identity["compiler_sha256"],
             "--argjson", "size", str(size),
-            "select(.schema_version == 1 and .product == \"zig\" and .target == $target "
-            "and .version == $version and .packaged_stage == \"stage2\" "
-            "and .source_revision == $revision and .sources_lock_sha256 == $source_lock "
-            "and .compiler_sha256 == $compiler_sha256 "
-            "and .build_id == $build_id and .sha256 == $sha256 and .size == $size)",
+            ("select(.schema_version == 1 and .product == \"zig\" and .target == $target "
+             "and .version == $version and .packaged_stage == \"stage2\" "
+             "and .source_revision == $revision and .sources_lock_sha256 == $source_lock "
+             "and .compiler_sha256 == $compiler_sha256 "
+             "and .build_id == $build_id and .sha256 == $sha256 and .size == $size)"),
             manifest,
         ],
         stdout=subprocess.DEVNULL,

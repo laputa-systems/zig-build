@@ -144,7 +144,7 @@ def verify_macho_dependencies(compiler: Path, env: dict[str, str]) -> None:
     check_macho_dependencies(output)
 
 
-def write_json(path: Path, data: dict[str, object]) -> None:
+def write_json[T](path: Path, data: dict[str, T]) -> None:
     with NamedTemporaryFile(mode="w", encoding="utf-8", prefix=f".{path.name}.", dir=path.parent, delete=False) as output:
         temporary = Path(output.name)
         try:

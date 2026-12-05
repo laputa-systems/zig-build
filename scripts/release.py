@@ -64,7 +64,7 @@ def assemble(dist: Path, lock_path: Path) -> None:
         manifest_path = dist / (archive.name.removesuffix(".tar.xz") + ".manifest.json")
         manifest = json.loads(manifest_path.read_text())
         if not isinstance(manifest, dict):
-            raise ValueError(f"{manifest_path.name}: invalid manifest")
+            raise ValueError(f"{manifest_path.name}: invalid manifest")  # noqa: TRY004 - JSON shape, not an argument type
         version = manifest.get("version")
         if (not isinstance(version, str) or
             release.archive_name("zig", version, entry["target"]) != archive.name or

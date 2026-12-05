@@ -111,6 +111,28 @@ sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixture
 sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --compiler "$OWNERSHIP_ZIG" --bpoz "$BPOZ" --check
 ```
 
+### Capture and replay the matrices
+
+The exports depend only on the compiler and the sources, so a checker change can be qualified without the compiler. Capture each matrix once on the host that has the compiler. `--capture` runs the normal gate and also keeps every export zstd-compressed in a new directory, with a `manifest.json` written only when the run completes. A failed or interrupted capture removes the directory. The fixture capture is about 7 GB of raw exports before compression.
+
+```sh
+mkdir -p .work/capture
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixtures --compiler "$OWNERSHIP_ZIG" --capture .work/capture/fixtures --check > .work/capture/fixtures.jsonl
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --compiler "$OWNERSHIP_ZIG" --bpoz "$BPOZ" --capture .work/capture/clients --check > .work/capture/clients.jsonl
+```
+
+Copy the capture directories to any host with this checkout and replay them. Replay needs neither the compiler nor the BPOZ checkout. `--jobs` runs that many checker processes at once, and the output order stays the serial order.
+
+```sh
+mkdir -p .work/replay
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py fixtures --replay .work/capture/fixtures --jobs 8 --check > .work/replay/fixtures.jsonl
+sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients --replay .work/capture/clients --jobs 8 --check > .work/replay/clients.jsonl
+```
+
+Replay prints the same records as a compiler run, so the usual comparison of case, strip, mode verdicts and each root's verdict and violations applies to its output unchanged. The records differ in three fields. They omit `export_seconds` and `export_peak_rss_bytes`, because replay does not export; the manifest keeps the captured values as `captured_export_seconds` and `captured_export_peak_rss_bytes`. They add `capture_manifest_sha256`. `--case` selects one captured case and `--check` keeps its meaning.
+
+Replay checks the capture before it checks any case, and stops with exit 1 on the first problem. A capture fails replay when its manifest is missing, it was captured from the other corpus kind, a case of the current corpus is absent from it, it holds a case the corpus no longer has, a fixture or client source changed since the capture, or it pins a different BPOZ revision. Each export is decompressed and must match its manifest SHA-256 before it is checked. Its header must also name the captured compiler. The checker gets the same corpus capabilities as in a compiler run.
+
 ### Compiler producer bring-up
 
 The experimental compiler patches live in [patches/o4](patches/o4). The textual AIR recipe above applies only the top-level patch. For a compiler producer build, start from the pinned Zig 0.17.1 source archive and apply both directories in numbered order. The traversal switch `--ownership-probe` writes explicitly incomplete diagnostic JSON to stderr. The structured reader rejects that stream. The probe and the canonical encoder have separate output paths.

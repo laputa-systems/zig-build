@@ -1140,6 +1140,28 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIsNone(structured_contract(dataclasses.replace(fn, **change), 'void', {}))
             self.assertIsNone(structured_contract(fn, 'u8', {}))
 
+    def test_pointer_barrier_rejects_mismatched_instantiation_and_body(self):
+        digest = '9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e'
+        binding = DefinitionBinding('mem.doNotOptimizeAway', 'fn (**u8) void', digest)
+
+        def barrier(parameter, store_operands, cast_operand):
+            body = [Instruction('0', 'arg', '', [], operands=(), result_type=parameter),
+                    Instruction('1', 'alloc', '', [], result_type='*' + parameter),
+                    Instruction('2', 'store_safe', '', [], operands=store_operands),
+                    Instruction('3', 'ptr_cast', '', [], operands=(Operand('ref', cast_operand),)),
+                    Instruction('4', 'assembly', '', []),
+                    Instruction('5', 'ret_safe', '', [], operands=(Operand('constant', None, 'void'),))]
+            return Function('barrier', [], body, declaration='std:mem.zig::@182998',
+                            binding=binding, target='x86_64-linux.5.10...7.2-musl')
+
+        stored = (Operand('ref', '1'), Operand('ref', '0'))
+        self.assertEqual(structured_contract(barrier('**u8', stored, '1'), 'void', {})[1], 'observe')
+        for candidate in (barrier('*heap.ArenaAllocator', stored, '1'),
+                          barrier('**u8', (Operand('ref', '0'), Operand('ref', '1')), '1'),
+                          barrier('**u8', stored, '0'),
+                          dataclasses.replace(barrier('**u8', stored, '1'), unsupported_identity=True)):
+            self.assertIsNone(structured_contract(candidate, 'void', {}))
+
     def test_arena_contracts_require_exact_source_and_signature(self):
         bindings = (
             (1050, ('*heap.ArenaAllocator',), 'mem.Allocator', 'allocator-handle'),

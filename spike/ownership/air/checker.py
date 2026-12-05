@@ -3598,7 +3598,7 @@ class Checker:
                 if token.region.startswith('stack:' + frame + ':'):
                     self.violation(state, 'R3', token.borrow, state.loc, state.loc)
             for (region, _), value in state.memory.items():
-                if region.startswith(('global:', 'param:')):
+                if region.startswith(('global:', 'param:')) or outlives_frame(state, region, frame):
                     for token in value.tokens:
                         if token.region.startswith('stack:' + frame + ':'):
                             self.violation(state, 'R3', token.borrow, state.loc, state.loc)
@@ -4616,6 +4616,12 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
     state.byte_regions.difference_update(unreachable)
     state.uncertain.difference_update(unreachable)
     state.suspended = {token: at for token, at in state.suspended.items() if token.region not in unreachable}
+
+
+def outlives_frame(state: State, region: str, frame: str) -> bool:
+    """A live stack region of a caller frame: storage that a callee interpreted in its caller's state can reach and that outlives the callee's return."""
+    return (state.kind.get(region) == 'stack' and not region.startswith(frame_stack(frame))
+            and (region not in state.status or region in state.uncertain))
 
 
 def discard_frame(memory: Memory, frame: str):

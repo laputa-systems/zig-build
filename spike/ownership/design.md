@@ -569,7 +569,7 @@ The existing textual AIR prototype writes one JSON record per checked function w
 | copies/slice_valid | accepted | same | B cr ds | accepted | |
 | disjoint/dynamic_index_unproven | unproven | Rh P(`elem(?)`) T A memset | B al fr dn | unproven | Strict mode adds `possible-overlap` at `r.* += 1` (20:5). Both modes retain `unknown-provenance`. The `dn` contract discharges its own call effect. |
 | disjoint/fields_valid | accepted | Rs P(field 0/1) T A | B | accepted | Disjoint field paths |
-| escape/callback_context_invalid | rejected | Rs M C(set: `(*arg0).p := stack`) Esc | B | rejected | Rejected in `set` (R3); main's `consume(ctx.p)` also sees `Dead`. Callback is comptime-known |
+| escape/callback_context_invalid | rejected | Rs M C(set: `(*arg0).p := stack`) Esc | B | rejected | Rejected in `set` (R3). The `main` root is rejected with the same R3, because the interpreted `set` stores its local into a live region of the calling frame. Callback is comptime-known |
 | escape/callback_context_valid | accepted | Rh Rs M C(set: `(*arg0).p := arg1`) A | B cr ds | accepted | |
 | escape/stack_free_invalid | rejected | Rs R2 | B ds | rejected | `destroy(&local)`: stack region is not a heap child |
 | escape/stack_free_valid | accepted | Rh | B cr ds | accepted | |

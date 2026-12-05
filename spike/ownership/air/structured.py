@@ -37,23 +37,30 @@ def _arity(minimum: int, tags: str) -> dict[str, int]:
 # table in checker/facts/tags.zig, and test_operand_arity.py compares them.
 OPERAND_ARITY: dict[str, int] = {
     **_arity(1, '''abs addrspace_cast array_to_slice array_to_vector atomic_load bit_cast bit_cast_safe bit_reverse
-                bool_not byte_swap clz cmp_lte_errors_len cond_br ctz error_cast error_from_int error_name
-                error_set_has_value errunion_payload_ptr_set fpext get_union_tag int_cast int_cast_safe int_from_bool
-                int_from_error int_from_ptr intcast is_err is_err_ptr is_named_enum_value is_non_err is_non_err_ptr
-                is_non_null is_non_null_ptr is_null is_null_ptr load loop_switch_br not optional_payload
-                optional_payload_ptr optional_payload_ptr_set popcount ptr_cast ptr_from_int ptr_slice_len_ptr
-                ptr_slice_ptr_ptr reduce repeat ret ret_load ret_safe set_err_return_trace shuffle_one slice_len
-                slice_ptr splat struct_field_ptr_index_0 struct_field_ptr_index_1 struct_field_ptr_index_2
-                struct_field_ptr_index_3 switch_br switch_dispatch tag_name trunc try try_cold try_ptr union_init
-                unwrap_errunion_err unwrap_errunion_err_ptr unwrap_errunion_payload unwrap_errunion_payload_ptr
+                bool_not byte_swap c_va_arg c_va_copy c_va_end ceil clz cmp_lte_errors_len cond_br cos ctz
+                error_cast error_from_int error_name error_set_has_value errunion_payload_ptr_set exp exp2
+                float_from_int floor fpext fptrunc get_union_tag int_cast int_cast_safe int_from_bool int_from_error
+                int_from_float int_from_float_optimized int_from_float_optimized_safe int_from_float_safe
+                int_from_ptr intcast is_err is_err_ptr is_named_enum_value is_non_err is_non_err_ptr is_non_null
+                is_non_null_ptr is_null is_null_ptr load log log10 log2 loop_switch_br neg neg_optimized not
+                optional_payload optional_payload_ptr optional_payload_ptr_set popcount prefetch ptr_cast
+                ptr_from_int ptr_slice_len_ptr ptr_slice_ptr_ptr reduce reduce_optimized repeat ret ret_load
+                ret_safe round runtime_nav_ptr set_err_return_trace shuffle_one sin slice_len slice_ptr splat sqrt
+                struct_field_ptr_index_0 struct_field_ptr_index_1 struct_field_ptr_index_2 struct_field_ptr_index_3
+                switch_br tag_name tan trunc trunc_float try try_cold try_ptr union_from_enum unwrap_errunion_err
+                unwrap_errunion_err_ptr unwrap_errunion_payload unwrap_errunion_payload_ptr wasm_memory_grow
                 wrap_errunion_err wrap_errunion_payload wrap_optional'''),
-    **_arity(2, '''add add_safe add_sat add_with_overflow add_wrap agg_field_val array_elem_val atomic_rmw
-                atomic_store_monotonic atomic_store_release atomic_store_seq_cst atomic_store_unordered bit_and bit_or br
-                cmp_eq cmp_gt cmp_gte cmp_lt cmp_lte cmp_neq cmp_vector div div_exact div_floor div_trunc field_parent_ptr
-                legalize_vec_elem_val max memcpy memmove memset memset_safe min mod mul mul_safe mul_with_overflow
-                mul_wrap ptr_add ptr_elem_ptr ptr_elem_val ptr_sub rem set_union_tag shl shl_exact shl_sat
-                shl_with_overflow shr shr_exact shuffle_two slice slice_elem_ptr slice_elem_val store store_safe
-                struct_field_ptr struct_field_val sub sub_safe sub_sat sub_with_overflow sub_wrap xor'''),
+    **_arity(2, '''add add_optimized add_safe add_sat add_with_overflow add_wrap agg_field_val array_elem_val
+                atomic_rmw atomic_store_monotonic atomic_store_release atomic_store_seq_cst atomic_store_unordered
+                bit_and bit_or br cmp_eq cmp_eq_optimized cmp_gt cmp_gt_optimized cmp_gte cmp_gte_optimized cmp_lt
+                cmp_lt_optimized cmp_lte cmp_lte_optimized cmp_neq cmp_neq_optimized cmp_vector cmp_vector_optimized
+                div div_ceil div_ceil_optimized div_exact div_exact_optimized div_float div_float_optimized
+                div_floor div_floor_optimized div_trunc div_trunc_optimized field_parent_ptr legalize_vec_elem_val
+                max memcpy memmove memset memset_safe min mod mod_optimized mul mul_optimized mul_safe mul_sat
+                mul_with_overflow mul_wrap ptr_add ptr_elem_ptr ptr_elem_val ptr_sub rem rem_optimized set_union_tag
+                shl shl_exact shl_sat shl_with_overflow shr shr_exact shuffle_two slice slice_elem_ptr
+                slice_elem_val spirv_runtime_array_len store store_safe struct_field_ptr struct_field_val sub
+                sub_optimized sub_safe sub_sat sub_with_overflow sub_wrap switch_dispatch union_init xor'''),
     **_arity(3, 'cmpxchg_strong cmpxchg_weak legalize_vec_store_elem mul_add select'),
 }
 

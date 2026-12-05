@@ -429,7 +429,7 @@ class StructuredTests(unittest.TestCase):
             return self.parse([dict(HEADER, version=version), dict(FUNC, binding=None, body=[node]), FOOTER])[FUNCTION_ID][0].body[0]
 
         dispatch = dict(NODE, index=1, tag='switch_dispatch', operands=[{'ref': 0}, {'constant': 1, 'type': 'u8'}])
-        loop = dict(NODE, tag='loop_switch_br', operands=[{'constant': 0, 'type': 'u8'}], arms=[[dispatch], [dict(NODE, index=2)]],
+        loop = dict(NODE, tag='loop_switch_br', operands=[{'constant': 0, 'type': 'u8'}], arms=[[dispatch], [dict(RET, index=2)]],
                     switch_cases=[[0]])
         reduce = dict(NODE, tag='reduce_optimized', operands=[{'constant': 0, 'type': 'f32'}], vector_operation='Add')
         compare = dict(NODE, tag='cmp_vector_optimized', operands=[{'constant': 0, 'type': 'f32'}] * 2, vector_operation='lt')
@@ -440,7 +440,7 @@ class StructuredTests(unittest.TestCase):
                    (18, {k: v for k, v in loop.items() if k != 'switch_cases'}),
                    (18, dict(loop, operands=[])), (18, dict(reduce, vector_operation='lt')),
                    (18, dict(compare, vector_operation='Add')), (18, dict(compare, operands=[])),
-                   (18, dict(loop, arms=[[dict(dispatch, operands=[{'constant': 1, 'type': 'u8'}])], [dict(NODE, index=2)]]))]
+                   (18, dict(loop, arms=[[dict(dispatch, operands=[{'constant': 1, 'type': 'u8'}])], [dict(RET, index=2)]]))]
         for version, node in invalid:
             with self.subTest(version=version, node=node), self.assertRaises(ValueError):
                 read(version, node)

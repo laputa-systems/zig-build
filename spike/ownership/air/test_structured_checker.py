@@ -1038,6 +1038,61 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.instruction(full, node, 'caller', 1)
         self.assertIn('budget:regions', checker.unproven)
 
+    def check_counted_split(self, effects: str) -> dict:
+        # for (0..3) |_| { if (flag.*) A else B } over an allocation made before the loop and
+        # released after it. A and B differ, so each iteration ends in two back-edge states.
+        source = SourceLocation('split.zig', 2, 5)
+        ref = lambda number: Operand('ref', str(number))
+        void = Operand('constant', None, 'void')
+        def node(number, tag, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type, source=source)
+        destroy = lambda number: node(number, 'call', (Operand('function', DESTROY_ID), ref(0), ref(11)))
+        store = lambda number, value: node(number, 'store', (ref(11), Operand('constant', value, 'u8')))
+        arms = {'valid': ([store(30, 1)], [store(31, 2)]),
+                'double-free': ([destroy(30)], [store(31, 2)]),
+                'use-after-free': ([node(32, 'load', (ref(11),), 'u8'), destroy(30)], [store(31, 2)])}[effects]
+        taken, other = arms
+        loop = node(21, 'loop', arms=([node(22, 'load', (ref(20),), 'usize'),
+            node(23, 'block', arms=([node(24, 'bit_cast', (ref(22),), 'u64'),
+                node(25, 'cmp_lt', (ref(24), Operand('constant', 3, 'u64')), 'bool'),
+                node(26, 'cond_br', (ref(25),), arms=([node(27, 'load', (ref(1),), 'bool'),
+                    node(28, 'cond_br', (ref(27),), arms=([*taken, node(33, 'br', (ref(23), void))],
+                                                          [*other, node(34, 'br', (ref(23), void))]))],
+                    [node(35, 'br', (ref(19), void))]))],)),
+            node(36, 'add', (ref(22), Operand('constant', 1, 'usize')), 'usize'),
+            node(37, 'store_safe', (ref(20), ref(36))), node(38, 'repeat', (ref(21),))],))
+        failure = node(12, 'ret', (void,))
+        body = [node(0, 'arg', result_type='mem.Allocator'), node(1, 'arg', result_type='*bool'),
+                node(10, 'call', (Operand('function', CREATE_ID), ref(0)), 'error{OutOfMemory}!*u8'),
+                node(11, 'try', (ref(10),), '*u8', arms=([failure],)),
+                store(13, 0),
+                node(20, 'alloc', result_type='*usize'), node(14, 'store_safe', (ref(20), Operand('constant', 0, 'usize'))),
+                node(19, 'block', arms=([loop],)),
+                *([destroy(40)] if effects == 'valid' else []),
+                node(41, 'ret', (void,))]
+        functions = {
+            ROOT_ID: [Function(ROOT_ID, [], body, 'root:split.zig::split', 'split.zig')],
+            CREATE_ID: [Function(CREATE_ID, [], create_body(), 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR,
+                                 target='x86_64-linux.5.10...7.2-musl')],
+            DESTROY_ID: [Function(DESTROY_ID, [], destroy_body(), 'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig', ALLOCATOR,
+                                  target='x86_64-linux.5.10...7.2-musl')],
+        }
+        return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_counted_loop_carries_every_back_edge_state(self):
+        # Reproducer: a counted loop whose body branches ended on budget:loop after its first iteration.
+        result = self.check_counted_split('valid')
+        self.assertEqual(result['verdict'], 'accepted', result['unproven'])
+        self.assertEqual(result['iterations'], 4)
+
+    def test_counted_loop_finds_a_release_repeated_in_a_later_iteration(self):
+        for effects, rule in (('double-free', 'R2'), ('use-after-free', 'R1')):
+            with self.subTest(effects=effects):
+                result = self.check_counted_split(effects)
+                self.assertEqual(result['verdict'], 'rejected', result['unproven'])
+                self.assertIn(rule, {violation[0] for violation in result['violations']})
+                self.assertNotIn('budget:loop', result['unproven'])
+
     def check_row_loop(self, shape: str) -> Checker:
         # A function over two prepared statements: an optional first step, then
         # while (try stmt.step()) |row| { ... }, the reviewed sqlite-step contract creating a fresh row each time.

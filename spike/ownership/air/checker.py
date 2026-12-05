@@ -3546,12 +3546,9 @@ class Checker:
                 if not backedges:
                     break
                 if limit is not None:
-                    if len(backedges) != 1:
-                        self.unknown('budget:loop')
-                        break
                     if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
                         self.bound_returns(frame)
-                    head = backedges
+                    head = self.select(backedges, site)
                     continue
                 if iteration == 0 and len(produced) == len(backedges) == 1:
                     head = backedges

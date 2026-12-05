@@ -31,6 +31,18 @@ For diagnosis, `make build-stage1` with the same arguments builds only stage 1. 
 
 Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts with freshly extracted and patched source, a fresh CMake build, and independent local and global Zig caches. Both stages use the same SDK and build flags. Stage 2 is the packaging input.
 
+## CPU floor
+
+Both stages build for the fleet CPU floor, set per target in `NATIVE_TARGETS` in `scripts/build.py`. Zig names a CPU as a model plus features, so `-Dcpu` uses Zig's spelling of the same floor that Clang spells with `-march` or `-mcpu`:
+
+| Target | Zig `-Dcpu` | Clang flags for the C++ bridge |
+| --- | --- | --- |
+| `x86_64-unknown-linux-musl` | `x86_64_v3+adx+aes+pclmul` | `-march=x86-64-v3 -madx -maes -mpclmul` |
+| `aarch64-unknown-linux-musl` | `generic+aes+sha2` | `-march=armv8-a+crypto` |
+| `aarch64-apple-darwin` | `apple_m1` | `-mcpu=apple-m1` |
+
+Zig's `crypto` feature on AArch64 is `aes` plus `sha2`, as Clang's `+crypto` is on Armv8.0-A. CMake receives the same Zig CPU as `ZIG_TARGET_MCPU`, but the build runs only its `zigcpp` target, which does not read it. LLVM, Clang, LLD, libc++ and zlib arrive prebuilt from the LLVM producer, which sets their CPU flags. Stage 1 runs only on the build host, which meets the floor.
+
 With the owned musl SDK, the compiler evaluates `f32` `@exp` and `@log` at compile time using Zig's compiler-rt implementations. This preserves official 0.17.1 rounding where musl's `expf` or `logf` differs from the Zig runtime. The C++ bridge uses the SDK's libm.
 
 The build prints a scratch directory that holds each executable, build log, and receipt. The receipt lists each builder and output digest, the producer commit, SDK archive digests, and CMake's static link inputs. A local producer build has no release tag. The build checks each executable's version, ELF interpreter, and dynamic dependencies before it writes the receipt.

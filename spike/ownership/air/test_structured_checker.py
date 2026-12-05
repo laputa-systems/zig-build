@@ -1650,6 +1650,68 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIn('unsupported:err_return_trace', run(False)['unproven'])
         self.assertTrue(run(True, dangling=True).violations)
 
+    def check_parameter_allocator(self, operations: tuple[tuple[str, int], ...]):
+        source = SourceLocation('helper.zig', 2, 5)
+
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+
+        body = [node(0, 'arg', result_type='mem.Allocator'), node(1, 'arg', result_type='mem.Allocator'),
+                node(2, 'arg', result_type='*u8'),
+                node(4, 'aggregate_init', (Operand('constant', None, 'type'), Operand('ref', '2'),
+                                           Operand('constant', None, '*const mem.Allocator.VTable')), 'mem.Allocator')]
+        allocation = None
+        for index, (operation, allocator) in enumerate(operations, start=10):
+            if operation == 'create':
+                body.append(node(index, 'call', (Operand('function', CREATE_ID), Operand('ref', str(allocator))),
+                                 'error{OutOfMemory}!*u8'))
+                failure = Instruction(str(index + 200), 'ret', '', [], operands=(Operand('constant', None, 'void'),), source=source)
+                body.append(Instruction(str(index + 100), 'try', '', [[failure]], operands=(Operand('ref', str(index)),),
+                                        source=source, result_type='*u8'))
+                allocation = str(index + 100)
+            else:
+                target = allocation if operation == 'destroy-new' else '2'
+                body.append(node(index, 'call', (Operand('function', DESTROY_ID), Operand('ref', str(allocator)),
+                                                 Operand('ref', target)), 'void'))
+        body.append(node(99, 'ret', (Operand('constant', None, 'void'),)))
+        unsupported = node(9, 'unparsed', (Operand('unsupported', 'callee body'),))
+        functions = {
+            ROOT_ID: [Function(ROOT_ID, [], body, 'root:helper.zig::take', 'helper.zig')],
+            CREATE_ID: [Function(CREATE_ID, [], [node(0, 'arg', result_type='mem.Allocator'), unsupported],
+                                 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR_SOURCE)],
+            DESTROY_ID: [Function(DESTROY_ID, [], [node(0, 'arg', result_type='mem.Allocator'),
+                                                   node(1, 'arg', result_type='*u8'), unsupported],
+                                  'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig', ALLOCATOR_SOURCE)],
+        }
+        return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_parameter_allocator_frees_through_the_interface_contract(self):
+        result = self.check_parameter_allocator((('destroy', 0),))
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['contract_instances'], [DESTROY_ID])
+        self.assertIn(('free-capable', f'param:{ROOT_ID}:2', (), (f'param:{ROOT_ID}:0',)), result['requirements'])
+        self.assertIn(('allocator-interface', f'param:{ROOT_ID}:0', (), ()), result['requirements'])
+
+    def test_parameter_allocator_frees_its_own_allocation(self):
+        result = self.check_parameter_allocator((('create', 0), ('destroy-new', 0)))
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['contract_instances'], [CREATE_ID, DESTROY_ID])
+        self.assertEqual(result['requirements'], [('allocator-interface', f'param:{ROOT_ID}:0', (), ())])
+
+    def test_parameter_allocator_double_free_is_rejected(self):
+        result = self.check_parameter_allocator((('create', 0), ('destroy-new', 0), ('destroy-new', 0)))
+        self.assertEqual(result['verdict'], 'rejected')
+
+    def test_allocator_built_over_a_parameter_context_stays_unproven(self):
+        result = self.check_parameter_allocator((('create', 4), ('destroy-new', 4)))
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertEqual(result['contract_instances'], [])
+        self.assertNotIn('allocator-interface', [requirement[0] for requirement in result['requirements']])
+
+    def test_parameter_allocator_identity_separates_parameters(self):
+        result = self.check_parameter_allocator((('create', 0), ('destroy-new', 1)))
+        self.assertNotEqual(result['verdict'], 'accepted')
+
     def test_shared_transfers_keep_cross_file_locations_and_trust(self):
         valid = self.check_allocation(stale=False)
         self.assertEqual(valid['verdict'], 'accepted')

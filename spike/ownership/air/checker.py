@@ -217,6 +217,17 @@ def allocation_provider(handle: Value) -> AllocationProvider | None:
     return AllocationProvider(handle.constant.constructor, token.region, token.path)
 
 
+def interface_provider(handle: Value) -> AllocationProvider | None:
+    provider = allocation_provider(handle)
+    if (provider is not None or handle.constant is not None or handle.fields or handle.poison
+            or handle.initialization != 'definite' or len(handle.tokens) != 1):
+        return provider
+    token, = handle.tokens
+    if not token.region.startswith('param:') or token.path:
+        return None
+    return AllocationProvider(ALLOCATOR_INTERFACE, token.region, ())
+
+
 @dataclasses.dataclass
 class MapSummary:
     keys: frozenset[Token] = frozenset()
@@ -1524,7 +1535,7 @@ class Checker:
                 continue
             elif len(state.owner[token.region]) != 1 or len(handle_regions(handle)) != 1:
                 self.unknown('possible-allocator-mismatch')
-            elif token.region in state.allocation_providers and state.allocation_providers[token.region] != allocation_provider(handle):
+            elif token.region in state.allocation_providers and state.allocation_providers[token.region] != interface_provider(handle):
                 self.unknown('unproven-allocation-provider')
                 continue
             elif state.extent.get(token.region) != extent:
@@ -1973,9 +1984,11 @@ class Checker:
             )
             if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
                                              'allocate-byte-slice', 'free-byte-slice'):
-                handle = args[0] if args else None
-                if handle is None or allocation_provider(handle) is None:
+                provider = interface_provider(args[0]) if args else None
+                if provider is None:
                     contract = None
+                elif provider.constructor == ALLOCATOR_INTERFACE:
+                    self.requirements.add(('allocator-interface', provider.region, (), ()))
             if contract is None and self.corpus is not None and self.corpus.intern_pool and self.active:
                 caller = self.functions[self.active[-1]][0]
                 parameters = tuple(arg.result_type for arg in callee.body if arg.tag == 'arg')
@@ -2019,7 +2032,7 @@ class Checker:
                 region = fresh(state, 'heap:' + frame + ':' + node.number)
                 state.kind[region] = 'heap'
                 state.byte_regions.add(region)
-                state.allocation_providers[region] = allocation_provider(args[0])
+                state.allocation_providers[region] = interface_provider(args[0])
                 state.owner[region] = (handle_regions(args[0]) if args and not args[0].poison
                                        and args[0].initialization == 'definite' else frozenset())
                 if not state.owner[region]:
@@ -2053,7 +2066,7 @@ class Checker:
                 if byte_type(node.text if node.operands is None else node.result_type or ''):
                     state.byte_regions.add(region)
                 if node.operands is not None:
-                    state.allocation_providers[region] = allocation_provider(args[0])
+                    state.allocation_providers[region] = interface_provider(args[0])
                 state.owner[region] = handle_regions(args[0]) if args else frozenset()
                 if not state.owner[region]:
                     self.unknown('allocator-handle')
@@ -3395,6 +3408,7 @@ type Memory = dict[tuple[str, Path], Value]
 
 
 SUMMARY = '#0'
+ALLOCATOR_INTERFACE = 'allocator-interface'
 MANY: Literal['many'] = 'many'
 CURRENT = 2
 POINTER_BYTES = 8

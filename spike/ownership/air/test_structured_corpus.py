@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import io
 import shutil
@@ -15,7 +16,7 @@ from unittest.mock import patch
 
 from parser import Function
 from compression import zstd
-from structured_corpus import Interrupted, MANIFEST, TARGET, TARGET_ARGUMENT, CorpusCapability, check_export, compile_export, fixture_inventory, measured_corpus_check, measured_process, replay, run, select_roots
+from structured_corpus import Interrupted, MANIFEST, TARGET, TARGET_ARGUMENT, CorpusCapability, check_export, corpus_capability, compile_export, fixture_inventory, measured_corpus_check, measured_process, replay, run, select_roots
 
 
 class StructuredCorpusTests(unittest.TestCase):
@@ -93,9 +94,7 @@ class StructuredCorpusTests(unittest.TestCase):
                 output.write_bytes(b'facts')
                 return output, 1.0, 42
             def check_fake(_export, _compiler, _source, _client, _strip, capability, output, _errors):
-                self.assertTrue(capability.print_safe)
                 self.assertTrue(capability.reviewed_fixtures)
-                self.assertFalse(capability.sqlite)
                 output.write_text(json.dumps(['digest', ['identity'], {'default': {'verdict': 'accepted', 'records': [record], 'check_seconds': 0.1}}, 3]))
                 return 0.2, 55
             with patch('structured_corpus.SPIKE', root), patch('pathlib.Path.glob', return_value=[source] * 48), patch('structured_corpus.PRINT_FIXTURE_INVENTORY', digest), patch('structured_corpus.compile_export', side_effect=compile_fake), patch('structured_corpus.measured_corpus_check', side_effect=check_fake), redirect_stdout(io.StringIO()):
@@ -132,7 +131,7 @@ class StructuredCorpusTests(unittest.TestCase):
                 os.killpg(pid, 0)
 
     def test_interrupted_corpus_worker_is_killed_and_reaped(self):
-        capability = CorpusCapability('digest', print_safe=True)
+        capability = CorpusCapability('digest', reviewed_fixtures=True)
         with patch('structured_corpus.os.fork', return_value=123), patch('capped_process.os.wait4', side_effect=Interrupted(signal.SIGINT)), patch('capped_process.os.killpg') as kill, patch('capped_process.os.waitpid') as wait:
             with self.assertRaises(Interrupted):
                 measured_corpus_check(Path('export'), 'compiler', Path('source'), False, False,
@@ -151,7 +150,8 @@ class StructuredCorpusTests(unittest.TestCase):
                 output.write_bytes(b'facts')
                 return output, 1.0, 42
             def check_fake(_export, _digest, _source, client, _strip, capability, output, _errors):
-                self.assertTrue(client and capability.print_safe)
+                self.assertTrue(client)
+                self.assertEqual((capability.reviewed_fixtures, capability.intern_pool), (False, False))
                 def record(verdict):
                     return {'verdict': verdict, 'records': [{'verdict': verdict, 'violations': [], 'unproven': [], 'contracts': []}], 'check_seconds': 0.1}
                 output.write_text(json.dumps(['digest', ['identity'], {'strict': record('rejected'), 'default': record('accepted')}, 3]))
@@ -163,7 +163,17 @@ class StructuredCorpusTests(unittest.TestCase):
                 self.assertIsNone(modes['strict']['expected'])
                 self.assertEqual(modes['default']['expected'], 'accepted')
 
-    def test_client_checks_both_modes_and_sqlite_follows_dependencies(self):
+    def test_corpus_capability_depends_only_on_the_reviewed_inventory(self):
+        for kind in ('fixtures', 'clients'):
+            for modules in ([], ['sqlite'], ['sqlite', 'stdx']):
+                with self.subTest(kind=kind, modules=modules):
+                    self.assertIsNone(corpus_capability('d', kind, 'intern_growth_valid', modules, False))
+                    capability = corpus_capability('d', kind, 'intern_growth_valid', modules, True)
+                    self.assertEqual(dataclasses.asdict(capability),
+                                     {'export_digest': 'd', 'reviewed_fixtures': kind == 'fixtures',
+                                      'intern_pool': kind == 'clients' and 'stdx' in modules})
+
+    def test_client_checks_both_modes_with_the_capability_it_is_given(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / 'main.zig'
@@ -182,8 +192,8 @@ class StructuredCorpusTests(unittest.TestCase):
                     check_export(export, 'a' * 64, source, True, False, True)
                 with self.assertRaisesRegex(ValueError, 'capability'):
                     check_export(export, 'a' * 64, source, True, False, CorpusCapability('other'))
-                check_export(export, 'a' * 64, source, True, False, CorpusCapability('digest', sqlite=True))
-                self.assertTrue(checker.call_args.kwargs['corpus'].sqlite)
+                check_export(export, 'a' * 64, source, True, False, CorpusCapability('digest', intern_pool=True))
+                self.assertTrue(checker.call_args.kwargs['corpus'].intern_pool)
                 for field, value in (('target', 'x86_64-linux'), ('optimize', 'release_fast')):
                     bad = dict(metadata, **{field: value})
                     export.write_text(json.dumps(bad) + '\n')
@@ -296,7 +306,7 @@ class CaptureReplayTests(unittest.TestCase):
         self.assertEqual({row[2]['default'][0] for row in comparable(replayed)}, {'accepted', 'rejected'})
         self.assertTrue(any(row[2]['strict'][1][0][1] for row in comparable(replayed)))
         self.assertEqual(self.replay_capabilities, self.full_capabilities)
-        self.assertTrue(all(capability.reviewed_fixtures and capability.print_safe for capability in self.replay_capabilities.values()))
+        self.assertTrue(all(capability.reviewed_fixtures for capability in self.replay_capabilities.values()))
         for live_line, replay_line in zip(live.splitlines(), replayed.splitlines()):
             live_row, replay_row = json.loads(live_line), json.loads(replay_line)
             self.assertNotIn('export_seconds', replay_row)
@@ -443,7 +453,7 @@ class CaptureReplayTests(unittest.TestCase):
     def test_worker_checks_with_the_capability_it_is_given(self):
         export = self.work / 'facts.jsonl'
         export.write_bytes(b'facts\n')
-        capability = CorpusCapability('d' * 64, True, print_safe=True, default_panic=True, intern_pool=True)
+        capability = CorpusCapability('d' * 64, intern_pool=True)
         stop = threading.Event()
         def worker(argv, output, errors, cwd, check_interrupted):
             self.assertEqual(argv[3], '--worker')

@@ -1504,45 +1504,79 @@ class StructuredCheckerTests(unittest.TestCase):
                                            signature=signature.replace('u32', 'u64'))
                 self.assertIsNone(structured_contract(dataclasses.replace(function, binding=wide), result.replace('u32', 'u64'), {}))
 
-    def test_reviewed_byte_output_checks_the_slice_lifetime(self):
-        parameter = Instruction('0', 'arg', '', [], operands=(), result_type='struct { []const u8 }')
+    def test_debug_print_reads_every_pointer_in_its_argument_tuple(self):
+        parameter = Instruction('0', 'arg', '', [], operands=(), result_type='struct { []const u8, *const root.Node }')
         writer = bound(Function('print', [], [parameter], 'std:debug.zig::@13485', 'debug.zig'),
-                       'debug.print', 'fn (struct { []const u8 }) void')
-        checker = Checker({'print': [writer]}, [], lambda _: '', corpus=CorpusCapability('0' * 64, False, True))
+                       'debug.print', 'fn (struct { []const u8, *const root.Node }) void')
+        checker = Checker({'print': [writer]}, [], lambda _: '')
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'print'),), result_type='void')
         state = State()
-        checker.call(state, call, [aggregate((Value(length='zero'),))], 'print', 'caller')
-        self.assertFalse(checker.unproven)
-        checker.call(state, call, [aggregate((Value(length=8),))], 'print', 'caller')
-        self.assertIn('print-bytes-provenance', checker.unproven)
+        checker.call(state, call, [aggregate((Value(length='zero'), Value()))], 'print', 'caller')
+        self.assertFalse(checker.unproven | checker.violations)
+        checker.call(state, call, [aggregate((Value(length=8), Value()))], 'print', 'caller')
+        self.assertIn('argument-provenance', checker.unproven)
+        checker = Checker({'print': [writer]}, [], lambda _: '')
         state.status['storage'] = (8, 1)
         data = Value(frozenset({Token('storage', (), (5, 3))}), length=8)
-        checker.call(state, call, [aggregate((data,))], 'print', 'caller')
-        self.assertIn(('R1', (5, 3), (8, 1), state.loc), checker.violations)
+        checker.call(state, call, [aggregate((data, Value()))], 'print', 'caller')
+        self.assertEqual(checker.violations, {('R1', (5, 3), (8, 1), state.loc)})
+        checker = Checker({'print': [writer]}, [], lambda _: '')
+        state = State(status={'name': (9, 1)})
+        state.memory[('node', (('field', 0),))] = Value(frozenset({Token('name', (), (6, 2))}), length=4)
+        state.memory[('node', (('field', 1),))] = Value(constant=3)
+        node = Value(frozenset({Token('node', (), (5, 3))}))
+        out = checker.call(state, call, [aggregate((Value(length='zero'), node))], 'print', 'caller')
+        self.assertEqual(checker.violations, {('R1', (6, 2), (9, 1), state.loc)})
+        self.assertEqual([(len(result.tokens), result.poison) for _, result in out], [(0, False)])
+        self.assertEqual(state.memory[('node', (('field', 1),))], Value(constant=3))
 
-    def test_corrupt_switch_requires_the_reviewed_default_panic_target(self):
+    def test_safety_wrappers_are_interpreted_down_to_the_panic_handler_boundary(self):
         address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
         optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
         call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
-                           Operand('byte_slice', 23, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
+                           Operand('byte_slice', 23, '[]const u8'), Operand('ref', '3')), result_type='noreturn',
+                           source=SourceLocation('debug.zig', 188, 17))
         end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
-        wrapper = bound(Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig'),
-                        "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch", 'fn () noreturn')
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', wrapper.source_digest,
-                           binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
-                                                     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
-        functions = {'handler': [handler]}
+        handler = bound(Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig'),
+                        'debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn')
+        wrapper = Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig', handler.source_digest,
+                           binding=DefinitionBinding("debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch", 'fn () noreturn',
+                                                     '10df88076e5b5e2de860e7e189068aaebe0f4c186e202130fe805966cd84f127'),
+                           target=handler.target)
+        functions = {'handler': [handler], 'wrapper': [wrapper]}
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions))
-        self.assertEqual(structured_contract(wrapper, 'noreturn', functions, default_panic=True)[1], 'panic')
-        handler.declaration = 'root:main.zig::@20733'
-        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
-        handler.declaration = 'std:debug.zig::@20733'
-        handler.source_digest = 'f' * 64
-        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
-        handler.source_digest = wrapper.source_digest
-        self.assertIsNone(structured_contract(dataclasses.replace(wrapper, source_digest='f' * 64), 'noreturn', functions, default_panic=True))
-        wrapper.body.insert(2, call)
-        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
+        self.assertEqual(structured_contract(handler, 'noreturn', functions)[:2], ('std:debug.zig::@20733', 'panic'))
+        checker = Checker(functions, [], lambda _: '')
+        checker.active = ['caller']
+        node = Instruction('1', 'call', '', [], operands=(Operand('function', 'wrapper'),), result_type='noreturn')
+        self.assertEqual(checker.call_outputs(State(), node, [], 'wrapper', 'caller'), [])
+        self.assertEqual((checker.contracts, checker.contract_instances), ({'std:debug.zig::@20733'}, {'handler'}))
+        self.assertIn('wrapper', checker.interpreted_instances)
+        self.assertFalse(checker.unproven | checker.violations)
+
+    def test_panic_boundaries_read_their_arguments(self):
+        handler = bound(Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig'),
+                        'debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn')
+        def formatter(signature):
+            return bound(Function('extra', [], [], 'std:debug.zig::@19298', 'debug.zig'), 'debug.panicExtra', signature)
+        for signature in ('fn (?usize, struct { usize, usize }) noreturn', 'fn (?usize, struct { [:0]const u8 }) noreturn'):
+            self.assertEqual(structured_contract(formatter(signature), 'noreturn', {})[:2], ('std:debug.zig::@19298', 'panic'))
+        extra = formatter('fn (?usize, struct { []const u8 }) noreturn')
+        checker = Checker({'handler': [handler], 'extra': [extra]}, [], lambda _: '')
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'handler'),), result_type='noreturn')
+        state = State(status={'message': (8, 1)})
+        message = Value(frozenset({Token('message', (), (5, 3))}), length=8)
+        checker.call(state, call, [message, Value()], 'handler', 'caller')
+        self.assertEqual(checker.violations, {('R1', (5, 3), (8, 1), state.loc)})
+        checker = Checker({'handler': [handler], 'extra': [extra]}, [], lambda _: '')
+        call = dataclasses.replace(call, operands=(Operand('function', 'extra'),))
+        state = State(status={'inner': (9, 1)})
+        state.memory[('outer', (('elem', 0),))] = Value(frozenset({Token('inner', (), (6, 2))}))
+        outer = Value(frozenset({Token('outer', (), (5, 3))}), length=1)
+        checker.call(state, call, [Value(), aggregate((outer,))], 'extra', 'caller')
+        self.assertEqual(checker.violations, {('R1', (6, 2), (9, 1), state.loc)})
+        checker.call(state, call, [Value(), aggregate((Value(length=8),))], 'extra', 'caller')
+        self.assertIn('argument-provenance', checker.unproven)
 
     def test_only_generated_calls_can_bind_the_error_trace_writer(self):
         writer = bound(Function('returnError', [], [], 'std:lang.zig::@46745', 'lang.zig'), 'lang.returnError', 'noinline fn () void')
@@ -1552,40 +1586,6 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIsNone(structured_contract(writer, 'void', {}, call_site=CallSite('call', 'error_trace_bookkeeping')))
         for changed in identity_changes(writer).values():
             self.assertIsNone(structured_contract(changed, 'void', {}, call_site=generated))
-
-    def test_print_contract_is_scoped_to_reviewed_default_output_and_scalar_abi(self):
-        def printer(signature):
-            return bound(Function('print', [], [], 'std:debug.zig::@13485', 'debug.zig'), 'debug.print', signature)
-        scalar = printer('fn (struct { u8 }) void')
-        self.assertEqual(structured_contract(scalar, 'void', {}, print_safe=True)[1], 'print')
-        self.assertIsNone(structured_contract(scalar, 'void', {}))
-        self.assertIsNone(structured_contract(printer('fn (struct { []const u8 }) void'), 'void', {}))
-        self.assertIsNone(structured_contract(scalar, 'u8', {}, print_safe=True))
-        for signature in ('fn (struct { []u8 }) void', 'fn (root.Formatter) void'):
-            other = dataclasses.replace(scalar, binding=dataclasses.replace(scalar.binding, signature=signature))
-            self.assertIsNone(structured_contract(other, 'void', {}, print_safe=True))
-        for changed in identity_changes(scalar).values():
-            self.assertIsNone(structured_contract(changed, 'void', {}, print_safe=True))
-
-    def test_erased_print_arguments_require_the_empty_tuple(self):
-        writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig',
-                          'fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d', binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
-                                                    '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a'))
-        def candidate(argument):
-            call = Instruction('0', 'call', '', [], operands=(Operand('function', 'writer'),
-                                                              Operand('ref', '1'), argument), result_type='void')
-            return bound(Function('print', [], [call], 'std:debug.zig::@13485', 'debug.zig'), 'debug.print', 'fn (@TypeOf(.{})) void')
-        empty = Operand('aggregate', (), '@TypeOf(.{})')
-        formatter = Operand('aggregate', (), 'root.CustomFormatter')
-        self.assertEqual(structured_contract(candidate(empty), 'void', {'writer': [writer]}, print_safe=True)[1], 'print')
-        self.assertIsNone(structured_contract(candidate(formatter), 'void', {'writer': [writer]}, print_safe=True))
-        self.assertIsNone(structured_contract(candidate(empty), 'void', {}, print_safe=True))
-        edited = dataclasses.replace(writer, binding=dataclasses.replace(writer.binding, declaration_sha256='f' * 64))
-        self.assertIsNone(structured_contract(candidate(empty), 'void', {'writer': [edited]}, print_safe=True))
-        moved = dataclasses.replace(writer, source_digest='f' * 64)
-        self.assertIsNone(structured_contract(candidate(empty), 'void', {'writer': [moved]}, print_safe=True))
-        self.assertIsNone(structured_contract(dataclasses.replace(candidate(empty), source_digest='f' * 64), 'void',
-                                              {'writer': [writer]}, print_safe=True))
 
     def test_intern_table_contract_checks_both_ends_of_the_call(self):
         table = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
@@ -2112,21 +2112,20 @@ class StructuredCheckerTests(unittest.TestCase):
             with self.subTest(effect=effect):
                 function = bound(Function(names[offset], [], [], f'dep/sqlite:root.zig::@{offset}', 'root.zig'),
                                  names[offset], f'fn ({", ".join(parameters)}) {result}')
-                self.assertEqual(structured_contract(function, result, {}, sqlite=True)[1], effect)
+                self.assertEqual(structured_contract(function, result, {})[1], effect)
 
-    def test_sqlite_declarations_require_exact_identity_and_opt_in(self):
+    def test_sqlite_declarations_bind_by_exact_identity_alone(self):
         result = '?[]const u8'
         function = bound(Function('parameterName', [], [], 'dep/sqlite:root.zig::@18320', 'root.zig'),
                          'root.Statement.parameterName', 'fn (*const root.Statement, usize) ?[]const u8')
-        self.assertEqual(structured_contract(function, result, {}, sqlite=True)[1], 'sqlite-parameter-name')
-        self.assertIsNone(structured_contract(function, result, {}))
+        self.assertEqual(structured_contract(function, result, {})[1], 'sqlite-parameter-name')
         for declaration in ('dep/other:root.zig::@18320', 'dep/sqlite:other.zig::@18320'):
-            self.assertIsNone(structured_contract(dataclasses.replace(function, declaration=declaration), result, {}, sqlite=True))
+            self.assertIsNone(structured_contract(dataclasses.replace(function, declaration=declaration), result, {}))
         for changed in identity_changes(function).values():
-            self.assertIsNone(structured_contract(changed, result, {}, sqlite=True))
-        self.assertIsNone(structured_contract(function, '[]const u8', {}, sqlite=True))
+            self.assertIsNone(structured_contract(changed, result, {}))
+        self.assertIsNone(structured_contract(function, '[]const u8', {}))
         mutable = dataclasses.replace(function.binding, signature='fn (*root.Statement, usize) ?[]const u8')
-        self.assertIsNone(structured_contract(dataclasses.replace(function, binding=mutable), result, {}, sqlite=True))
+        self.assertIsNone(structured_contract(dataclasses.replace(function, binding=mutable), result, {}))
 
     def test_sqlite_open_requires_null_diagnostic_in_structured_options(self):
         checker = Checker({}, [], lambda _: '', sqlite=True)

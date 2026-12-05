@@ -1,7 +1,7 @@
 import dataclasses
 import operator
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Literal, NotRequired, TypedDict
 
 if __package__:
@@ -34,9 +34,6 @@ REGION_LIMIT = 4096
 @dataclasses.dataclass(frozen=True)
 class CorpusCapability:
     export_digest: str
-    sqlite: bool = False
-    print_safe: bool = False
-    default_panic: bool = False
     reviewed_fixtures: bool = False
     intern_pool: bool = False
 
@@ -201,6 +198,12 @@ def aggregate(fields: tuple[Value, ...]) -> Value:
                  poison=any(field.poison for field in fields))
 
 
+def nested_values(value: Value) -> Iterator[Value]:
+    yield value
+    for field in value.fields:
+        yield from nested_values(field)
+
+
 def contains_arena(value: Value, marker: str) -> bool:
     return value.constant == marker or any(contains_arena(field, marker) for field in value.fields)
 
@@ -328,6 +331,7 @@ class State:
     loc: Location = (0, 0)
     flow: str = ''
     result: Value = dataclasses.field(default_factory=Value)
+    trace: 'summary_infer.Trace | None' = None
 
 
 @dataclasses.dataclass
@@ -351,7 +355,7 @@ def clone_state(state: State) -> State:
                  assumptions=dict(state.assumptions),
                  byte_regions=set(state.byte_regions), arena_slots=dict(state.arena_slots), ambiguous_arenas=set(state.ambiguous_arenas), maps=dict(clone_map(key, summary) for key, summary in state.maps.items()),
                  lists=dict(state.lists), list_storage=dict(state.list_storage), callers=[clone_frame(frame) for frame in state.callers], merges=state.merges,
-                 loc=state.loc, flow=state.flow, result=state.result)
+                 loc=state.loc, flow=state.flow, result=state.result, trace=state.trace)
 
 
 def parts(text: str) -> list[str]:
@@ -571,9 +575,8 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
     return max(0, bound.value - initial.constant) + 1
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, intern_pool: bool = False, caller: Function | None = None, call_site: CallSite | None = None) -> tuple[str, str, str] | None:
-    enabled = (('sqlite', sqlite), ('print_safe', print_safe), ('default_panic', default_panic),
-               ('reviewed_fixtures', reviewed_fixtures), ('intern_pool', intern_pool))
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, reviewed_fixtures: bool = False, intern_pool: bool = False, caller: Function | None = None, call_site: CallSite | None = None) -> tuple[str, str, str] | None:
+    enabled = (('reviewed_fixtures', reviewed_fixtures), ('intern_pool', intern_pool))
     return DECLARED.bind(function, result_type, functions, frozenset(name for name, flag in enabled if flag),
                          caller=caller, call=call_site)
 
@@ -714,7 +717,7 @@ class ContractCall:
         return [(self.state, dataclasses.replace(value, exit_kind='success')), (self.failure, Value(exit_kind='error'))]
 
 
-SUMMARY_MODES = ('off', 'patterns')
+SUMMARY_MODES = ('off', 'patterns', 'general')
 
 
 class Checker:
@@ -755,17 +758,26 @@ class Checker:
         self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
         self.summaries: dict[str, ParameterReturn | OrderedEffects | None] = {}
+        self.engine = summary_apply.Engine(self) if summaries == 'general' else None
+        self.inference: summary_infer.Recorder | None = None
 
     def unknown(self, reason: str):
         self.unproven.add(reason)
+
+    def reject(self, state: State, found: tuple[str, Location, Location, Location]):
+        if self.inference is not None and state.trace is not None:
+            self.inference.on_diag(state, *found)
+        self.violations.add(found)
 
     def violation(self, state: State, rule: str, borrow: Location, invalidated: Location, use: Location):
         if state.merges:
             self.unknown('merged-alternatives:' + ','.join(sorted(state.merges)))
         else:
-            self.violations.add((rule, borrow, invalidated, use))
+            self.reject(state, (rule, borrow, invalidated, use))
 
     def use(self, state: State, value: Value, write: bool = False):
+        if self.inference is not None and state.trace is not None:
+            self.inference.on_use(state, value, write)
         if value.poison or value.initialization == 'partial':
             self.unknown('unknown-provenance')
         if write and state.reviewed_backings:
@@ -795,7 +807,7 @@ class Checker:
             if dead and token.region in state.uncertain:
                 self.unknown('maybe-dead')
             elif dead:
-                self.violations.add(('R1', token.borrow, dead, state.loc))
+                self.reject(state, ('R1', token.borrow, dead, state.loc))
             if self.strict and token in state.suspended:
                 certainty, at = state.suspended[token]
                 if certainty == 'definite':
@@ -1489,11 +1501,13 @@ class Checker:
     def rename(self, state: State, old: str, new: str):
         rename_state(state, old, new)
 
-    def memory_load(self, state: State, pointer: Value) -> Value:
+    def memory_load(self, state: State, pointer: Value, result_type: InputOperand | None = None) -> Value:
         if not pointer.tokens:
             self.unknown('unknown-provenance')
         self.use(state, pointer)
         value = union(load_cell(state.memory, token.region, token.path) for token in pointer.tokens)
+        if self.inference is not None and state.trace is not None:
+            value = self.inference.lazy_load(state, pointer, value, result_type)
         if value.initialization == 'partial':
             value = dataclasses.replace(value, poison=True, constant=None)
         if len(pointer.tokens) == 1:
@@ -1518,7 +1532,7 @@ class Checker:
         return token.region, view.field, words[:view.start] + (value.constant,) * view.length + words[end:]
 
     def typed_load(self, state: State, address: Value, result_type: InputOperand) -> Value:
-        value = self.memory_load(state, address)
+        value = self.memory_load(state, address, result_type)
         view = address.constant
         if isinstance(value.constant, ObservedByteCount) and operand_type(result_type) != 'usize':
             return Value(poison=True)
@@ -1677,6 +1691,8 @@ class Checker:
                 local = all(token.region.startswith('stack:') and not token.path for token in pointer.tokens)
                 if not is_handle or not local or pointer.poison or len(pointer.tokens) != 1:
                     state.ambiguous_arenas.add(arena_marker)
+        if self.inference is not None and state.trace is not None:
+            self.inference.on_store(state, pointer, value, store_type, definite)
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
             unknown_index = any(step[1] == '?' for step in token.path)
@@ -1702,6 +1718,8 @@ class Checker:
         if value.poison or value.initialization == 'partial' or not value.tokens:
             self.unknown('unknown-provenance')
             return
+        if self.inference is not None and state.trace is not None:
+            self.inference.on_free(state, value, handle, extent, loc)
         targets = {}
         for token in sorted(value.tokens, key=token_key):
             targets.setdefault((token.region, token.path), token)
@@ -1712,7 +1730,7 @@ class Checker:
             if ambiguous:
                 self.unknown('ambiguous-free')
             else:
-                self.violations.add(('R2', borrow, invalidated, loc))
+                self.reject(state, ('R2', borrow, invalidated, loc))
 
         for token in targets.values():
             kind = state.kind.get(token.region, 'unknown')
@@ -2300,24 +2318,26 @@ class Checker:
         node = call.node
         if node.operands is None and not print_scope(node.text):
             self.unknown('contract-scope')
-        return self.contract_reads(call)
-
-    def contract_print_bytes(self, call: ContractCall) -> list[tuple[State, Value]]:
-        state, args = call.state, call.args
-        if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
-                or len(args[0].fields) != 1):
-            self.unknown('print-bytes-provenance')
-        else:
-            data = args[0].fields[0]
-            self.use(state, data)
-            if not data.tokens and data.length not in ('zero', 0):
-                self.unknown('print-bytes-provenance')
-        return call.done(Value())
+        return self.contract_read_arguments(call)
 
     def contract_reads(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, args = call.state, call.args
         for arg in args:
             self.use(state, arg)
+        return call.done(Value())
+
+    def contract_read_arguments(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state = call.state
+        pointers = set()
+        for argument in call.args:
+            for value in nested_values(argument):
+                self.use(state, value)
+                if not value.tokens and value.length not in ('unknown', 'zero', 0):
+                    self.unknown('argument-provenance')
+                pointers.update(value.tokens)
+        stored = frozenset(token for (region, path), cell in state.memory.items() for pointer in pointers
+                           if region == pointer.region and path[:len(pointer.path)] == pointer.path for token in cell.tokens)
+        self.use(state, Value(stored))
         return call.done(Value())
 
     def contract_observe(self, call: ContractCall) -> list[tuple[State, Value]]:
@@ -2394,10 +2414,8 @@ class Checker:
             parameters = [arg for arg in callee.body if arg.tag == 'arg']
             callers = self.functions.get(self.active[-1], []) if self.active and len(parameters) == len(args) else []
             contract = structured_contract(
-                callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
-                print_safe=self.corpus is not None and self.corpus.print_safe,
+                callee, node.result_type, self.functions,
                 reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures,
-                default_panic=self.corpus is not None and self.corpus.default_panic,
                 intern_pool=self.corpus is not None and self.corpus.intern_pool,
                 caller=callers[0] if callers else None,
                 call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
@@ -2454,6 +2472,10 @@ class Checker:
             elif parameters and len(parameters) != len(args):
                 self.unknown('call-argument-position')
                 return done(Value(poison=True))
+        if self.engine is not None:
+            applied = self.engine.apply(state, node, args, name, frame)
+            if applied is not None:
+                return applied
         before_loc = state.loc
         frame_id = frame + '/' + node.number
         state.callers.append(Frame(state.env, state.assumptions))
@@ -2666,6 +2688,8 @@ class Checker:
             seed = clone_state(state)
             seed.flow = ''
             seed.result = Value()
+            if self.inference is not None and seed.trace is not None:
+                self.inference.on_branch(seed, ref if conditional and truth is None else None, index == 0)
             if conditional and ref and truth is None:
                 self.assume(seed, ref, index == 0)
             if source is not None and value is not None and cases is not None:
@@ -2843,7 +2867,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, self.functions, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
                 if contract and contract[1] == 'free-byte-slice':
                     return None
                 if contract and contract[1] in ('free-one', 'free-many'):
@@ -3325,6 +3349,8 @@ class Checker:
             self.exit_stack[-1].append((clone_state(state), state.result))
             return []
         elif tag in ('unreach', 'trap'):
+            if self.inference is not None and state.trace is not None:
+                self.inference.dead_end(state)
             return []
         elif tag in ('memset', 'memset_safe', 'memcpy', 'memmove'):
             zero_length = len(operands) >= 3 and (
@@ -3473,7 +3499,7 @@ class Checker:
                     out = Value(poison=True)
                 else:
                     pointer = Value(frozenset({Token(token.region, (('elem', index.constant),), token.borrow, token.identity)}))
-                    out = self.memory_load(state, pointer)
+                    out = self.memory_load(state, pointer, node.result_type)
             elif tag == 'slice_elem_val' and node.operands is not None and base.length == 'zero' and not base.tokens:
                 self.unknown('unknown-provenance')
                 out = Value(poison=True)
@@ -3481,7 +3507,7 @@ class Checker:
                 out = Value()
             else:
                 pointer = base if tag == 'atomic_load' else Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
-                out = self.memory_load(state, pointer)
+                out = self.memory_load(state, pointer, node.result_type)
         elif tag in ('array_elem_val', 'legalize_vec_elem_val'):
             base = get(0)
             out = union(base.fields) if base.fields else Value(base.tokens, poison=base.poison)
@@ -3629,8 +3655,15 @@ class Checker:
         return [state]
 
     def call_outputs(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list[State]:
-        outcomes = self.call(state, node, args, name, frame)
+        if self.inference is not None and state.trace is not None:
+            outcomes = self.inference.observe_call(lambda: self.call(state, node, args, name, frame))
+        else:
+            outcomes = self.call(state, node, args, name, frame)
         if ' noreturn,' in node.text or node.result_type == 'noreturn':
+            if self.inference is not None:
+                for outcome, _ in outcomes:
+                    if outcome.trace is not None:
+                        self.inference.dead_end(outcome)
             return []
         for outcome, result in outcomes:
             outcome.env[node.number] = result
@@ -3763,8 +3796,7 @@ CONTRACT_EFFECTS = {
     'arena-reset': Checker.contract_arena_release,
     'arena-deinit': Checker.contract_arena_release,
     'print': Checker.contract_print,
-    'print-bytes': Checker.contract_print_bytes,
-    'panic': Checker.contract_reads,
+    'panic': Checker.contract_read_arguments,
     'reads': Checker.contract_reads,
     'observe': Checker.contract_observe,
     'swiss-get': Checker.contract_swiss,
@@ -3840,6 +3872,8 @@ def widen_min(left: Count, right: Count) -> Count:
 def widen_loop(states: list[State]):
     for state in states:
         state.word_contents.clear()
+        if state.trace is not None:
+            state.trace = state.trace.collapse()
     cache: CanonicalCache = {}
     keys = {key for state in states for key in state.lists}
     for key in keys:
@@ -3868,6 +3902,8 @@ def heap_site(kind: str, key: frozenset[tuple[str, tuple[tuple[str, int | str], 
 def fresh(state: State, site: str) -> str:
     count = state.generation.get(site, 0) + 1
     state.generation[site] = count
+    if state.trace is not None:
+        state.trace = state.trace.fresh(site, state.loc)
     return f'{site}#{count}'
 
 
@@ -4330,6 +4366,8 @@ def merge_frames(target: Frame, other: Frame):
 
 
 def merge_into(target: State, other: State):
+    if target.trace is not None:
+        target.trace = target.trace.join(other.trace)
     for key, region in list(target.list_storage.items()):
         if (other.list_storage.get(key) != region or target.owner.get(region) != other.owner.get(region)
                 or target.kind.get(region) != other.kind.get(region) or target.extent.get(region) != other.extent.get(region)):
@@ -4453,7 +4491,8 @@ def state_signature(state: State, soft: bool = True, cache: CanonicalCache | Non
             tuple(sorted((place_key(k), canonical(v, cache)) for k, v in state.memory.items())), tuple(sorted((k, canonical(v, cache)) for k, v in state.env.items())),
             tuple(sorted((token_key(k), v) for k, v in state.suspended.items())), frames, maps,
             tuple(sorted((tuple(sorted(place_key(item) for item in key)), repr(count), repr(capacity)) for key, (count, capacity) in state.lists.items())),
-            tuple(sorted((tuple(sorted(place_key(item) for item in key)), region) for key, region in state.list_storage.items())))
+            tuple(sorted((tuple(sorted(place_key(item) for item in key)), region) for key, region in state.list_storage.items())),
+            state.trace)
 
 
 FALLIBLE_EFFECTS = frozenset(('allocate-one', 'allocate-many', 'allocate-byte-slice', 'list-byte-append', 'list-grow', 'list-append', 'list-add', 'intern-names-grow', 'intern-chunks-append',
@@ -4477,3 +4516,10 @@ SOURCE_TAGS = frozenset(('alloc', 'ret_ptr', 'load', 'store', 'store_safe', 'ptr
 
 
 SCALAR_TAGS = frozenset('add add_safe sub sub_safe mul mul_safe div div_floor div_trunc div_exact rem mod cmp_eq cmp_neq cmp_lt cmp_lte cmp_gt cmp_gte cmp_lte_errors_len bool_not not and or xor bit_and bit_or shl shl_exact shr min max add_wrap sub_wrap mul_wrap add_sat sub_sat shl_sat abs clz ctz popcount byte_swap bit_reverse int_cast fpext reduce get_union_tag is_named_enum_value tag_name error_name int_from_error error_from_int error_set_has_value ret_addr is_null is_non_null is_err is_non_err unwrap_errunion_err wrap_errunion_err err_name int_from_bool slice_len breakpoint fence'.split())
+
+
+if __package__:
+    from . import summary_apply, summary_infer
+else:
+    import summary_apply
+    import summary_infer

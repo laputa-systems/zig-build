@@ -106,7 +106,7 @@ class ClassifierTests(unittest.TestCase):
     def test_configurations_reject_unknown_names(self):
         export = summary_diff.Export('x', 'f' * 64, Path('x'), False, ('r',), None, False, None)
         with self.assertRaises(ValueError):
-            summary_diff.worker_request(export, False, 10, 4, 'general')
+            summary_diff.worker_request(export, False, 10, 4, 'unbounded')
 
 
 class ProfileAggregateTests(unittest.TestCase):
@@ -149,7 +149,7 @@ class SummaryFlagTests(unittest.TestCase):
         self.assertIsNone(reports['off'][1])
         self.assertEqual(reports['off'][0]['verdict'], reports['patterns'][0]['verdict'])
         with self.assertRaises(ValueError):
-            Checker(functions, [], lambda _: '', summaries='general')
+            Checker(functions, [], lambda _: '', summaries='unbounded')
 
 
 class BundleTests(unittest.TestCase):

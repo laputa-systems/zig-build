@@ -14,7 +14,7 @@ DECLARED_CONTRACTS, _ = load_contracts()
 
 def bound(function: Function, qualified_name: str, signature: str) -> Function:
     contract, = (contract for contract in DECLARED_CONTRACTS
-                 if contract.declaration.qualified_name == qualified_name and signature in contract.signatures)
+                 if contract.declaration.qualified_name == qualified_name and contract.binds_signature(signature))
     binding = DefinitionBinding(qualified_name, signature, contract.declaration.declaration_sha256)
     body = function.body
     if not any(node.tag == 'arg' for node in body):

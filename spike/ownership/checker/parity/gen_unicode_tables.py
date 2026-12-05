@@ -6,6 +6,7 @@ from pathlib import Path
 
 OUTPUT = Path(__file__).resolve().parents[1] / 'facts' / 'unicode_tables.zig'
 WORD = re.compile(r'\w')
+DIGIT = re.compile(r'\d')
 
 
 def ranges(member: Callable[[str], bool]) -> list[tuple[int, int]]:
@@ -28,7 +29,8 @@ def table(name: str, entries: list[tuple[int, int]]) -> str:
 def render() -> str:
     return (f'pub const unicode_version = "{unicodedata.unidata_version}";\n\n'
             + table('word', ranges(lambda char: WORD.match(char) is not None)) + '\n'
-            + table('space', ranges(str.isspace)))
+            + table('space', ranges(str.isspace)) + '\n'
+            + table('digit', ranges(lambda char: DIGIT.match(char) is not None)))
 
 
 def main(argv: list[str]) -> int:

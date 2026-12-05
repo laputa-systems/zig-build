@@ -298,16 +298,30 @@ ZIG_GLOBAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/global-cache" \
     --prefix "$PWD/.work/tmp/ownership-checker/release"
 ```
 
-`ownership-facts EXPORT` prints `facts HEX`; `--functions` adds one digest per function, `--canonical` prints the stream and `--function=NAME` prints one function's block. It exits 1 for a rejected export and names the rejection reason.
+`ownership-checker facts EXPORT` prints `facts HEX`; `--functions` adds one digest per function, `--canonical` prints the stream and `--function=NAME` prints one function's block. It exits 1 for a rejected export and names the rejection reason.
 
 Compare both readers over every `*.jsonl` under the given directories and over about 51,000 malformed mutants of small valid exports for every header version from 4 to 17:
 
 ```sh
 TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_facts.py \
-    --exports DIR... --checker .work/tmp/ownership-checker/release/bin/ownership-facts --jobs 8
+    --exports DIR... --checker .work/tmp/ownership-checker/release/bin/ownership-checker --jobs 8
 ```
 
 It prints the first differing function and canonical line for a mismatched export, and fails on any export mismatch, any accept/reject or facts disagreement on a mutant, or a Zig rejection reason no mutant reaches. The readers can still differ in two places that depend on the Python process rather than the file. CPython's recursion limit rejects arm nesting deeper than about 995 levels, and the exact depth moves with the caller's stack; the Zig reader rejects nesting deeper than 995. CPython rejects integer literals longer than 4300 digits unless `PYTHONINTMAXSTRDIGITS` changes that limit; the Zig reader keeps 4300. `checker/facts/unicode_tables.zig` holds Python's Unicode `\w` and `str.isspace` ranges; regenerate it with `checker/parity/gen_unicode_tables.py` when the reference Python changes, and `--check` reports a stale table.
+
+## Check roots with the Zig checker
+
+`ownership-checker check --export FILE --root ID` checks one exported function instance as `air/checker.py` checks a root and prints its result as canonical JSON, byte for byte what `json.dumps(result, sort_keys=True, separators=(',', ':'))` prints for the reference's `CheckResult`. `--bundle DIR --digest SHA256` reads the export from a capture bundle and verifies it against the manifest; `--all-roots` checks every instance; `--trace 1` prints the unknown reasons, violations, selects and budget events before each result, and `--trace 2` adds the state digest that `checker/domain/state.zig` specifies after every instruction. The port covers bookkeeping, memory, control and cast instructions. A root that needs anything else ends with the unproven reason `port-missing:FAMILY`; `ownership-checker families` prints the tag-to-family table.
+
+Compare it with the reference over every root of every export:
+
+```sh
+TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/check_parity.py \
+    --checker .work/tmp/ownership-checker/release/bin/ownership-checker --work .work/tmp/parity \
+    --export FILE... --bundle DIR... --trace 2 --measure
+```
+
+`parity/reference.py` runs a subclass of the reference `Checker` that logs the same events and stops a root at the first family the port lacks. The driver compares the result and events of every root the reference finishes, under `PYTHONHASHSEED` 0 and 1. It prints parity by family and the out-of-scope roots by missing family, and for each mismatch the first differing event. It exits 1 on any mismatch.
 
 ## BorrIR comparison
 

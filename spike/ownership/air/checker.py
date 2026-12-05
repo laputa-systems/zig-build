@@ -2494,7 +2494,7 @@ class Checker:
 
     def allocator_handle_result(self, callee: Function, receiver_type: str | None, receiver: Value, state: State, result: Value) -> Value:
         reviewed_fixture = self.corpus is not None and self.corpus.reviewed_fixtures
-        if receiver_type != DEBUG_ALLOCATOR_RECEIVER and not (reviewed_fixture and receiver_type == RETAINED_DEBUG_ALLOCATOR_RECEIVER):
+        if receiver_type not in (DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER):
             return result
         if (len(result.fields) != 2 or result.poison or result.initialization != 'definite' or len(receiver.tokens) != 1
                 or receiver.poison or receiver.initialization != 'definite' or result.fields[0].tokens != receiver.tokens):

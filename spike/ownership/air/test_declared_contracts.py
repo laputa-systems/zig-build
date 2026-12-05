@@ -208,10 +208,12 @@ class DeclaredContractTests(unittest.TestCase):
                         with self.assertRaises(InvalidContract):
                             load_contracts(Path(folder))
 
-    def test_key_table_contracts_reject_a_capability_or_callers(self):
+    def test_key_table_and_debug_teardown_contracts_reject_a_capability_or_callers(self):
         entries = json.loads((CONTRACT_DIRECTORY / 'stdx-swiss.json').read_text())['contracts']
         self.assertEqual(sorted(entry['effect'] for entry in entries), ['key-table-deinit', 'key-table-get', 'key-table-put'])
-        deinits = []
+        deinits = [entry for entry in json.loads((CONTRACT_DIRECTORY / 'std.json').read_text())['contracts']
+                   if entry['effect'] == 'allocator-deinit']
+        self.assertEqual(len(deinits), 2)
         pool_caller = dict(zip(('source', 'qualified_name', 'declaration_sha256', 'source_sha256'),
                                (INTERN_CALLER[0].rpartition('::')[0], *INTERN_CALLER[1:])))
         with tempfile.TemporaryDirectory() as folder:

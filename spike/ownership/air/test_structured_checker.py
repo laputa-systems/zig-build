@@ -1514,16 +1514,18 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
         self.assertIn('arena-origin', checker.unproven)
 
-    def test_retained_debug_metadata_uses_the_exact_reviewed_fixture_configuration(self):
+    def test_retained_debug_metadata_deinit_binds_its_exact_configuration_without_a_capability(self):
         from contracts import RETAINED_DEBUG_ALLOCATOR_RECEIVER
         receiver = RETAINED_DEBUG_ALLOCATOR_RECEIVER
         deinit = bound(Function('deinit', [], [], 'std:heap/debug_allocator.zig::@22012', 'heap/debug_allocator.zig'),
                        receiver[1:] + '.deinit', f'fn ({receiver}) heap.Check')
-        self.assertEqual(structured_contract(deinit, 'heap.Check', {}, reviewed_fixtures=True)[1], 'allocator-deinit')
-        self.assertIsNone(structured_contract(deinit, 'heap.Check', {}))
+        for flags in ({}, {'reviewed_fixtures': True}):
+            self.assertEqual(structured_contract(deinit, 'heap.Check', {}, **flags)[1], 'allocator-deinit')
         mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
         mixed_binding = dataclasses.replace(deinit.binding, qualified_name=mixed[1:] + '.deinit', signature=f'fn ({mixed}) heap.Check')
-        self.assertIsNone(structured_contract(dataclasses.replace(deinit, binding=mixed_binding), 'heap.Check', {}, reviewed_fixtures=True))
+        self.assertIsNone(structured_contract(dataclasses.replace(deinit, binding=mixed_binding), 'heap.Check', {}))
+        for changed in identity_changes(deinit).values():
+            self.assertIsNone(structured_contract(changed, 'heap.Check', {}))
 
     def test_pointer_barrier_follows_reviewed_declaration_across_source_edits(self):
         digest = '9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e'

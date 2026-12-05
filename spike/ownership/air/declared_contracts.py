@@ -243,7 +243,7 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'allocate-one': PLAIN, 'free-one': PLAIN,
     'allocate-slice': (Requirement(every_instance=True),), 'free-slice': (Requirement(every_instance=True),),
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
-    'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
+    'allocator-deinit': PLAIN,
     'list-byte-append': (Requirement('reviewed_fixtures'),), 'list-byte-deinit': (Requirement('reviewed_fixtures'),),
     'intern-names-grow': INTERN_POOL, 'intern-names-push': INTERN_POOL, 'intern-names-pop': INTERN_POOL,
     'intern-names-deinit': INTERN_POOL, 'intern-chunks-append': INTERN_POOL, 'intern-chunks-deinit': INTERN_POOL,

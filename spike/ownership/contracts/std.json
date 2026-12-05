@@ -176,8 +176,7 @@
         "fn (*heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = true, .retain_metadata = true, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 })) heap.Check"
       ],
       "effect": "allocator-deinit",
-      "reason": "reviewed allocator backing teardown",
-      "capability": "reviewed_fixtures"
+      "reason": "reviewed allocator backing teardown"
     },
     {
       "declaration": {

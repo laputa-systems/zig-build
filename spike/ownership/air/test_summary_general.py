@@ -3,7 +3,7 @@ import unittest
 
 import summary as S
 import summary_infer as I
-from checker import Checker, CorpusCapability
+from checker import Checker
 from parser import Function, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
 
@@ -165,7 +165,7 @@ class GeneralSummaryTests(unittest.TestCase):
         log = function('log', arg(0, 'struct { u8 }'), inst(1, 'call', call(PRINT, ref(0)), 'void'), ret(2))
         root = function('root', inst(0, 'alloc', (), '*struct { u8 }'), inst(1, 'load', (ref(0),), 'struct { u8 }'),
                         inst(2, 'call', call('log', ref(1)), 'void'), ret(3))
-        report, checker = self.compare({PRINT: [printer], 'log': [log], 'root': [root]}, corpus=CorpusCapability('x', print_safe=True))
+        report, checker = self.compare({PRINT: [printer], 'log': [log], 'root': [root]})
         self.assertTrue(report['contracts'])
         self.assertEqual(checker.engine.counts['applied'], 1)
 

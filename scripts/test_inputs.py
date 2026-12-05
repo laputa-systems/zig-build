@@ -10,7 +10,10 @@ from tempfile import TemporaryDirectory
 
 from buildlib import hashing, locks, release, targets, tools
 
-from build import LLVM_VERSION, check_macho_dependencies, native_build_target, open_sdk, require_no_build_paths
+from build import (
+    LLVM_VERSION, NATIVE_TARGETS, check_macho_dependencies, native_build_target, open_sdk, require_no_build_paths,
+    zig_build_flags,
+)
 from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
@@ -31,6 +34,21 @@ def check_macho_allowlist() -> None:
         except ValueError:
             continue
         raise ValueError("Mach-O dependency check accepted an invalid dependency set")
+
+
+def check_cpu_floor() -> None:
+    expected = {
+        "x86_64-unknown-linux-musl": ("x86_64_v3+adx+aes+pclmul", ("-march=x86-64-v3", "-madx", "-maes", "-mpclmul")),
+        "aarch64-unknown-linux-musl": ("generic+aes+sha2", ("-march=armv8-a+crypto",)),
+        "aarch64-apple-darwin": ("apple_m1", ("-mcpu=apple-m1",)),
+    }
+    for triple, native in NATIVE_TARGETS.items():
+        cpu, clang_flags = expected[triple]
+        zig_cpus = [flag for flag in zig_build_flags(native) if flag.startswith("-Dcpu=")]
+        if (native.cpu, native.clang_cpu_flags, zig_cpus) != (cpu, clang_flags, [f"-Dcpu={cpu}"]):
+            raise ValueError(f"{triple} does not build for the fleet CPU floor: {native}, {zig_cpus}")
+    if set(NATIVE_TARGETS) != set(expected):
+        raise ValueError(f"the CPU floor check does not cover {sorted(set(NATIVE_TARGETS) ^ set(expected))}")
 
 
 def check_sdk_archive_digest(work: Path) -> None:
@@ -363,6 +381,7 @@ def main() -> int:
         check_build_cancellation(signal.SIGINT)
         check_build_cancellation(signal.SIGTERM)
         check_macho_allowlist()
+        check_cpu_floor()
         check_producer_recipe()
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
             check_producer_pin(Path(work))

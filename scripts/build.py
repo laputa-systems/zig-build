@@ -28,14 +28,26 @@ class NativeTarget:
     zig: str
     machine: str
     oracle_pin: str
+    # The fleet CPU floor, in Zig's model+features spelling for -Dcpu and in Clang's for the C++ bridge.
+    cpu: str
+    clang_cpu_flags: tuple[str, ...]
 
 
 NATIVE_TARGETS = {
     target.triple: target
     for target in (
-        NativeTarget("x86_64-unknown-linux-musl", "x86_64-linux-musl", "x86_64", "zig-oracle-x86_64-linux"),
-        NativeTarget("aarch64-unknown-linux-musl", "aarch64-linux-musl", "aarch64", "zig-oracle-aarch64-linux"),
-        NativeTarget("aarch64-apple-darwin", "aarch64-macos", "aarch64", "zig-oracle-aarch64-macos"),
+        NativeTarget(
+            "x86_64-unknown-linux-musl", "x86_64-linux-musl", "x86_64", "zig-oracle-x86_64-linux",
+            "x86_64_v3+adx+aes+pclmul", ("-march=x86-64-v3", "-madx", "-maes", "-mpclmul"),
+        ),
+        NativeTarget(
+            "aarch64-unknown-linux-musl", "aarch64-linux-musl", "aarch64", "zig-oracle-aarch64-linux",
+            "generic+aes+sha2", ("-march=armv8-a+crypto",),
+        ),
+        NativeTarget(
+            "aarch64-apple-darwin", "aarch64-macos", "aarch64", "zig-oracle-aarch64-macos",
+            "apple_m1", ("-mcpu=apple-m1",),
+        ),
     )
 }
 
@@ -46,10 +58,14 @@ def native_build_target() -> NativeTarget:
         raise ValueError(f"no native Zig build path for {triple}")
     return NATIVE_TARGETS[triple]
 ZIG_BUILD_FLAGS = (
-    "-Dcpu=baseline", "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true",
+    "-Doptimize=ReleaseFast", "-Dstrip=true", "-Denable-llvm=true", "-Duse-llvm=true",
     "-Dno-langref=true",
 )
 LOG_TAIL_LINES = 40
+
+
+def zig_build_flags(native: NativeTarget) -> tuple[str, ...]:
+    return (f"-Dcpu={native.cpu}", *ZIG_BUILD_FLAGS)
 
 
 def open_sdk(
@@ -185,7 +201,7 @@ def configure_bridge(
         raise ValueError(f"unexpected Clang resource directory: {resource_dir}")
     sdk_lib = sdk / "lib"
     sdk_runtime = resource_dir / "lib" / "linux"
-    cc_flags = ("-nostdinc", "-isystem", str(resource_dir / "include"), "-isystem", str(headers))
+    cc_flags = (*native.clang_cpu_flags, "-nostdinc", "-isystem", str(resource_dir / "include"), "-isystem", str(headers))
     cxx_flags = ("-isystem", str(sdk / "include" / "c++" / "v1"), *cc_flags)
     runtime_libraries = [
         sdk_lib / "libc++.a",
@@ -198,7 +214,7 @@ def configure_bridge(
         sdk_version = subprocess.check_output(["xcrun", "--show-sdk-version"], text=True, env=env).strip()
         if sdk_version != "27.2":
             raise ValueError(f"expected Apple SDK 27.2, found {sdk_version}")
-        cc_flags = ("-isysroot", sysroot)
+        cc_flags = (*native.clang_cpu_flags, "-isysroot", sysroot)
         cxx_flags = cc_flags
         runtime_libraries = []
     run_owned(
@@ -221,7 +237,7 @@ def configure_bridge(
             f"-DZIG_LLVM_SDK={sdk}",
             f"-DZIG_OWNED_RUNTIME_LIBRARIES={';'.join(str(lib) for lib in runtime_libraries)}",
             f"-DZIG_TARGET_TRIPLE={native.zig}",
-            "-DZIG_TARGET_MCPU=baseline",
+            f"-DZIG_TARGET_MCPU={native.cpu}",
             "-DZIG_USE_LLVM_CONFIG=ON",
             "-DZIG_STATIC_LLVM=ON",
             "-DZIG_STATIC_ZLIB=ON",
@@ -285,7 +301,7 @@ def compile_stage(
                    f"-Downed-libcxx={sysroot}/usr/lib/libc++.tbd", "-Downed-macos-deployment-target=true"]
                   if darwin else []),
                 f"-Dversion-string={version}", f"-Dtarget={native.zig}",
-                *ZIG_BUILD_FLAGS, f"-Downed-build-id={build_id}",
+                *zig_build_flags(native), f"-Downed-build-id={build_id}",
                 f"-Dconfig_h={bridge / 'config.h'}", *([] if darwin else [f"-Downed-libc-file={libc}"]),
                 "--verbose-link",
             ],
@@ -421,7 +437,7 @@ def build_into(
             "stage": name,
             "builder_sha256": builder_sha256,
             "musl_headers_sha256": musl.sha256,
-            "flags": ZIG_BUILD_FLAGS,
+            "flags": zig_build_flags(native),
             "bridge_build_type": "Release",
             "tools": tool_digests,
         }

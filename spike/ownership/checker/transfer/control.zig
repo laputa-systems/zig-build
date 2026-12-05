@@ -692,6 +692,7 @@ pub const Checker = struct {
             .abs, .add, .add_safe, .add_sat, .add_wrap, .sub, .sub_safe, .sub_sat, .sub_wrap, .mul, .mul_safe, .mul_wrap, .div_exact, .div_floor, .div_trunc, .rem, .mod, .min, .max, .bit_and, .bit_or, .xor, .not, .shl, .shl_sat, .shr, .clz, .ctz, .byte_swap, .bit_reverse, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .ret_addr, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => out = try scalars.transfer(c, state, position, node, ops, tag),
             .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .agg_field_val, .aggregate_init, .field_parent_ptr => out = try fields.transfer(c, state, position, node, ops, tag),
             .array_to_slice, .slice_ptr, .slice_elem_ptr, .ptr_elem_ptr, .slice, .ptr_add, .ptr_sub, .ptr_slice_ptr_ptr, .ptr_slice_len_ptr, .slice_elem_val, .array_elem_val, .slice_len => out = try slices.transfer(c, state, position, node, ops, tag),
+            .wrap_optional, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .is_null, .is_non_null, .is_non_null_ptr => out = try optionals.transfer(c, state, ops, tag, c.body.resultType(position)),
             else => unreachable,
         }
         const kept = switch (out.constant) {
@@ -761,6 +762,7 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
 const summaries = @import("summaries.zig");
 const casts = @import("casts.zig");
 const slices = @import("slices.zig");
+const optionals = @import("optionals.zig");
 const fields = @import("fields.zig");
 const scalars = @import("scalars.zig");
 const Dataflow = @import("dataflow.zig");

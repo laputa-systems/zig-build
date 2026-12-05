@@ -19,6 +19,7 @@ const Fixture = struct {
 
 const fixtures = [_]Fixture{
     .{ .name = "fields", .export_text = @embedFile("parity/fixtures/fields.jsonl"), .expected = @embedFile("parity/fixtures/fields.expected") },
+    .{ .name = "optionals", .export_text = @embedFile("parity/fixtures/optionals.jsonl"), .expected = @embedFile("parity/fixtures/optionals.expected") },
     .{ .name = "slices", .export_text = @embedFile("parity/fixtures/slices.jsonl"), .expected = @embedFile("parity/fixtures/slices.expected") },
     .{ .name = "scalars", .export_text = @embedFile("parity/fixtures/scalars.jsonl"), .expected = @embedFile("parity/fixtures/scalars.expected") },
 };

@@ -2112,21 +2112,20 @@ class StructuredCheckerTests(unittest.TestCase):
             with self.subTest(effect=effect):
                 function = bound(Function(names[offset], [], [], f'dep/sqlite:root.zig::@{offset}', 'root.zig'),
                                  names[offset], f'fn ({", ".join(parameters)}) {result}')
-                self.assertEqual(structured_contract(function, result, {}, sqlite=True)[1], effect)
+                self.assertEqual(structured_contract(function, result, {})[1], effect)
 
-    def test_sqlite_declarations_require_exact_identity_and_opt_in(self):
+    def test_sqlite_declarations_bind_by_exact_identity_alone(self):
         result = '?[]const u8'
         function = bound(Function('parameterName', [], [], 'dep/sqlite:root.zig::@18320', 'root.zig'),
                          'root.Statement.parameterName', 'fn (*const root.Statement, usize) ?[]const u8')
-        self.assertEqual(structured_contract(function, result, {}, sqlite=True)[1], 'sqlite-parameter-name')
-        self.assertIsNone(structured_contract(function, result, {}))
+        self.assertEqual(structured_contract(function, result, {})[1], 'sqlite-parameter-name')
         for declaration in ('dep/other:root.zig::@18320', 'dep/sqlite:other.zig::@18320'):
-            self.assertIsNone(structured_contract(dataclasses.replace(function, declaration=declaration), result, {}, sqlite=True))
+            self.assertIsNone(structured_contract(dataclasses.replace(function, declaration=declaration), result, {}))
         for changed in identity_changes(function).values():
-            self.assertIsNone(structured_contract(changed, result, {}, sqlite=True))
-        self.assertIsNone(structured_contract(function, '[]const u8', {}, sqlite=True))
+            self.assertIsNone(structured_contract(changed, result, {}))
+        self.assertIsNone(structured_contract(function, '[]const u8', {}))
         mutable = dataclasses.replace(function.binding, signature='fn (*root.Statement, usize) ?[]const u8')
-        self.assertIsNone(structured_contract(dataclasses.replace(function, binding=mutable), result, {}, sqlite=True))
+        self.assertIsNone(structured_contract(dataclasses.replace(function, binding=mutable), result, {}))
 
     def test_sqlite_open_requires_null_diagnostic_in_structured_options(self):
         checker = Checker({}, [], lambda _: '', sqlite=True)

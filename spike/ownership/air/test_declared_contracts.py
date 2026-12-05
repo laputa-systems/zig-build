@@ -61,7 +61,7 @@ FAMILIES = (
     ('btree', 'dep/stdx:btree/map.zig::@19603', TREE + '.clearAndFree', f'fn (*{TREE}, mem.Allocator) void',
      '9105362faefde5342e9e367ae12ec3236017b65848dab9dec88a76d73f121cd5', BTREE, 'btree-clear', {}, None),
     ('sqlite', 'dep/sqlite:root.zig::@17928', 'root.Statement.finalize', 'fn (*root.Statement) void',
-     'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {'sqlite': True}, None),
+     'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {}, None),
 )
 
 
@@ -199,6 +199,20 @@ class DeclaredContractTests(unittest.TestCase):
                             with self.assertRaises(InvalidContract):
                                 load_contracts(Path(folder))
         self.assertGreaterEqual(len(effects), 30)
+
+    def test_sqlite_contracts_reject_a_capability(self):
+        entries = json.loads((CONTRACT_DIRECTORY / 'sqlite.json').read_text())['contracts']
+        self.assertEqual(len(entries), 8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'sqlite.json'
+            path.write_text(json.dumps({'contracts': entries}))
+            self.assertTrue(all(contract.capability is None for contract in load_contracts(Path(folder))[0]))
+            for index, entry in enumerate(entries):
+                for capability in ('sqlite', 'reviewed_fixtures', 'intern_pool'):
+                    with self.subTest(index=index, capability=capability):
+                        path.write_text(json.dumps({'contracts': [dict(entry, capability=capability)]}))
+                        with self.assertRaises(InvalidContract):
+                            load_contracts(Path(folder))
 
     def test_name_contracts_reject_shadowing_and_capability_mismatch(self):
         names = json.loads((CONTRACT_DIRECTORY / 'textual-air.json').read_text())['name_contracts']

@@ -61,11 +61,10 @@ def select_case(paths: list[Path], root: Path, kind: str, case: str | None) -> l
 
 
 def corpus_capability(export_digest: str, kind: str, label: str, modules, reviewed: bool) -> CorpusCapability | None:
-    sqlite = 'sqlite' in modules
-    if not (sqlite or reviewed):
+    if not reviewed:
         return None
-    return CorpusCapability(export_digest, sqlite, reviewed_fixtures=reviewed and kind == 'fixtures',
-                            intern_pool=reviewed and kind == 'clients' and 'stdx' in modules
+    return CorpusCapability(export_digest, reviewed_fixtures=kind == 'fixtures',
+                            intern_pool=kind == 'clients' and 'stdx' in modules
                             and label in ('intern_growth_valid', 'intern_destroy_invalid'))
 
 

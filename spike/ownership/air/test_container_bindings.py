@@ -354,35 +354,131 @@ class ContainerBindingsTests(unittest.TestCase):
                 self.assertIn(identity, checker.interpreted_instances)
                 self.assertNotIn(identity, checker.contract_instances)
 
-    def test_byte_list_deinit_frees_only_known_allocation(self):
-        checker = Checker({}, [], lambda _: '')
-        state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
-        receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
-        allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
-        checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
-        checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
-        checker.byte_list_effect(state, 'list-byte-deinit', [receiver, allocator])
-        self.assertFalse(checker.unproven)
-        self.assertEqual(len(state.status), 1)
+    def test_byte_list_deinit_body_frees_the_allocated_slice(self):
+        # Shapes copied from the version 17 export of std.ArrayList(u8).deinit, allocatedSlice,
+        # debug.SafetyLock.assertUnlocked and debug.assert (std 0.17.1 array_list.zig:690-694, 1512-1514).
+        list_type, deinit_id, slice_id, unlocked_id, assert_id, free_id = (
+            'array_list.Aligned(u8,null)', '1a' * 32, '2a' * 32, '3a' * 32, '4a' * 32, '5a' * 32)
 
-    def test_byte_list_rejects_use_after_empty_and_nonempty_deinit(self):
-        for populated in (False, True):
-            with self.subTest(populated=populated):
-                checker = Checker({}, [], lambda _: '')
-                state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
-                receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
-                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
-                checker.memory_store(state, receiver, aggregate((Value(length='zero'), Value(constant=0), aggregate((Value(constant=0),)))))
-                if populated:
-                    checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
-                checker.byte_list_effect(state, 'list-byte-deinit', [receiver, allocator])
-                self.assertFalse(checker.unproven)
-                checker.byte_list_effect(state, 'list-byte-append', [receiver, allocator, Value(constant=7)])
-                self.assertIn('list-state', checker.unproven)
+        def at(line: int):
+            def node(index: int, tag: str, result: str | None, *operands: Operand, arms=()) -> Instruction:
+                return Instruction(str(index), tag, '', [list(arm) for arm in arms], operands=operands, result_type=result,
+                                   source=SourceLocation('std:array_list.zig', line, 1))
+            return node
+        ref = lambda index: Operand('ref', str(index))
+        call = lambda identity: Operand('function', identity)
+        void = Operand('constant', None, 'void')
+        n = at(691)
+        deinit = [n(0, 'arg', '*' + list_type), n(1, 'arg', 'mem.Allocator'), n(2, 'alloc', '**' + list_type),
+                  n(3, 'store_safe', 'void', ref(2), ref(0)), n(4, 'ptr_cast', '*const *' + list_type, ref(2)),
+                  n(5, 'alloc', '*mem.Allocator'), n(6, 'store_safe', 'void', ref(5), ref(1)),
+                  n(7, 'ptr_cast', '*const mem.Allocator', ref(5)), n(8, 'load', '*' + list_type, ref(4)),
+                  n(9, 'struct_field_ptr_index_2', '*debug.SafetyLock', ref(8)), n(10, 'load', 'debug.SafetyLock', ref(9)),
+                  n(11, 'call', 'void', call(unlocked_id), ref(10))]
+        n = at(692)
+        deinit += [n(12, 'load', 'mem.Allocator', ref(7)), n(14, 'load', '*' + list_type, ref(4)),
+                   n(15, 'load', list_type, ref(14)), n(16, 'call', '[]u8', call(slice_id), ref(15)),
+                   n(18, 'call', 'void', call(free_id), ref(12), ref(16))]
+        n = at(693)
+        deinit += [n(19, 'store_safe', 'void', ref(0), Operand('undefined', None, list_type)), n(20, 'ret_safe', 'noreturn', void)]
+        n = at(1513)
+        allocated = [n(0, 'arg', list_type), n(1, 'alloc', '*' + list_type), n(2, 'store_safe', 'void', ref(1), ref(0)),
+                     n(3, 'ptr_cast', '*const ' + list_type, ref(1)), n(4, 'struct_field_ptr_index_0', '*const []u8', ref(3)),
+                     n(5, 'ptr_slice_ptr_ptr', '*const [*]u8', ref(4)), n(6, 'struct_field_ptr_index_1', '*const usize', ref(3)),
+                     n(7, 'load', 'usize', ref(6)), n(8, 'load', '[*]u8', ref(5)),
+                     n(9, 'ptr_add', '[*]u8', ref(8), Operand('constant', 0, 'usize')),
+                     n(10, 'sub', 'usize', ref(7), Operand('constant', 0, 'usize')), n(11, 'slice', '[]u8', ref(9), ref(10)),
+                     n(12, 'ret_safe', 'noreturn', ref(11))]
+        n = at(1896)
+        unlocked = [n(0, 'arg', 'debug.SafetyLock'), n(1, 'alloc', '*debug.SafetyLock'), n(2, 'store_safe', 'void', ref(1), ref(0)),
+                    n(3, 'ptr_cast', '*const debug.SafetyLock', ref(1)),
+                    n(6, 'struct_field_ptr_index_0', '*const debug.SafetyLock.State__enum_21', ref(3)),
+                    n(7, 'load', 'debug.SafetyLock.State__enum_21', ref(6)),
+                    n(8, 'cmp_eq', 'bool', ref(7), Operand('constant', 0, 'debug.SafetyLock.State__enum_21')),
+                    n(9, 'call', 'void', call(assert_id), ref(8)), n(10, 'ret_safe', 'noreturn', void)]
+        n = at(442)
+        check = [n(0, 'arg', 'bool'), n(1, 'block', 'void', arms=[[
+            n(2, 'not', 'bool', ref(0)),
+            n(6, 'cond_br', 'noreturn', ref(2), arms=[[n(4, 'unreach', 'noreturn')], [n(5, 'br', 'noreturn', ref(1), void)]])]]),
+                 n(7, 'ret_safe', 'noreturn', void)]
+        free = bound(Function(free_id, [], [Instruction('0', 'arg', '', [], operands=(), result_type='mem.Allocator'),
+                                            Instruction('1', 'arg', '', [], operands=(), result_type='[]u8')],
+                              'std:mem/Allocator.zig::@17875', 'mem/Allocator.zig', ALLOCATOR),
+                     'mem.Allocator.free', 'fn (mem.Allocator, []u8) void')
+        client = SourceLocation('root:client.zig', 9, 5)
+        root = [Instruction('0', 'arg', '', [], operands=(), result_type='*' + list_type),
+                Instruction('1', 'arg', '', [], operands=(), result_type='mem.Allocator'),
+                Instruction('2', 'call', '', [], operands=(call(deinit_id), ref(0), ref(1)), result_type='void', source=client),
+                Instruction('3', 'ret_safe', '', [], operands=(void,), result_type='noreturn', source=client)]
+        functions = {'root': [Function('root', [], root, 'root:client.zig::@0', 'client.zig')],
+                     deinit_id: [Function(deinit_id, [], deinit, 'std:array_list.zig::@31869', 'array_list.zig', ARRAY_LIST,
+                                                  target='x86_64-linux.5.10...7.2-musl')],
+                     slice_id: [Function(slice_id, [], allocated, 'std:array_list.zig::@70897', 'array_list.zig', ARRAY_LIST,
+                                                    target='x86_64-linux.5.10...7.2-musl')],
+                     unlocked_id: [Function(unlocked_id, [], unlocked, 'std:debug.zig::@77493', 'debug.zig')],
+                     assert_id: [Function(assert_id, [], check, 'std:debug.zig::@18282', 'debug.zig')],
+                     free_id: [free]}
+        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}),
+                       constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227'))
+        receiver = Value(frozenset({Token('stack:list', (), (1, 1))}))
+
+        def run(items: Value, capacity: int, lock: int = 0, length: int = 129, owner: str = 'stack:allocator',
+                dead: bool = False, allocator: Value = handle) -> tuple[Checker, State, list]:
+            checker = Checker(functions, [], lambda _: '')
+            checker.active = ['root']
+            state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack', 'stack:other': 'stack', 'heap:items': 'heap'},
+                          owner={'heap:items': frozenset({owner})}, extent={'heap:items': 'many'},
+                          allocation_lengths={'heap:items': length}, byte_regions={'heap:items'})
+            if dead:
+                state.status['heap:items'] = (5, 5)
+            checker.memory_store(state, receiver, aggregate((items, Value(constant=capacity),
+                                                             aggregate((Value(constant=lock),)))))
+            exits, _ = checker.function(functions['root'][0], state, [receiver, allocator], 'root')
+            return checker, state, exits
+
+        storage = Value(frozenset({Token('heap:items', (), (2, 1))}), length=1)
+        checker, state, exits = run(storage, 129)
+        self.assertIn(free_id, checker.contract_instances)
+        self.assertIn(slice_id, checker.interpreted_instances)
+        self.assertFalse(checker.unproven)
+        self.assertFalse(checker.violations)
+        [(after, _)] = exits
+        self.assertEqual(after.status['heap:items'][:3], (9, 5, 'root:client.zig'))
+        self.assertTrue(checker.memory_load(after, receiver).poison)
+        checker.byte_list_effect(after, 'list-byte-append', [receiver, handle, Value(constant=7)])
+        self.assertIn('list-state', checker.unproven)
+        element = Value(frozenset({Token('heap:items', (('elem', 0),), (3, 1))}))
+        checker.use(after, element)
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
+
+        checker, state, exits = run(Value(length='zero'), 0)
+        self.assertFalse(checker.unproven)
+        self.assertFalse(checker.violations)
+        [(after, _)] = exits
+        self.assertNotIn('heap:items', after.status)
+        checker, _, _ = run(Value(poison=True), 0)
+        self.assertIn('unknown-provenance', checker.unproven)
+
+        for case, arguments, reason in (
+                ('extent', {'length': 128}, 'free-extent'),
+                ('interior', {'items': Value(frozenset({Token('heap:items', (('elem', 1),), (2, 1))}), length=1)}, 'free-base')):
+            with self.subTest(case=case):
+                options = {'items': storage, 'capacity': 129} | arguments
+                checker, _, exits = run(**options)
+                self.assertIn(reason, checker.unproven)
+                self.assertFalse(checker.violations)
+                self.assertTrue(all('heap:items' not in after.status for after, _ in exits))
+        for case, arguments in (('stale', {'dead': True}), ('owner', {'owner': 'stack:other'})):
+            with self.subTest(case=case):
+                checker, _, _ = run(storage, 129, **arguments)
+                self.assertEqual({violation[0] for violation in checker.violations}, {'R2'})
+        checker, _, exits = run(storage, 129, lock=1)
+        self.assertEqual(exits, [])
+        self.assertFalse(checker.violations)
 
     def test_byte_list_requires_live_matching_storage_and_owner(self):
         for mutation in ('replacement', 'interior', 'stale', 'extent', 'owner'):
-            for effect in ('list-byte-append', 'list-byte-deinit'):
+            for effect in ('list-byte-append',):
                 with self.subTest(mutation=mutation, effect=effect):
                     checker = Checker({}, [], lambda _: '')
                     state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
@@ -409,9 +505,9 @@ class ContainerBindingsTests(unittest.TestCase):
                     self.assertEqual(state.status, old_status)
                     self.assertEqual(state.lists[key], (1, 129))
 
-    def test_byte_list_requires_unlocked_pointer_stability_for_growth_and_deinit(self):
+    def test_byte_list_requires_unlocked_pointer_stability_for_growth(self):
         for lock in (Value(), aggregate((Value(constant=1),))):
-            for effect in ('list-byte-append', 'list-byte-deinit'):
+            for effect in ('list-byte-append',):
                 with self.subTest(lock=lock, effect=effect):
                     checker = Checker({}, [], lambda _: '')
                     state = State(kind={'stack:list': 'stack', 'stack:allocator': 'stack'})
@@ -440,8 +536,6 @@ class ContainerBindingsTests(unittest.TestCase):
         for decl, name, signature, result, effect in (
             ('std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
              'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void', 'error{OutOfMemory}!void', 'list-byte-append'),
-            ('std:array_list.zig::@31869', 'array_list.Aligned(u8,null).deinit',
-             'fn (*array_list.Aligned(u8,null), mem.Allocator) void', 'void', 'list-byte-deinit'),
         ):
             function = bound(Function(name, [], [], decl, 'array_list.zig'), name, signature)
             self.assertIsNone(structured_contract(function, result, {}))

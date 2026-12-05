@@ -125,6 +125,17 @@ class DeclaredContractTests(unittest.TestCase):
                     self.assertNotIn('callee', checker.contract_instances)
                     self.assertIn('unsupported:unparsed', checker.unproven)
 
+    def test_byte_list_deinit_has_no_contract_and_is_interpreted(self):
+        function = callee('std:array_list.zig::@31869', 'array_list.Aligned(u8,null).deinit',
+                          'fn (*array_list.Aligned(u8,null), mem.Allocator) void',
+                          'a0f29d3f204653eb5641691a5966e17534ab53e72e1dbfc7e7e6a60a739fcd97', ARRAY_LIST)
+        self.assertNotIn('list-byte-deinit', EFFECTS)
+        self.assertNotIn('list-byte-deinit', CONTRACT_EFFECTS)
+        self.assertIsNone(structured_contract(function, 'void', {}, reviewed_fixtures=True))
+        checker = self.call(function, {'reviewed_fixtures': True}, caller_function(None))
+        self.assertNotIn('callee', checker.contract_instances)
+        self.assertIn('unsupported:unparsed', checker.unproven)
+
     def test_every_instance_contract_binds_each_argument_tuple_of_its_declaration(self):
         instances = (
             ('std:debug.zig::@19298', 'debug.panicExtra', '2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37', 'panic',
@@ -192,7 +203,7 @@ class DeclaredContractTests(unittest.TestCase):
                             path.write_text(json.dumps({'contracts': [mutated]}))
                             with self.assertRaises(InvalidContract):
                                 load_contracts(Path(folder))
-        self.assertGreaterEqual(len(effects), 30)
+        self.assertGreaterEqual(len(effects), 29)
 
     def test_sqlite_contracts_reject_a_capability(self):
         entries = json.loads((CONTRACT_DIRECTORY / 'sqlite.json').read_text())['contracts']

@@ -66,6 +66,7 @@ class Contract:
     call: CallSite | None
     shape: str | None
     table_policy: 'TablePolicy | None' = None
+    export_gap: bool = False
 
     def binds_signature(self, signature: str) -> bool:
         return self.signatures is None or signature in self.signatures
@@ -235,6 +236,7 @@ class Requirement:
 PLAIN = (Requirement(),)
 INTERN_POOL = (Requirement('intern_pool', callers=True),)
 TABLE_POLICY_EFFECTS = frozenset(('key-table-put',))
+EXPORT_GAP_EFFECTS = frozenset(('alignment-units', 'allocate-slice'))
 REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
     'panic': (Requirement(), Requirement(every_instance=True)),
@@ -259,7 +261,7 @@ def name_capability(effect: str) -> str | None:
 
 def _contract(value: object, label: str) -> Contract:
     fields = _fields(value, label, {'declaration', 'target', 'effect', 'reason'},
-                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape', 'table_policy'})
+                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape', 'table_policy', 'export_gap'})
     if ('signatures' in fields) == ('every_instance' in fields):
         raise InvalidContract(f'{label} needs exactly one of signatures or every_instance')
     if 'every_instance' in fields and fields['every_instance'] is not True:
@@ -296,9 +298,14 @@ def _contract(value: object, label: str) -> Contract:
         if effect not in TABLE_POLICY_EFFECTS:
             raise InvalidContract(f'{label} effect {effect!r} takes no table_policy')
         policy = _table_policy(fields['table_policy'], label + ' table_policy')
+    if 'export_gap' in fields:
+        if fields['export_gap'] is not True:
+            raise InvalidContract(f'{label} export_gap must be true')
+        if effect not in EXPORT_GAP_EFFECTS:
+            raise InvalidContract(f'{label} effect {effect!r} takes no export_gap')
     return Contract(declaration, _string(fields['target'], label + ' target'),
                     None if signatures is None else frozenset(signatures), effect, _string(fields['reason'], label + ' reason'),
-                    capability, caller_set, call, shape, policy)
+                    capability, caller_set, call, shape, policy, 'export_gap' in fields)
 
 
 def _count(value: object, label: str, minimum: int) -> int:
@@ -540,9 +547,36 @@ class ContractSet:
                     and (contract.capability is None or contract.capability in capabilities)
                     and (not contract.callers or caller is not None and any(declaration.binds(caller) for declaration in contract.callers))
                     and (contract.call is None or call == contract.call)
-                    and (contract.shape is None or SHAPES[contract.shape](contract, function, result_type, functions))):
+                    and (contract.shape is None or SHAPES[contract.shape](contract, function, result_type, functions))
+                    and (not contract.export_gap or self.omits_operand(function, functions))):
                 return BoundContract(function.declaration, contract.effect, contract.reason, contract.table_policy)
         return None
+
+    def omits_operand(self, function: Function, functions: dict[str, list[Function]]) -> bool:
+        """Whether the export omits an operand in the body of `function` or of an instance it reaches through direct
+        calls the checker interprets; a call that binds a contract ends the search, because its body is never read."""
+        seen = {function.name}
+        pending = [function]
+        while pending:
+            caller = pending.pop()
+            nodes = list(caller.body)
+            while nodes:
+                node = nodes.pop()
+                nodes.extend(child for arm in node.arms for child in arm)
+                operands = list(node.operands or ())
+                while operands:
+                    operand = operands.pop()
+                    if operand.kind == 'unsupported':
+                        return True
+                    if isinstance(operand.value, tuple):
+                        operands.extend(item for item in operand.value if isinstance(item, Operand))
+                    elif operand.kind == 'function' and isinstance(operand.value, str) and operand.value not in seen:
+                        seen.add(operand.value)
+                        callee = functions.get(operand.value, ())[:1]
+                        site = CallSite(node.tag, node.origin) if node.origin is not None else None
+                        if callee and self.bind(callee[0], node.result_type, functions, frozenset(), caller=caller, call=site) is None:
+                            pending.extend(callee)
+        return False
 
     def bind_interface(self, table_pointer_type: str | None, index: int, pointer_type: str | None,
                        source_digests: dict[str, frozenset[str]], target: str | None) -> tuple[Interface, InterfaceField] | None:

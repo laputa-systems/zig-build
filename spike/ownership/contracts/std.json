@@ -68,7 +68,8 @@
         "fn (usize) mem.Alignment"
       ],
       "effect": "alignment-units",
-      "reason": "returns the base-two logarithm of a power-of-two byte alignment; the export omits the operand of its ctz"
+      "reason": "returns the base-two logarithm of a power-of-two byte alignment; binds only an export that omits the operand of its ctz",
+      "export_gap": true
     },
     {
       "declaration": {

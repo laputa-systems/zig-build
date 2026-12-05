@@ -272,6 +272,47 @@ class DeclaredContractTests(unittest.TestCase):
                     with self.assertRaises(InvalidContract):
                         load_contracts(Path(folder))
 
+    def test_export_gap_is_validated_and_only_taken_by_operand_gap_effects(self):
+        units, = (entry for entry in json.loads((CONTRACT_DIRECTORY / 'std.json').read_text())['contracts']
+                  if entry['effect'] == 'alignment-units')
+        self.assertIs(units['export_gap'], True)
+        print_entry, = (entry for entry in json.loads((CONTRACT_DIRECTORY / 'std.json').read_text())['contracts']
+                        if entry['effect'] == 'print')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'contracts.json'
+            path.write_text(json.dumps({'contracts': [units]}))
+            self.assertTrue(load_contracts(Path(folder))[0][0].export_gap)
+            path.write_text(json.dumps({'contracts': [without(units, 'export_gap')]}))
+            self.assertFalse(load_contracts(Path(folder))[0][0].export_gap)
+            for index, entry in enumerate((dict(units, export_gap=False), dict(units, export_gap=1),
+                                           dict(print_entry, export_gap=True))):
+                with self.subTest(index=index):
+                    path.write_text(json.dumps({'contracts': [entry]}))
+                    with self.assertRaises(InvalidContract):
+                        load_contracts(Path(folder))
+
+    def test_export_gap_contract_binds_only_a_body_the_export_cannot_express(self):
+        declaration = 'std:mem.zig::@1077'
+        location = SourceLocation('mem.zig', 1, 1)
+        def instruction(number, tag, *operands, result_type='u7'):
+            return Instruction(str(number), tag, '', [], operands=operands, result_type=result_type, source=location)
+        def instance(name, *body):
+            function = callee(declaration, 'mem.Alignment.fromByteUnits', 'fn (usize) mem.Alignment',
+                              '8a72874bf080429d0fb5553b1a31f49dca92edbb1786834e00e53a8f76772dfc',
+                              'db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e')
+            return dataclasses.replace(function, name=name, _body=[function.body[0], *body])
+        omitted = instance('omitted', instruction(1, 'ctz', Operand('unsupported', 'instruction')))
+        helper = Function('helper', [], [instruction(0, 'ctz', Operand('aggregate', (Operand('unsupported', 'instruction'),)))])
+        complete_helper = Function('complete', [], [instruction(0, 'ctz', Operand('ref', '0'))])
+        reaching = instance('reaching', instruction(1, 'call', Operand('function', 'helper'), result_type='void'))
+        complete = instance('exported', instruction(1, 'ctz', Operand('ref', '0')),
+                            instruction(2, 'call', Operand('function', 'complete'), result_type='void'))
+        functions = {'helper': [helper], 'complete': [complete_helper]}
+        for function, binds in ((omitted, True), (reaching, True), (complete, False)):
+            with self.subTest(function=function.name):
+                found = structured_contract(function, 'mem.Alignment', functions)
+                self.assertEqual(found is not None and found[1] == 'alignment-units', binds)
+
     def test_name_contracts_reject_shadowing_and_capability_mismatch(self):
         names = json.loads((CONTRACT_DIRECTORY / 'textual-air.json').read_text())['name_contracts']
         sqlite = next(entry for entry in names if entry['effect'].startswith('sqlite-'))

@@ -3867,11 +3867,11 @@ class Checker:
             length = 0 if value.length == 'zero' else value.length
             out = Value(constant=length if (type(length) is int or isinstance(length, ObservedByteCount)) and not value.poison and value.initialization == 'definite' else None)
         elif (node.operands is not None and node.result_type
-              and (tag == 'clz' or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
+              and (tag in ('clz', 'ctz') or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
                    and node.result_type.startswith('u'))):
             widths = [unsigned_width(self.source_type(operand)) for operand in operands]
             width = widths[0] if widths else 0
-            if tag == 'clz':
+            if tag in ('clz', 'ctz'):
                 typed = len(widths) == 1 and node.result_type == f'u{width.bit_length()}'
             else:
                 typed = (len(widths) == 2 and width == unsigned_width(node.result_type)
@@ -3885,6 +3885,8 @@ class Checker:
                     left = values[0].constant
                     if tag == 'clz':
                         out = Value(constant=width - left.bit_length())
+                    elif tag == 'ctz':
+                        out = Value(constant=(left & -left).bit_length() - 1 if left else width)
                     else:
                         right = values[1].constant
                         if tag == 'shl' and right < width:

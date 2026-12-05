@@ -4,7 +4,7 @@ from unittest import mock
 
 from checker import AllocatorHandle, Checker, State, Token, Value
 from declared_contracts import DECLARED, Declaration, Implementation
-from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
+from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
 
 
@@ -309,8 +309,27 @@ class ArenaHandleTests(unittest.TestCase):
 
 
 class AlignmentUnitsTests(unittest.TestCase):
+    @staticmethod
+    def from_byte_units(count: Operand) -> Function:
+        body = [node(0, 'arg', 'usize', file='mem.zig'), node(1, 'ctz', 'u7', count, file='mem.zig'),
+                node(2, 'int_cast_safe', 'u6', ref(1), file='mem.zig'),
+                dataclasses.replace(node(3, 'bit_cast_safe', 'mem.Alignment', ref(2), file='mem.zig'), integer_cast=IntegerCast(6, False)),
+                node(4, 'ret_safe', 'noreturn', ref(3), file='mem.zig')]
+        return bound(Function('units', [], body, 'std:mem.zig::@1', 'mem.zig'), 'mem.Alignment.fromByteUnits', 'fn (usize) mem.Alignment')
+
+    def test_an_export_with_the_ctz_operand_interprets_the_body(self):
+        checker = Checker({'units': [self.from_byte_units(ref(0))]}, [], lambda _: '')
+        checker.active = ['root']
+        call = Instruction('1', 'call', '', [], operands=(), result_type='mem.Alignment')
+        for argument, exponent in ((Value(constant=1), 0), (Value(constant=8), 3), (Value(constant=4096), 12), (Value(), None)):
+            with self.subTest(argument=argument):
+                (_, result), = checker.call(State(), call, [argument], 'units', 'frame')
+                self.assertEqual(result.constant, exponent)
+        self.assertEqual(checker.contracts, set())
+        self.assertEqual(checker.unproven, set())
+
     def test_from_byte_units_returns_the_exponent_of_a_known_power_of_two(self):
-        units = bound(Function('units', [], [], 'std:mem.zig::@1', 'mem.zig'), 'mem.Alignment.fromByteUnits', 'fn (usize) mem.Alignment')
+        units = self.from_byte_units(Operand('unsupported', 'instruction'))
         checker = Checker({'units': [units]}, [], lambda _: '')
         checker.active = ['root']
         call = Instruction('1', 'call', '', [], operands=(), result_type='mem.Alignment')

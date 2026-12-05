@@ -1,5 +1,6 @@
 //! The loops family: loop, loop_switch_br and repeat. A loop whose body
-//! counts a stack slot up to a known bound runs once per counted iteration;
+//! counts a stack slot up to a known bound runs once per counted iteration,
+//! carrying the selected back-edge states of each iteration into the next;
 //! any other loop runs its body until the widened, normalized and selected
 //! head states and the joined exits repeat, at most max_iterations times.
 
@@ -61,13 +62,8 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node) Erro
             break;
         }
         if (limit != null) {
-            if (backedges.items.len != 1) {
-                try c.unknown("budget:loop");
-                exhausted = false;
-                break;
-            }
             if (c.exits.items.len > @max(32, 4 * c.options.alternatives)) try c.boundReturns();
-            head = backedges.items;
+            head = try c.select(backedges.items, .{ .join = .{ .kind = .loop, .inst = node.number, .flow = .next } });
             continue;
         }
         if (iteration == 0 and produced.items.len == 1 and backedges.items.len == 1) {

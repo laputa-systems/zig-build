@@ -22,7 +22,8 @@ pub const Cells = struct {
     arena: Allocator,
 
     /// The reference's read_cell: the stored value, else an aggregate of the
-    /// stored integer fields directly below path, else the empty value.
+    /// stored integer fields directly below path, else what the nearest stored
+    /// ancestor says about the place (covering).
     pub fn read(c: Cells, memory: *const Memory, region: RegionId, path: PathId) Error!*const Value {
         if (memory.get(.{ .region = region, .path = path })) |stored| return stored;
         const depth = c.tables.steps(path).len;
@@ -36,7 +37,7 @@ pub const Cells = struct {
             try present.put(c.arena, index, {});
             if (highest == null or index > highest.?) highest = index;
         }
-        const top = highest orelse return &Value.empty;
+        const top = highest orelse return c.covering(memory, region, path);
         if (top < 0) return value_.aggregate(c.arena, &.{});
         if (top >= 1 << 20) return error.IntegerRange;
         const count: usize = @intCast(top + 1);
@@ -48,6 +49,21 @@ pub const Cells = struct {
             } else slot.* = &Value.poisoned;
         }
         return value_.aggregate(c.arena, fields);
+    }
+
+    /// The reference's covering_content: a place below a stored whole value
+    /// that may be uninitialized (for example `undefined` followed by stores
+    /// to some of its fields) may be uninitialized too.
+    fn covering(c: Cells, memory: *const Memory, region: RegionId, path: PathId) Error!*const Value {
+        var depth = c.tables.steps(path).len;
+        while (depth > 0) {
+            depth -= 1;
+            const ancestor = memory.get(.{ .region = region, .path = try c.tables.prefix(path, depth) }) orelse continue;
+            if (ancestor.initialization == .partial)
+                return value_.make(c.arena, .{ .tokens = ancestor.tokens, .poison = true, .initialization = .partial });
+            return &Value.empty;
+        }
+        return &Value.empty;
     }
 
     /// The reference's load_cell.

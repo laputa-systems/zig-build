@@ -124,7 +124,7 @@ fn evaluateReal(c: *Checker, state: *State, operand: facts.Operand) Error!*const
             tokens[0] = .{ .region = region, .path = .empty, .borrow = state.loc, .identity = null };
             return value_.make(arena, .{ .tokens = tokens });
         },
-        .unsupported => {
+        .unsupported, .optional, .float, .integer, .bytes, .@"union", .bitpack, .pointer, .slice => {
             try c.unknown("unsupported-structured-operand");
             return &Value.poisoned;
         },

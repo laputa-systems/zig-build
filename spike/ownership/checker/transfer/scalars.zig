@@ -373,6 +373,23 @@ fn operandEql(f: *const facts.Facts, a: facts.Operand, b: facts.Operand) bool {
         .void_variant => |x| b.value == .void_variant and operandEql(f, f.operand(x), f.operand(b.value.void_variant)),
         .byte_slice => |x| b.value == .byte_slice and x == b.value.byte_slice,
         .empty_mutable_slice => b.value == .empty_mutable_slice,
+        .optional => |x| b.value == .optional and operandEql(f, f.operand(x), f.operand(b.value.optional)),
+        .bitpack => |x| b.value == .bitpack and operandEql(f, f.operand(x), f.operand(b.value.bitpack)),
+        .float => |x| b.value == .float and x == b.value.float,
+        .integer => |x| b.value == .integer and x == b.value.integer,
+        .bytes => |x| b.value == .bytes and x == b.value.bytes,
+        .@"union" => |x| b.value == .@"union" and rangeEql(f, x, b.value.@"union"),
+        .slice => |x| b.value == .slice and rangeEql(f, x, b.value.slice),
+        .pointer => |x| b.value == .pointer and constantPointerEql(f, f.constant_pointers[x], f.constant_pointers[b.value.pointer]),
+    };
+}
+
+fn constantPointerEql(f: *const facts.Facts, a: facts.ConstantPointer, b: facts.ConstantPointer) bool {
+    if (a.base != b.base or !std.meta.eql(a.index, b.index) or a.offset != b.offset) return false;
+    return switch (a.target) {
+        .none => b.target == .none,
+        .declaration => |x| b.target == .declaration and x == b.target.declaration,
+        .operand => |x| b.target == .operand and operandEql(f, f.operand(x), f.operand(b.target.operand)),
     };
 }
 

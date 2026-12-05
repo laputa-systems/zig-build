@@ -2,9 +2,9 @@ from collections import defaultdict
 import re
 
 if __package__:
-    from .parser import Function, FunctionPointer, FunctionTable, Instruction, Operand
+    from .parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, UNINTERPRETED_OPERAND_KINDS
 else:
-    from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand
+    from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, UNINTERPRETED_OPERAND_KINDS
 
 
 def field_index(instruction: Instruction) -> int | None:
@@ -29,13 +29,14 @@ class FunctionBody:
                 self.positions[node.number] = position
                 self.definitions[node.number] = node
                 for i, op in enumerate(node.operands):
-                    if op.kind == 'unsupported':
+                    if op.kind in UNINTERPRETED_OPERAND_KINDS:
                         self.complete = False
                     if isinstance(op.value, tuple):
                         pending = list(op.value)
                         while pending:
                             nested = pending.pop()
-                            if nested.kind == 'unsupported' and nested.value != 'non-declaration address':
+                            if (nested.kind in UNINTERPRETED_OPERAND_KINDS and nested.kind != 'pointer'
+                                    and not (nested.kind == 'unsupported' and nested.value == 'non-declaration address')):
                                 self.complete = False
                             if isinstance(nested.value, tuple):
                                 pending.extend(nested.value)

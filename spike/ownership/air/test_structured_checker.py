@@ -9,7 +9,7 @@ from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUn
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
 from declared_contracts import DECLARED, CallSite, TablePolicy, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
-from parser import DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from parser import ConstantPointer, DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, bound, bound_caller, debug_provider_functions, identity_changes
 from table_dispatch import TableDispatch
 from structured import read_export
@@ -785,6 +785,55 @@ class StructuredCheckerTests(unittest.TestCase):
                 checker.instruction(state, cast, 'size', 1)
                 self.assertEqual(state.env['1'].constant, expected)
 
+    def test_version_18_constant_forms_stay_unproven_wherever_they_appear(self):
+        address = Operand('pointer', ConstantPointer('integer', None, None, 4096), '[*]const u32')
+        constants = (
+            Operand('optional', (Operand('constant', 1, 'u8'),), '?u8'),
+            Operand('float', '3f800000', 'f32'),
+            Operand('integer', str(1 << 64), 'u128'),
+            Operand('bytes', 4, '[4]u8'),
+            Operand('union', (Operand('constant', 0, 'Tag'), Operand('constant', 1, 'u8')), 'Choice'),
+            Operand('bitpack', (Operand('constant', 3, 'u8'),), 'Flags'),
+            address,
+            Operand('slice', (address, Operand('constant', 1, 'usize')), '[]const u32'),
+        )
+        for constant in constants:
+            for operand in (constant, Operand('aggregate', (constant,), 'struct { T }')):
+                with self.subTest(operand=operand):
+                    checker = Checker({}, [], lambda _: '')
+                    value = checker.value(State(), operand)
+                    self.assertTrue(value.poison or any(field.poison for field in value.fields))
+                    self.assertEqual(checker.unproven, {'unsupported-structured-operand'})
+            checker = Checker({}, [], lambda _: '')
+            checker.instruction(State(), Instruction('1', 'cmp_eq', '', [], operands=(Operand('constant', 0, 'u8'), constant),
+                                                     result_type='bool'), 'root', 1)
+            self.assertIn('unsupported-structured-operand', checker.unproven)
+
+    def test_structured_loop_switch_is_not_walked_as_a_plain_loop(self):
+        source = SourceLocation('dispatch.zig', 1, 1)
+        exit_arm = [Instruction('3', 'br', '', [], operands=(Operand('ref', '1'), Operand('constant', None, 'void')),
+                                source=source, result_type='noreturn')]
+        dispatch_arm = [Instruction('4', 'switch_dispatch', '', [], operands=(Operand('ref', '2'), Operand('constant', 0, 'u8')),
+                                    source=source, result_type='noreturn')]
+        loop = Instruction('2', 'loop_switch_br', '', [exit_arm, dispatch_arm], operands=(Operand('constant', 1, 'u8'),),
+                           source=source, result_type='noreturn', switch_cases=((0, 0),))
+        block = Instruction('1', 'block', '', [[loop]], operands=(), source=source, result_type='void')
+        ret = Instruction('5', 'ret_safe', '', [], operands=(Operand('constant', None, 'void'),), source=source,
+                          result_type='noreturn')
+        result = Checker({'root': [Function('root', [], [block, ret])]}, [], lambda _: '').check('root')
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertIn('unsupported:loop_switch_br', result['unproven'])
+
+    def test_union_initializer_reads_the_payload_after_the_field_index(self):
+        token = Token('slot', (), (1, 1))
+        node = Instruction('1', 'union_init', '', [], operands=(Operand('constant', 1, 'u32'), Operand('ref', '0')),
+                           result_type='Choice')
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'slot': 'stack'}, env={'0': Value(frozenset({token}))})
+        checker.instruction(state, node, 'root', 1)
+        self.assertEqual(state.env['1'].tokens, frozenset({token}))
+        self.assertEqual(checker.unproven, set())
+
     def test_c_null_pointer_compares_equal_to_optional_null(self):
         checker = Checker({}, [], lambda _: '')
         c_null = Operand('constant', None, '[*c]u8')
@@ -1123,6 +1172,145 @@ class StructuredCheckerTests(unittest.TestCase):
         full.memory.update({(region, ()): Value(constant=1) for region in full.kind})
         checker.instruction(full, node, 'caller', 1)
         self.assertIn('budget:regions', checker.unproven)
+
+    def check_counted_split(self, effects: str) -> dict:
+        # for (0..3) |_| { if (flag.*) A else B } over an allocation made before the loop and
+        # released after it. A and B differ, so each iteration ends in two back-edge states.
+        source = SourceLocation('split.zig', 2, 5)
+        ref = lambda number: Operand('ref', str(number))
+        void = Operand('constant', None, 'void')
+        def node(number, tag, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type, source=source)
+        destroy = lambda number: node(number, 'call', (Operand('function', DESTROY_ID), ref(0), ref(11)))
+        store = lambda number, value: node(number, 'store', (ref(11), Operand('constant', value, 'u8')))
+        arms = {'valid': ([store(30, 1)], [store(31, 2)]),
+                'double-free': ([destroy(30)], [store(31, 2)]),
+                'use-after-free': ([node(32, 'load', (ref(11),), 'u8'), destroy(30)], [store(31, 2)])}[effects]
+        taken, other = arms
+        loop = node(21, 'loop', arms=([node(22, 'load', (ref(20),), 'usize'),
+            node(23, 'block', arms=([node(24, 'bit_cast', (ref(22),), 'u64'),
+                node(25, 'cmp_lt', (ref(24), Operand('constant', 3, 'u64')), 'bool'),
+                node(26, 'cond_br', (ref(25),), arms=([node(27, 'load', (ref(1),), 'bool'),
+                    node(28, 'cond_br', (ref(27),), arms=([*taken, node(33, 'br', (ref(23), void))],
+                                                          [*other, node(34, 'br', (ref(23), void))]))],
+                    [node(35, 'br', (ref(19), void))]))],)),
+            node(36, 'add', (ref(22), Operand('constant', 1, 'usize')), 'usize'),
+            node(37, 'store_safe', (ref(20), ref(36))), node(38, 'repeat', (ref(21),))],))
+        failure = node(12, 'ret', (void,))
+        body = [node(0, 'arg', result_type='mem.Allocator'), node(1, 'arg', result_type='*bool'),
+                node(10, 'call', (Operand('function', CREATE_ID), ref(0)), 'error{OutOfMemory}!*u8'),
+                node(11, 'try', (ref(10),), '*u8', arms=([failure],)),
+                store(13, 0),
+                node(20, 'alloc', result_type='*usize'), node(14, 'store_safe', (ref(20), Operand('constant', 0, 'usize'))),
+                node(19, 'block', arms=([loop],)),
+                *([destroy(40)] if effects == 'valid' else []),
+                node(41, 'ret', (void,))]
+        functions = {
+            ROOT_ID: [Function(ROOT_ID, [], body, 'root:split.zig::split', 'split.zig')],
+            CREATE_ID: [Function(CREATE_ID, [], create_body(), 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR,
+                                 target='x86_64-linux.5.10...7.2-musl')],
+            DESTROY_ID: [Function(DESTROY_ID, [], destroy_body(), 'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig', ALLOCATOR,
+                                  target='x86_64-linux.5.10...7.2-musl')],
+        }
+        return Checker(functions, [], lambda _: '').check(ROOT_ID)
+
+    def test_counted_loop_carries_every_back_edge_state(self):
+        # Reproducer: a counted loop whose body branches ended on budget:loop after its first iteration.
+        result = self.check_counted_split('valid')
+        self.assertEqual(result['verdict'], 'accepted', result['unproven'])
+        self.assertEqual(result['iterations'], 4)
+
+    def test_counted_loop_finds_a_release_repeated_in_a_later_iteration(self):
+        for effects, rule in (('double-free', 'R2'), ('use-after-free', 'R1')):
+            with self.subTest(effects=effects):
+                result = self.check_counted_split(effects)
+                self.assertEqual(result['verdict'], 'rejected', result['unproven'])
+                self.assertIn(rule, {violation[0] for violation in result['violations']})
+                self.assertNotIn('budget:loop', result['unproven'])
+
+    def check_row_loop(self, shape: str) -> Checker:
+        # A function over two prepared statements: an optional first step, then
+        # while (try stmt.step()) |row| { ... }, the reviewed sqlite-step contract creating a fresh row each time.
+        errors = ('error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,'
+                  'Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,'
+                  'Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}')
+        source = SourceLocation('rows.zig', 1, 1)
+        ref = lambda number: Operand('ref', str(number))
+        void = Operand('constant', None, 'void')
+        step_id, column_id = 'a' * 64, 'b' * 64
+        def node(number, tag, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type, source=source)
+        def attempt(number, call, payload):
+            return [call, node(number, 'try', (ref(call.number),), payload, arms=([
+                node(number + 100, 'unwrap_errunion_err', (ref(call.number),), errors),
+                node(number + 200, 'ret_safe', (ref(number + 100),))],))]
+        def library(identity, name, signature):
+            return bound(Function(identity, [], [], 'dep/sqlite:root.zig::@' + identity[:2], 'root.zig'), name, signature)
+        step = lambda number, receiver: node(number, 'call', (Operand('function', step_id), ref(receiver)), errors + '!?root.Row')
+        column = lambda number, row: node(number, 'call', (Operand('function', column_id), ref(row), Operand('constant', 0, 'usize')),
+                                          errors + '!root.Value')
+        # repeated: the first row and every loop row come from the same statement and are never read.
+        # current: each loop row is read before the next step. stale: the row of the previous
+        # iteration is read after the next step, which invalidated it (the first one, from the other
+        # statement, stays valid, so only the second iteration reads a dead row).
+        kept = [] if shape == 'repeated' else [node(8, 'store', (ref(2), ref(7)))]
+        use = {'repeated': [], 'current': attempt(51, column(50, 44), 'root.Value'),
+               'stale': [node(45, 'load', (ref(2),), 'root.Row'), *attempt(51, column(50, 45), 'root.Value')]}[shape]
+        inner = [*attempt(41, step(40, 0), '?root.Row'), node(42, 'is_non_null', (ref(41),), 'bool'),
+                 node(43, 'cond_br', (ref(42),), arms=([node(44, 'optional_payload', (ref(41),), 'root.Row'), *use,
+                                                        *([node(52, 'store', (ref(2), ref(44)))] if kept else []),
+                                                        node(53, 'br', (ref(32), void))],
+                                                       [node(54, 'br', (ref(30), void))]))]
+        body = [node(0, 'arg', result_type='*root.Statement'), node(1, 'arg', result_type='*root.Statement'),
+                node(2, 'alloc', result_type='*root.Row'),
+                *attempt(4, step(3, 0 if shape == 'repeated' else 1), '?root.Row'),
+                node(5, 'is_non_null', (ref(4),), 'bool'),
+                node(6, 'cond_br', (ref(5),), arms=([node(7, 'optional_payload', (ref(4),), 'root.Row'), *kept],
+                                                     [node(9, 'ret_safe', (void,))])),
+                node(30, 'block', arms=([node(31, 'loop', arms=([node(32, 'block', arms=(inner,)), node(60, 'repeat', (ref(31),))],))],)),
+                node(70, 'ret_safe', (void,))]
+        root = Function('rows', [], body, 'root:rows.zig::rows', 'rows.zig')
+        checker = Checker({'rows': [root], step_id: [library(step_id, 'root.Statement.step', f'fn (*root.Statement) {errors}!?root.Row')],
+                           column_id: [library(column_id, 'root.Row.column', f'fn (root.Row, usize) {errors}!root.Value')]},
+                          [], lambda _: '')
+        state = State(kind={'conn': 'sqlite-connection', 'stmt': 'sqlite-statement', 'other': 'sqlite-statement',
+                            'slot': 'stack', 'other-slot': 'stack'},
+                      owner={'stmt': frozenset({'conn'}), 'other': frozenset({'conn'})})
+        connection = Value(frozenset({Token('conn', (), (1, 1))}))
+        slots = []
+        for slot, handle in (('slot', 'stmt'), ('other-slot', 'other')):
+            address = Value(frozenset({Token(slot, (), (1, 1))}))
+            checker.memory_store(state, address, aggregate((connection, Value(frozenset({Token(handle, (), (1, 1))})))), definite=True)
+            slots.append(address)
+        checker.active = ['rows']
+        checker.function(root, state, slots, 'rows')
+        return checker
+
+    def test_row_loop_exits_settle_when_expired_rows_are_collected(self):
+        # Reproducer: the exits of a row loop alternated between three and four states because
+        # expired rows were collected only when duplicates pushed the count past the bound.
+        for shape in ('repeated', 'current'):
+            with self.subTest(shape=shape):
+                checker = self.check_row_loop(shape)
+                self.assertFalse(checker.unproven)
+                self.assertFalse(checker.violations)
+
+    def test_row_loop_reading_the_previous_row_after_the_next_step_is_rejected(self):
+        checker = self.check_row_loop('stale')
+        self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
+        self.assertNotIn('budget:loop', checker.unproven)
+
+    def test_alternative_bound_counts_distinct_states(self):
+        checker = Checker({}, [], lambda _: '', alternatives=2)
+        site = 'sqlite-row:step'
+        expired = State(kind={site + '#1': 'sqlite-row'}, owner={site + '#1': frozenset({'stmt'})},
+                        status={site + '#1': (2, 3)}, generation={site: 1})
+        other = State(env={'0': Value(constant=1)})
+        kept = checker.select([expired, clone_state(expired), clone_state(expired), other], 'exit')
+        self.assertEqual(len(kept), 2)
+        self.assertIn(site + '#1', kept[0].kind)
+        self.assertEqual(len(checker.select([*kept, clone_state(kept[0])], 'exit')), 2)
+        self.assertIn(site + '#1', kept[0].kind)
 
     def test_counted_loop_preserves_the_exit_counter_and_executes_its_body(self):
         loc = SourceLocation('count.zig', 1, 1)
@@ -2392,6 +2580,68 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(loaded.fields[1].fields[0].initialization, 'partial')
         checker.use(state, loaded.fields[1].fields[0])
         self.assertIn('unknown-provenance', checker.unproven)
+
+    def test_field_left_out_of_an_undefined_aggregate_stays_uninitialized(self):
+        source = SourceLocation('pair.zig', 1, 1)
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+        def read_right(written: tuple[int, ...], whole: Operand) -> tuple[Value, Checker]:
+            nodes = [node(0, 'alloc', (), '*Pair'), node(1, 'store_safe', (ref(0), whole))]
+            for field in written:
+                nodes += [node(10 + field, f'struct_field_ptr_index_{field}', (ref(0),), '*u8'),
+                          node(20 + field, 'store_safe', (ref(10 + field), Operand('constant', field + 1, 'u8')))]
+            nodes.append(node(30, 'struct_field_ptr_index_1', (ref(0),), '*u8'))
+            checker = Checker({}, [], lambda _: '')
+            state = State()
+            for instruction in nodes:
+                checker.instruction(state, instruction, 'main', 1)
+            loaded = checker.memory_load(state, state.env['30'])
+            checker.use(state, loaded)
+            return loaded, checker
+        undefined = Operand('undefined', None, 'Pair')
+        loaded, checker = read_right((0,), undefined)
+        self.assertEqual(loaded.initialization, 'partial')
+        self.assertTrue(loaded.poison)
+        self.assertIn('unknown-provenance', checker.unproven)
+        loaded, checker = read_right((0, 1), undefined)
+        self.assertEqual((loaded.constant, loaded.initialization, loaded.poison), (2, 'definite', False))
+        self.assertEqual(checker.unproven, set())
+        loaded, checker = read_right((), undefined)
+        self.assertEqual(loaded.initialization, 'partial')
+        self.assertIn('unknown-provenance', checker.unproven)
+        known = Operand('aggregate', (Operand('constant', 5, 'u8'), Operand('constant', 6, 'u8')), 'Pair')
+        loaded, checker = read_right((0,), known)
+        self.assertEqual((loaded.constant, loaded.initialization), (6, 'definite'))
+        self.assertEqual(checker.unproven, set())
+
+    def test_callee_local_stored_in_caller_memory_is_a_stack_escape(self):
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None, line=1):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('frame.zig', line, index + 1))
+        def check(setter: list[Instruction]) -> dict:
+            set_fn = Function('set', [], setter, 'root:frame.zig::set', 'frame.zig')
+            main = Function('main', [], [
+                node(0, 'alloc', (), '*u8', line=10), node(1, 'store_safe', (ref(0), Operand('constant', 0, 'u8')), line=10),
+                node(2, 'alloc', (), '*Context', line=11), node(3, 'struct_field_ptr_index_0', (ref(2),), '**u8', line=11),
+                node(4, 'store_safe', (ref(3), ref(0)), line=11),
+                node(5, 'call', (Operand('function', 'set'), ref(2), ref(0)), 'void', line=12),
+                node(6, 'struct_field_ptr_index_0', (ref(2),), '**u8', line=13), node(7, 'load', (ref(6),), '*u8', line=13),
+                node(8, 'load', (ref(7),), 'u8', line=13), node(9, 'ret_safe', (Operand('constant', None, 'void'),), line=14)],
+                'root:frame.zig::main', 'frame.zig')
+            return Checker({'set': [set_fn], 'main': [main]}, [], lambda _: '').check('main')
+        prefix = [node(0, 'arg', (), '*Context', line=2), node(1, 'arg', (), '*u8', line=2),
+                  node(2, 'alloc', (), '*u8', line=3), node(3, 'store_safe', (ref(2), Operand('constant', 7, 'u8')), line=3),
+                  node(4, 'struct_field_ptr_index_0', (ref(0),), '**u8', line=4)]
+        ret = node(9, 'ret_safe', (Operand('constant', None, 'void'),), line=5)
+        escaping = check(prefix + [node(5, 'store_safe', (ref(4), ref(2)), line=4), ret])
+        self.assertEqual(escaping['verdict'], 'rejected')
+        self.assertEqual(escaping['violations'], [('R3', (3, 3, 'frame.zig'), (5, 10, 'frame.zig'), (5, 10, 'frame.zig'))])
+        self.assertEqual(check(prefix + [node(5, 'store_safe', (ref(4), ref(1)), line=4), ret])['verdict'], 'accepted')
+        restored = check(prefix + [node(5, 'store_safe', (ref(4), ref(2)), line=4),
+                                   node(6, 'store_safe', (ref(4), ref(1)), line=4), ret])
+        self.assertEqual(restored['verdict'], 'accepted')
 
     def test_error_union_literal_preserves_exit_and_payload_provenance(self):
         checker = Checker({}, [], lambda _: '')

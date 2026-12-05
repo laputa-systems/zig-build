@@ -39,7 +39,7 @@ const ByteSpan = struct {
     length: u64,
 };
 
-fn byteOffset(c: *Checker, token: Token) ?u64 {
+pub fn byteOffset(c: *Checker, token: Token) ?u64 {
     const steps = c.tables.steps(token.path);
     if (steps.len == 0) return 0;
     if (steps.len == 1 and steps[0].kind == .elem and steps[0].index == .number and steps[0].index.number >= 0)

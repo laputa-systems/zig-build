@@ -6,15 +6,14 @@ from pathlib import Path
 
 from checker import CONTRACT_EFFECTS, INTERFACE_EFFECTS as CHECKER_INTERFACE_EFFECTS, Checker, CorpusCapability, State, Token, Value, structured_contract
 from contracts import DEBUG_ALLOCATOR_RECEIVER, contract_set_digest
-from declared_contracts import (CONTRACT_DIRECTORY, EFFECTS, INTERFACE_EFFECTS, CallSite, InvalidContract, contract_files, load_contracts,
-                                runtime_signature_parameters, signature_result)
+from declared_contracts import (CONTRACT_DIRECTORY, DECLARED, EFFECTS, INTERFACE_EFFECTS, CallSite, InvalidContract, contract_files,
+                                load_contracts, load_span_anchors, runtime_signature_parameters, signature_result)
 from parser import DefinitionBinding, Function, Instruction, Operand, SourceLocation
 from test_container_bindings import identity_changes
 
 
 TARGET = 'x86_64-linux.5.10...7.2-musl'
 TABLE = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
-TREE = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
 NAMES = 'array_list.Aligned([]const u8,null)'
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 ARENA = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
@@ -23,7 +22,6 @@ DEBUG = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 LANG = '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
 ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
 SWISS = '49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0'
-BTREE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
 SQLITE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
 WRITER = 'fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d'
 INTERN_CALLER = ('dep/stdx:intern.zig::@2599', 'intern.Pool.intern',
@@ -56,8 +54,6 @@ FAMILIES = (
     ('swiss', 'dep/stdx:swiss/map.zig::@15024', TABLE + '.put',
      f'fn (*{TABLE}, mem.Allocator, []const u8, u32) error{{OutOfMemory}}!void',
      '09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5', SWISS, 'swiss-put', {'intern_pool': True}, INTERN_CALLER),
-    ('btree', 'dep/stdx:btree/map.zig::@19603', TREE + '.clearAndFree', f'fn (*{TREE}, mem.Allocator) void',
-     '9105362faefde5342e9e367ae12ec3236017b65848dab9dec88a76d73f121cd5', BTREE, 'btree-clear', {}, None),
     ('sqlite', 'dep/sqlite:root.zig::@17928', 'root.Statement.finalize', 'fn (*root.Statement) void',
      'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {}, None),
 )
@@ -262,6 +258,36 @@ class DeclaredContractTests(unittest.TestCase):
                     path.write_text(json.dumps({'interfaces': document}))
                     with self.assertRaises(InvalidContract):
                         load_contracts(Path(folder))
+
+    def test_span_anchors_pin_a_file_and_grant_no_contract(self):
+        anchor = {'source': 'dep/stdx:lib.zig', 'source_sha256': 'b' * 64, 'target': TARGET, 'reason': 'r'}
+        invalid = (
+            {'span_anchors': [without(anchor, 'source_sha256')]},
+            {'span_anchors': [dict(anchor, source_sha256='B' * 64)]},
+            {'span_anchors': [dict(anchor, source='dep/stdx:lib.zig::@12')]},
+            {'span_anchors': [dict(anchor, effect='observe')]},
+            {'span_anchors': [without(anchor, 'reason')]},
+            {'span_anchors': [anchor, dict(anchor, reason='again')]},
+            {'span_anchors': []},
+            {'span_anchors': [anchor], 'contracts': []},
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'anchors.json'
+            path.write_text(json.dumps({'span_anchors': [anchor]}))
+            loaded, = load_span_anchors(Path(folder))
+            self.assertEqual((loaded.source, loaded.source_sha256, loaded.target), (anchor['source'], anchor['source_sha256'], TARGET))
+            self.assertEqual(load_contracts(Path(folder)), ((), (), ()))
+            for document in invalid:
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaises(InvalidContract):
+                        load_span_anchors(Path(folder))
+        pinned, = (item for item in DECLARED.span_anchors if item.source == 'dep/stdx:btree/map.zig')
+        function = Function('lib', [], [], pinned.source + '::@100', 'btree/map.zig', pinned.source_sha256, target=pinned.target)
+        self.assertTrue(pinned.covers(function))
+        for changed in (dataclasses.replace(function, source_digest='b' * 64), dataclasses.replace(function, target='wasm32-wasi'),
+                        dataclasses.replace(function, declaration='dep/stdx:btree.zig::@100')):
+            self.assertFalse(pinned.covers(changed))
 
     def test_checker_dispatches_exactly_the_declared_effect_vocabulary(self):
         self.assertEqual(set(CONTRACT_EFFECTS), EFFECTS)

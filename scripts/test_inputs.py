@@ -15,6 +15,7 @@ from fetch import ROOT, WORK, fetch_source, install_tool
 from package import pack, stage2
 from prepare import prepare_source
 from producer_pin import load_producer_revision
+from producer_recipe import ALPINE_KEY, ALPINE_REPOSITORIES, serve_from_alpine_repository
 from qualify import compare_native, failed_steps, native_matrix_args, native_os, run_matrix
 from release import TARGETS, assemble
 
@@ -326,6 +327,32 @@ def check_producer_pin(work: Path) -> None:
     raise ValueError("producer pin reader accepted an invalid revision")
 
 
+def check_producer_recipe() -> None:
+    upstream = (
+        "FROM alpine:3.24.2@sha256:" + "2" * 64 + "\n"
+        "ENV PATH=$PATH:/opt/laputa/bin\n"
+        "\n"
+        "RUN apk add --no-cache \\\n"
+        "    xz=5.8.4-r0\n"
+    )
+    served = serve_from_alpine_repository(upstream)
+    lines = served.splitlines()
+    if lines[1] != ALPINE_KEY or lines[4] != f"RUN apk add --no-cache {ALPINE_REPOSITORIES} \\":
+        raise ValueError(f"producer recipe was not moved to the stuff Alpine repository:\n{served}")
+    if serve_from_alpine_repository(served) != served:
+        raise ValueError("producer recipe rewrite changed a recipe that already uses the stuff Alpine repository")
+    rejected = (
+        "FROM alpine AS one\nFROM alpine AS two\nRUN apk add --no-cache xz=5.8.4-r0\n",
+        "FROM alpine\nRUN apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/main xz\n",
+    )
+    for recipe in rejected:
+        try:
+            serve_from_alpine_repository(recipe)
+        except ValueError:
+            continue
+        raise ValueError(f"producer recipe rewrite accepted:\n{recipe}")
+
+
 def main() -> int:
     try:
         target = targets.native_target()
@@ -336,6 +363,7 @@ def main() -> int:
         check_build_cancellation(signal.SIGINT)
         check_build_cancellation(signal.SIGTERM)
         check_macho_allowlist()
+        check_producer_recipe()
         with TemporaryDirectory(prefix="test-inputs-", dir=WORK) as work:
             check_producer_pin(Path(work))
             check_release_assembly(Path(work), source_lock.get("zig").version)

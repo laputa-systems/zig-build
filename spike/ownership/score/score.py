@@ -11,9 +11,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Hashable, Iterable, Mapping, Protocol
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -21,6 +22,7 @@ from process import check_interrupted, run_cli
 SPIKE = ROOT / 'spike/ownership'
 sys.path.insert(0, str(SPIKE / 'air'))
 from capped_process import MEMORY_LIMIT_BYTES, MemoryLimitExceeded, run_measured
+from export_bundle import BundleError, check_fields, capture_export, export_name, is_sha256, new_capture, read_manifest, restore_export, write_manifest
 from parser import Function
 from package_builds import PackageBuildError, TestInvocation, read_test_invocations
 
@@ -29,6 +31,13 @@ LOCK = CORPORA / 'corpora.lock.json'
 AUTHORED = frozenset({'fixtures', 'clients', 'rust-parity'})
 VISIT_BUDGET = 200_000
 ALTERNATIVES = 4
+CAPTURE_FIELDS = {'compiler_sha256', 'corpora', 'inputs', 'slice', 'builds'}
+BUILD_FIELDS = {'cases', 'module', 'package'}
+CAPTURED_CASE_FIELDS = {'corpus', 'id', 'slice', 'source_sha256'}
+OUTCOME_FIELDS = {'timing', 'reason', 'export_sha256', 'selections'}
+PACKAGE_FIELDS = {'reason', 'tests'}
+SELECTION_FIELDS = {'roots', 'package_roots'}
+TIMING_FIELDS = {'plain_seconds', 'export_seconds', 'export_bytes'}
 
 
 class ScoreError(Exception):
@@ -231,17 +240,22 @@ def package_directories(case: Case) -> dict[str, Path]:
     return directories
 
 
-def check_functions(functions: dict[str, list[Function]], export_digest: str, case: Case, budget: int) -> list[dict]:
-    from checker import Checker
+def select(functions: dict[str, list[Function]], case: Case) -> dict:
     from structured import PackageSources, select_roots
 
-    results = []
     marker = None if case.entry == 'all' else case.entry.encode()
     scope = 'module' if case.build == 'test' and marker is None else 'file'
     if case.package is not None and scope == 'module':
         scope = PackageSources(case.package, package_directories(case))
-    roots = select_roots(functions, case.source, marker, scope=scope)
-    package_roots = set(roots) if isinstance(scope, PackageSources) else None
+    return {'roots': select_roots(functions, case.source, marker, scope=scope), 'package_roots': isinstance(scope, PackageSources)}
+
+
+def check_functions(functions: dict[str, list[Function]], export_digest: str, case: Case, selection: dict, budget: int) -> list[dict]:
+    from checker import Checker
+
+    results = []
+    roots = selection['roots']
+    package_roots = set(roots) if selection['package_roots'] else None
 
     def by_owner(identities: Iterable[str]) -> dict[str, list[str]]:
         groups: dict[str, list[str]] = collections.defaultdict(list)
@@ -274,11 +288,25 @@ def check_functions(functions: dict[str, list[Function]], export_digest: str, ca
     return results
 
 
-def check_entries(export: Path, cases: Iterable[Case], budget: int) -> list[list[dict]]:
+def check_entries(export: Path, cases: list[Case], budget: int, given: list[dict | None] | None = None,
+                  selected: Path | None = None) -> list[list[dict]]:
     from structured import read_export
 
     functions, digest = read_export(export)
-    return [check_functions(functions, digest, case, budget) for case in cases]
+    if given is None:
+        selections = [select(functions, case) for case in cases]
+        if selected is not None:
+            write_atomically(selected, [json.dumps(selections)])
+    else:
+        missing = [f'{case.corpus}/{case.id}' for case, selection in zip(cases, given, strict=True) if selection is None]
+        if missing:
+            raise ScoreError(f'the capture holds no root selection for {", ".join(missing)}; capture again')
+        selections = given
+    return [check_functions(functions, digest, case, selection, budget) for case, selection in zip(cases, selections, strict=True)]
+
+
+def case_key(case: Case) -> str:
+    return f'{case.corpus}/{case.id}'
 
 
 def encode_case(case: Case, work: Path) -> str:
@@ -301,15 +329,88 @@ def case_record(case: Case, **fields) -> Record:
     return Record(corpus=case.corpus, id=case.id, slice=case.slice, expect=case.expect, rule=case.rule, **fields)
 
 
-def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -> list[Record]:
+class Builds(Protocol):
+    replayed: bool
+
+    def module(self, cases: list[Case], work: Path) -> dict: ...
+
+    def package(self, case: Case, work: Path) -> tuple[dict, list[Case]]: ...
+
+    def finish(self, cases: list[Case], module: dict, package: dict | None) -> None: ...
+
+
+def needs_package_tests(case: Case, records: list[Record]) -> bool:
+    return (case.package is not None and len(records) == 1 and records[0].root == '-'
+            and records[0].reasons == ('export:no-root-instance',))
+
+
+def check_build(cases: list[Case], builds: Builds, scratch: Path, budget: int) -> list[Record]:
     case = cases[0]
     with tempfile.TemporaryDirectory(prefix='score-', dir=scratch) as directory:
         work = Path(directory)
-        records = check_invocation(cases, compiler, work, budget)
-        if case.package is None or len(records) != 1 or records[0].root != '-' or records[0].reasons != ('export:no-root-instance',):
-            return records
-        if len(cases) != 1:
-            raise ScoreError('package test configurations must be scored independently')
+        module = builds.module(cases, work)
+        records = outcome_records(cases, module, work, budget, builds.replayed)
+        package = None
+        if needs_package_tests(case, records):
+            if len(cases) != 1:
+                raise ScoreError('package test configurations must be scored independently')
+            package, targets = builds.package(case, work)
+            if package['reason'] is not None:
+                records = [dataclasses.replace(records[0], reasons=(package['reason'],))]
+            else:
+                for index, (target, outcome) in enumerate(zip(targets, package['tests'], strict=True)):
+                    records.extend(outcome_records([target], outcome, work / str(index), budget, builds.replayed))
+                records = package_records(records)
+        builds.finish(cases, module, package)
+        return records
+
+
+def outcome_records(cases: list[Case], outcome: dict, work: Path, budget: int, replayed: bool) -> list[Record]:
+    if outcome['reason'] is not None:
+        return [case_record(item, root='-', verdict='unproven', reasons=(outcome['reason'],), **outcome['timing']) for item in cases]
+    return check_roots(cases, work / 'facts.jsonl', work, budget, outcome['timing'], outcome['selections'], replayed)
+
+
+class Capture:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.builds: dict[str, dict] = {}
+        self.lock = threading.Lock()
+
+    def store(self, export: Path) -> str:
+        with export.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        capture_export(export, self.directory, digest)
+        return digest
+
+    def add(self, cases: list[Case], module: dict, package: dict | None) -> None:
+        build = {'cases': [{'corpus': case.corpus, 'id': case.id, 'slice': case.slice, 'source_sha256': case.sha256} for case in cases],
+                 'module': module, 'package': package}
+        with self.lock:
+            self.builds[case_key(cases[0])] = build
+
+    def manifest(self, cases: list[Case], compiler_digest: str, corpora: list[str], roots: dict[str, Path], part: str) -> dict:
+        lock = json.loads(LOCK.read_text())
+        order = {case_key(case): index for index, case in enumerate(cases)}
+        return {'compiler_sha256': compiler_digest, 'slice': part,
+                'corpora': {corpus: lock['corpora'][corpus]['manifest_sha256'] for corpus in corpora},
+                'inputs': {name: {'path': str(path), 'revision': lock['inputs'].get(name, {}).get('revision')}
+                           for name, path in sorted(roots.items()) if name != 'repo'},
+                'builds': [self.builds[key] for key in sorted(self.builds, key=order.__getitem__)]}
+
+
+class LiveBuilds:
+    replayed = False
+
+    def __init__(self, compiler: Path, capture: Capture | None) -> None:
+        self.compiler = compiler
+        self.capture = capture
+
+    def module(self, cases: list[Case], work: Path) -> dict:
+        return self.invocation(cases, work)
+
+    def package(self, case: Case, work: Path) -> tuple[dict, list[Case]]:
+        assert case.package is not None
         if sys.platform == 'darwin' and os.uname().machine == 'arm64':
             raise ScoreError('configured package tests build native tools; run the scoreboard on x86-64 Linux')
         checkout = work / 'checkout'
@@ -320,7 +421,7 @@ def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -
             try:
                 status, _ = run_capped(argv, work / 'git.out', work / 'git.err')
             except MemoryLimitExceeded:
-                return [dataclasses.replace(records[0], reasons=('export:staging-memory-limit',))]
+                return {'reason': 'export:staging-memory-limit', 'tests': []}, []
             if status:
                 raise ScoreError(f'cannot stage pinned package tests: {(work / "git.err").read_text(errors="replace")[-400:]}')
         shutil.copyfile(Path(__file__).with_name('package-tests.zig'), cwd / 'ownership-compile.zig')
@@ -330,15 +431,16 @@ def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -
                  '-Doptimize=Debug', 'ownership-test-builds', '-j1']
         errors = work / 'configure.err'
         try:
-            status, _ = run_capped([str(compiler), *flags], work / 'configure.out', errors, cwd=cwd)
+            status, _ = run_capped([str(self.compiler), *flags], work / 'configure.out', errors, cwd=cwd)
         except MemoryLimitExceeded:
-            return [dataclasses.replace(records[0], reasons=('export:configure-memory-limit',))]
+            return {'reason': 'export:configure-memory-limit', 'tests': []}, []
         if status:
             raise ScoreError(f'{case.corpus}/{case.id}: package test configuration failed: {errors.read_text(errors="replace")[-400:]}')
         try:
             invocations = read_test_invocations(errors.read_text(), cwd)
         except PackageBuildError as exc:
             raise ScoreError(f'{case.corpus}/{case.id}: {exc}') from exc
+        targets, tests = [], []
         for index, invocation in enumerate(invocations):
             (_, source, imports), *modules = invocation.modules
             configured = dataclasses.replace(case, package=cwd, source=source,
@@ -346,8 +448,88 @@ def check_build(cases: list[Case], compiler: Path, scratch: Path, budget: int) -
                                              modules=tuple(Module(*module) for module in modules))
             output = work / str(index)
             output.mkdir()
-            records.extend(check_invocation([configured], compiler, output, budget, invocation=invocation, cwd=cwd))
-        return package_records(records)
+            targets.append(configured)
+            tests.append(self.invocation([configured], output, invocation=invocation, cwd=cwd))
+        return {'reason': None, 'tests': tests}, targets
+
+    def finish(self, cases: list[Case], module: dict, package: dict | None) -> None:
+        if self.capture is not None:
+            self.capture.add(cases, module, package)
+
+    def invocation(self, cases: list[Case], work: Path, *, invocation: TestInvocation | None = None, cwd: Path = ROOT) -> dict:
+        case = cases[0]
+
+        def command(export: bool) -> list[str]:
+            if invocation is None:
+                return compile_argv(self.compiler, case, work, export)
+            argv = [str(self.compiler), 'test', *invocation.arguments, '--test-no-exec',
+                    '--cache-dir', str(work / ('cache' if export else 'plain-cache')),
+                    '--global-cache-dir', str(work / ('global' if export else 'plain-global'))]
+            if export:
+                argv.append('--ownership-export')
+            return argv
+
+        def outcome(reason: str | None, **timing) -> dict:
+            return {'timing': timing, 'reason': reason, 'export_sha256': None, 'selections': {}}
+
+        export = work / 'facts.jsonl'
+        try:
+            plain_status, plain_seconds = run_capped(command(False), work / 'plain.out', work / 'plain.err', cwd=cwd)
+        except MemoryLimitExceeded:
+            return outcome('compile:memory-limit')
+        if plain_status:
+            if all(item.slice == 'dev' for item in cases):
+                diagnostic = (work / 'plain.err').read_text(errors='replace')[-400:]
+                print(f'{case.corpus}/{case.id}: source does not compile: {diagnostic}', file=sys.stderr)
+            return outcome('compile:error', plain_seconds=plain_seconds)
+        try:
+            status, export_seconds = run_capped(command(True), export, work / 'export.err', cwd=cwd)
+        except MemoryLimitExceeded:
+            return outcome('export:memory-limit', plain_seconds=plain_seconds)
+        if status or not export.stat().st_size:
+            return outcome(export_failure(work / 'export.err'), export_seconds=export_seconds, plain_seconds=plain_seconds)
+        result = outcome(None, export_seconds=export_seconds, plain_seconds=plain_seconds, export_bytes=export.stat().st_size)
+        if self.capture is not None:
+            result['export_sha256'] = self.capture.store(export)
+        return result
+
+
+class ReplayedBuilds:
+    replayed = True
+
+    def __init__(self, bundle: Path, builds: list[dict], located: dict[str, int]) -> None:
+        self.bundle = bundle
+        self.builds = builds
+        self.located = located
+
+    def build(self, cases: list[Case]) -> dict:
+        indices = {self.located[case_key(case)] for case in cases}
+        if len(indices) != 1:
+            raise ScoreError(f'{case_key(cases[0])}: replayed cases span several captured builds')
+        return self.builds[indices.pop()]
+
+    def restore(self, outcome: dict, work: Path, case: Case) -> None:
+        if outcome['reason'] is None:
+            restore_export(self.bundle / export_name(outcome['export_sha256']), work / 'facts.jsonl', outcome['export_sha256'],
+                           case_key(case), check_interrupted)
+
+    def module(self, cases: list[Case], work: Path) -> dict:
+        module = self.build(cases)['module']
+        self.restore(module, work, cases[0])
+        return module
+
+    def package(self, case: Case, work: Path) -> tuple[dict, list[Case]]:
+        package = self.build([case])['package']
+        if package is None:
+            raise ScoreError(f'{case_key(case)}: the capture holds no package test outcome; capture again')
+        for index, outcome in enumerate(package['tests']):
+            output = work / str(index)
+            output.mkdir()
+            self.restore(outcome, output, case)
+        return package, [case] * len(package['tests'])
+
+    def finish(self, cases: list[Case], module: dict, package: dict | None) -> None:
+        pass
 
 
 def package_records(records: list[Record]) -> list[Record]:
@@ -364,53 +546,29 @@ def package_records(records: list[Record]) -> list[Record]:
     return [combined if i == recipient else record for i, record in enumerate(records) if i not in absorbed]
 
 
-def check_invocation(cases: list[Case], compiler: Path, work: Path, budget: int, *,
-                     invocation: TestInvocation | None = None, cwd: Path = ROOT) -> list[Record]:
-    case = cases[0]
-
-    def command(export: bool) -> list[str]:
-        if invocation is None:
-            return compile_argv(compiler, case, work, export)
-        argv = [str(compiler), 'test', *invocation.arguments, '--test-no-exec',
-                '--cache-dir', str(work / ('cache' if export else 'plain-cache')),
-                '--global-cache-dir', str(work / ('global' if export else 'plain-global'))]
-        if export:
-            argv.append('--ownership-export')
-        return argv
-
-    export = work / 'facts.jsonl'
-    try:
-        plain_status, plain_seconds = run_capped(command(False), work / 'plain.out', work / 'plain.err', cwd=cwd)
-    except MemoryLimitExceeded:
-        return [case_record(item, root='-', verdict='unproven', reasons=('compile:memory-limit',)) for item in cases]
-    if plain_status:
-        if all(item.slice == 'dev' for item in cases):
-            diagnostic = (work / 'plain.err').read_text(errors='replace')[-400:]
-            print(f'{case.corpus}/{case.id}: source does not compile: {diagnostic}', file=sys.stderr)
-        return [case_record(item, root='-', verdict='unproven', reasons=('compile:error',), plain_seconds=plain_seconds)
-                for item in cases]
-    try:
-        status, export_seconds = run_capped(command(True), export, work / 'export.err', cwd=cwd)
-    except MemoryLimitExceeded:
-        return [case_record(item, root='-', verdict='unproven', reasons=('export:memory-limit',), plain_seconds=plain_seconds) for item in cases]
-    timing = {'export_seconds': export_seconds, 'plain_seconds': plain_seconds}
-    if status or not export.stat().st_size:
-        reason = export_failure(work / 'export.err')
-        return [case_record(item, root='-', verdict='unproven', reasons=(reason,), **timing) for item in cases]
-    timing['export_bytes'] = export.stat().st_size
-    return check_roots(cases, export, work, budget, timing)
-
-
-def check_roots(cases: list[Case], export: Path, work: Path, budget: int, timing: dict) -> list[Record]:
+def check_roots(cases: list[Case], export: Path, work: Path, budget: int, timing: dict,
+                selections: dict[str, dict | None], replayed: bool) -> list[Record]:
     entries = work / 'entries.jsonl'
     entries.write_text(''.join(encode_case(case, work) + '\n' for case in cases))
+    selected = work / 'selections.json'
+    write_atomically(selected, [json.dumps([selections.get(case_key(case)) for case in cases])])
+
+    def keep_selections() -> None:
+        if not replayed:
+            for case, selection in zip(cases, json.loads(selected.read_text()), strict=True):
+                if selection is not None:
+                    selections[case_key(case)] = selection
+
     try:
-        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), str(entries), str(budget)],
+        worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), str(entries), str(budget),
+                                       str(selected), 'replay' if replayed else 'select'],
                                       work / 'checker.json', work / 'checker.err')
     except MemoryLimitExceeded:
+        keep_selections()
         if len(cases) > 1:
-            return [record for case in cases for record in check_roots([case], export, work, budget, timing)]
+            return [record for case in cases for record in check_roots([case], export, work, budget, timing, selections, replayed)]
         return [case_record(cases[0], root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
+    keep_selections()
     if worker_status == os.EX_DATAERR:
         return [case_record(case, root='-', verdict='unproven', reasons=('export:invalid-stream',), **timing)
                 for case in cases]
@@ -492,14 +650,15 @@ def build_key(case: Case) -> tuple[Path, str, bool, tuple[Module, ...], tuple[st
     return case.source, case.build, case.libc, case.modules, case.root_imports
 
 
-def score(cases: list[Case], check: Callable[[list[Case]], list[Record]], jobs: int) -> tuple[list[Record], dict]:
+def score(cases: list[Case], check: Callable[[list[Case]], list[Record]], jobs: int, *,
+          verify: Callable[[Case], None], key: Callable[[Case], Hashable]) -> tuple[list[Record], dict]:
     if not cases:
         raise ScoreError('no cases selected')
     for case in cases:
-        verify_source(case)
+        verify(case)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
-        builds = (list(group) for _, group in itertools.groupby(cases, key=build_key))
+        builds = (list(group) for _, group in itertools.groupby(cases, key=key))
         records = [record for group in pool.map(check, builds) for record in group]
     finally:
         pool.shutdown(cancel_futures=True)
@@ -536,9 +695,23 @@ def positive(text: str) -> int:
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
-        description='Score one checker revision over the pinned ownership corpora. Exits 1 on a wrong acceptance, a false rejection, a compilation or export failure, an empty selection, or an unpinned input. Every compiler and checker process is killed above 4 GiB resident memory and its case is recorded as unproven.',
-        epilog='Example: score.py --compiler /path/to/zig --corpus clients --input bpoz=/path/to/big-pile-of-zig --out .work/tmp/score-out')
-    result.add_argument('--compiler', required=True, type=Path, help='ownership-export compiler')
+        description='Score one checker revision over the pinned ownership corpora. Exits 1 on a wrong acceptance, a false rejection, a compilation or export failure, an empty selection, or an unpinned input. Every compiler and checker process is killed above 4 GiB resident memory and its case is recorded as unproven. '
+                    'With --capture, a compiler run also keeps every export it produced; --replay scores such a capture again with the current checker and no compiler or input directories.',
+        epilog='Examples:\n'
+               '  score.py --compiler /path/to/zig --corpus clients --input bpoz=/path/to/big-pile-of-zig --out .work/tmp/score-out\n'
+               '  score.py --compiler /path/to/zig --input bpoz=DIR --input juliet=DIR --input mutants=DIR --capture .work/capture/score --out .work/tmp/score-out\n'
+               '  score.py --replay .work/capture/score --slice dev --jobs 8 --out .work/tmp/score-replay',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = result.add_mutually_exclusive_group(required=True)
+    source.add_argument('--compiler', type=Path, help='ownership-export compiler')
+    source.add_argument('--replay', type=Path, metavar='DIR',
+                        help='score the exports a --capture run kept in DIR instead of compiling; takes neither --input nor --capture. '
+                             'Fails unless the manifest exists, every selected case was captured with the current corpus pins and input revisions, '
+                             'and every export matches its SHA-256. plain_seconds, export_seconds and export_bytes in the records are the captured '
+                             'values, and summary.json names the capture under run.replay')
+    result.add_argument('--capture', type=Path, metavar='DIR',
+                        help='with --compiler: also keep each export zstd-compressed in DIR, which must not exist, with the root selection '
+                             'and compile and export outcomes of every scored build, and write DIR/manifest.json when the run completes')
     result.add_argument('--corpus', action='append', help='corpus to run; repeat for several; default is every pinned corpus')
     result.add_argument('--slice', choices=('dev', 'held-out', 'all'), default='all', help='cases to run')
     result.add_argument('--input', action='append', default=[], metavar='NAME=PATH',
@@ -549,19 +722,136 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def select_cases(corpora: list[str], roots: dict[str, Path], part: str) -> list[Case]:
+    return [case for corpus in corpora for case in load_cases(corpus, roots, CORPORA, LOCK) if part in ('all', case.slice)]
+
+
+def score_live(args: argparse.Namespace, roots: dict[str, Path]) -> tuple[list[Record], dict, dict]:
+    compiler = args.compiler.resolve()
+    if not compiler.is_file():
+        raise ScoreError(f'compiler is not a file: {compiler}')
+    with compiler.open('rb') as binary:
+        compiler_digest = hashlib.file_digest(binary, 'sha256').hexdigest()
+    verify_inputs(roots, LOCK)
+    corpora = args.corpus or sorted(json.loads(LOCK.read_text())['corpora'])
+    cases = select_cases(corpora, roots, args.slice)
+    identity = {'compiler_sha256': compiler_digest, 'visit_budget': args.budget, 'alternative_bound': ALTERNATIVES,
+                'slice': args.slice, 'corpora': corpora}
+
+    def run(capture: Capture | None) -> tuple[list[Record], dict]:
+        with tempfile.TemporaryDirectory(prefix='score-run-', dir=scratch_directory()) as scratch:
+            check = functools.partial(check_build, builds=LiveBuilds(compiler, capture), scratch=Path(scratch), budget=args.budget)
+            return score(cases, check, args.jobs, verify=verify_source, key=build_key)
+
+    if args.capture is None:
+        return *run(None), identity
+    with new_capture(args.capture, 'score') as directory:
+        capture = Capture(directory)
+        records, summary = run(capture)
+        write_manifest(directory, capture.manifest(cases, compiler_digest, corpora, roots, args.slice))
+    return records, summary, identity
+
+
+def check_outcome(outcome: object, where: str) -> None:
+    check_fields(outcome, OUTCOME_FIELDS, f'{where}: outcome')
+    assert isinstance(outcome, dict)
+    if not isinstance(outcome['timing'], dict) or not set(outcome['timing']) <= TIMING_FIELDS:
+        raise BundleError(f'{where}: captured timing fields are not within {sorted(TIMING_FIELDS)}')
+    if outcome['reason'] is not None:
+        if not isinstance(outcome['reason'], str) or outcome['export_sha256'] is not None or outcome['selections'] != {}:
+            raise BundleError(f'{where}: a failed build carries an export or root selections')
+        return
+    if not is_sha256(outcome['export_sha256']):
+        raise BundleError(f'{where}: malformed export SHA-256')
+    if not isinstance(outcome['selections'], dict):
+        raise BundleError(f'{where}: malformed root selections')
+    for key, selection in outcome['selections'].items():
+        if selection is not None:
+            check_fields(selection, SELECTION_FIELDS, f'{where}: {key}: root selection')
+
+
+def load_capture(bundle: Path) -> tuple[dict, str, dict[str, tuple[int, dict]]]:
+    manifest, digest = read_manifest(bundle, CAPTURE_FIELDS)
+    where = bundle / 'manifest.json'
+    if not is_sha256(manifest['compiler_sha256']):
+        raise BundleError(f'{where}: malformed compiler SHA-256')
+    for name, entry in manifest['inputs'].items():
+        check_fields(entry, {'path', 'revision'}, f'{where}: input {name}')
+    located = {}
+    for number, build in enumerate(manifest['builds']):
+        check_fields(build, BUILD_FIELDS, f'{where}: build {number}')
+        check_outcome(build['module'], f'{where}: build {number}')
+        if build['package'] is not None:
+            check_fields(build['package'], PACKAGE_FIELDS, f'{where}: build {number}: package')
+            for test in build['package']['tests']:
+                check_outcome(test, f'{where}: build {number}: package test')
+        for case in build['cases']:
+            check_fields(case, CAPTURED_CASE_FIELDS, f'{where}: build {number}: case')
+            key = f'{case["corpus"]}/{case["id"]}'
+            if key in located:
+                raise BundleError(f'{where}: {key} is captured twice')
+            located[key] = number, case
+    return manifest, digest, located
+
+
+def score_replay(args: argparse.Namespace) -> tuple[list[Record], dict, dict]:
+    bundle = args.replay.resolve()
+    manifest, manifest_digest, located = load_capture(bundle)
+    lock = json.loads(LOCK.read_text())
+    corpora = args.corpus or sorted(lock['corpora'])
+    for corpus in corpora:
+        if corpus not in manifest['corpora']:
+            raise ScoreError(f'{corpus}: corpus is absent from the capture')
+        pinned = lock['corpora'].get(corpus, {}).get('manifest_sha256')
+        if manifest['corpora'][corpus] != pinned:
+            raise ScoreError(f'{corpus}: captured with manifest pin {manifest["corpora"][corpus]}, corpora.lock.json pins {pinned}')
+    for name, entry in manifest['inputs'].items():
+        pinned = lock['inputs'].get(name, {}).get('revision')
+        if entry['revision'] != pinned:
+            raise ScoreError(f'{name}: captured at revision {entry["revision"]}, pinned {pinned}')
+    roots = {'repo': SPIKE} | {name: Path(entry['path']) for name, entry in manifest['inputs'].items()}
+    cases = select_cases(corpora, roots, args.slice)
+
+    def verify(case: Case) -> None:
+        key = case_key(case)
+        if key not in located:
+            raise ScoreError(f'{key}: case is absent from the capture')
+        number, captured = located[key]
+        if (captured['slice'], captured['source_sha256']) != (case.slice, case.sha256):
+            raise ScoreError(f'{key}: captured slice or source digest differs from the pinned case')
+        build = manifest['builds'][number]
+        for outcome in [build['module'], *(build['package'] or {'tests': []})['tests']]:
+            if outcome['reason'] is None and not (bundle / export_name(outcome['export_sha256'])).is_file():
+                raise ScoreError(f'{key}: missing export {export_name(outcome["export_sha256"])}')
+
+    builds = ReplayedBuilds(bundle, manifest['builds'], {key: number for key, (number, _) in located.items()})
+    with tempfile.TemporaryDirectory(prefix='score-replay-', dir=scratch_directory()) as scratch:
+        check = functools.partial(check_build, builds=builds, scratch=Path(scratch), budget=args.budget)
+        records, summary = score(cases, check, args.jobs, verify=verify, key=lambda case: located[case_key(case)][0])
+    identity = {'compiler_sha256': manifest['compiler_sha256'], 'visit_budget': args.budget, 'alternative_bound': ALTERNATIVES,
+                'slice': args.slice, 'corpora': corpora,
+                'replay': {'capture_manifest_sha256': manifest_digest, 'captured_fields': sorted(TIMING_FIELDS)}}
+    return records, summary, identity
+
+
 def main() -> int:
     if sys.argv[1:2] == ['--check-export']:
         from structured import InvalidExport
 
-        export, entries, budget = sys.argv[2:]
+        export, entries, budget, selections, mode = sys.argv[2:]
         try:
             with Path(entries).open() as lines:
-                json.dump(check_entries(Path(export), (decode_case(line) for line in lines), int(budget)), sys.stdout)
+                cases = [decode_case(line) for line in lines]
+            given = json.loads(Path(selections).read_text()) if mode == 'replay' else None
+            json.dump(check_entries(Path(export), cases, int(budget), given, Path(selections)), sys.stdout)
         except InvalidExport as error:
             print(error, file=sys.stderr)
             return os.EX_DATAERR
         return 0
-    args = parser().parse_args()
+    arguments = parser()
+    args = arguments.parse_args()
+    if args.replay is not None and (args.input or args.capture is not None):
+        arguments.error('--replay takes neither --input nor --capture')
     roots = {'repo': SPIKE}
     for item in args.input:
         name, separator, path = item.partition('=')
@@ -569,23 +859,15 @@ def main() -> int:
             print(f'score: --input needs NAME=DIRECTORY, got {item}', file=sys.stderr)
             return 2
         roots[name] = Path(path).resolve()
-    compiler = args.compiler.resolve()
     try:
-        verify_inputs(roots)
-        corpora = args.corpus or sorted(json.loads(LOCK.read_text())['corpora'])
-        cases = [case for corpus in corpora for case in load_cases(corpus, roots) if args.slice in ('all', case.slice)]
-        with tempfile.TemporaryDirectory(prefix='score-run-', dir=scratch_directory()) as scratch:
-            records, summary = score(cases, functools.partial(check_build, compiler=compiler, scratch=Path(scratch), budget=args.budget), args.jobs)
-    except ScoreError as error:
+        records, summary, identity = score_live(args, roots) if args.replay is None else score_replay(args)
+    except (ScoreError, BundleError) as error:
         print(f'score: {error}', file=sys.stderr)
         return 1
     args.out.mkdir(parents=True, exist_ok=True)
     write_atomically(args.out / 'records.jsonl', (
         json.dumps(dataclasses.asdict(record) | {'outcome': record.outcome, 'trusted_instances': record.trusted_instances},
                    sort_keys=True) + '\n' for record in records))
-    with compiler.open('rb') as binary:
-        identity = {'compiler_sha256': hashlib.file_digest(binary, 'sha256').hexdigest(), 'visit_budget': args.budget,
-                    'alternative_bound': ALTERNATIVES, 'slice': args.slice, 'corpora': corpora}
     write_atomically(args.out / 'summary.json', [json.dumps({'run': identity, 'summary': summary}, indent=1, sort_keys=True) + '\n'])
     print(json.dumps(summary, indent=1, sort_keys=True))
     failed = failures(summary)

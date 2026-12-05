@@ -254,6 +254,34 @@ For BPOZ libraries, the scoreboard checks the pinned module build first. If its 
 
 To run one corpus, add `--corpus <name>` to `OWNERSHIP_SCORE_ARGS`. To run the development slice alone, add `--slice dev`. The full run takes over an hour, so use it at milestones.
 
+### Capture and replay the scoreboard
+
+Exports take most of a scoreboard run, and they depend only on the compiler and the pinned inputs. Capture them once on x86-64 Linux with the ownership compiler and the three inputs. Then replay the capture on any host with this checkout, macOS included. Replay needs neither the compiler nor any `--input` directory.
+
+```sh
+make ownership-score OWNERSHIP_ZIG=<zig> OWNERSHIP_SCORE_ARGS="--input bpoz=<bpoz-dir> --input juliet=<juliet-dir> --input mutants=<mutants-dir> --capture .work/capture/score"
+make ownership-score OWNERSHIP_REPLAY=.work/capture/score OWNERSHIP_SCORE_ARGS="--jobs 8"
+make ownership-score OWNERSHIP_REPLAY=.work/capture/score OWNERSHIP_SCORE_ARGS="--corpus juliet --slice dev"
+```
+
+`--capture DIR` scores normally and also keeps each export zstd-compressed as `DIR/<export-sha256>.jsonl.zst`. A build that several cases share is stored once. `DIR` must not exist. A failed or interrupted capture removes it, and `DIR/manifest.json` is written only when the run completes. The manifest records the compiler SHA-256, the `corpora.lock.json` pin of each captured corpus, each input path with its pinned revision, and every scored build. For each build it records the case IDs, slices, and source digests. It also records the plain compilation and export outcome, with any failure reason, timings, export size and export digest, and the root selection of each case. A failed compilation or export replays as the same `compile:` or `export:` record.
+
+Replay keeps `--corpus`, `--slice`, `--budget` and `--jobs`, so one corpus or the development slice can be scored from a full capture. It writes `records.jsonl` and `summary.json` in the same shape as a compiler run. In replayed records, `plain_seconds`, `export_seconds` and `export_bytes` are the captured values, so `export_over_plain_compile` describes the capture run. `checker_seconds` is measured again. The summary's `run.replay` names the manifest SHA-256 and the captured fields.
+
+Replay stops with exit 1 before it checks any case if any of the following holds:
+
+- The manifest is missing or malformed, or a case is captured twice.
+- A selected corpus is absent from the capture, or its captured pin differs from `corpora.lock.json`.
+- A captured input revision differs from its pin.
+- A selected case is absent from the capture, or its captured slice or source digest differs from the pinned case.
+- A selected case's export is missing.
+
+Each export is decompressed and must match its manifest SHA-256 before it is checked, and a corrupt or changed export stops the run.
+
+Root selection reads source files: entry markers in the root source and, for package tests, each package file whose digest it compares with the export. The capture therefore records each case's selected roots and whether they are package-owned, the fact that decides the `corpus` owner. It carries no source bytes. Replay hands these roots to the same check function, in the same capped worker. The checker gets the same export, roots, mode, budget and alternative bound, and still no corpus capability. The files that root selection verified are bound by the digests inside the export, which replay verifies. Two limits follow. A change to root selection or to package test configuration needs a new capture. A case whose checker exceeded the memory limit before it selected roots has no recorded selection, and its replay stops with `no root selection`.
+
+The scoreboard compiles about 3,700 builds: 1,321 Juliet builds for 2,642 cases, 2,171 mutants, and 229 others. At about 10 MB per raw Juliet export, Juliet alone is about 13 GB before compression. The compressed size has not been measured yet. After the first capture, `du -sh .work/capture/score` gives the real figure.
+
 After you change a corpus, regenerate its `cases.jsonl` with the corpus's own script, then run `corpora/pin.py <corpus>` to record the new manifest digest. While you change the checker, read held-out results as counts and reason codes, not case sources.
 
 ## BorrIR comparison

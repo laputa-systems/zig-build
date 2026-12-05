@@ -3,20 +3,19 @@ import dataclasses
 import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from compression import zstd
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from capped_process import run_measured, wait_capped
 from checker import Checker, CorpusCapability
 from contracts import contract_set_digest
+from export_bundle import MANIFEST, capture_export, check_fields, export_name, is_sha256, new_capture, read_manifest, restore_export, write_manifest
 from runner import BPOZ_REVISION, ROOT, SPIKE, client_modules, describe, header, validate_bpoz_checkout, verdict
 from structured import read_export, select_roots as select_export_roots
 
@@ -27,11 +26,9 @@ TARGET = 'x86_64-linux.5.10...7.2-musl'
 TARGET_ARGUMENT = 'x86_64-linux'
 PRINT_FIXTURE_INVENTORY = '13d0b748a78b988f37fa7898062ea8a68f8fc8181254b136fe51e27249388d2c'
 PRINT_CLIENT_INVENTORY = '6977d3a5f584f5eb29c59cfdebf9bb8d33cd9c6f031d11983e55114765cc845d'
-MANIFEST = 'manifest.json'
 MANIFEST_FIELDS = {'corpus', 'case', 'compiler_sha256', 'bpoz_revision', 'source_inventory_sha256', 'target', 'optimize', 'exports'}
 ENTRY_FIELDS = {'case', 'strip', 'source_sha256', 'modules', 'export_sha256', 'export_bytes',
                 'captured_export_seconds', 'captured_export_peak_rss_bytes'}
-CHUNK = 1 << 20
 
 
 def fixture_inventory(paths: list[Path], root: Path) -> str:
@@ -102,21 +99,6 @@ def report(check: bool, failures: list[str]) -> int:
         for failure in failures:
             print('check failed: ' + failure, file=sys.stderr)
     return int(check and bool(failures))
-
-
-def capture_export(export: Path, capture: Path, export_digest: str) -> None:
-    target = capture / f'{export_digest}.jsonl.zst'
-    if target.exists():
-        return
-    partial = target.with_name(target.name + '.partial')
-    digest = hashlib.sha256()
-    with export.open('rb') as source, zstd.open(partial, 'wb') as sink:
-        while chunk := source.read(CHUNK):
-            digest.update(chunk)
-            sink.write(chunk)
-    if digest.hexdigest() != export_digest:
-        raise ValueError(f'{export}: export changed while it was captured')
-    partial.replace(target)
 
 
 def select_roots(functions, source: Path, client: bool) -> list[str]:
@@ -212,18 +194,8 @@ def measured_corpus_check(export: Path, compiler_digest: str, source: Path, clie
 def run(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: bool, capture: Path | None) -> int:
     if capture is None:
         return run_corpus(compiler, kind, bpoz, case, check, None)
-    try:
-        capture.mkdir(parents=True)
-    except FileExistsError as error:
-        raise ValueError(f'capture directory already exists: {capture}') from error
-    try:
+    with new_capture(capture, 'structured corpus'):
         return run_corpus(compiler, kind, bpoz, case, check, capture)
-    except BaseException:
-        try:
-            shutil.rmtree(capture)
-        except OSError as error:
-            print(f'structured corpus: could not remove the unfinished capture {capture}: {error}', file=sys.stderr)
-        raise
 
 
 def run_corpus(compiler: Path, kind: str, bpoz: Path | None, case: str | None, check: bool, capture: Path | None) -> int:
@@ -293,19 +265,13 @@ def run_corpus(compiler: Path, kind: str, bpoz: Path | None, case: str | None, c
         manifest = {'corpus': kind, 'case': case, 'compiler_sha256': compiler_digest,
                     'bpoz_revision': BPOZ_REVISION if kind == 'clients' else None,
                     'source_inventory_sha256': captured_inventory, 'target': TARGET, 'optimize': 'debug', 'exports': entries}
-        partial = capture / (MANIFEST + '.partial')
-        partial.write_text(json.dumps(manifest, indent=1, sort_keys=True) + '\n')
-        partial.replace(capture / MANIFEST)
+        write_manifest(capture, manifest)
     return report(check, failures)
 
 
-def load_manifest(bundle: Path, kind: str) -> dict:
+def load_manifest(bundle: Path, kind: str) -> tuple[dict, str]:
     path = bundle / MANIFEST
-    if not path.is_file():
-        raise ValueError(f'{bundle}: no {MANIFEST}; the capture is missing or incomplete')
-    manifest = json.loads(path.read_text())
-    if not isinstance(manifest, dict) or set(manifest) != MANIFEST_FIELDS:
-        raise ValueError(f'{path}: manifest fields differ from {sorted(MANIFEST_FIELDS)}')
+    manifest, digest = read_manifest(bundle, MANIFEST_FIELDS)
     if manifest['corpus'] != kind:
         raise ValueError(f'{path}: captured corpus is {manifest["corpus"]!r}, not {kind!r}')
     if manifest['bpoz_revision'] != (BPOZ_REVISION if kind == 'clients' else None):
@@ -313,28 +279,10 @@ def load_manifest(bundle: Path, kind: str) -> dict:
     if manifest['target'] != TARGET or manifest['optimize'] != 'debug':
         raise ValueError(f'{path}: captured target or optimize mode differs from {TARGET} debug')
     for entry in manifest['exports']:
-        if not isinstance(entry, dict) or set(entry) != ENTRY_FIELDS:
-            raise ValueError(f'{path}: export entry fields differ from {sorted(ENTRY_FIELDS)}')
-        sha = entry['export_sha256']
-        if not (isinstance(sha, str) and len(sha) == 64 and all(c in '0123456789abcdef' for c in sha)):
+        check_fields(entry, ENTRY_FIELDS, f'{path}: export entry')
+        if not is_sha256(entry['export_sha256']):
             raise ValueError(f'{path}: {entry["case"]} strip={entry["strip"]}: malformed export SHA-256')
-    return manifest
-
-
-def restore_export(compressed: Path, export: Path, entry: dict, stop: threading.Event) -> None:
-    digest = hashlib.sha256()
-    try:
-        with zstd.open(compressed, 'rb') as source, export.open('wb') as sink:
-            while chunk := source.read(CHUNK):
-                if stop.is_set():
-                    raise RuntimeError('replay cancelled')
-                digest.update(chunk)
-                sink.write(chunk)
-    except zstd.ZstdError as error:
-        raise ValueError(f'{compressed}: {entry["case"]} strip={entry["strip"]}: corrupt export: {error}') from error
-    if digest.hexdigest() != entry['export_sha256']:
-        raise ValueError(f'{compressed}: {entry["case"]} strip={entry["strip"]}: export digest mismatch: '
-                         f'manifest {entry["export_sha256"]}, restored {digest.hexdigest()}')
+    return manifest, digest
 
 
 def replay_check(export: Path, compiler_digest: str, source: Path, client: bool, strip: bool,
@@ -355,7 +303,11 @@ def replay_case(bundle: Path, manifest: dict, entry: dict, path: Path, kind: str
                 stop: threading.Event) -> tuple:
     with tempfile.TemporaryDirectory(prefix='structured-replay-', dir=scratch) as directory:
         export = Path(directory) / 'facts.jsonl'
-        restore_export(bundle / f'{entry["export_sha256"]}.jsonl.zst', export, entry, stop)
+        def cancelled() -> None:
+            if stop.is_set():
+                raise RuntimeError('replay cancelled')
+        restore_export(bundle / export_name(entry['export_sha256']), export, entry['export_sha256'],
+                       f'{entry["case"]} strip={entry["strip"]}', cancelled)
         capability = corpus_capability(entry['export_sha256'], kind, entry['case'], entry['modules'], print_safe)
         result_file = Path(directory) / 'checker.json'
         checker_seconds, checker_rss = replay_check(export, manifest['compiler_sha256'], path, kind == 'clients', entry['strip'],
@@ -370,8 +322,7 @@ def replay(bundle: Path, kind: str, case: str | None, check: bool, jobs: int) ->
     if jobs < 1:
         raise ValueError('--jobs must be at least 1')
     bundle = bundle.resolve(strict=True)
-    manifest = load_manifest(bundle, kind)
-    manifest_digest = hashlib.sha256((bundle / MANIFEST).read_bytes()).hexdigest()
+    manifest, manifest_digest = load_manifest(bundle, kind)
     inventory_paths, inventory_root, reviewed_inventory = corpus_cases(kind)
     captured_paths = select_case(inventory_paths, inventory_root, kind, manifest['case'])
     expected = [(case_label(path, inventory_root), strip) for path in captured_paths for strip in (False, True)]
@@ -397,7 +348,7 @@ def replay(bundle: Path, kind: str, case: str | None, check: bool, jobs: int) ->
     if inventory != manifest['source_inventory_sha256']:
         raise ValueError(f'{bundle}: {kind} sources changed since capture')
     for label, strip in expected:
-        compressed = bundle / f'{entries[(label, strip)]["export_sha256"]}.jsonl.zst'
+        compressed = bundle / export_name(entries[(label, strip)]['export_sha256'])
         if not compressed.is_file():
             raise ValueError(f'{bundle}: missing export for {label} strip={strip}: {compressed.name}')
     print_safe = inventory == reviewed_inventory

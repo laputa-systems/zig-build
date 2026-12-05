@@ -53,7 +53,7 @@ FAMILIES = (
      {'intern_pool': True}, INTERN_CALLER),
     ('swiss', 'dep/stdx:swiss/map.zig::@15024', TABLE + '.put',
      f'fn (*{TABLE}, mem.Allocator, []const u8, u32) error{{OutOfMemory}}!void',
-     '09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5', SWISS, 'swiss-put', {'intern_pool': True}, INTERN_CALLER),
+     '09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5', SWISS, 'key-table-put', {}, None),
     ('sqlite', 'dep/sqlite:root.zig::@17928', 'root.Statement.finalize', 'fn (*root.Statement) void',
      'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {}, None),
 )
@@ -219,6 +219,59 @@ class DeclaredContractTests(unittest.TestCase):
                         with self.assertRaises(InvalidContract):
                             load_contracts(Path(folder))
 
+    def test_key_table_and_debug_teardown_contracts_reject_a_capability_or_callers(self):
+        entries = json.loads((CONTRACT_DIRECTORY / 'stdx-swiss.json').read_text())['contracts']
+        self.assertEqual(sorted(entry['effect'] for entry in entries), ['key-table-deinit', 'key-table-get', 'key-table-put'])
+        deinits = [entry for entry in json.loads((CONTRACT_DIRECTORY / 'std.json').read_text())['contracts']
+                   if entry['effect'] == 'allocator-deinit']
+        self.assertEqual(len(deinits), 2)
+        pool_caller = dict(zip(('source', 'qualified_name', 'declaration_sha256', 'source_sha256'),
+                               (INTERN_CALLER[0].rpartition('::')[0], *INTERN_CALLER[1:])))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'contracts.json'
+            path.write_text(json.dumps({'contracts': entries + deinits}))
+            loaded = load_contracts(Path(folder))[0]
+            self.assertTrue(all(contract.capability is None and not contract.callers for contract in loaded))
+            for index, entry in enumerate(entries + deinits):
+                for label, mutated in [*((capability, dict(entry, capability=capability)) for capability in ('reviewed_fixtures', 'intern_pool')),
+                                       ('callers', dict(entry, callers=[pool_caller]))]:
+                    with self.subTest(index=index, mutation=label):
+                        path.write_text(json.dumps({'contracts': [mutated]}))
+                        with self.assertRaises(InvalidContract):
+                            load_contracts(Path(folder))
+
+    def test_table_policy_is_validated_and_only_taken_by_key_table_insertion(self):
+        entries = {entry['effect']: entry for entry in json.loads((CONTRACT_DIRECTORY / 'stdx-swiss.json').read_text())['contracts']}
+        put = entries['key-table-put']
+        policy = put['table_policy']
+        self.assertEqual(policy, {'initial_buckets': 8, 'load': [7, 8], 'growth_factor': 2})
+        invalid = (
+            dict(entries['key-table-get'], table_policy=policy),
+            dict(entries['key-table-deinit'], table_policy=policy),
+            dict(put, table_policy=dict(policy, load=[8, 8])),
+            dict(put, table_policy=dict(policy, load=[7])),
+            dict(put, table_policy=dict(policy, load=[0, 8])),
+            dict(put, table_policy=dict(policy, initial_buckets=4)),
+            dict(put, table_policy=dict(policy, initial_buckets=True)),
+            dict(put, table_policy=dict(policy, growth_factor=1)),
+            dict(put, table_policy=dict(policy, growth_factor=2.0)),
+            dict(put, table_policy=without(policy, 'growth_factor')),
+            dict(put, table_policy=dict(policy, shrink=True)),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'contracts.json'
+            path.write_text(json.dumps({'contracts': [without(put, 'table_policy')]}))
+            self.assertIsNone(load_contracts(Path(folder))[0][0].table_policy)
+            path.write_text(json.dumps({'contracts': [put]}))
+            loaded = load_contracts(Path(folder))[0][0].table_policy
+            self.assertEqual((loaded.capacity(8), loaded.grown(0), loaded.grown(8)), (7, 8, 16))
+            self.assertEqual([size for size in range(70) if loaded.reachable(size)], [0, 8, 16, 32, 64])
+            for index, entry in enumerate(invalid):
+                with self.subTest(index=index):
+                    path.write_text(json.dumps({'contracts': [entry]}))
+                    with self.assertRaises(InvalidContract):
+                        load_contracts(Path(folder))
+
     def test_name_contracts_reject_shadowing_and_capability_mismatch(self):
         names = json.loads((CONTRACT_DIRECTORY / 'textual-air.json').read_text())['name_contracts']
         sqlite = next(entry for entry in names if entry['effect'].startswith('sqlite-'))
@@ -338,7 +391,7 @@ class DeclaredContractTests(unittest.TestCase):
             {'contracts': [dict(entry, shape='default-panic')]},
             {'contracts': [dict(entry, message_length=3)]},
             {'contracts': [dict(entry, callers=[])]},
-            {'contracts': [dict(entry, effect='swiss-put', capability='intern_pool', callers=[without(declaration, 'source_sha256')])]},
+            {'contracts': [dict(entry, effect='intern-names-grow', capability='intern_pool', callers=[without(declaration, 'source_sha256')])]},
             {'contracts': [dict(entry, effect='panic', shape='pointer-barrier', signatures=['fn () noreturn'])]},
             {'contracts': [dict(entry, effect='panic', capability='reviewed_fixtures', signatures=['fn () noreturn'])]},
             {'contracts': [dict(entry, effect='panic', callers=[declaration], signatures=['fn () noreturn'])]},

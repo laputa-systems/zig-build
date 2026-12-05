@@ -7,7 +7,7 @@ from pathlib import Path
 
 from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
-from declared_contracts import DECLARED, CallSite, runtime_signature_parameters, signature_result
+from declared_contracts import DECLARED, CallSite, TablePolicy, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
 from parser import DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, bound, bound_caller, debug_provider_functions, identity_changes
@@ -19,6 +19,7 @@ ROOT_ID = 'c' * 64
 CREATE_ID = 'd' * 64
 DESTROY_ID = 'e' * 64
 CONSTRUCTOR_ID = 'f' * 64
+POLICY = TablePolicy(8, (7, 8), 2)
 
 def typed_integers(type_name: str, *numbers: int) -> tuple[Operand, ...]:
     return tuple(Operand('constant', number, type_name) for number in numbers)
@@ -1598,16 +1599,18 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.call(state, node(2, 'void'), [checker.memory_load(state, original)], 'deinit', 'frame')
         self.assertIn('arena-origin', checker.unproven)
 
-    def test_retained_debug_metadata_uses_the_exact_reviewed_fixture_configuration(self):
+    def test_retained_debug_metadata_deinit_binds_its_exact_configuration_without_a_capability(self):
         from contracts import RETAINED_DEBUG_ALLOCATOR_RECEIVER
         receiver = RETAINED_DEBUG_ALLOCATOR_RECEIVER
         deinit = bound(Function('deinit', [], [], 'std:heap/debug_allocator.zig::@22012', 'heap/debug_allocator.zig'),
                        receiver[1:] + '.deinit', f'fn ({receiver}) heap.Check')
-        self.assertEqual(structured_contract(deinit, 'heap.Check', {}, reviewed_fixtures=True)[1], 'allocator-deinit')
-        self.assertIsNone(structured_contract(deinit, 'heap.Check', {}))
+        for flags in ({}, {'reviewed_fixtures': True}):
+            self.assertEqual(structured_contract(deinit, 'heap.Check', {}, **flags)[1], 'allocator-deinit')
         mixed = receiver.replace('.never_unmap = true', '.never_unmap = false')
         mixed_binding = dataclasses.replace(deinit.binding, qualified_name=mixed[1:] + '.deinit', signature=f'fn ({mixed}) heap.Check')
-        self.assertIsNone(structured_contract(dataclasses.replace(deinit, binding=mixed_binding), 'heap.Check', {}, reviewed_fixtures=True))
+        self.assertIsNone(structured_contract(dataclasses.replace(deinit, binding=mixed_binding), 'heap.Check', {}))
+        for changed in identity_changes(deinit).values():
+            self.assertIsNone(structured_contract(changed, 'heap.Check', {}))
 
     def test_pointer_barrier_follows_reviewed_declaration_across_source_edits(self):
         digest = '9e0824330d58ca90b4266f1887ff6d1c299acc9a3bf7e26b9a4b4618e55a567e'
@@ -1777,23 +1780,26 @@ class StructuredCheckerTests(unittest.TestCase):
         for changed in identity_changes(writer).values():
             self.assertIsNone(structured_contract(changed, 'void', {}, call_site=generated))
 
-    def test_intern_table_contract_checks_both_ends_of_the_call(self):
+    def test_key_table_contract_binds_by_callee_identity_alone(self):
         table = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
         get = bound(Function('get', [], [], 'dep/stdx:swiss/map.zig::@14353', 'swiss/map.zig'),
                     table + '.get', f'fn (*const {table}, []const u8) ?u32')
-        def caller(name):
-            return bound_caller(Function(name, [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), name,
-                                'fn (*intern.Pool, mem.Allocator, []const u8) error{OutOfMemory}!u32')
-        intern = caller('intern.Pool.intern')
-        self.assertEqual(structured_contract(get, '?u32', {}, intern_pool=True, caller=intern)[1], 'swiss-get')
-        self.assertIsNone(structured_contract(get, '?u32', {}, caller=intern))
-        self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True))
-        self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True, caller=caller('intern.Pool.deinit')))
-        for key in ('declaration_sha256', 'source_digest', 'module'):
-            self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True, caller=identity_changes(intern)[key]))
+        pool = bound_caller(Function('intern', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), 'intern.Pool.intern',
+                            'fn (*intern.Pool, mem.Allocator, []const u8) error{OutOfMemory}!u32')
+        client = Function('main', [], [], 'root:main.zig::@0', 'main.zig')
+        for caller in (pool, client, None):
+            for flags in ({}, {'intern_pool': True}, {'reviewed_fixtures': True}):
+                with self.subTest(caller=caller and caller.name, flags=flags):
+                    self.assertEqual(structured_contract(get, '?u32', {}, caller=caller, **flags)[1], 'key-table-get')
         for changed in identity_changes(get).values():
-            self.assertIsNone(structured_contract(changed, '?u32', {}, intern_pool=True, caller=intern))
-        self.assertIsNone(structured_contract(get, 'u32', {}, intern_pool=True, caller=intern))
+            self.assertIsNone(structured_contract(changed, '?u32', {}, caller=client))
+        self.assertIsNone(structured_contract(get, 'u32', {}, caller=client))
+        put = bound(Function('put', [], [], 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig'), table + '.put',
+                    f'fn (*{table}, mem.Allocator, []const u8, u32) error{{OutOfMemory}}!void')
+        bound_put = structured_contract(put, 'error{OutOfMemory}!void', {})
+        self.assertEqual(bound_put[1], 'key-table-put')
+        self.assertEqual((bound_put.table_policy.initial, bound_put.table_policy.load, bound_put.table_policy.growth), (8, (7, 8), 2))
+        self.assertIsNone(structured_contract(get, '?u32', {}).table_policy)
 
     def test_intern_list_contract_pins_caller_role_and_specialization(self):
         names = 'array_list.Aligned([]const u8,null)'
@@ -1809,7 +1815,7 @@ class StructuredCheckerTests(unittest.TestCase):
         for caller_name, name, signature, effect in cases:
             callee = bound(Function('callee', [], [], 'std:array_list.zig::@0', 'array_list.zig'), name, signature)
             caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@0', 'intern.zig'), caller_name, 'fn () void')
-            other = bound_caller(caller, 'intern.Pool.lookup', 'fn () void')
+            other = dataclasses.replace(caller, binding=DefinitionBinding('intern.Pool.lookup', 'fn () void', 'a27eabade9cc1f7c7185607e7dfc60fb0407595d7ccce06b2b1f971cbe7d6ec6'))
             result = signature_result(signature)
             with self.subTest(effect=effect):
                 self.assertEqual(structured_contract(callee, result, {}, intern_pool=True, caller=caller)[1], effect)
@@ -1961,7 +1967,40 @@ class StructuredCheckerTests(unittest.TestCase):
                 checker.intern_list_effect(state, 'intern-names-deinit', [receiver, allocator])
                 self.assertTrue(checker.unproven)
 
-    def test_intern_table_reads_retained_keys_and_invalidates_only_its_storage(self):
+    def test_key_table_receiver_is_one_live_frame_cell_reached_through_fields(self):
+        allocator = debug_allocator_handle()
+        empty = aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
+                           Value(constant=0), Value(constant=0), aggregate(())))
+        node = Instruction('3', 'call', '', [], operands=())
+        def run(token):
+            checker = Checker({}, [], lambda _: '')
+            state = State(loc=(1, 1), kind={'stack:gpa': 'stack', 'heap:key': 'heap', token.region: state_kind(token.region)})
+            state.byte_regions.add('heap:key')
+            state.allocation_lengths['heap:key'] = 3
+            state.byte_contents[('heap:key', 0)] = b'cat'
+            table = Value(frozenset({token}))
+            key = Value(frozenset({Token('heap:key', (), (1, 1))}), length=3)
+            checker.memory_store(state, table, empty)
+            checker.key_table_effect(state, node, 'root', 'key-table-put', [table, allocator, key, Value(constant=4)], POLICY)
+            found = checker.key_table_effect(state, node, 'root', 'key-table-get', [table, key], POLICY)
+            checker.key_table_effect(state, node, 'root', 'key-table-deinit', [table, allocator], POLICY)
+            return checker, found
+        def state_kind(region):
+            return 'heap' if region.startswith('heap:') else 'stack'
+        for path in ((), (('field', 0),), (('field', 3), ('field', 1))):
+            with self.subTest(path=path):
+                checker, found = run(Token('stack:map', path, (1, 1)))
+                self.assertEqual(found.constant, 4)
+                self.assertFalse(checker.unproven)
+                self.assertFalse(checker.violations)
+        for token in (Token('heap:map', (), (1, 1)), Token('stack:map#0', (), (1, 1)), Token('stack:map', (('elem', 0),), (1, 1)),
+                      Token('stack:map', (('field', 3), ('elem', '?')), (1, 1)), Token('global:map', (), (1, 1))):
+            with self.subTest(token=token):
+                checker, found = run(token)
+                self.assertIn('key-table-receiver', checker.unproven)
+                self.assertTrue(found.poison)
+
+    def test_key_table_reads_retained_keys_and_invalidates_only_its_storage(self):
         checker = Checker({}, [], lambda _: '')
         state = State(loc=(1, 1))
         table = Value(frozenset([Token('stack:pool', (('field', 3),), state.loc)]))
@@ -1971,9 +2010,9 @@ class StructuredCheckerTests(unittest.TestCase):
         state.kind['heap:bytes'] = 'heap'
         node = Instruction('3', 'call', '', [], operands=())
         def effect(kind, *args):
-            return checker.intern_table_effect(state, node, 'root', 'swiss-' + kind, [table, *args])
+            return checker.key_table_effect(state, node, 'root', 'key-table-' + kind, [table, *args], POLICY)
         effect('get', key)
-        self.assertIn('intern-table-initialization', checker.unproven)
+        self.assertIn('key-table-initialization', checker.unproven)
         checker.unproven.clear()
         empty_table = aggregate((Value(length='zero'), Value(length='zero'), Value(length='zero'),
                                  Value(constant=0), Value(constant=0), aggregate(())))
@@ -1990,9 +2029,9 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertFalse(checker.violations)
         self.assertFalse(checker.unproven)
         effect('deinit', allocator)
-        self.assertIn('intern-table-initialization', checker.unproven)
+        self.assertIn('key-table-initialization', checker.unproven)
 
-    def test_intern_table_compares_current_checked_bytes_and_preserves_ids(self):
+    def test_key_table_compares_current_checked_bytes_and_preserves_ids(self):
         checker = Checker({}, [], lambda _: '')
         state = State(loc=(1, 1), kind={'stack:pool': 'stack', 'stack:gpa': 'stack',
                                        'heap:key': 'heap', 'stack:query': 'stack'})
@@ -2012,7 +2051,7 @@ class StructuredCheckerTests(unittest.TestCase):
         write_query(b'cat')
         node = Instruction('1', 'call', '', [], operands=())
         def apply(effect, *args):
-            return checker.intern_table_effect(state, node, 'root', 'swiss-' + effect, [table, *args])
+            return checker.key_table_effect(state, node, 'root', 'key-table-' + effect, [table, *args], POLICY)
         apply('put', allocator, key, Value(constant=0))
         self.assertEqual(apply('get', query).constant, 0)
         write_query(b'dog')
@@ -2032,11 +2071,11 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIsNone(apply('get', query).constant)
         self.assertTrue(checker.violations)
 
-    def test_intern_table_facts_survive_clone_and_fail_closed_on_merge(self):
-        from checker import InternEntry, MapSummary, state_signature
+    def test_key_table_facts_survive_clone_and_fail_closed_on_merge(self):
+        from checker import KeyEntry, MapSummary, state_signature
         token = Token('heap:key', (), (1, 1))
         key = frozenset({('stack:pool', (('field', 3),))})
-        entry = InternEntry(token, 3, 5, b'cat')
+        entry = KeyEntry(token, 3, 5, b'cat')
         state = State(kind={'heap:key': 'heap', 'stack:pool': 'stack'},
                       maps={key: MapSummary(frozenset({token}), frozenset({'heap:table'}), False, (entry,), (8, 1))})
         copied = clone_state(state)
@@ -2052,15 +2091,15 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIsNone(merged.maps[key].entries)
         self.assertIsNone(merged.maps[key].table_shape)
 
-    def test_intern_table_put_only_fails_when_allocation_may_occur(self):
+    def test_key_table_put_only_fails_when_allocation_may_occur(self):
         from checker import state_signature
         table_type = '*swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
         parameters = (table_type, 'mem.Allocator', '[]const u8', 'u32')
-        caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), 'intern.Pool.intern', 'fn () void')
+        caller = Function('caller', [], [], 'root:main.zig::@0', 'main.zig')
         arguments = [Instruction(str(i), 'arg', '', [], result_type=arg) for i, arg in enumerate(parameters)]
         callee = bound(Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig'),
                        table_type[1:] + '.put', f'fn ({", ".join(parameters)}) error{{OutOfMemory}}!void')
-        checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=None)
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
@@ -2091,14 +2130,14 @@ class StructuredCheckerTests(unittest.TestCase):
                 state = overwrite[0][0]
         self.assertFalse(checker.unproven)
 
-    def test_intern_table_put_does_not_assume_unknown_capacity_or_dead_owners(self):
+    def test_key_table_put_does_not_assume_unknown_capacity_or_dead_owners(self):
         table_type = '*swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
         parameters = (table_type, 'mem.Allocator', '[]const u8', 'u32')
-        caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@2599', 'intern.zig'), 'intern.Pool.intern', 'fn () void')
+        caller = Function('caller', [], [], 'root:main.zig::@0', 'main.zig')
         arguments = [Instruction(str(i), 'arg', '', [], result_type=arg) for i, arg in enumerate(parameters)]
         callee = bound(Function('put', [], arguments, 'dep/stdx:swiss/map.zig::@15024', 'swiss/map.zig'),
                        table_type[1:] + '.put', f'fn ({", ".join(parameters)}) error{{OutOfMemory}}!void')
-        checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+        checker = Checker({'caller': [caller], 'put': [callee]}, [], lambda _: '', corpus=None)
         checker.active = ['caller']
         state = State(kind={'stack:pool': 'stack', 'stack:gpa': 'stack', 'heap:key': 'heap'})
         table = Value(frozenset({Token('stack:pool', (('field', 3),), (1, 1))}))
@@ -2118,10 +2157,10 @@ class StructuredCheckerTests(unittest.TestCase):
                        dataclasses.replace(allocator, constant=dataclasses.replace(allocator.constant, constructor='other'))):
             with self.subTest(handle=handle):
                 probe = clone_state(state)
-                self.assertFalse(checker.intern_put_no_allocation(probe, [table, handle, key]))
-                result = checker.intern_table_effect(probe, call, 'root', 'swiss-deinit', [table, handle])
+                self.assertFalse(checker.key_table_put_fits(probe, [table, handle, key], POLICY))
+                result = checker.key_table_effect(probe, call, 'root', 'key-table-deinit', [table, handle], POLICY)
                 self.assertTrue(result.poison)
-                self.assertIn('intern-table-allocator', checker.unproven)
+                self.assertIn('key-table-allocator', checker.unproven)
                 self.assertFalse(probe.status)
                 checker.unproven.clear()
         ambiguous = clone_state(state)

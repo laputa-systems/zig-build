@@ -19,7 +19,7 @@ EFFECTS = frozenset((
     'list-byte-append',
     'intern-names-grow', 'intern-names-push', 'intern-names-pop', 'intern-names-deinit',
     'intern-chunks-append', 'intern-chunks-deinit',
-    'swiss-get', 'swiss-put', 'swiss-deinit',
+    'key-table-get', 'key-table-put', 'key-table-deinit',
     'sqlite-open', 'sqlite-prepare', 'sqlite-close', 'sqlite-step', 'sqlite-reset', 'sqlite-finalize',
     'sqlite-parameter-name', 'sqlite-column',
 ))
@@ -65,9 +65,44 @@ class Contract:
     callers: frozenset[Declaration]
     call: CallSite | None
     shape: str | None
+    table_policy: 'TablePolicy | None' = None
 
     def binds_signature(self, signature: str) -> bool:
         return self.signatures is None or signature in self.signatures
+
+
+@dataclasses.dataclass(frozen=True)
+class TablePolicy:
+    """Bucket policy of a key table: the first allocation holds `initial` buckets, a table of b buckets holds
+    b // load[1] * load[0] entries, and an insertion of a new key into a full table multiplies the bucket count by
+    `growth`. Only the `key-table-put` effect reads it, to prove that an insertion cannot allocate."""
+    initial: int
+    load: tuple[int, int]
+    growth: int
+
+    def capacity(self, buckets: int) -> int:
+        return buckets // self.load[1] * self.load[0]
+
+    def grown(self, buckets: int) -> int:
+        return self.initial if buckets == 0 else buckets * self.growth
+
+    def reachable(self, buckets: int) -> bool:
+        if buckets == 0:
+            return True
+        size = self.initial
+        while size < buckets:
+            size *= self.growth
+        return size == buckets
+
+
+class BoundContract(tuple):
+    """The (declaration, effect, reason) triple of a bound contract, carrying the contract's table policy."""
+    table_policy: TablePolicy | None
+
+    def __new__(cls, declaration: str, effect: str, reason: str, table_policy: TablePolicy | None = None):
+        bound = super().__new__(cls, (declaration, effect, reason))
+        bound.table_policy = table_policy
+        return bound
 
 
 @dataclasses.dataclass(frozen=True)
@@ -199,6 +234,7 @@ class Requirement:
 
 PLAIN = (Requirement(),)
 INTERN_POOL = (Requirement('intern_pool', callers=True),)
+TABLE_POLICY_EFFECTS = frozenset(('key-table-put',))
 REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
     'panic': (Requirement(), Requirement(every_instance=True)),
@@ -207,11 +243,11 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'allocate-one': PLAIN, 'free-one': PLAIN,
     'allocate-slice': (Requirement(every_instance=True),), 'free-slice': (Requirement(every_instance=True),),
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
-    'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
+    'allocator-deinit': PLAIN,
     'list-byte-append': (Requirement('reviewed_fixtures'),),
     'intern-names-grow': INTERN_POOL, 'intern-names-push': INTERN_POOL, 'intern-names-pop': INTERN_POOL,
     'intern-names-deinit': INTERN_POOL, 'intern-chunks-append': INTERN_POOL, 'intern-chunks-deinit': INTERN_POOL,
-    'swiss-get': INTERN_POOL, 'swiss-put': INTERN_POOL, 'swiss-deinit': INTERN_POOL,
+    'key-table-get': PLAIN, 'key-table-put': PLAIN, 'key-table-deinit': PLAIN,
     'sqlite-open': PLAIN, 'sqlite-prepare': PLAIN, 'sqlite-close': PLAIN, 'sqlite-step': PLAIN,
     'sqlite-reset': PLAIN, 'sqlite-finalize': PLAIN, 'sqlite-parameter-name': PLAIN, 'sqlite-column': PLAIN,
 }
@@ -223,7 +259,7 @@ def name_capability(effect: str) -> str | None:
 
 def _contract(value: object, label: str) -> Contract:
     fields = _fields(value, label, {'declaration', 'target', 'effect', 'reason'},
-                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape'})
+                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape', 'table_policy'})
     if ('signatures' in fields) == ('every_instance' in fields):
         raise InvalidContract(f'{label} needs exactly one of signatures or every_instance')
     if 'every_instance' in fields and fields['every_instance'] is not True:
@@ -255,9 +291,32 @@ def _contract(value: object, label: str) -> Contract:
                               signatures is None)
     if requirement not in REQUIREMENTS.get(effect, ()):
         raise InvalidContract(f'{label} effect {effect!r} does not allow {requirement}')
+    policy = None
+    if 'table_policy' in fields:
+        if effect not in TABLE_POLICY_EFFECTS:
+            raise InvalidContract(f'{label} effect {effect!r} takes no table_policy')
+        policy = _table_policy(fields['table_policy'], label + ' table_policy')
     return Contract(declaration, _string(fields['target'], label + ' target'),
                     None if signatures is None else frozenset(signatures), effect, _string(fields['reason'], label + ' reason'),
-                    capability, caller_set, call, shape)
+                    capability, caller_set, call, shape, policy)
+
+
+def _count(value: object, label: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise InvalidContract(f'{label} must be an integer of at least {minimum}')
+    return value
+
+
+def _table_policy(value: object, label: str) -> TablePolicy:
+    fields = _fields(value, label, {'initial_buckets', 'load', 'growth_factor'})
+    load = fields['load']
+    if type(load) is not list or len(load) != 2:
+        raise InvalidContract(f'{label} load must be [numerator, denominator]')
+    numerator, denominator = _count(load[0], label + ' load numerator', 1), _count(load[1], label + ' load denominator', 1)
+    if numerator >= denominator:
+        raise InvalidContract(f'{label} load must leave a bucket empty')
+    initial = _count(fields['initial_buckets'], label + ' initial_buckets', denominator)
+    return TablePolicy(initial, (numerator, denominator), _count(fields['growth_factor'], label + ' growth_factor', 2))
 
 
 def _name_contract(value: object, label: str) -> NameContract:
@@ -482,7 +541,7 @@ class ContractSet:
                     and (not contract.callers or caller is not None and any(declaration.binds(caller) for declaration in contract.callers))
                     and (contract.call is None or call == contract.call)
                     and (contract.shape is None or SHAPES[contract.shape](contract, function, result_type, functions))):
-                return function.declaration, contract.effect, contract.reason
+                return BoundContract(function.declaration, contract.effect, contract.reason, contract.table_policy)
         return None
 
     def bind_interface(self, table_pointer_type: str | None, index: int, pointer_type: str | None,

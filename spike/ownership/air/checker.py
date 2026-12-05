@@ -1431,6 +1431,23 @@ class Checker:
                 pending.extend(arm)
         return False
 
+    def store(self, state: State, node: Instruction, address: Value, value: Value):
+        update = self.word_write(state, address, value) if (node.operands is not None
+            and self.source_type(node.operands[0]) == '*u16' and isinstance(address.constant, WordRange)
+            and address.constant.length == 1) else None
+        self.memory_store(state, address, value)
+        if (node.operands is not None and len(node.operands) == 2 and self.active and self.page_source_reviewed
+                and node.operands[1].kind == 'aggregate'
+                and len(address.tokens) == 1 and not address.poison and address.initialization == 'definite'):
+            slot = self.dispatch.body(self.active[-1]).source(node)
+            token, = address.tokens
+            if (slot and slot.tag == 'alloc' and not token.path and not token.region.endswith(SUMMARY)
+                    and state.kind.get(token.region) == 'stack' and initializes_reviewed_backing(self.functions, node.operands[1], slot.result_type)):
+                state.reviewed_backings.add(token.region)
+        if update:
+            region, field, words = update
+            state.word_contents[region] = field, words
+
     def memory_store(self, state: State, pointer: Value, value: Value, *, definite: bool = False):
         forget_written_bytes(state, pointer)
         def embedded_arenas(candidate: Value) -> set[str]:
@@ -2341,7 +2358,7 @@ class Checker:
                     outcomes = self.call_outputs(current, site, arguments, effect.target, frame)
                 else:
                     if isinstance(effect, WriteEffect):
-                        self.memory_store(current, self.value(current, effect.address), self.value(current, effect.value))
+                        self.store(current, site, self.value(current, effect.address), self.value(current, effect.value))
                         result = Value()
                     elif isinstance(effect, ReadEffect):
                         result = self.typed_load(current, self.value(current, effect.address), effect.result_type)
@@ -2708,22 +2725,7 @@ class Checker:
         elif tag in ('alloc', 'ret_ptr'):
             out = stack_address(state, frame, node, array_pointer_type(node.result_type) if tag == 'alloc' else None)
         elif tag in ('store', 'store_safe'):
-            address, value = get(0), get(1)
-            update = self.word_write(state, address, value) if (node.operands is not None
-                and self.source_type(operands[0]) == '*u16' and isinstance(address.constant, WordRange)
-                and address.constant.length == 1) else None
-            self.memory_store(state, address, value)
-            if (node.operands is not None and len(node.operands) == 2 and self.active and self.page_source_reviewed
-                    and node.operands[1].kind == 'aggregate'
-                    and len(address.tokens) == 1 and not address.poison and address.initialization == 'definite'):
-                slot = self.dispatch.body(self.active[-1]).source(node)
-                token, = address.tokens
-                if (slot and slot.tag == 'alloc' and not token.path and not token.region.endswith(SUMMARY)
-                        and state.kind.get(token.region) == 'stack' and initializes_reviewed_backing(self.functions, node.operands[1], slot.result_type)):
-                    state.reviewed_backings.add(token.region)
-            if update:
-                region, field, words = update
-                state.word_contents[region] = field, words
+            self.store(state, node, get(0), get(1))
         elif tag == 'load':
             callback = self.dispatch.callback(self.active, self.call_sites, node)
             out = Value(constant=callback) if callback else self.typed_load(state, get(1), operands[0])

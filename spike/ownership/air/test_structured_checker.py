@@ -763,7 +763,8 @@ class StructuredCheckerTests(unittest.TestCase):
 
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
                          inline_block: bool = False, source_digest: str = ALLOCATOR_SOURCE, destroy_type: str = '*u8',
-                         backing_digest: str = PAGE_ALLOCATOR_SOURCE, backing_table: str = PAGE_TABLE):
+                         backing_digest: str = PAGE_ALLOCATOR_SOURCE, backing_table: str = PAGE_TABLE,
+                         stack_free: bool = False, walked: bool = False):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -799,6 +800,16 @@ class StructuredCheckerTests(unittest.TestCase):
             *((release, *loads) if stale else (*loads, release)),
             instruction(7, 'ret_safe', (void,)),
         ]
+        if stack_free:
+            body = [
+                instruction(13, 'alloc', result_type=DEBUG_ALLOCATOR_RECEIVER),
+                instruction(0, 'call', (Operand('function', CONSTRUCTOR_ID), ref(13)), result_type='mem.Allocator'),
+                instruction(15, 'alloc', result_type='*u8'),
+                instruction(16, 'store_safe', (ref(15), zero)),
+                *([instruction(17, 'dbg_stmt')] if walked else []),
+                instruction(5, 'call', (Operand('function', DESTROY_ID), ref(0), ref(15)), result_type='void'),
+                instruction(7, 'ret_safe', (void,)),
+            ]
 
         def encode(node):
             operands = []
@@ -1763,6 +1774,14 @@ class StructuredCheckerTests(unittest.TestCase):
         result = self.check_allocation(stale=True, destroy_type='*u16')
         self.assertEqual(result['verdict'], 'unproven')
         self.assertEqual(result['contract_instances'], [CREATE_ID])
+
+    def test_ordered_effects_keep_the_reviewed_backing(self):
+        for walked in (False, True):
+            with self.subTest(walked=walked):
+                result = self.check_allocation(stale=False, stack_free=True, walked=walked)
+                self.assertEqual(result['verdict'], 'rejected')
+                self.assertEqual(result['unproven'], [])
+                self.assertEqual([violation[0] for violation in result['violations']], ['R2'])
 
     def test_unreviewed_declaration_does_not_get_a_contract(self):
         result = self.check_allocation(stale=False, source_digest='f' * 64)

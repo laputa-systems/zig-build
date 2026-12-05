@@ -284,6 +284,31 @@ The scoreboard compiles about 3,700 builds: 1,321 Juliet builds for 2,642 cases,
 
 After you change a corpus, regenerate its `cases.jsonl` with the corpus's own script, then run `corpora/pin.py <corpus>` to record the new manifest digest. While you change the checker, read held-out results as counts and reason codes, not case sources.
 
+## Compare summary configurations
+
+`Checker(..., summaries=...)` selects how callees are summarized. `patterns` is the default and applies the `ParameterReturn` and `OrderedEffects` shortcuts. `off` interprets every callee body in the caller's state. Any other value raises `ValueError`.
+
+`air/summary_diff.py` runs every root of a capture under two configurations, in both checker modes, with the same visit budget and alternative bound. It reads either capture format: a `structured_corpus.py --capture` directory or a `score.py --capture` directory. `--export FILE` with `--root ID` or `--source FILE` checks one raw export instead. A structured capture is verified as `--replay` verifies it, and the checker gets the same corpus capabilities. A scoreboard capture supplies its recorded root selections and no capability. The default budget is the corpus budget: 2,000,000 visits for a structured capture, 200,000 for a scoreboard capture.
+
+```sh
+python3.15 spike/ownership/air/summary_diff.py .work/capture/clients --jobs 8 --json .work/tmp/diff-clients.json
+```
+
+Each root and mode is compared on the observation set of `summary_observations.py`: verdict, violations with rule and spans, unproven, unresolved, requirements, missing, contracts, contract instances, trusted-only instances, reached instances, and the canonical normal and error return values. Every differing root falls into one class:
+
+- (a) The reference ended only on `budget:*` reasons and the candidate decided. The reference is checked again at ten times the budget unless `--no-confirm` is given, and the row reports the outcome. If the larger run lands in (b) or (c), the row takes that class.
+- (b) The candidate accepts where the reference did not, for a reason other than the budget. This is a potential unsoundness.
+- (c) The candidate rejects where the reference accepted, or the rejection rules or spans differ.
+- (d) Any other difference. The row lists the differing fields.
+
+The command prints a table and, with `--json`, writes the same result as JSON, ordered by export, root and mode. It exits 1 on any (b) or (c) row, or when a checker process exceeded the memory limit. Configurations are named in `CONFIGURATIONS`; `--reference` defaults to `off` and `--candidate` to `patterns`.
+
+`air/visit_profile.py` takes the same inputs and attributes each visit to the function instance that is executing, exclusively, and to every instance on the call stack, inclusively. It also counts the calls of each instance and its distinct entry states, which bounds the reuse a per-instance summary cache could get. Entry states are compared exactly, and region names include the call path, so the distinct counts are upper bounds. It reports the distribution of visits per root, the share of all visits taken by the top 20 instances, calls against distinct entry states, and for each root that ended on `budget:visits` the callee that consumed the most. Its default budget is the scoreboard budget of 200,000 visits.
+
+```sh
+python3.15 spike/ownership/air/visit_profile.py .work/capture/clients --jobs 8 --json .work/tmp/profile-clients.json
+```
+
 ## BorrIR comparison
 
 Run from this worktree on Linux x86-64:

@@ -717,8 +717,14 @@ def source_line(source: str, function: str) -> int:
     return 1
 
 
+SUMMARY_MODES = ('off', 'patterns')
+
+
 class Checker:
-    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None):
+    def __init__(self, functions: dict[str, list[Function]], root_prefixes: list[str], source_for: Callable[[str], str], strict: bool = False, visit_budget: int = 2000000, alternatives: int = 4, *, sqlite: bool = False, corpus: CorpusCapability | None = None, summaries: str = 'patterns'):
+        if summaries not in SUMMARY_MODES:
+            raise ValueError(f'unknown summaries mode {summaries!r}; expected one of {", ".join(SUMMARY_MODES)}')
+        self.summary_mode = summaries
         self.functions = functions
         self.page_source_reviewed = has_reviewed_page_table(functions)
         self.dispatch = TableDispatch(functions)
@@ -2412,7 +2418,8 @@ class Checker:
         if fn.declaration is not None and self.live_after_cache.get(fn.name) is None:
             self.unknown('unsupported-structured-cfg')
         if fn.name not in self.summaries:
-            self.summaries[fn.name] = infer_parameter_return(fn) or infer_ordered_effects(fn)
+            self.summaries[fn.name] = ((infer_parameter_return(fn) or infer_ordered_effects(fn))
+                                       if self.summary_mode == 'patterns' else None)
         summary = self.summaries[fn.name]
         arg_index = 0
         for node in summary.parameters if summary else fn.body:

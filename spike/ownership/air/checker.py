@@ -11,7 +11,7 @@ if __package__:
     from .table_dispatch import TableDispatch, field_index
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from .structured import TYPE_PREFIX_TAGS
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
@@ -20,7 +20,7 @@ else:
     from table_dispatch import TableDispatch, field_index
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
+    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from structured import TYPE_PREFIX_TAGS
 
 
@@ -1134,7 +1134,7 @@ class Checker:
                 region = 'global:decl:' + operand.value
                 state.kind.setdefault(region, 'global')
                 return Value(frozenset([Token(region, (), state.loc)]))
-            if operand.kind == 'unsupported':
+            if operand.kind in UNINTERPRETED_OPERAND_KINDS:
                 self.unknown('unsupported-structured-operand')
                 return Value(poison=True)
             if operand.kind == 'constant':
@@ -3214,7 +3214,7 @@ class Checker:
             state.loc = self.anchored_location(node)
             if node.source is None and tag in SOURCE_TAGS and node.origin != 'error_trace_bookkeeping':
                 self.unknown('missing-source')
-            if any(operand.kind == 'unsupported' for operand in node.operands):
+            if any(operand.kind in UNINTERPRETED_OPERAND_KINDS for operand in node.operands):
                 self.unknown('unsupported-structured-operand')
             needs_type = tag in TYPE_PREFIX_TAGS or tag.startswith('struct_field_ptr_index_')
             if needs_type and (not operands or node.operands[0].kind != 'type'):
@@ -3499,6 +3499,9 @@ class Checker:
                         output.env[node.number] = Value()
                     branches.append(output)
             return self.join(branches, 'branch:' + frame + ':' + node.number)
+        elif tag == 'loop_switch_br' and node.operands is not None:
+            self.unknown('unsupported:loop_switch_br')
+            return [state]
         elif tag in ('loop', 'loop_switch_br'):
             if not node.arms:
                 return [state]

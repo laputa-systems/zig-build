@@ -663,7 +663,7 @@ pub const Checker = struct {
         if (node.source == null and sourceTag(tag) and node.origin != .error_trace_bookkeeping) try c.unknown("missing-source");
         const real = c.body.operands(position);
         for (real) |operand| {
-            if (operand.value == .unsupported) {
+            if (operand.uninterpreted()) {
                 try c.unknown("unsupported-structured-operand");
                 break;
             }
@@ -747,7 +747,11 @@ pub const Checker = struct {
             },
             .unreach, .trap => return &.{},
             .cond_br, .switch_br => return branches.transfer(c, state, position, node, ops, tag),
-            .loop, .loop_switch_br => return loops.transfer(c, state, position, node),
+            .loop_switch_br => {
+                try c.unknown("unsupported:loop_switch_br");
+                return c.single(state);
+            },
+            .loop => return loops.transfer(c, state, position, node),
             .repeat => {
                 state.flow = .repeat;
                 return c.single(state);

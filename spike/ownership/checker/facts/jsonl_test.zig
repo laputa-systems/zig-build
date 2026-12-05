@@ -156,6 +156,9 @@ const gates = [_]Gate{
     .{ .version = 15, .tag = "cmpxchg_weak", .operands = "[{\"ref\":0},{\"ref\":0},{\"ref\":0}]", .field = ",\"atomic_order\":{\"success\":\"acq_rel\",\"failure\":\"acquire\"}", .result_type = "?u8" },
     .{ .version = 17, .tag = "set_union_tag", .operands = "[{\"ref\":0},{\"constant\":1,\"type\":\"E\"}]", .field = ",\"union_field\":{\"index\":1,\"type\":\"u8\"}", .result_type = "void" },
     .{ .version = 17, .tag = "agg_field_val", .operands = "[{\"ref\":0},{\"constant\":1,\"type\":\"u32\"}]", .field = ",\"union_member\":-9223372036854775808" },
+    .{ .version = 18, .tag = "loop_switch_br", .operands = "[{\"ref\":0}]", .field = ",\"switch_cases\":[]" },
+    .{ .version = 18, .tag = "cmp_vector_optimized", .operands = "[{\"ref\":0},{\"ref\":0}]", .field = ",\"vector_operation\":\"gt\"" },
+    .{ .version = 18, .tag = "reduce_optimized", .operands = "[{\"ref\":0}]", .field = ",\"vector_operation\":\"Mul\"" },
 };
 
 fn gatedBody(gpa: Allocator, gate: Gate, with_field: bool) ![]u8 {
@@ -174,7 +177,7 @@ test "each tag-specific field is required from its version and unexpected before
         var result = try expectAccepted(try readBody(gate.version, try gatedBody(gpa, gate, true)));
         const detail = result.instructions.items(.detail)[result.functions[0].body.start + 1];
         result.deinit();
-        try testing.expect(detail != .none or std.mem.eql(u8, gate.tag, "switch_br"));
+        try testing.expect(detail != .none or std.mem.eql(u8, gate.tag, "switch_br") or std.mem.eql(u8, gate.tag, "loop_switch_br"));
         const missing: jsonl.Reason = if (std.mem.eql(u8, gate.tag, "alloc")) .alloc_alignment else .instruction_fields;
         try expectRejected(missing, try readBody(gate.version, try gatedBody(gpa, gate, false)));
         if (!std.mem.eql(u8, gate.tag, "alloc")) {
@@ -183,12 +186,43 @@ test "each tag-specific field is required from its version and unexpected before
     }
 }
 
-test "header versions outside 4 to 17 are rejected" {
-    for ([_]u8{ 3, 18 }) |version| try expectRejected(.unsupported_header, try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
-    for ([_]u8{ 4, 17 }) |version| {
+test "header versions outside 4 to 18 are rejected" {
+    for ([_]u8{ 3, 19 }) |version| try expectRejected(.unsupported_header, try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
+    for ([_]u8{ 4, 18 }) |version| {
         var result = try expectAccepted(try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
         result.deinit();
     }
+}
+
+const v18_constants =
+    \\{"float":"3c00","type":"f16"},{"integer":"18446744073709551616","type":"u128"},{"bytes":3,"type":"[3]u8"},
+    \\{"optional":{"constant":1,"type":"u8"},"type":"?u8"},{"bitpack":{"constant":5,"type":"u8"},"type":"Flags"},
+    \\{"union":{"tag":null,"payload":{"constant":2,"type":"u8"}},"type":"Choice"},
+    \\{"union":{"tag":{"constant":1,"type":"Tag"},"payload":{"float":"00000000","type":"f32"}},"type":"Choice"},
+    \\{"pointer":{"base":{"integer":true},"offset":8},"type":"*u8"},
+    \\{"pointer":{"base":{"declaration":"root:main.zig::@3"},"offset":0},"type":"*const u8"},
+    \\{"pointer":{"base":{"element":{"base":{"pointer":{"base":{"anonymous":{"bytes":2,"type":"[2]u8"}},"offset":0},"type":"*const [2]u8"},"index":1}},"offset":1},"type":"[*]const u8"},
+    \\{"slice":{"pointer":{"pointer":{"base":{"integer":true},"offset":16},"type":"[*]u8"},"length":{"constant":0,"type":"usize"}},"type":"[]u8"}
+;
+
+test "version 18 constants are read as uninterpreted operands and unknown before it" {
+    const body = "[" ++ comptime instruction("0", "ret", "[" ++ v18_constants ++ "]", "") ++ "]";
+    var result = try expectAccepted(try readBody(18, body));
+    defer result.deinit();
+    const operands = result.operands[result.instructions.items(.operands)[result.functions[0].body.start].start..][0..11];
+    const kinds = [_][]const u8{ "float", "integer", "bytes", "optional", "bitpack", "union", "union", "pointer", "pointer", "pointer", "slice" };
+    for (operands, kinds) |operand, kind| {
+        try testing.expectEqualStrings(kind, @tagName(operand.value));
+        try testing.expect(operand.uninterpreted());
+    }
+    try testing.expectEqual(@as(u32, 1), operands[5].value.@"union".len);
+    const element = result.constant_pointers[operands[9].value.pointer];
+    try testing.expectEqual(facts.ConstantPointer.Base.element, element.base);
+    try testing.expectEqual(@as(?u64, 1), element.index);
+    try expectRejected(.operand_fields, try readBody(17, "[" ++ comptime instruction("0", "ret", "[{\"float\":\"3c00\",\"type\":\"f16\"}]", "") ++ "]"));
+    try expectRejected(.large_integer, try readBody(18, "[" ++ comptime instruction("0", "ret", "[{\"integer\":\"-9223372036854775808\",\"type\":\"i64\"}]", "") ++ "]"));
+    try expectRejected(.optional_payload_type, try readBody(18, "[" ++ comptime instruction("0", "ret", "[{\"optional\":{\"constant\":1,\"type\":\"u16\"},\"type\":\"?u8\"}]", "") ++ "]"));
+    try expectRejected(.derived_pointer_base, try readBody(18, "[" ++ comptime instruction("0", "ret", "[{\"pointer\":{\"base\":{\"field\":{\"base\":{\"constant\":0,\"type\":\"usize\"},\"index\":0}},\"offset\":0},\"type\":\"*u8\"}]", "") ++ "]"));
 }
 
 test "definition bindings are required from version 7 and rejected before it" {

@@ -9,7 +9,7 @@ from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUn
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
 from declared_contracts import DECLARED, CallSite, TablePolicy, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
-from parser import DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
+from parser import ConstantPointer, DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
 from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, bound, bound_caller, debug_provider_functions, identity_changes
 from table_dispatch import TableDispatch
 from structured import read_export
@@ -784,6 +784,55 @@ class StructuredCheckerTests(unittest.TestCase):
                 state = State(env={'0': Value(constant=4096)})
                 checker.instruction(state, cast, 'size', 1)
                 self.assertEqual(state.env['1'].constant, expected)
+
+    def test_version_18_constant_forms_stay_unproven_wherever_they_appear(self):
+        address = Operand('pointer', ConstantPointer('integer', None, None, 4096), '[*]const u32')
+        constants = (
+            Operand('optional', (Operand('constant', 1, 'u8'),), '?u8'),
+            Operand('float', '3f800000', 'f32'),
+            Operand('integer', str(1 << 64), 'u128'),
+            Operand('bytes', 4, '[4]u8'),
+            Operand('union', (Operand('constant', 0, 'Tag'), Operand('constant', 1, 'u8')), 'Choice'),
+            Operand('bitpack', (Operand('constant', 3, 'u8'),), 'Flags'),
+            address,
+            Operand('slice', (address, Operand('constant', 1, 'usize')), '[]const u32'),
+        )
+        for constant in constants:
+            for operand in (constant, Operand('aggregate', (constant,), 'struct { T }')):
+                with self.subTest(operand=operand):
+                    checker = Checker({}, [], lambda _: '')
+                    value = checker.value(State(), operand)
+                    self.assertTrue(value.poison or any(field.poison for field in value.fields))
+                    self.assertEqual(checker.unproven, {'unsupported-structured-operand'})
+            checker = Checker({}, [], lambda _: '')
+            checker.instruction(State(), Instruction('1', 'cmp_eq', '', [], operands=(Operand('constant', 0, 'u8'), constant),
+                                                     result_type='bool'), 'root', 1)
+            self.assertIn('unsupported-structured-operand', checker.unproven)
+
+    def test_structured_loop_switch_is_not_walked_as_a_plain_loop(self):
+        source = SourceLocation('dispatch.zig', 1, 1)
+        exit_arm = [Instruction('3', 'br', '', [], operands=(Operand('ref', '1'), Operand('constant', None, 'void')),
+                                source=source, result_type='noreturn')]
+        dispatch_arm = [Instruction('4', 'switch_dispatch', '', [], operands=(Operand('ref', '2'), Operand('constant', 0, 'u8')),
+                                    source=source, result_type='noreturn')]
+        loop = Instruction('2', 'loop_switch_br', '', [exit_arm, dispatch_arm], operands=(Operand('constant', 1, 'u8'),),
+                           source=source, result_type='noreturn', switch_cases=((0, 0),))
+        block = Instruction('1', 'block', '', [[loop]], operands=(), source=source, result_type='void')
+        ret = Instruction('5', 'ret_safe', '', [], operands=(Operand('constant', None, 'void'),), source=source,
+                          result_type='noreturn')
+        result = Checker({'root': [Function('root', [], [block, ret])]}, [], lambda _: '').check('root')
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertIn('unsupported:loop_switch_br', result['unproven'])
+
+    def test_union_initializer_reads_the_payload_after_the_field_index(self):
+        token = Token('slot', (), (1, 1))
+        node = Instruction('1', 'union_init', '', [], operands=(Operand('constant', 1, 'u32'), Operand('ref', '0')),
+                           result_type='Choice')
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'slot': 'stack'}, env={'0': Value(frozenset({token}))})
+        checker.instruction(state, node, 'root', 1)
+        self.assertEqual(state.env['1'].tokens, frozenset({token}))
+        self.assertEqual(checker.unproven, set())
 
     def test_c_null_pointer_compares_equal_to_optional_null(self):
         checker = Checker({}, [], lambda _: '')

@@ -8,7 +8,7 @@ from structured import FIELD_TAGS, OPERAND_ARITY, TYPE_PREFIX_TAGS
 type Json = None | bool | int | float | str | list['Json'] | dict[str, 'Json']
 type Path = tuple[str | int, ...]
 
-VERSIONS = range(4, 18)
+VERSIONS = range(4, 19)
 FUNCTION_A = hashlib.sha256(b'function a').hexdigest()
 FUNCTION_B = hashlib.sha256(b'function b').hexdigest()
 FUNCTION_C = hashlib.sha256(b'function c').hexdigest()
@@ -17,7 +17,7 @@ DECLARATION = hashlib.sha256(b'declaration').hexdigest()
 SOURCE = hashlib.sha256(b'source').hexdigest()
 
 RETYPES: list[Json] = [None, True, 0, -1, 1.5, 2 ** 64, '', 'x', [None], {'x': 1}]
-NODE_MUTANT_VERSIONS = (4, 8, 11, 14, 16, 17)
+NODE_MUTANT_VERSIONS = (4, 8, 11, 14, 16, 17, 18)
 TEXT_MUTANT_VERSIONS = (17,)
 STRINGS = [
     '0' * 64, 'A' * 64, 'g' * 64, '0' * 63, 'root:main.zig::main', 'root:main.zig::@12', 'root:main.zig::@0',
@@ -103,7 +103,49 @@ def aggregate(version: int) -> dict[str, Json]:
     ]
     if version >= 16:
         elements.append(table(version))
+    if version >= 18:
+        elements.extend(CONSTANTS)
     return {'aggregate': elements, 'type': 'S'}
+
+
+ANONYMOUS_BYTES: Json = {'pointer': {'base': {'anonymous': {'bytes': 2, 'type': '[2]u8'}}, 'offset': 0}, 'type': '*const [2]u8'}
+CONSTANTS: list[Json] = [
+    {'float': '3c00', 'type': 'f16'}, {'float': '0' * 20, 'type': 'f80'},
+    {'integer': '18446744073709551616', 'type': 'u128'}, {'integer': '-9223372036854775809', 'type': 'i128'},
+    {'bytes': 3, 'type': '[3]u8'}, {'optional': {'constant': 1, 'type': 'u8'}, 'type': '?u8'},
+    {'optional': {'unsupported': 'p'}, 'type': '?u8'}, {'bitpack': {'constant': 5, 'type': 'u8'}, 'type': 'Flags'},
+    {'union': {'tag': None, 'payload': {'constant': 2, 'type': 'u8'}}, 'type': 'Choice'},
+    {'union': {'tag': {'constant': 1, 'type': 'Tag'}, 'payload': {'float': '00000000', 'type': 'f32'}}, 'type': 'Choice'},
+    {'pointer': {'base': {'integer': True}, 'offset': 8}, 'type': '*u8'},
+    {'pointer': {'base': {'declaration': 'root:main.zig::@3'}, 'offset': 0}, 'type': '?*const u8'},
+    {'pointer': {'base': {'comptime_field': {'constant': 1, 'type': 'u8'}}, 'offset': 0}, 'type': '*const u8'},
+    {'pointer': {'base': {'optional_payload': ANONYMOUS_BYTES}, 'offset': 0}, 'type': '*const [2]u8'},
+    {'pointer': {'base': {'error_union_payload': {'unsupported': 'e'}}, 'offset': 0}, 'type': '*const u8'},
+    {'pointer': {'base': {'field': {'base': ANONYMOUS_BYTES, 'index': 1}}, 'offset': 1}, 'type': '*const u8'},
+    {'pointer': {'base': {'element': {'base': ANONYMOUS_BYTES, 'index': 1}}, 'offset': 1}, 'type': '[*]const u8'},
+    {'slice': {'pointer': ANONYMOUS_BYTES, 'length': {'constant': 2, 'type': 'usize'}}, 'type': '[]const u8'},
+    {'slice': {'pointer': {'undefined': True, 'type': '[*]u8'}, 'length': {'undefined': True, 'type': 'usize'}}, 'type': '[:0]u8'},
+    {'void_variant': {'integer': '18446744073709551616', 'type': 'u128'}, 'type': 'U'},
+]
+INVALID_CONSTANTS: list[Json] = [
+    {'float': '3C00', 'type': 'f16'}, {'float': '3c0', 'type': 'f16'}, {'integer': '1', 'type': 'u8'},
+    {'integer': '-0', 'type': 'i8'}, {'integer': '007', 'type': 'u8'}, {'integer': '18446744073709551615', 'type': 'u64'},
+    {'bytes': 2 ** 64, 'type': '[3]u8'}, {'optional': {'constant': 1, 'type': 'u8'}, 'type': 'u8'},
+    {'optional': {'constant': 1, 'type': 'u16'}, 'type': '?u8'}, {'bitpack': {'float': '0000', 'type': 'f16'}, 'type': 'F'},
+    {'union': {'payload': {'constant': 2, 'type': 'u8'}}, 'type': 'C'},
+    {'slice': {'pointer': {'constant': 0, 'type': 'usize'}, 'length': {'constant': 0, 'type': 'usize'}}, 'type': '[]u8'},
+    {'slice': {'pointer': ANONYMOUS_BYTES, 'length': {'float': '0000', 'type': 'f16'}}, 'type': '[]u8'},
+    {'slice': {'pointer': ANONYMOUS_BYTES, 'length': {'constant': 2, 'type': 'usize'}}, 'type': '*const [2]u8'},
+    {'pointer': {'base': {'integer': True}, 'offset': 0}, 'type': 'usize'},
+    {'pointer': {'base': {'integer': True}, 'offset': 2 ** 64}, 'type': '*u8'},
+    {'pointer': {'base': {'heap': True}, 'offset': 0}, 'type': '*u8'},
+    {'pointer': {'base': {}, 'offset': 0}, 'type': '*u8'},
+    {'pointer': {'base': {'declaration': 'root:main.zig::main'}, 'offset': 0}, 'type': '*u8'},
+    {'pointer': {'base': {'integer': 1}, 'offset': 0}, 'type': '*u8'},
+    {'pointer': {'base': {'field': {'base': ANONYMOUS_BYTES}}, 'offset': 0}, 'type': '*u8'},
+    {'pointer': {'base': {'element': {'base': ANONYMOUS_BYTES, 'index': 2 ** 64}}, 'offset': 0}, 'type': '*u8'},
+    {'pointer': {'base': {'optional_payload': {'bytes': 2, 'type': '[2]u8'}}, 'offset': 0}, 'type': '*u8'},
+]
 
 
 def function_a(version: int) -> dict[str, Json]:
@@ -147,8 +189,20 @@ def function_a(version: int) -> dict[str, Json]:
         inst(version, 23, 'loop', arms=[[inst(version, 24, 'repeat', [{'ref': 23}])]], result_type='noreturn'),
         inst(version, 25, 'try', [{'ref': 5}], [[inst(version, 26, 'unreach')]], result_type='u8'),
         inst(version, 27, 'frobnicate', [{'type': 'u8'}], result_type='u8'),
-        inst(version, 28, 'ret', [{'ref': 0}], result_type='noreturn', source=span(4, 2)),
     ]
+    if version >= 18:
+        body += [
+            inst(version, 29, 'loop_switch_br', [{'ref': 0}],
+                 [[inst(version, 30, 'switch_dispatch', [{'ref': 29}, {'ref': 0}])], [inst(version, 31, 'unreach')]],
+                 result_type='noreturn', gated=(18, 'switch_cases', [[1]])),
+            inst(version, 32, 'cmp_vector_optimized', [{'ref': 0}, {'ref': 1}], result_type='@Vector(2, bool)',
+                 gated=(18, 'vector_operation', 'gte')),
+            inst(version, 33, 'reduce_optimized', [{'ref': 0}], result_type='f32', gated=(18, 'vector_operation', 'Min')),
+            inst(version, 34, 'union_init', [{'constant': 0, 'type': 'u32'}, {'ref': 0}], result_type='U'),
+            inst(version, 35, 'set_union_tag', [{'ref': 2}, {'integer': '18446744073709551616', 'type': 'u128'}],
+                 result_type='void', gated=(17, 'union_field', {'index': 1, 'type': 'u8'})),
+        ]
+    body.append(inst(version, 28, 'ret', [{'ref': 0}], result_type='noreturn', source=span(4, 2)))
     record: dict[str, Json] = {'kind': 'func', 'id': FUNCTION_A, 'decl': 'root:main.zig::main', 'file': 'main.zig',
                                'body': body, 'source_digest': SOURCE}
     if version >= 7:
@@ -282,7 +336,7 @@ def nodes_at(record: Json, path: Path) -> list[tuple[str, Json]]:
 def version_mutants() -> Iterator[tuple[str, bytes]]:
     for base_version in VERSIONS:
         lines = [record_line(record) for record in records(base_version)]
-        for version in (3, *VERSIONS, 18):
+        for version in (3, *VERSIONS, 19):
             if version != base_version:
                 relabeled = [record_line({**header(base_version), 'version': version}), *lines[1:]]
                 yield f'v{base_version}/relabel-version:{version}', finish(relabeled)
@@ -379,7 +433,7 @@ def structural_mutants() -> Iterator[tuple[str, bytes]]:
         yield f'v17/aggregate-depth:{depth}', finish([*lines[:3], record_line(record), *lines[4:]])
 
 
-ARITY_VERSIONS = (4, 17)
+ARITY_VERSIONS = (4, 17, 18)
 TAG_FIELDS: dict[str, tuple[int, str, Json]] = {
     'switch_br': (8, 'switch_cases', None), 'bit_cast': (8, 'integer_cast', None), 'bit_cast_safe': (8, 'integer_cast', None),
     **{tag: (10, 'field_origin', None) for tag in FIELD_TAGS},
@@ -387,6 +441,8 @@ TAG_FIELDS: dict[str, tuple[int, str, Json]] = {
     'reduce': (13, 'vector_operation', 'Add'), 'cmpxchg_strong': (15, 'atomic_order', {'success': 'seq_cst', 'failure': 'acquire'}),
     'cmpxchg_weak': (15, 'atomic_order', {'success': 'seq_cst', 'failure': 'acquire'}),
     'set_union_tag': (17, 'union_field', None), 'agg_field_val': (17, 'union_member', None),
+    'loop_switch_br': (18, 'switch_cases', None), 'cmp_vector_optimized': (18, 'vector_operation', 'lt'),
+    'reduce_optimized': (18, 'vector_operation', 'Add'),
 }
 
 
@@ -413,11 +469,24 @@ def arity_mutants() -> Iterator[tuple[str, bytes]]:
                 yield f'v{version}/arity:{tag}:{name}', finish([record_line(header(version)), record_line(record)])
 
 
+def constant_mutants() -> Iterator[tuple[str, bytes]]:
+    """Each version 18 constant form, valid and broken one way at a time, as
+    the last operand of a return."""
+    base = records(18)
+    lines = [record_line(record) for record in base]
+    for name, operands in (('valid', CONSTANTS), *((f'invalid:{index}', [operand]) for index, operand in enumerate(INVALID_CONSTANTS))):
+        for position, operand in enumerate(operands):
+            record = function_c(18)
+            record['body'][0]['operands'].append(operand)
+            yield f'v18/constant:{name}:{position}', finish([*lines[:3], record_line(record), *lines[4:]])
+
+
 def mutants() -> Iterator[tuple[str, bytes]]:
     for version in VERSIONS:
         yield f'v{version}/base', base_export(version)
     yield from structural_mutants()
     yield from version_mutants()
     yield from arity_mutants()
+    yield from constant_mutants()
     for version in NODE_MUTANT_VERSIONS:
         yield from node_mutants(version, strings=version in TEXT_MUTANT_VERSIONS)

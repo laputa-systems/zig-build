@@ -24,6 +24,7 @@ EFFECTS = frozenset((
     'sqlite-parameter-name', 'sqlite-column',
 ))
 CAPABILITIES = frozenset(('sqlite', 'reviewed_fixtures', 'intern_pool'))
+STRUCTURED_CAPABILITIES = frozenset(('reviewed_fixtures', 'intern_pool'))
 
 
 class InvalidContract(ValueError):
@@ -138,7 +139,6 @@ class Requirement:
 
 PLAIN = (Requirement(),)
 INTERN_POOL = (Requirement('intern_pool', callers=True),)
-SQLITE = (Requirement('sqlite'),)
 REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
     'panic': (Requirement(), Requirement(every_instance=True)),
@@ -151,8 +151,8 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'intern-names-deinit': INTERN_POOL, 'intern-chunks-append': INTERN_POOL, 'intern-chunks-deinit': INTERN_POOL,
     'swiss-get': INTERN_POOL, 'swiss-put': INTERN_POOL, 'swiss-deinit': INTERN_POOL,
     'btree-get': PLAIN, 'btree-put': PLAIN, 'btree-clear': PLAIN,
-    'sqlite-open': SQLITE, 'sqlite-prepare': SQLITE, 'sqlite-close': SQLITE, 'sqlite-step': SQLITE,
-    'sqlite-reset': SQLITE, 'sqlite-finalize': SQLITE, 'sqlite-parameter-name': SQLITE, 'sqlite-column': SQLITE,
+    'sqlite-open': PLAIN, 'sqlite-prepare': PLAIN, 'sqlite-close': PLAIN, 'sqlite-step': PLAIN,
+    'sqlite-reset': PLAIN, 'sqlite-finalize': PLAIN, 'sqlite-parameter-name': PLAIN, 'sqlite-column': PLAIN,
 }
 
 
@@ -177,7 +177,7 @@ def _contract(value: object, label: str) -> Contract:
         if len(set(signatures)) != len(signatures):
             raise InvalidContract(f'{label} signatures repeat')
     effect = _choice(fields['effect'], label + ' effect', EFFECTS)
-    capability = _choice(fields['capability'], label + ' capability', CAPABILITIES) if 'capability' in fields else None
+    capability = _choice(fields['capability'], label + ' capability', STRUCTURED_CAPABILITIES) if 'capability' in fields else None
     callers = fields.get('callers')
     if callers is not None and (type(callers) is not list or not callers):
         raise InvalidContract(f'{label} callers must be a non-empty list')

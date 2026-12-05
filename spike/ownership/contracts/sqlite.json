@@ -12,8 +12,7 @@
         "fn (root.OpenOptions) error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,InvalidPath,IoFailed,JournalModeRefused,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected,UnsupportedMode}!root.Connection"
       ],
       "effect": "sqlite-open",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -27,8 +26,7 @@
         "fn (*root.Connection) error{StatementsOutstanding}!void"
       ],
       "effect": "sqlite-close",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -42,8 +40,7 @@
         "fn (*root.Connection, []const u8) error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,EmptyStatement,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,MultipleStatements,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,StatementTooLong,TooBig,Unexpected}!root.Statement"
       ],
       "effect": "sqlite-prepare",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -57,8 +54,7 @@
         "fn (*root.Statement) void"
       ],
       "effect": "sqlite-finalize",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -72,8 +68,7 @@
         "fn (*const root.Statement, usize) ?[]const u8"
       ],
       "effect": "sqlite-parameter-name",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -87,8 +82,7 @@
         "fn (*root.Statement) void"
       ],
       "effect": "sqlite-reset",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -102,8 +96,7 @@
         "fn (*root.Statement) error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!?root.Row"
       ],
       "effect": "sqlite-step",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     },
     {
       "declaration": {
@@ -117,8 +110,7 @@
         "fn (root.Row, usize) error{Abort,Auth,Busy,Canceled,CantOpen,Constraint,Corrupt,DeadlineExceeded,Format,Full,Internal,Interrupted,IoFailed,Locked,Mismatch,Misuse,NoLargeFiles,NotADatabase,NotFound,OutOfMemory,Permission,Protocol,Range,ReadOnly,Schema,Sql,TooBig,Unexpected}!root.Value"
       ],
       "effect": "sqlite-column",
-      "reason": "reviewed SQLite lifetime effect",
-      "capability": "sqlite"
+      "reason": "reviewed SQLite lifetime effect"
     }
   ]
 }

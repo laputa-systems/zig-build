@@ -1,0 +1,143 @@
+--- a/src/main.zig
++++ b/src/main.zig
+@@ -802 +802,3 @@
+-    \\  --ownership-export           Write ownership facts to stdout after a successful no-binary Zig build
++    \\  --ownership-export           Write ownership facts to stdout after a successful Zig build
++    \\  -fownership                  Print the ownership facts digest to stderr after a successful Zig build
++    \\  -fno-ownership               (default) Do not print the ownership facts digest
+@@ -949 +951,2 @@
+-    var ownership_capture = false;
++    var ownership_export = false;
++    var ownership_check = false;
+@@ -1826 +1829,5 @@
+-                        ownership_capture = true;
++                        ownership_export = true;
++                    } else if (mem.eql(u8, arg, "-fownership")) {
++                        ownership_check = true;
++                    } else if (mem.eql(u8, arg, "-fno-ownership")) {
++                        ownership_check = false;
+@@ -3631,4 +3638,4 @@
+-    if (ownership_capture) {
+-        const exportable = arg_mode == .build or (arg_mode == .zig_test and test_no_exec);
+-        if (!exportable or emit_bin != .no or incremental or listen != .none or ownership_probe)
+-            fatal("--ownership-export requires a non-incremental Zig build with -fno-emit-bin and no compiler server or probe", .{});
++    if (ownership_export or ownership_check) {
++        const reportable = arg_mode == .build or (arg_mode == .zig_test and test_no_exec);
++        if (!reportable or incremental or listen != .none or ownership_probe)
++            fatal("--ownership-export and -fownership require a non-incremental Zig build with no compiler server or probe", .{});
+@@ -3643 +3650 @@
+-        if (ownership_probe or ownership_capture) break :b .none;
++        if (ownership_probe or ownership_export or ownership_check) break :b .none;
+@@ -3755 +3762,2 @@
+-        .ownership_capture = ownership_capture,
++        .ownership_export = ownership_export,
++        .ownership_check = ownership_check,
+@@ -4908,10 +4916,19 @@
+-    if (comp.ownership_capture) {
+-        @import("OwnershipExport.zig").emit(comp) catch |err| switch (err) {
+-            error.OutOfMemory, error.Canceled => |e| return e,
+-            else => {
+-                comp.lockAndSetMiscFailure(.ownership_capture, "unable to export ownership facts: {t}", .{err});
+-                var capture_errors = try comp.getAllErrorsAlloc();
+-                defer capture_errors.deinit(comp.gpa);
+-                capture_errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
+-                return error.CompileErrorsReported;
+-            },
++    if (comp.capturesOwnership()) try reportOwnership(comp, color);
++}
++
++fn reportOwnership(comp: *Compilation, color: Color) UpdateModuleError!void {
++    var arena: std.heap.ArenaAllocator = .init(comp.gpa);
++    defer arena.deinit();
++    const export_bytes = @import("OwnershipExport.zig").render(comp, arena.allocator()) catch |err| switch (err) {
++        error.OutOfMemory, error.Canceled => |e| return e,
++        else => return ownershipFailure(comp, color, .ownership_capture, "unable to export ownership facts: {t}", .{err}),
++    };
++    if (comp.ownership_export) Io.File.stdout().writeStreamingAll(comp.io, export_bytes) catch |err|
++        return ownershipFailure(comp, color, .ownership_capture, "unable to export ownership facts: {t}", .{err});
++    if (comp.ownership_check) {
++        const OwnershipCheck = @import("OwnershipCheck.zig");
++        var diagnostic: OwnershipCheck.Diagnostic = .{};
++        OwnershipCheck.report(comp.gpa, export_bytes, &diagnostic) catch |err| switch (err) {
++            error.OutOfMemory => |e| return e,
++            error.InvalidExport => return ownershipFailure(comp, color, .ownership_check, "ownership checker rejected the exported facts at line {d}: {t} {s}", .{ diagnostic.line, diagnostic.reason, diagnostic.field }),
++            else => return ownershipFailure(comp, color, .ownership_check, "unable to check ownership facts: {t}", .{err}),
+@@ -4919,0 +4937 @@
++}
+@@ -4920,0 +4939,6 @@
++fn ownershipFailure(comp: *Compilation, color: Color, task: Compilation.MiscTask, comptime format: []const u8, args: anytype) UpdateModuleError!void {
++    comp.lockAndSetMiscFailure(task, format, args);
++    var errors = try comp.getAllErrorsAlloc();
++    defer errors.deinit(comp.gpa);
++    errors.renderToStderr(comp.io, .{}, color) catch return error.PrintingErrorsFailed;
++    return error.CompileErrorsReported;
+--- a/src/Compilation.zig
++++ b/src/Compilation.zig
+@@ -167 +167,2 @@
+-ownership_capture: bool,
++ownership_export: bool,
++ownership_check: bool,
+@@ -1199,0 +1201,4 @@
++
++pub fn capturesOwnership(comp: *const Compilation) bool {
++    return comp.ownership_export or comp.ownership_check;
++}
+@@ -1203,0 +1209 @@
++    ownership_check,
+@@ -1562 +1568,2 @@
+-    ownership_capture: bool = false,
++    ownership_export: bool = false,
++    ownership_check: bool = false,
+@@ -2131 +2138,2 @@
+-            .ownership_capture = options.ownership_capture,
++            .ownership_export = options.ownership_export,
++            .ownership_check = options.ownership_check,
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -523 +523 @@
+-            if (unchanged_metadata and !comp.ownership_probe and !comp.ownership_capture) {
++            if (unchanged_metadata and !comp.ownership_probe and !comp.capturesOwnership()) {
+@@ -559 +559 @@
+-    const cache_file = if (comp.ownership_probe or comp.ownership_capture) null else while (true) {
++    const cache_file = if (comp.ownership_probe or comp.capturesOwnership()) null else while (true) {
+@@ -3335 +3335 @@
+-        .ownership_source = if (comp.ownership_probe or comp.ownership_capture) &ownership_source else null,
++        .ownership_source = if (comp.ownership_probe or comp.capturesOwnership()) &ownership_source else null,
+@@ -3555 +3555 @@
+-    if (comp.ownership_capture) {
++    if (comp.capturesOwnership()) {
+--- a/src/OwnershipExport.zig
++++ b/src/OwnershipExport.zig
+@@ -70 +70 @@
+-pub fn emit(comp: *Compilation) !void {
++pub fn render(comp: *Compilation, a: std.mem.Allocator) ![]u8 {
+@@ -107,3 +106,0 @@
+-    var arena = std.heap.ArenaAllocator.init(comp.gpa);
+-    defer arena.deinit();
+-    const a = arena.allocator();
+@@ -191 +188 @@
+-    const bytes = try Stream.encode(a, .{
++    return Stream.encode(a, .{
+@@ -198 +194,0 @@
+-    try std.Io.File.stdout().writeStreamingAll(comp.io, bytes);
+--- /dev/null
++++ b/src/OwnershipCheck.zig
+@@ -0,0 +1,18 @@
++const std = @import("std");
++const checker = @import("ownership_checker/root.zig");
++
++pub const Diagnostic = checker.jsonl.Diagnostic;
++
++pub fn report(gpa: std.mem.Allocator, export_bytes: []const u8, diagnostic: *Diagnostic) !void {
++    var input: std.Io.Reader = .fixed(export_bytes);
++    var facts = try checker.jsonl.read(gpa, &input, diagnostic);
++    defer facts.deinit();
++    const digest = try checker.canonical.digest(gpa, &facts);
++    var buffer: [128]u8 = undefined;
++    const stderr = std.debug.lockStderr(&buffer);
++    defer std.debug.unlockStderr();
++    const w = &stderr.file_writer.interface;
++    w.print("ownership: facts {s} functions {d}\n", .{ std.fmt.bytesToHex(digest, .lower), facts.functions.len }) catch
++        return stderr.file_writer.err orelse error.WriteFailed;
++    w.flush() catch return stderr.file_writer.err orelse error.WriteFailed;
++}

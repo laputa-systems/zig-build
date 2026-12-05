@@ -14,6 +14,16 @@ from fetch import fetch_source
 from prepare import unpack
 
 
+def copy_checker(checker: Path, source: Path) -> None:
+    library = source / "src" / "ownership_checker"
+    for module in sorted(checker.rglob("*.zig")):
+        relative = module.relative_to(checker)
+        if relative.parts[0] in {".zig-cache", "zig-out"} or relative in {Path("build.zig"), Path("main.zig")}:
+            continue
+        (library / relative).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(module, library / relative)
+
+
 def apply(source: Path, patches: list[Path]) -> None:
     for patch in patches:
         with patch.open("rb") as contents:
@@ -51,6 +61,7 @@ with TemporaryDirectory(prefix="ownership-compose-", dir=checkout / ".work" / "t
     apply(release_source, release_patches)
     composed = unpack(archive, work / "composed")
     apply(composed, patches)
+    copy_checker(root / "spike" / "ownership" / "checker", composed)
     apply(composed, release_patches)
     release_backups = {path.relative_to(release_source) for path in release_source.rglob("*.orig")} - original_backups
     composed_backups = {path.relative_to(composed) for path in composed.rglob("*.orig")} - original_backups

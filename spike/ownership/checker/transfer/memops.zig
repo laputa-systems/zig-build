@@ -26,8 +26,9 @@ const pointer_bytes = 8;
 
 pub fn transfer(c: *Checker, state: *State, ops: Operands, tag: facts.AirTag) Error!void {
     const copy = tag == .memcpy or tag == .memmove;
-    const zero_length = ops.len() >= 3 and isZero(ops.at(2));
     const destination = try operands_.get(c, state, ops, 0);
+    const empty_destination = ops.len() == 2 and destination.length == .zero and !destination.poison and destination.initialization == .definite;
+    const zero_length = (ops.len() >= 3 and isZero(ops.at(2))) or empty_destination;
     if (!zero_length and copy and try liveByteSpan(c, state, destination)) _ = try operands_.get(c, state, ops, 1);
     if (zero_length) return;
     if (destination.tokens.len == 0) try c.unknown("unknown-provenance");

@@ -55,11 +55,9 @@ fn fieldAddress(c: *Checker, state: *State, position: u32, node: Body.Node, base
             base.initialization == .definite and base.tokens.len == 1)
         {
             const parent = base.tokens[0];
-            const flow = try c.dataflow();
-            const source = flow.source(&c.body, position, 0);
-            if (source != null and isTag(c.body.at(source.?), .alloc) and parent.path == .empty and
-                state.kind.get(parent.region) == .stack and projected.constant == .none)
-            {
+            const kind = state.kind.get(parent.region);
+            const unwitnessed = projected.constant == .none or projected.constant == .projected_field;
+            if (parent.path == .empty and !c.tables.isSummary(parent.region) and (kind == .stack or kind == .heap) and unwitnessed) {
                 projected.constant = .{ .word_range = .{ .field = projected.tokens[0].path, .capacity = shape.count, .start = 0, .length = shape.count } };
             }
         }

@@ -21,7 +21,7 @@ const fields = @import("fields.zig");
 pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Operands, tag: facts.AirTag) Error!*const Value {
     return switch (tag) {
         .array_to_slice => arrayToSlice(c, state, try last(c, state, ops)),
-        .slice_ptr => slicePointer(c, try last(c, state, ops)),
+        .slice_ptr => slicePointer(c, try last(c, state, ops), c.body.resultType(position) orelse ""),
         .slice_elem_ptr, .ptr_elem_ptr => fields.elementPointer(c, state, position, node, ops, tag),
         .slice => slice(c, state, position, ops),
         .ptr_add, .ptr_sub => pointerArithmetic(c, state, position, ops, tag),
@@ -59,7 +59,18 @@ fn arrayToSlice(c: *Checker, state: *const State, base: *const Value) Error!*con
     return value_.make(c.arena, out);
 }
 
-fn slicePointer(c: *Checker, base: *const Value) Error!*const Value {
+/// A known zero integer: an int constant 0 with no tokens or fields.
+fn isZero(v: *const Value) bool {
+    if (v.poison or v.initialization != .definite or v.tokens.len != 0 or v.fields.len != 0) return false;
+    return switch (v.constant) {
+        .integer => |n| n.cast(u8) == @as(?u8, 0),
+        else => false,
+    };
+}
+
+fn slicePointer(c: *Checker, base: *const Value, result_type: []const u8) Error!*const Value {
+    if (base.length == .zero and base.tokens.len == 0 and !base.poison and base.initialization == .definite and
+        std.mem.startsWith(u8, result_type, "[*]")) return c.portMissing(.@"empty-slices");
     if (base.length == .zero and base.tokens.len == 0) {
         try c.unknown("unknown-provenance");
         return &Value.poisoned;
@@ -122,10 +133,17 @@ fn elements(c: *Checker, base: *const Value) Error![]const Token {
 fn pointerArithmetic(c: *Checker, state: *State, position: u32, ops: Operands, tag: facts.AirTag) Error!*const Value {
     const base = try operands_.get(c, state, ops, 1);
     var out: Value = .{ .tokens = try elements(c, base), .poison = base.poison };
-    if (tag != .ptr_add) return value_.make(c.arena, out);
     const real = c.body.operands(position);
+    if (real.len == 2) {
+        const offset = try operands_.get(c, state, ops, 2);
+        if (base.tokens.len != 0 and !base.poison and base.initialization == .definite and isZero(offset)) {
+            out = base.*;
+            out.length = .unknown;
+            out.array = null;
+        }
+    }
+    if (tag != .ptr_add) return value_.make(c.arena, out);
     const result_type = c.body.resultType(position) orelse "";
-    if (base.poison and real.len == 2) _ = try operands_.get(c, state, ops, 2);
     switch (base.constant) {
         .word_range => |view| if (std.mem.eql(u8, result_type, "[*]u16") or std.mem.eql(u8, result_type, "[*]const u16")) {
             const index = try operands_.get(c, state, ops, 2);

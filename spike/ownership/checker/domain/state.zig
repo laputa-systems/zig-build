@@ -65,6 +65,7 @@ pub const Kind = enum {
     @"const",
     global,
     internal,
+    heap,
 };
 
 pub const Certainty = enum { definite, possible };

@@ -4,7 +4,8 @@ budget overrun, violation and select, and with --trace 2 the state digest after
 every instruction. A root stops at the first feature whose family the port has
 not ported yet; its record names that family and carries no result. The
 teardown analysis of a loop reads the contracts of the calls in its body, so
-such a loop needs the calls family. A vector sum outside the
+such a loop needs the calls family. A slice_ptr of an empty slice that
+yields an EmptySlicePointer needs the empty-slices family. A vector sum outside the
 signed 64-bit range is recorded with the family integers, which the facts
 integer form cannot hold."""
 
@@ -17,7 +18,7 @@ from typing import TextIO, override
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
-from checker import REGION_LIMIT, Checker, State, Value
+from checker import REGION_LIMIT, Checker, EmptySlicePointer, State, Value
 from ordered_effects import OrderedEffects, infer_ordered_effects
 from checker import infer_parameter_return
 from parser import Function, FunctionTable, Instruction
@@ -139,6 +140,9 @@ class Observer(Checker):
             if node.tag == 'sub_wrap' and (node.result_type or '').startswith('@Vector('):
                 self.feature('vectors')
             outputs = super().instruction(state, node, frame, baseline)
+            if node.tag == 'slice_ptr' and any(isinstance(getattr(output.env.get(node.number), 'constant', None), EmptySlicePointer)
+                                               for output in outputs):
+                self.feature('empty-slices')
             for output in outputs:
                 if any(getattr(output, name) for name in UNPORTED_FIELDS):
                     self.feature('library-state')

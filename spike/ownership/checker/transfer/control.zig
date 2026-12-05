@@ -755,6 +755,7 @@ pub const Checker = struct {
                 return c.single(state);
             },
             .int_cast, .int_cast_safe, .trunc, .bit_cast, .bit_cast_safe, .ptr_cast, .int_from_ptr => out = try casts.transfer(c, state, position, node, ops, tag),
+            .memset, .memset_safe, .memcpy, .memmove => try memops.transfer(c, state, ops, tag),
             else => unreachable,
         }
         if (out.constant == .alignment and !keepsAlignment(tag)) {
@@ -818,6 +819,7 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
 const summaries = @import("summaries.zig");
 const branches = @import("branches.zig");
 const loops = @import("loops.zig");
+const memops = @import("memops.zig");
 const casts = @import("casts.zig");
 
 fn sourceTag(tag: facts.AirTag) bool {

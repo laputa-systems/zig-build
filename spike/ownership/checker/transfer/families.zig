@@ -52,7 +52,7 @@ pub const Family = enum {
 
     pub fn ported(family: Family) bool {
         return switch (family) {
-            .bookkeeping, .memory, .control, .casts, .branches, .joins, .loops => true,
+            .bookkeeping, .memory, .control, .casts, .branches, .joins, .loops, .memops => true,
             else => false,
         };
     }

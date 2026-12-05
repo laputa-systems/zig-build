@@ -238,7 +238,7 @@ Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary
 
 1. Prepare the three external inputs.
    - `bpoz`: a `big-pile-of-zig` checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`.
-   - `juliet`: on x86-64 Linux, download the archive named in `corpora/juliet/juliet.lock.json`, extract it into a new empty directory, and run `corpora/juliet/build.py --archive <dir> --compiler <zig> --out <juliet-dir> --work <scratch>`.
+   - `juliet`: on x86-64 Linux, download the archive named in `corpora/juliet/juliet.lock.json`, extract it into a new empty directory, and run `corpora/juliet/build.py --archive <dir> --compiler <translator> --out <juliet-dir> --work <scratch>`. The translator is the pinned compiler in the lock's `translator` entry, the version 17 Stage 1 ownership compiler of patch level 0069, run from its installation so its `lib/zig` tree is beside `bin/zig`. `build.py` refuses any other compiler, because `cases.jsonl` pins each translated file's digest and only the pinned translator is known to reproduce them. Translation is a separate step from scoring: translate once with the pinned translator, then pass the translated directory as `--input juliet=<juliet-dir>` and score it with any export-version compiler.
    - `mutants`: run `corpora/mutants/generate.py --seed 20261202 --count 450 --cases corpora/mutants/cases.jsonl --out <mutants-dir>`.
 2. Run the scoreboard from the repository root.
 

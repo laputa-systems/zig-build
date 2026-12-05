@@ -8,6 +8,7 @@
  "layout": "translated files live at <out>/<path under C/testcases>/<case>.zig; build.py rewrites the zig lib directory, the archive directory and the work directory in the output to <zig-lib>, <juliet> and <work>, in absolute form and, for a directory under the current directory, in the relative form zig prints for it, so output bytes do not depend on those locations",
  "plain_compile": "zig build-obj -target x86_64-linux-musl -lc -O Debug -fno-llvm -fno-emit-bin -fno-incremental -fstrip <translated file>; a case whose file fails this compile is excluded because the scorer rejects a source that does not compile",
  "translator": {
+  "compiler": "the version 17 Stage 1 ownership compiler of patch level 0069 (bin/zig with its lib/ tree); scoring uses any export-version compiler, but translation always uses this binary so the translated bytes stay pinned",
   "flags": [
    "-target",
    "x86_64-linux-musl",
@@ -17,6 +18,6 @@
    "{support}"
   ],
   "invocation": "zig translate-c <flags> -I <directory of the case> <source>; a multi-file case is translated from a generated wrapper that includes each part file in letter order; INCLUDEMAIN is left undefined because the Juliet guard is #ifdef INCLUDEMAIN and defining it to 0 still compiles main; the musl alloca.h macro alloca expands to __builtin_alloca, which translate-c cannot translate, so -D__builtin_alloca=alloca keeps the call to the extern alloca declaration",
-  "sha256": "7557614db9788f108dc50d16301e997e3b70532893d8b849988130aa422c09d7"
+  "sha256": "d34da2f7f45cb958f302464ac43e5f34f871734889339e278a35226e4c817c02"
  }
 }

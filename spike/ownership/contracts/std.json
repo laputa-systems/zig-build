@@ -21,94 +21,28 @@
     {
       "declaration": {
         "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch",
-        "declaration_sha256": "10df88076e5b5e2de860e7e189068aaebe0f4c186e202130fe805966cd84f127",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
-      "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
         "qualified_name": "debug.defaultPanic",
         "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
         "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
-      "message_length": 23
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn ([]const u8, ?usize) noreturn"
+      ],
+      "effect": "panic",
+      "reason": "default panic handler reads its message, then aborts"
     },
     {
       "declaration": {
         "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).unwrapNull",
-        "declaration_sha256": "1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4",
+        "qualified_name": "debug.panicExtra",
+        "declaration_sha256": "2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37",
         "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
+      "every_instance": true,
       "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "message_length": 25
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).copyLenMismatch",
-        "declaration_sha256": "b2f5b7e882404b0fcec69ecafc0d3887d870916c4ec51f8f7944ab39ca36d795",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
-      "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "message_length": 55
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).memcpyAlias",
-        "declaration_sha256": "3be4fdfa68c1b236e61d3c7405ad66942cbe59f15d190bdbc74523a8a678aef6",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
-      "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "message_length": 23
+      "reason": "formats its arguments into a local buffer, then calls the default panic handler"
     },
     {
       "declaration": {
@@ -118,77 +52,23 @@
         "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (@TypeOf(.{})) void"
-      ],
+      "every_instance": true,
       "effect": "print",
-      "reason": "reviewed default debug output with scalar arguments",
-      "capability": "print_safe",
-      "shape": "empty-print",
-      "calls": {
-        "source": "std:Io/Writer.zig",
-        "qualified_name": "Io.Writer.print",
-        "declaration_sha256": "9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a",
-        "source_sha256": "fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d"
-      }
+      "reason": "default debug output reads its arguments and retains nothing"
     },
     {
       "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
+        "source": "std:mem.zig",
+        "qualified_name": "mem.Alignment.fromByteUnits",
+        "declaration_sha256": "8a72874bf080429d0fb5553b1a31f49dca92edbb1786834e00e53a8f76772dfc",
+        "source_sha256": "db78007af4878dd75a0fc1c24f1fdb90f44f2d15c4c6177c43e388262a17a44e"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
-        "fn (struct { u8 }) void"
+        "fn (usize) mem.Alignment"
       ],
-      "effect": "print",
-      "reason": "reviewed default debug output with scalar arguments",
-      "capability": "print_safe"
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (struct { []const u8 }) void"
-      ],
-      "effect": "print-bytes",
-      "reason": "reviewed default debug output reads its byte slice",
-      "capability": "print_safe"
-    },
-    {
-      "declaration": {
-        "source": "std:mem/Allocator.zig",
-        "qualified_name": "mem.Allocator.create",
-        "declaration_sha256": "5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a",
-        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator) error{OutOfMemory}!*u8"
-      ],
-      "effect": "allocate-one",
-      "reason": "reviewed allocator vtable allocation for u8"
-    },
-    {
-      "declaration": {
-        "source": "std:mem/Allocator.zig",
-        "qualified_name": "mem.Allocator.destroy",
-        "declaration_sha256": "b6f8fd116b3ba5b625ac13a68cfb35b7afa4c496daba81bd588333d778961904",
-        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator, *u8) void"
-      ],
-      "effect": "free-one",
-      "reason": "reviewed allocator vtable destruction for u8"
+      "effect": "alignment-units",
+      "reason": "returns the base-two logarithm of a power-of-two byte alignment; the export omits the operand of its ctz"
     },
     {
       "declaration": {
@@ -198,11 +78,9 @@
         "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator, usize) error{OutOfMemory}![]u8"
-      ],
-      "effect": "allocate-byte-slice",
-      "reason": "reviewed u8 slice allocation"
+      "every_instance": true,
+      "effect": "allocate-slice",
+      "reason": "allocates n elements of the slice's child type; its body multiplies the length with math.mul, whose overflow-builtin operands the export omits"
     },
     {
       "declaration": {
@@ -212,12 +90,9 @@
         "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator, []u8) void",
-        "fn (mem.Allocator, []const u8) void"
-      ],
-      "effect": "free-byte-slice",
-      "reason": "reviewed u8 slice deallocation"
+      "every_instance": true,
+      "effect": "free-slice",
+      "reason": "frees a whole allocation of the slice's child type; its body reaches the interface only through mem.Alignment.fromByteUnits and the allocator's table, which would add both to every client's trust"
     },
     {
       "declaration": {
@@ -301,8 +176,7 @@
         "fn (*heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = true, .retain_metadata = true, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 })) heap.Check"
       ],
       "effect": "allocator-deinit",
-      "reason": "reviewed allocator backing teardown",
-      "capability": "reviewed_fixtures"
+      "reason": "reviewed allocator backing teardown"
     },
     {
       "declaration": {
@@ -317,21 +191,6 @@
       ],
       "effect": "list-byte-append",
       "reason": "reviewed u8 list append on x86_64",
-      "capability": "reviewed_fixtures"
-    },
-    {
-      "declaration": {
-        "source": "std:array_list.zig",
-        "qualified_name": "array_list.Aligned(u8,null).deinit",
-        "declaration_sha256": "a0f29d3f204653eb5641691a5966e17534ab53e72e1dbfc7e7e6a60a739fcd97",
-        "source_sha256": "28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (*array_list.Aligned(u8,null), mem.Allocator) void"
-      ],
-      "effect": "list-byte-deinit",
-      "reason": "reviewed u8 list deinit on x86_64",
       "capability": "reviewed_fixtures"
     }
   ]

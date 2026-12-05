@@ -4,17 +4,16 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import CONTRACT_EFFECTS, Checker, CorpusCapability, State, Token, Value, structured_contract
+from checker import CONTRACT_EFFECTS, INTERFACE_EFFECTS as CHECKER_INTERFACE_EFFECTS, Checker, CorpusCapability, State, Token, Value, structured_contract
 from contracts import DEBUG_ALLOCATOR_RECEIVER, contract_set_digest
-from declared_contracts import (CONTRACT_DIRECTORY, EFFECTS, CallSite, InvalidContract, contract_files, load_contracts,
-                                runtime_signature_parameters, signature_result)
+from declared_contracts import (CONTRACT_DIRECTORY, DECLARED, EFFECTS, INTERFACE_EFFECTS, CallSite, InvalidContract, contract_files,
+                                load_contracts, load_span_anchors, runtime_signature_parameters, signature_result)
 from parser import DefinitionBinding, Function, Instruction, Operand, SourceLocation
 from test_container_bindings import identity_changes
 
 
 TARGET = 'x86_64-linux.5.10...7.2-musl'
 TABLE = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
-TREE = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
 NAMES = 'array_list.Aligned([]const u8,null)'
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 ARENA = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
@@ -23,24 +22,25 @@ DEBUG = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
 LANG = '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
 ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
 SWISS = '49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0'
-BTREE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
 SQLITE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
 WRITER = 'fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d'
 INTERN_CALLER = ('dep/stdx:intern.zig::@2599', 'intern.Pool.intern',
                  '375f688974ef2a67a87068ea1e0c82dff7edbfb54e94ff8694a608acc507a311',
                  '2cd20fe3cd195aea3c9a34ee474a8f49112de9ab2118b6a50ff5ac5c2ff311eb')
 FAMILIES = (
-    ('allocator', 'std:mem/Allocator.zig::@6009', 'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8',
-     '5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a', ALLOCATOR, 'allocate-one', {}, None),
     ('byte-slice', 'std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8',
-     '4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66', ALLOCATOR, 'allocate-byte-slice', {}, None),
+     '4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66', ALLOCATOR, 'allocate-slice', {}, None),
     ('arena', 'std:heap/ArenaAllocator.zig::@1294', 'heap.ArenaAllocator.init', 'fn (mem.Allocator) heap.ArenaAllocator',
      '1ae4928460de9e6c48ec5a3849b760854000ce79fa852b99ec9715105fc00465', ARENA, 'arena-init', {}, None),
     ('debug-allocator', 'std:heap/debug_allocator.zig::@22012', DEBUG_ALLOCATOR_RECEIVER[1:] + '.deinit',
      f'fn ({DEBUG_ALLOCATOR_RECEIVER}) heap.Check',
      'b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af', DEBUG_ALLOCATOR, 'allocator-deinit', {}, None),
     ('print', 'std:debug.zig::@13485', 'debug.print', 'fn (struct { u8 }) void',
-     'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3', DEBUG, 'print', {'print_safe': True}, None),
+     'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3', DEBUG, 'print', {}, None),
+    ('panic', 'std:debug.zig::@20733', 'debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
+     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c', DEBUG, 'panic', {}, None),
+    ('formatted-panic', 'std:debug.zig::@19298', 'debug.panicExtra', 'fn (?usize, struct { usize, usize }) noreturn',
+     '2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37', DEBUG, 'panic', {}, None),
     ('error-trace', 'std:lang.zig::@46745', 'lang.returnError', 'noinline fn () void',
      'a3c45fe5c9e0959bf4243f28e771f7b56e30dd329929a32183e0aeaf8ad14866', LANG, 'observe', {}, None),
     ('byte-list', 'std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
@@ -53,11 +53,9 @@ FAMILIES = (
      {'intern_pool': True}, INTERN_CALLER),
     ('swiss', 'dep/stdx:swiss/map.zig::@15024', TABLE + '.put',
      f'fn (*{TABLE}, mem.Allocator, []const u8, u32) error{{OutOfMemory}}!void',
-     '09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5', SWISS, 'swiss-put', {'intern_pool': True}, INTERN_CALLER),
-    ('btree', 'dep/stdx:btree/map.zig::@19603', TREE + '.clearAndFree', f'fn (*{TREE}, mem.Allocator) void',
-     '9105362faefde5342e9e367ae12ec3236017b65848dab9dec88a76d73f121cd5', BTREE, 'btree-clear', {}, None),
+     '09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5', SWISS, 'key-table-put', {}, None),
     ('sqlite', 'dep/sqlite:root.zig::@17928', 'root.Statement.finalize', 'fn (*root.Statement) void',
-     'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {'sqlite': True}, None),
+     'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {}, None),
 )
 
 
@@ -127,50 +125,39 @@ class DeclaredContractTests(unittest.TestCase):
                     self.assertNotIn('callee', checker.contract_instances)
                     self.assertIn('unsupported:unparsed', checker.unproven)
 
-    def test_shaped_contracts_pin_their_callee_declaration_and_file(self):
-        address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
-        optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
-        call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
-                           Operand('byte_slice', 25, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
-        end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
-        panic = Function('panic', [], [address, optional, call, end], 'std:debug.zig::@6283', 'debug.zig', DEBUG,
-                         binding=DefinitionBinding("debug.FullPanic((function 'debug.defaultPanic')).unwrapNull", 'fn () noreturn',
-                                                   '1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4'),
-                         target=TARGET)
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', DEBUG,
-                           binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
-                                                     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
-        functions = {'handler': [handler]}
-        self.assertEqual(structured_contract(panic, 'noreturn', functions, default_panic=True)[1], 'panic')
-        self.assertIsNone(structured_contract(panic, 'noreturn', functions))
-        self.assertIsNone(structured_contract(moved(panic), 'noreturn', functions, default_panic=True))
-        for key, changed in identity_changes(panic).items():
-            self.assertIsNone(structured_contract(changed, 'noreturn', functions, default_panic=True), key)
-        for key in ('declaration_sha256', 'source_digest', 'module'):
-            edited = {'handler': [identity_changes(handler)[key]]}
-            self.assertIsNone(structured_contract(panic, 'noreturn', edited, default_panic=True), key)
-        self.assertIsNone(structured_contract(panic, 'noreturn', {'handler': [moved(handler)]}, default_panic=True))
+    def test_byte_list_deinit_has_no_contract_and_is_interpreted(self):
+        function = callee('std:array_list.zig::@31869', 'array_list.Aligned(u8,null).deinit',
+                          'fn (*array_list.Aligned(u8,null), mem.Allocator) void',
+                          'a0f29d3f204653eb5641691a5966e17534ab53e72e1dbfc7e7e6a60a739fcd97', ARRAY_LIST)
+        self.assertNotIn('list-byte-deinit', EFFECTS)
+        self.assertNotIn('list-byte-deinit', CONTRACT_EFFECTS)
+        self.assertIsNone(structured_contract(function, 'void', {}, reviewed_fixtures=True))
+        checker = self.call(function, {'reviewed_fixtures': True}, caller_function(None))
+        self.assertNotIn('callee', checker.contract_instances)
+        self.assertIn('unsupported:unparsed', checker.unproven)
 
-        writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig', WRITER,
-                          binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
-                                                    '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a'))
-        write = Instruction('0', 'call', '', [], operands=(Operand('function', 'writer'), Operand('ref', '1'),
-                                                         Operand('aggregate', (), '@TypeOf(.{})')), result_type='void')
-        printer = Function('print', [], [write], 'std:debug.zig::@13485', 'debug.zig', DEBUG,
-                           binding=DefinitionBinding('debug.print', 'fn (@TypeOf(.{})) void',
-                                                     'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3'),
-                           target=TARGET)
-        self.assertEqual(structured_contract(printer, 'void', {'writer': [writer]}, print_safe=True)[1], 'print')
-        self.assertIsNone(structured_contract(moved(printer), 'void', {'writer': [writer]}, print_safe=True))
-        for key in ('declaration_sha256', 'source_digest', 'module'):
-            edited = {'writer': [identity_changes(writer)[key]]}
-            self.assertIsNone(structured_contract(printer, 'void', edited, print_safe=True), key)
+    def test_every_instance_contract_binds_each_argument_tuple_of_its_declaration(self):
+        instances = (
+            ('std:debug.zig::@19298', 'debug.panicExtra', '2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37', 'panic',
+             'noreturn', ('fn (?usize, @TypeOf(.{})) noreturn', 'fn (?usize, struct { u8, u8 }) noreturn',
+                          'fn (?usize, struct { []const u8, usize, [:0]const u8 }) noreturn')),
+            ('std:debug.zig::@13485', 'debug.print', 'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3', 'print',
+             'void', ('fn (@TypeOf(.{})) void', 'fn (struct { u16 }) void', 'fn (struct { []const u8 }) void',
+                      'fn (struct { []const u8, *const root.Node, usize }) void')),
+        )
+        for declaration, name, digest, effect, result, signatures in instances:
+            for signature in signatures:
+                with self.subTest(signature=signature):
+                    function = callee(declaration, name, signature, digest, DEBUG)
+                    self.assertEqual(structured_contract(function, result, {})[:2], (declaration, effect))
+                    self.assertIsNone(structured_contract(function, 'u8', {}))
+                    self.assertIsNone(structured_contract(moved(function), result, {}))
+                    for key, changed in identity_changes(function).items():
+                        self.assertIsNone(structured_contract(changed, result, {}), key)
 
     def test_each_contract_rejects_conditions_its_effect_does_not_allow(self):
         intern_caller = dict(zip(('source', 'qualified_name', 'declaration_sha256', 'source_sha256'),
                                  (INTERN_CALLER[0].rpartition('::')[0], *INTERN_CALLER[1:])))
-        writer = {'source': 'std:Io/Writer.zig', 'qualified_name': 'Io.Writer.print',
-                  'declaration_sha256': '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a', 'source_sha256': WRITER}
         def mutations(entry):
             capability = entry.get('capability')
             yield 'wrong capability', dict(entry, capability='sqlite' if capability == 'intern_pool' else 'intern_pool')
@@ -190,9 +177,19 @@ class DeclaredContractTests(unittest.TestCase):
             else:
                 yield 'call site', dict(entry, call={'tag': 'call_never_tail', 'origin': 'error_trace_bookkeeping'})
             if 'shape' in entry:
-                yield 'no shape', without(entry, 'shape', 'calls', 'message_length')
+                yield 'no shape', without(entry, 'shape')
             else:
-                yield 'empty-print shape', dict(entry, shape='empty-print', calls=writer)
+                yield 'pointer-barrier shape', dict(entry, shape='pointer-barrier')
+            if 'signatures' in entry:
+                yield 'signatures and every instance', dict(entry, every_instance=True)
+                if entry['effect'] != 'panic':
+                    yield 'every instance', dict(without(entry, 'signatures'), every_instance=True)
+            else:
+                yield 'every instance and signatures', dict(entry, signatures=['fn () void'])
+                yield 'no instances', without(entry, 'every_instance')
+                yield 'every instance false', dict(entry, every_instance=False)
+                if entry['effect'] != 'panic':
+                    yield 'listed signatures', dict(without(entry, 'every_instance'), signatures=['fn () void'])
         effects = set()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'contract.json'
@@ -206,7 +203,74 @@ class DeclaredContractTests(unittest.TestCase):
                             path.write_text(json.dumps({'contracts': [mutated]}))
                             with self.assertRaises(InvalidContract):
                                 load_contracts(Path(folder))
-        self.assertGreaterEqual(len(effects), 30)
+        self.assertGreaterEqual(len(effects), 29)
+
+    def test_sqlite_contracts_reject_a_capability(self):
+        entries = json.loads((CONTRACT_DIRECTORY / 'sqlite.json').read_text())['contracts']
+        self.assertEqual(len(entries), 8)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'sqlite.json'
+            path.write_text(json.dumps({'contracts': entries}))
+            self.assertTrue(all(contract.capability is None for contract in load_contracts(Path(folder))[0]))
+            for index, entry in enumerate(entries):
+                for capability in ('sqlite', 'reviewed_fixtures', 'intern_pool'):
+                    with self.subTest(index=index, capability=capability):
+                        path.write_text(json.dumps({'contracts': [dict(entry, capability=capability)]}))
+                        with self.assertRaises(InvalidContract):
+                            load_contracts(Path(folder))
+
+    def test_key_table_and_debug_teardown_contracts_reject_a_capability_or_callers(self):
+        entries = json.loads((CONTRACT_DIRECTORY / 'stdx-swiss.json').read_text())['contracts']
+        self.assertEqual(sorted(entry['effect'] for entry in entries), ['key-table-deinit', 'key-table-get', 'key-table-put'])
+        deinits = [entry for entry in json.loads((CONTRACT_DIRECTORY / 'std.json').read_text())['contracts']
+                   if entry['effect'] == 'allocator-deinit']
+        self.assertEqual(len(deinits), 2)
+        pool_caller = dict(zip(('source', 'qualified_name', 'declaration_sha256', 'source_sha256'),
+                               (INTERN_CALLER[0].rpartition('::')[0], *INTERN_CALLER[1:])))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'contracts.json'
+            path.write_text(json.dumps({'contracts': entries + deinits}))
+            loaded = load_contracts(Path(folder))[0]
+            self.assertTrue(all(contract.capability is None and not contract.callers for contract in loaded))
+            for index, entry in enumerate(entries + deinits):
+                for label, mutated in [*((capability, dict(entry, capability=capability)) for capability in ('reviewed_fixtures', 'intern_pool')),
+                                       ('callers', dict(entry, callers=[pool_caller]))]:
+                    with self.subTest(index=index, mutation=label):
+                        path.write_text(json.dumps({'contracts': [mutated]}))
+                        with self.assertRaises(InvalidContract):
+                            load_contracts(Path(folder))
+
+    def test_table_policy_is_validated_and_only_taken_by_key_table_insertion(self):
+        entries = {entry['effect']: entry for entry in json.loads((CONTRACT_DIRECTORY / 'stdx-swiss.json').read_text())['contracts']}
+        put = entries['key-table-put']
+        policy = put['table_policy']
+        self.assertEqual(policy, {'initial_buckets': 8, 'load': [7, 8], 'growth_factor': 2})
+        invalid = (
+            dict(entries['key-table-get'], table_policy=policy),
+            dict(entries['key-table-deinit'], table_policy=policy),
+            dict(put, table_policy=dict(policy, load=[8, 8])),
+            dict(put, table_policy=dict(policy, load=[7])),
+            dict(put, table_policy=dict(policy, load=[0, 8])),
+            dict(put, table_policy=dict(policy, initial_buckets=4)),
+            dict(put, table_policy=dict(policy, initial_buckets=True)),
+            dict(put, table_policy=dict(policy, growth_factor=1)),
+            dict(put, table_policy=dict(policy, growth_factor=2.0)),
+            dict(put, table_policy=without(policy, 'growth_factor')),
+            dict(put, table_policy=dict(policy, shrink=True)),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'contracts.json'
+            path.write_text(json.dumps({'contracts': [without(put, 'table_policy')]}))
+            self.assertIsNone(load_contracts(Path(folder))[0][0].table_policy)
+            path.write_text(json.dumps({'contracts': [put]}))
+            loaded = load_contracts(Path(folder))[0][0].table_policy
+            self.assertEqual((loaded.capacity(8), loaded.grown(0), loaded.grown(8)), (7, 8, 16))
+            self.assertEqual([size for size in range(70) if loaded.reachable(size)], [0, 8, 16, 32, 64])
+            for index, entry in enumerate(invalid):
+                with self.subTest(index=index):
+                    path.write_text(json.dumps({'contracts': [entry]}))
+                    with self.assertRaises(InvalidContract):
+                        load_contracts(Path(folder))
 
     def test_name_contracts_reject_shadowing_and_capability_mismatch(self):
         names = json.loads((CONTRACT_DIRECTORY / 'textual-air.json').read_text())['name_contracts']
@@ -216,7 +280,7 @@ class DeclaredContractTests(unittest.TestCase):
             [dict(plain, effect='observe'), *names],
             [without(sqlite, 'capability')],
             [dict(plain, capability='sqlite')],
-            [dict(plain, capability='print_safe')],
+            [dict(plain, capability='reviewed_fixtures')],
         )
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'names.json'
@@ -228,9 +292,71 @@ class DeclaredContractTests(unittest.TestCase):
                     with self.assertRaises(InvalidContract):
                         load_contracts(Path(folder))
 
+    def test_interfaces_require_four_ordered_fields_and_pinned_files(self):
+        interface, = json.loads((CONTRACT_DIRECTORY / 'allocator-interface.json').read_text())['interfaces']
+        fields = interface['fields']
+        declaration = interface['declaration']
+        implementations = interface['implementations']
+        invalid = {
+            'unpinned file': dict(interface, declaration=without(declaration, 'source_sha256')),
+            'no handle': without(interface, 'handle'),
+            'extra key': dict(interface, every_instance=True),
+            'three fields': dict(interface, fields=fields[:3]),
+            'reordered fields': dict(interface, fields=[fields[1], fields[0], *fields[2:]]),
+            'unknown effect': dict(interface, fields=[dict(fields[0], effect='allocate-one'), *fields[1:]]),
+            'not a signature': dict(interface, fields=[dict(fields[0], signature='usize'), *fields[1:]]),
+            'no implementations': dict(interface, implementations=[]),
+            'unpinned implementation': dict(interface, implementations=[
+                dict(implementations[0], declaration=without(implementations[0]['declaration'], 'source_sha256'))]),
+            'implementation declared twice': dict(interface, implementations=[implementations[0], implementations[0]]),
+            'implementation is the interface': dict(interface, implementations=[dict(implementations[0], declaration=declaration)]),
+            'unknown implementation context': dict(interface, implementations=[dict(implementations[0], context='trusted')]),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'interface.json'
+            path.write_text(json.dumps({'interfaces': [interface]}))
+            loaded, = load_contracts(Path(folder))[2]
+            self.assertEqual([field.effect for field in loaded.fields], list(INTERFACE_EFFECTS))
+            for label, document in {**{key: [value] for key, value in invalid.items()}, 'repeated': [interface, interface]}.items():
+                with self.subTest(mutation=label):
+                    path.write_text(json.dumps({'interfaces': document}))
+                    with self.assertRaises(InvalidContract):
+                        load_contracts(Path(folder))
+
+    def test_span_anchors_pin_a_file_and_grant_no_contract(self):
+        anchor = {'source': 'dep/stdx:lib.zig', 'source_sha256': 'b' * 64, 'target': TARGET, 'reason': 'r'}
+        invalid = (
+            {'span_anchors': [without(anchor, 'source_sha256')]},
+            {'span_anchors': [dict(anchor, source_sha256='B' * 64)]},
+            {'span_anchors': [dict(anchor, source='dep/stdx:lib.zig::@12')]},
+            {'span_anchors': [dict(anchor, effect='observe')]},
+            {'span_anchors': [without(anchor, 'reason')]},
+            {'span_anchors': [anchor, dict(anchor, reason='again')]},
+            {'span_anchors': []},
+            {'span_anchors': [anchor], 'contracts': []},
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'anchors.json'
+            path.write_text(json.dumps({'span_anchors': [anchor]}))
+            loaded, = load_span_anchors(Path(folder))
+            self.assertEqual((loaded.source, loaded.source_sha256, loaded.target), (anchor['source'], anchor['source_sha256'], TARGET))
+            self.assertEqual(load_contracts(Path(folder)), ((), (), ()))
+            for document in invalid:
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaises(InvalidContract):
+                        load_span_anchors(Path(folder))
+        pinned, = (item for item in DECLARED.span_anchors if item.source == 'dep/stdx:btree/map.zig')
+        function = Function('lib', [], [], pinned.source + '::@100', 'btree/map.zig', pinned.source_sha256, target=pinned.target)
+        self.assertTrue(pinned.covers(function))
+        for changed in (dataclasses.replace(function, source_digest='b' * 64), dataclasses.replace(function, target='wasm32-wasi'),
+                        dataclasses.replace(function, declaration='dep/stdx:btree.zig::@100')):
+            self.assertFalse(pinned.covers(changed))
+
     def test_checker_dispatches_exactly_the_declared_effect_vocabulary(self):
         self.assertEqual(set(CONTRACT_EFFECTS), EFFECTS)
-        contracts, names = load_contracts()
+        self.assertEqual(tuple(CHECKER_INTERFACE_EFFECTS), INTERFACE_EFFECTS)
+        contracts, names, _ = load_contracts()
         self.assertTrue({contract.effect for contract in contracts} | {contract.effect for contract in names} <= EFFECTS)
 
     def test_contract_set_digest_covers_every_contract_file(self):
@@ -265,9 +391,14 @@ class DeclaredContractTests(unittest.TestCase):
             {'contracts': [dict(entry, shape='default-panic')]},
             {'contracts': [dict(entry, message_length=3)]},
             {'contracts': [dict(entry, callers=[])]},
-            {'contracts': [dict(entry, effect='swiss-put', capability='intern_pool', callers=[without(declaration, 'source_sha256')])]},
-            {'contracts': [dict(entry, message_length=True, shape='default-panic', capability='default_panic', effect='panic',
-                                calls=declaration, signatures=['fn () noreturn'])]},
+            {'contracts': [dict(entry, effect='intern-names-grow', capability='intern_pool', callers=[without(declaration, 'source_sha256')])]},
+            {'contracts': [dict(entry, effect='panic', shape='pointer-barrier', signatures=['fn () noreturn'])]},
+            {'contracts': [dict(entry, effect='panic', capability='reviewed_fixtures', signatures=['fn () noreturn'])]},
+            {'contracts': [dict(entry, effect='panic', callers=[declaration], signatures=['fn () noreturn'])]},
+            {'contracts': [dict(without(entry, 'signatures'), every_instance=True)]},
+            {'contracts': [dict(entry, every_instance=True)]},
+            {'contracts': [dict(without(entry, 'signatures'), effect='panic', every_instance=1)]},
+            {'contracts': [dict(entry, effect='panic'), dict(without(entry, 'signatures'), effect='panic', every_instance=True)]},
             {'contracts': [entry, dict(entry, reason='again')]},
             {'name_contracts': [{'pattern': '(', 'effect': 'observe', 'reason': 'r'}]},
             {'contracts': []},
@@ -275,7 +406,7 @@ class DeclaredContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'contract.json'
             path.write_text(json.dumps(valid))
-            contracts, names = load_contracts(Path(folder))
+            contracts, names, _ = load_contracts(Path(folder))
             self.assertEqual((len(contracts), names), (1, ()))
             for document in invalid:
                 with self.subTest(document=document):

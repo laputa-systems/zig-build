@@ -338,7 +338,7 @@ class SerializationTests(unittest.TestCase):
         seen = []
         for seed in ('0', '1', '4242'):
             env = dict(os.environ, PYTHONHASHSEED=seed)
-            run = subprocess.run([sys.executable, '-c', code], cwd=directory, env=env, capture_output=True, text=True, check=True,
+            run = subprocess.run([sys.executable, '-B', '-c', code], cwd=directory, env=env, capture_output=True, text=True, check=True,
                                  timeout=120)
             seen.append(json.loads(run.stdout))
         self.assertEqual(seen[0], seen[1])

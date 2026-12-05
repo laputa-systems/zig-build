@@ -21,6 +21,9 @@ from structured import InvalidExport, read_export
 
 READER_SOURCE = Path(__file__).resolve().parents[1] / 'facts' / 'jsonl.zig'
 MUTANT_BATCH = 200
+# Zig rejection reasons and the text of the matching reference rejection: a
+# mutant both readers reject must name the reason on both sides or on neither.
+MATCHED_REASONS = {'operand_arity': 'requires at least', 'field_pointer_tag': 'no field pointer tag'}
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,7 @@ def python_side(path: str) -> tuple[Outcome, dict[str, list] | None, list[tuple[
 
 
 def zig_side(checker: str, path: str, *arguments: str) -> tuple[Outcome, list[tuple[str, str]]]:
-    result = subprocess.run([checker, *arguments, path], capture_output=True)
+    result = subprocess.run([checker, 'facts', *arguments, path], capture_output=True)
     stderr = result.stderr.decode(errors='replace').strip()
     if result.returncode == 1 and stderr.startswith('rejected: '):
         return Outcome('reject', stderr.removeprefix('rejected: ')), []
@@ -80,7 +83,7 @@ def compare_export(checker: str, path: str) -> tuple[bool, str]:
         if name not in python_digests or name not in zig_digests:
             side = 'python' if name in python_digests else 'zig'
             return False, f'MISMATCH {path}: function {name} only in {side}'
-        zig_block = subprocess.run([checker, f'--function={name}', path], capture_output=True, check=True).stdout
+        zig_block = subprocess.run([checker, 'facts', f'--function={name}', path], capture_output=True, check=True).stdout
         python_block = facts_digest.function_block(name, functions[name])
         return False, f'MISMATCH {path}: function {name}, first differing line:\n    {first_difference(python_block, zig_block)}'
     return False, f'MISMATCH {path}: header differs: python {python.detail}, zig {zig.detail}'
@@ -120,10 +123,17 @@ def zig_reason(outcome: Outcome) -> str | None:
     return match[1] if outcome.verdict == 'reject' and match else None
 
 
+def reasons_disagree(python: Outcome, zig: Outcome) -> bool:
+    if python.verdict != 'reject' or zig.verdict != 'reject':
+        return False
+    reason = zig_reason(zig)
+    return any((reason == name) != (text in python.detail) for name, text in MATCHED_REASONS.items())
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description='Compare the Zig facts reader with the reference reader.')
     parser.add_argument('--exports', nargs='+', required=True, type=Path, help='directories searched for *.jsonl exports')
-    parser.add_argument('--checker', required=True, help='the ownership-facts binary')
+    parser.add_argument('--checker', required=True, help='the ownership-checker binary')
     parser.add_argument('--jobs', type=int, default=os.cpu_count() or 1)
     options = parser.parse_args(argv)
     checker = str(Path(options.checker).resolve())
@@ -149,7 +159,8 @@ def main(argv: list[str]) -> int:
             shutil.rmtree(directory)
 
     disagreements = [(name, python, zig) for name, python, zig in outcomes
-                     if python.verdict != zig.verdict or python.detail != zig.detail and python.verdict == 'accept']
+                     if python.verdict != zig.verdict or python.detail != zig.detail and python.verdict == 'accept'
+                     or reasons_disagree(python, zig)]
     python_rejects = sum(python.verdict == 'reject' for _, python, _ in outcomes)
     python_crashes = [(name, python) for name, python, _ in outcomes if python.detail.startswith('raises ')]
     zig_rejects = sum(zig.verdict == 'reject' for _, _, zig in outcomes)

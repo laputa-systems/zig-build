@@ -465,3 +465,76 @@ The table describes intended strict-mode verdicts, not completed O4 results. O4 
 - **R4 strictness.** It will reject legitimate Zig aliasing, for example intrusive lists or two cursors writing one buffer. Measure the rejection rate on BPOZ (O5) before treating R4 as default. Default mode drops R4; the fixture expectation for each mode must still account for other independent uncertainty.
 - **Identity canonicalization.** Anonymous types rendered by byte offset change when unrelated edits shift the file. A pinned snapshot is the reproducibility boundary. Cross-revision identity stability is deferred.
 - **Incremental compilation.** Excluded for the spike. Re-analysis would need record replacement keyed by `AnalUnit`, plus deletion handling.
+
+## 8. Zig port (O8)
+
+The Zig library under `checker/` replaces the Python reference once both give the same verdict, rule and spans on every case. The port follows the reference's semantics exactly, including the order-dependent parts, and each difference is fixed in whichever side is wrong.
+
+### 8.1 What is ported, and when
+
+- **Ported now:** the export reader, the abstract domain (tokens, values, states), memory cells, joins and merges, structured control flow, loops, liveness, and every transfer family that is not a call. The summary work in O7 does not change these.
+- **Ported after O7 fixes the summary record:** call application and contracts read from data.
+- **Never ported:** the textual-AIR path, `CorpusCapability`, the name-pattern contract tables, the per-library effect interpreters and the state fields that serve only them, and the two pattern shortcuts. O7 deletes or replaces each of them.
+
+### 8.2 Layout
+
+`facts.zig` is the interface both entries produce: functions sorted by export id, bodies as arrays, strings interned. No ordering depends on an interned id; wherever the reference sorts strings, the port compares the strings. `facts/jsonl.zig` reads the export with the reference reader's validation. `canonical.zig` defines the facts digest used for parity. The domain lives under `domain/`, the transfer families under `transfer/`, and the comparison drivers under `parity/`.
+
+The compiler entry renders the export bytes in memory and feeds them to the same reader, so the standalone and in-compiler entries see identical facts. A direct adapter from AIR to the facts interface comes with the cost work in O11, and its acceptance is the same facts digest.
+
+### 8.3 Parity method
+
+Parity is measured per root on captured exports. The reference emits, per root, its result, the set of transfer families the root visited, and an event log of unknowns, violations, state selections and budget events, each stamped with the visit count. A tag the port lacks ends the root with `port-missing:<family>`, so a root counts toward parity once every family it uses is ported, and a divergence names its first differing event.
+
+### 8.4 Reference behaviours the port must mirror or the reference must fix
+
+- State selection keeps the first of equal states, merges onto the first alternative, and lets the last writer win for region kind, owner and extent.
+- Flow labels sort as strings, so `br:%12` precedes `br:%9`.
+- The reported invalidation span is the minimum of location tuples of mixed length, compared as Python compares tuples.
+- R1 and R2 record a violation directly. R3 and R4 go through the path that downgrades a finding from a merged state to `merged-alternatives`. The asymmetry is mirrored until it is decided.
+- A merge step iterates a set of keys. Any result that changes with the hash seed is a reference defect, found by running the reference under two seeds.
+- The reference interprets callees by native recursion. The port uses an explicit work stack and a named depth reason, and the reference gains the same reason.
+
+## 9. Source contracts and markers (O10)
+
+Contracts and unchecked markers in source are ordinary Zig 0.17.1. The official compiler evaluates them at comptime and emits nothing for them.
+
+### 9.1 Form
+
+A small dependency-free package, `ownership`, exposes functions that take only comptime arguments. Users call them from container-level `comptime` blocks and name the target by its owning type and declaration name:
+
+```zig
+comptime {
+    own.contract(@This(), "getPtr", .{ .ok = .{
+        .effects = &.{ .{ .reads = "self.*.**" } },
+        .returns = &.{ .{ .address = "self.*.values.ptr.*[_]" }, .null },
+    } });
+}
+```
+
+- `contract` declares a summary that the body is checked against.
+- `trusted` declares a summary for a declaration whose body cannot be checked. It is counted, and for a function with a body it carries the body digest, so an edit makes it stale.
+- `interface` declares the summary of a vtable field. A call through the field applies it, and each function stored into the field is checked against it.
+- `unchecked` overrides one instance's verdict and records which verdict it overrode. It needs a `trusted` summary beside it when the inferred effects are incomplete.
+- `strict` turns on R4 for a namespace when the flag is on.
+
+Each function validates its input and lowers it to the canonical summary JSON of section "O7 summary record", then calls one primitive, `record`. Path strings use parameter names: `.*` is a dereference, `.name` a field, `[_]` an unknown element, `.ptr` and `.len` the slice steps, `result` and `global:name` the other roots, and a trailing `.**` a family.
+
+Rejected alternatives: doc comments are not typed and would need text parsing; adjacent declarations by naming convention are never analyzed unless referenced; wrapper types change call sites and can change the ABI; attributes such as `linksection` change the binary.
+
+### 9.2 Recognition
+
+The patched compiler hooks Sema at a call to `record`, which it recognizes by the declaration digest of the primitive and the package's schema constant, never by name. It stores each record against the comptime block's analysis unit, so incremental re-analysis replaces it. A generic container registers one record per instantiation. Contracts on `std` stay in `contracts/*.json`, because official `std` cannot carry markers. A source contract binds only declarations of its own module, and a declaration with both a source and a data contract is an error.
+
+### 9.3 Declaration checking and reports
+
+A body breaks its contract when the declared summary is not at least as conservative as the inferred one, in the order section "O7 summary record" defines. Callers always apply the declared summary, so one broken declaration yields one error. Within a recursive group, recursive calls apply the declaration.
+
+A rejection prints the rule and three notes: the borrow, the invalidation and the use. An unproven result prints a reason code from a closed, versioned set, the instruction, and the callee chain. The audit, one JSON document per compilation, lists per root the verdict, the reached contracts and unchecked markers, and the trusted share for module-owned and `std` instances separately.
+
+### 9.4 Open before implementation
+
+- The record cannot yet say "everything allocated through this provider", which an arena reset needs.
+- Declaration identity must cover dependency modules by package hash, module name and path.
+- A mid-file marker shifts line information, so "same binary" holds with stripping or modulo line numbers.
+- The distinct exit status for ownership failures has no path through `zig build`, whose runner exits 1 for any failed step.

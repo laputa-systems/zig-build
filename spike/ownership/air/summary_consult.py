@@ -27,7 +27,12 @@ DATACLASSES = dataclasses.__file__
 BOOKKEEPING = frozenset(function.__code__ for function in (
     C.clone_state, C.clone_frame, C.clone_map, C.state_signature, C.canonical, C.place_key, C.token_key,
     C.merge_into, C.merge_frames, C.merge_states, C.join_status, C.intersect_facts))
-TYPE_DISPATCH = {C.Checker.value.__code__: (C.EmptySlicePointer, C.NamedUnionTag), C.cast_array.__code__: (C.WordRange,)}
+TYPE_DISPATCH = {
+    C.Checker.value.__code__: (C.EmptySlicePointer, C.NamedUnionTag),
+    C.cast_array.__code__: (C.WordRange,),
+    C.Checker.typed_load.__code__: (C.ObservedByteCount, C.ActiveUnionField, C.NamedCallbackSlot, C.WordRange, C.FunctionTable,
+                                    C.NullPointer),
+}
 DISPATCHED = tuple(kind for kinds in TYPE_DISPATCH.values() for kind in kinds)
 BRANCH = C.Checker.branch_states.__code__
 
@@ -74,7 +79,7 @@ class Consults:
         if frame is None:
             return None
         code = frame.f_code
-        if code.co_filename in (INFER, DATACLASSES) or code in BOOKKEEPING or code in TYPE_DISPATCH:
+        if code.co_filename in (INFER, DATACLASSES) or code in BOOKKEEPING:
             return None
         return frame
 
@@ -86,7 +91,7 @@ class Consults:
         if not self.recording or (self.scopes and id(value) in self.scopes[-1][2]):
             return
         frame = self.reader()
-        if frame is None:
+        if frame is None or (kind == 'constant' and frame.f_code in TYPE_DISPATCH):
             return
         if kind == 'constant' and frame.f_code is BRANCH:
             if self.branch is None or self.branch[0] is not frame:

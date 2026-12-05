@@ -297,6 +297,49 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertFalse(summary_apply.table_concrete(State(byte_regions={region}), 'byte_regions', region, 'param', frozenset({region})))
         self.assertFalse(summary_apply.table_concrete(State(kind={region: 'heap'}), 'kind', region, 'heap', frozenset()))
 
+    def test_a_literal_argument_falls_back_and_keeps_the_folded_result(self):
+        inc = function('inc', arg(0, 'u8'), inst(1, 'add', (ref(0), Operand('constant', 1, 'u8')), 'u8'), ret(2, ref(1)))
+        root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, 'u8'), *create(2, 0), destroy(5, 0, 3),
+                        inst(6, 'call', call('inc', Operand('constant', 3, 'u8')), 'u8'),
+                        inst(7, 'cmp_eq', (ref(6), Operand('constant', 4, 'u8')), 'bool'),
+                        inst(8, 'cond_br', (ref(7),), 'noreturn', ([inst(9, 'call', call('inc', ref(1)), 'u8'), ret(10)],
+                                                                   [inst(11, 'load', (ref(3),), 'u8'), ret(12)])))
+        report, checker = self.compare({'inc': [inc], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'inc': 1})
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
+        self.assertIn(S.Sensitivity('constant', S.Path(S.Param(0))), checker.engine.memo.entries['inc'].summary.sensitivity)
+
+    def test_a_known_slice_length_falls_back(self):
+        size = function('size', arg(0, '[]u8'), inst(1, 'slice_len', (ref(0),), 'usize'), ret(2, ref(1)))
+        root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, '[]u8'), *create(2, 0), destroy(5, 0, 3),
+                        inst(6, 'alloc', (), '*[4]u8'), inst(7, 'ptr_cast', (ref(6),), '[*]u8'),
+                        inst(15, 'slice', (ref(7), Operand('constant', 4, 'usize')), '[]u8'),
+                        inst(8, 'call', call('size', ref(15)), 'usize'),
+                        inst(9, 'cmp_eq', (ref(8), Operand('constant', 4, 'usize')), 'bool'),
+                        inst(10, 'cond_br', (ref(9),), 'noreturn', ([inst(11, 'call', call('size', ref(1)), 'usize'), ret(12)],
+                                                                    [inst(13, 'load', (ref(3),), 'u8'), ret(14)])))
+        report, checker = self.compare({'size': [size], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'size': 1})
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
+        self.assertIn(S.Sensitivity('length', S.Path(S.Param(0))), checker.engine.memo.entries['size'].summary.sensitivity)
+
+    def test_a_region_kind_the_callee_reads_falls_back(self):
+        view = function('view', arg(0, '*u8'), inst(1, 'ptr_cast', (ref(0),), '[*]u8'), inst(2, 'ptr_cast', (ref(1),), '*[1]u8'),
+                        inst(3, 'array_to_slice', (ref(2),), '[]u8'), inst(4, 'slice_len', (ref(3),), 'usize'), ret(5, ref(4)))
+        root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, '*u8'), *create(2, 0), destroy(5, 0, 3),
+                        inst(6, 'call', call('view', Operand('static_address', 'g')), 'usize'),
+                        inst(7, 'cmp_eq', (ref(6), Operand('constant', 1, 'usize')), 'bool'),
+                        inst(8, 'cond_br', (ref(7),), 'noreturn', ([inst(9, 'call', call('view', ref(1)), 'usize'), ret(10)],
+                                                                   [inst(11, 'load', (ref(3),), 'u8'), ret(12)])))
+        report, checker = self.compare({'view': [view], 'root': [root]})
+        self.assertEqual(report['verdict'], 'rejected')
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'view': 1})
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
+        entry = checker.engine.memo.entries['view']
+        self.assertIn(S.Sensitivity('provider', S.Path(S.Param(0), (S.Deref(),))), entry.summary.sensitivity)
+
 
 if __name__ == '__main__':
     unittest.main()

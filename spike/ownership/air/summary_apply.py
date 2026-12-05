@@ -207,6 +207,13 @@ class Actuals:
         seen = self.seen_kinds.get(item.path, None if isinstance(item.path.root, S.Global) else 'param')
         return any(table_concrete(self.state, name, region, seen, self.byte_regions) for name in names for region in regions)
 
+    def shaped(self, inputs: tuple[I.Input, ...]) -> bool:
+        for item in inputs:
+            value = self.value_at(item.path)
+            if value is None or not shaped(value, item.shape):
+                return False
+        return True
+
     def specialization(self) -> 'I.Context':
         kinds, constants = dict(self.context.kinds), dict(self.context.constants)
         for index, path in self.pointees.items():
@@ -339,13 +346,15 @@ class Engine:
         for parameter, argument in zip((node for node in callee.body if node.tag == 'arg'), args):
             text = parameter.text if parameter.operands is None else parameter.result_type or ''
             if not shaped(argument, 'token' if C.pointer_type(text) or 'mem.Allocator' in text else 'scalar'):
-                return self.fall(state, 'sensitivity')
+                return self.fall(state, 'shape')
         entry = self.entry_for(name, I.Context())
         if isinstance(entry, str):
             return self.fall(state, entry)
         if len(args) != entry.summary.parameters:
-            return self.fall(state, 'sensitivity')
+            return self.fall(state, 'shape')
         actuals = Actuals(state, args, entry, checker.inference)
+        if not actuals.shaped(entry.inputs):
+            return self.fall(state, 'shape')
         context = actuals.specialization()
         if context != entry.context:
             entry = self.entry_for(name, context)
@@ -357,7 +366,7 @@ class Engine:
             if isinstance(facts, K.FactDict):
                 facts.consults.read_size(dict.__len__(facts) + entry.growth)
             if dict.__len__(facts) + entry.growth > C.REGION_LIMIT:
-                return self.fall(state, 'sensitivity')
+                return self.fall(state, 'region-budget')
         if any(actuals.concrete(item) for item in entry.residual):
             return self.fall(state, 'sensitivity')
         outcome = S.applicability(entry.summary, actuals, strict=checker.strict)
@@ -379,7 +388,7 @@ class Engine:
             if truth is False:
                 continue
             if truth is S.UNKNOWN:
-                return 'sensitivity'
+                return 'guard'
             kept.append(replay)
         return kept
 
@@ -394,20 +403,20 @@ class Engine:
             for step in replay.steps:
                 for path in step_paths(step):
                     if actuals.resolve(path) is S.UNKNOWN:
-                        return 'sensitivity'
+                        return 'resolution'
             for atom in replay.result.atoms:
                 if atom.path is not None and actuals.resolve(atom.path) is S.UNKNOWN:
-                    return 'sensitivity'
+                    return 'resolution'
             for rebuild in [replay.result] + [step.value for step in replay.steps if isinstance(step, (I.FreeStep, I.StoreStep))]:
                 if isinstance(rebuild.origin, S.Path):
                     places = actuals.resolve(rebuild.origin)
                     if places is S.UNKNOWN or len(places) != 1:
-                        return 'sensitivity'
+                        return 'resolution'
                 if rebuild.source is not None and actuals.value_at(rebuild.source) is None:
-                    return 'sensitivity'
+                    return 'resolution'
         for place in entry.byte_places:
             if actuals.resolve(place) is S.UNKNOWN:
-                return 'sensitivity'
+                return 'resolution'
         return None
 
     def tokens(self, path: S.Path, meta: I.Meta, frame_id: str, actuals: Actuals) -> frozenset[C.Token]:

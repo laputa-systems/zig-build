@@ -339,6 +339,23 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
         entry = checker.engine.memo.entries['view']
         self.assertIn(S.Sensitivity('provider', S.Path(S.Param(0), (S.Deref(),))), entry.summary.sensitivity)
+    def test_each_fact_table_read_is_a_consult_of_its_kind(self):
+        from checker import Token
+        import summary_consult as K
+        probe = function('probe', arg(0, '*u8'), ret(1))
+        checker = Checker({'probe': [probe]}, [], lambda _: '', summaries='general')
+        keys = {'maps': lambda region: frozenset({(region, ())}), 'lists': lambda region: frozenset({(region, ())}),
+                'list_storage': lambda region: frozenset({(region, ())}), 'byte_contents': lambda region: (region, 0),
+                'suspended': lambda region: Token(region, (), (1, 1))}
+        pointee = S.Path(S.Param(0), (S.Deref(),))
+        for name, kind in K.TABLE_KINDS.items():
+            with self.subTest(table=name):
+                recorder = I.Recorder(checker, probe, I.Context())
+                state, _ = recorder.entry()
+                region, = recorder.regions
+                self.assertNotIn(S.Sensitivity(kind, pointee), I.consulted(recorder, set(), []).sensitivity)
+                _ = keys.get(name, lambda region: region)(region) in getattr(state, name)
+                self.assertIn(S.Sensitivity(kind, pointee), I.consulted(recorder, set(), []).sensitivity)
 
 
 if __name__ == '__main__':

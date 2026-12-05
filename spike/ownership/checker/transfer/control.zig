@@ -354,7 +354,7 @@ pub const Checker = struct {
         return true;
     }
 
-    fn walk(c: *Checker, states: []*State, range: facts.Range) Error![]*State {
+    pub fn walk(c: *Checker, states: []*State, range: facts.Range) Error![]*State {
         var current = states;
         for (range.start..range.end()) |p| {
             const position: u32 = @intCast(p);
@@ -703,6 +703,8 @@ pub const Checker = struct {
             .array_to_slice, .slice_ptr, .slice_elem_ptr, .ptr_elem_ptr, .slice, .ptr_add, .ptr_sub, .ptr_slice_ptr_ptr, .ptr_slice_len_ptr, .slice_elem_val, .array_elem_val, .slice_len => out = try slices.transfer(c, state, position, node, ops, tag),
             .wrap_optional, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set, .is_null, .is_non_null, .is_non_null_ptr => out = try optionals.transfer(c, state, ops, tag, c.body.resultType(position)),
             .set_union_tag, .get_union_tag, .is_named_enum_value, .tag_name, .union_init => out = try unions.transfer(c, state, position, node, ops, tag),
+            .@"try", .try_cold, .try_ptr => return error_unions.try_(c, state, position, node, ops),
+            .wrap_errunion_err, .wrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_err_ptr, .unwrap_errunion_payload, .unwrap_errunion_payload_ptr, .is_non_err, .is_non_err_ptr, .errunion_payload_ptr_set, .error_cast, .int_from_error, .error_from_int, .error_name, .error_set_has_value, .cmp_lte_errors_len => out = try error_unions.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
         const kept = switch (out.constant) {
@@ -774,6 +776,7 @@ const casts = @import("casts.zig");
 const slices = @import("slices.zig");
 const optionals = @import("optionals.zig");
 const unions = @import("unions.zig");
+const error_unions = @import("errors.zig");
 const fields = @import("fields.zig");
 const scalars = @import("scalars.zig");
 const Dataflow = @import("dataflow.zig");

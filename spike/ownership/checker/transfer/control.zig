@@ -265,7 +265,7 @@ pub const Checker = struct {
     }
 
     /// The value's integer constant, or null when it holds none; an integer
-    /// outside i64 ends the root.
+    /// outside i64, which a path index cannot hold, ends the root.
     pub fn integerConstant(c: *Checker, v: *const Value) error{PortMissing}!?i64 {
         return switch (v.constant) {
             .integer => |integer| switch (integer) {
@@ -689,6 +689,7 @@ pub const Checker = struct {
             },
             .unreach, .trap => return &.{},
             .int_cast, .int_cast_safe, .trunc, .bit_cast, .bit_cast_safe, .ptr_cast, .int_from_ptr => out = try casts.transfer(c, state, position, node, ops, tag),
+            .abs, .add, .add_safe, .add_sat, .add_wrap, .sub, .sub_safe, .sub_sat, .sub_wrap, .mul, .mul_safe, .mul_wrap, .div_exact, .div_floor, .div_trunc, .rem, .mod, .min, .max, .bit_and, .bit_or, .xor, .not, .shl, .shl_sat, .shr, .clz, .ctz, .byte_swap, .bit_reverse, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .ret_addr, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => out = try scalars.transfer(c, state, position, node, ops, tag),
             .struct_field_ptr, .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3, .agg_field_val, .aggregate_init, .field_parent_ptr => out = try fields.transfer(c, state, position, node, ops, tag),
             else => unreachable,
         }
@@ -759,6 +760,7 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
 const summaries = @import("summaries.zig");
 const casts = @import("casts.zig");
 const fields = @import("fields.zig");
+const scalars = @import("scalars.zig");
 const Dataflow = @import("dataflow.zig");
 
 fn sourceTag(tag: facts.AirTag) bool {

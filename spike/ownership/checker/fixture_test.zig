@@ -19,6 +19,7 @@ const Fixture = struct {
 
 const fixtures = [_]Fixture{
     .{ .name = "fields", .export_text = @embedFile("parity/fixtures/fields.jsonl"), .expected = @embedFile("parity/fixtures/fields.expected") },
+    .{ .name = "scalars", .export_text = @embedFile("parity/fixtures/scalars.jsonl"), .expected = @embedFile("parity/fixtures/scalars.expected") },
 };
 
 test "each fixture checks as the reference does" {

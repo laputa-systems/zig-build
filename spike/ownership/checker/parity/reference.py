@@ -139,6 +139,8 @@ class Observer(Checker):
             self.feature(self.families.of(node.tag))
             if node.tag == 'load' and (node.result_type or '').startswith('*const fn '):
                 self.feature('dispatch')
+            if node.tag == 'sub_wrap' and (node.result_type or '').startswith('@Vector('):
+                self.feature('vectors')
             outputs = super().instruction(state, node, frame, baseline)
             for output in outputs:
                 if any(getattr(output, name) for name in UNPORTED_FIELDS):

@@ -48,7 +48,7 @@ pub const Family = enum {
 
     pub fn ported(family: Family) bool {
         return switch (family) {
-            .bookkeeping, .memory, .control, .casts, .fields => true,
+            .bookkeeping, .memory, .control, .casts, .fields, .scalars => true,
             else => false,
         };
     }

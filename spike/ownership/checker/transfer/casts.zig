@@ -12,6 +12,7 @@ const Checker = control.Checker;
 const Error = control.Error;
 const Body = @import("Body.zig");
 const types = @import("types.zig");
+const integer_ = @import("../domain/integer.zig");
 const operands_ = @import("operands.zig");
 const Operand = operands_.Operand;
 const Operands = operands_.Operands;
@@ -25,8 +26,9 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
         .integer_cast => |cast| {
             const integer = try last(c, state, ops);
             if (integer.initialization != .definite or integer.poison or integer.tokens.len != 0 or integer.fields.len != 0) return &Value.empty;
-            const number = try small(c, integer) orelse return &Value.empty;
-            return if (contains(cast, number)) value_.make(c.arena, .{ .constant = .{ .integer = .{ .small = number } } }) else &Value.empty;
+            if (integer.constant != .integer) return &Value.empty;
+            const bounds: integer_.Bounds = .{ .signed = cast.signed, .bits = cast.bits };
+            return if (try bounds.contains(c.arena, integer.constant.integer)) value_.make(c.arena, .{ .constant = integer.constant }) else &Value.empty;
         },
         else => {},
     }
@@ -41,10 +43,11 @@ pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node, ops:
                 if ((std.mem.eql(u8, result_type, "u64") or std.mem.eql(u8, result_type, "usize")) and
                     !integer.poison and integer.initialization == .definite and integer.tokens.len == 0 and integer.fields.len == 0)
                 {
-                    if (try small(c, integer)) |number| {
+                    const word: integer_.Bounds = .{ .signed = false, .bits = 64 };
+                    if (integer.constant == .integer and try word.contains(c.arena, integer.constant.integer)) {
                         const source = sourceType(c, ops.at(ops.len() - 1)) orelse "";
-                        if (number >= 0 and (std.mem.eql(u8, source, "usize") or std.mem.eql(u8, source, "u64"))) {
-                            out = try value_.make(c.arena, .{ .constant = .{ .integer = .{ .small = number } } });
+                        if (std.mem.eql(u8, source, "usize") or std.mem.eql(u8, source, "u64")) {
+                            out = try value_.make(c.arena, .{ .constant = integer.constant });
                         }
                     }
                 }
@@ -72,30 +75,6 @@ fn last(c: *Checker, state: *State, ops: Operands) Error!*const Value {
     return operands_.get(c, state, ops, ops.len() - 1);
 }
 
-/// The integer constant of a value, null when it holds none; a constant
-/// outside i64 ends the root.
-fn small(c: *Checker, v: *const Value) Error!?i64 {
-    return switch (v.constant) {
-        .integer => |integer| switch (integer) {
-            .small => |number| number,
-            .big => c.portMissing(.integers),
-        },
-        else => null,
-    };
-}
-
-/// IntegerCast.contains.
-fn contains(cast: facts.IntegerCast, number: i64) bool {
-    if (cast.bits == 0) return number == 0;
-    if (cast.signed) {
-        if (cast.bits - 1 >= 63) return true;
-        const half = @as(i64, 1) << @intCast(cast.bits - 1);
-        return -half <= number and number < half;
-    }
-    if (cast.bits >= 63) return number >= 0;
-    return number >= 0 and number < @as(i64, 1) << @intCast(cast.bits);
-}
-
 fn intCast(c: *Checker, state: *State, ops: Operands, truncate: bool) Error!*const Value {
     const integer = try last(c, state, ops);
     const target = operands_.typeName(c.tables.f, ops.at(0));
@@ -109,25 +88,13 @@ fn intCast(c: *Checker, state: *State, ops: Operands, truncate: bool) Error!*con
     };
     if (integer.constant != .integer or integer.initialization != .definite or integer.poison) return &Value.empty;
     if (width == 0 or width > 4096) return &Value.empty;
-    const number = (try small(c, integer)).?;
-    const folded: ?i64 = if (width >= 64) wide: {
-        if (signed or number >= 0) break :wide number;
-        if (truncate) return c.portMissing(.integers);
-        break :wide null;
-    } else narrow: {
-        const sign_bit = @as(i128, 1) << @intCast(width - 1);
-        const span = @as(i128, 1) << @intCast(width);
-        var n: i128 = number;
-        if (truncate) {
-            n &= span - 1;
-            if (signed and n >= sign_bit) n -= span;
-        }
-        const minimum: i128 = if (signed) -sign_bit else 0;
-        const maximum: i128 = if (signed) sign_bit - 1 else span - 1;
-        break :narrow if (minimum <= n and n <= maximum) @intCast(n) else null;
-    };
-    const kept = folded orelse return &Value.empty;
-    return value_.make(c.arena, .{ .constant = .{ .integer = .{ .small = kept } } });
+    const bounds: integer_.Bounds = .{ .signed = signed, .bits = width };
+    const low = try bounds.low(c.arena);
+    const high = try bounds.high(c.arena);
+    var number = integer.constant.integer;
+    if (truncate) number = try integer_.wrap(c.arena, number, low, high);
+    if (low.order(number) == .gt or number.order(high) == .gt) return &Value.empty;
+    return value_.make(c.arena, .{ .constant = .{ .integer = number } });
 }
 
 /// Checker.source_type: the result type of a referenced instruction, or

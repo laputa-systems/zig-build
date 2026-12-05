@@ -25,6 +25,7 @@
 //!            | ["AddressAlignment", INT]
 //!            | ["ProjectedField", [CONTAINER, INT], LOCATION, IDENTITY]
 //!            | ["WordRange", PATH, INT, INT, INT]
+//!            | ["PointerOrder", REGION, REGION]
 //!   TOKEN = [REGION, PATH, LOCATION, IDENTITY]
 //!   PATH = [[STEP, INDEX]...], INDEX an integer or a string
 //!   LOCATION = the reference's Location tuple as an array of 2, 3, 4 or 6
@@ -313,7 +314,7 @@ const Emitter = struct {
             .boolean => |b| try w.writeAll(if (b) "[\"bool\",true]" else "[\"bool\",false]"),
             .integer => |n| {
                 try w.writeAll("[\"int\",");
-                try pyjson.writeInteger(w, tables.f, n);
+                try n.write(w);
                 try w.writeByte(']');
             },
             .string => |s| {
@@ -338,6 +339,13 @@ const Emitter = struct {
                 try tables.writeLocationJson(w, witness.parent_borrow);
                 try w.writeByte(',');
                 try tables.writeIdentityJson(w, witness.parent_identity);
+                try w.writeByte(']');
+            },
+            .pointer_order => |order| {
+                try w.writeAll("[\"PointerOrder\",");
+                try tables.writeRegionJson(w, order.left);
+                try w.writeByte(',');
+                try tables.writeRegionJson(w, order.right);
                 try w.writeByte(']');
             },
             .word_range => |view| {

@@ -131,7 +131,7 @@ pub const Place = struct {
 pub const Constant = union(enum) {
     none,
     boolean: bool,
-    integer: facts.Integer,
+    integer: Int,
     string: facts.StringId,
     /// NullPointer(type_name)
     null_pointer: facts.StringId,
@@ -143,10 +143,24 @@ pub const Constant = union(enum) {
     projected_field: ProjectedField,
     /// WordRange(field, capacity, start, length)
     word_range: WordRange,
+    /// PointerOrder(left, right)
+    pointer_order: PointerOrder,
 
     pub fn eql(a: Constant, b: Constant) bool {
-        return std.meta.eql(a, b);
+        return switch (a) {
+            .integer => |x| b == .integer and x.eql(b.integer),
+            else => std.meta.eql(a, b),
+        };
     }
+};
+
+pub const Int = @import("integer.zig").Int;
+
+/// The regions of the two sides of a pointer comparison of the copy alias
+/// check.
+pub const PointerOrder = struct {
+    left: RegionId,
+    right: RegionId,
 };
 
 /// The witness of a field pointer projected from a single exact parent.

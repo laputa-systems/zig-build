@@ -120,7 +120,7 @@ fn evaluateReal(c: *Checker, state: *State, operand: facts.Operand) Error!*const
                 return value_.make(arena, .{});
             },
             .bool => |b| return value_.make(arena, .{ .constant = .{ .boolean = b } }),
-            .integer => |n| return value_.make(arena, .{ .constant = .{ .integer = n } }),
+            .integer => |n| return value_.make(arena, .{ .constant = .{ .integer = .fromFacts(f, n) } }),
             .string => |s| return value_.make(arena, .{ .constant = .{ .string = s } }),
         },
         .type, .function, .external => return &Value.poisoned,

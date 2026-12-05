@@ -13,8 +13,8 @@ const Step = value_.Step;
 const Tables = value_.Tables;
 const Memory = @import("state.zig").Memory;
 
-/// IntegerRange: a length that the reference holds as an int does not fit
-/// the facts integer form.
+/// IntegerRange: a field index that the reference holds as an int is beyond
+/// what the port enumerates.
 pub const Error = Allocator.Error || error{IntegerRange};
 
 pub const Cells = struct {
@@ -63,8 +63,8 @@ pub const Cells = struct {
             if (memory.contains(.{ .region = region, .path = path })) return &Value.poisoned;
             const parent = try c.load(memory, region, try c.tables.prefix(path, steps.len - 1));
             const constant: value_.Constant = if (parent.poison or parent.initialization != .definite) .none else switch (parent.length) {
-                .zero => .{ .integer = .{ .small = 0 } },
-                .count => |n| if (n <= std.math.maxInt(i64)) .{ .integer = .{ .small = @intCast(n) } } else return error.IntegerRange,
+                .zero => .{ .integer = .zero },
+                .count => |n| .{ .integer = try .fromUnsigned(c.arena, n) },
                 .unknown => .none,
             };
             return value_.make(c.arena, .{ .poison = parent.poison, .initialization = parent.initialization, .constant = constant });

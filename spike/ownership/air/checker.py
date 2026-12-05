@@ -3557,12 +3557,9 @@ class Checker:
                 if not backedges:
                     break
                 if limit is not None:
-                    if len(backedges) != 1:
-                        self.unknown('budget:loop')
-                        break
                     if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
                         self.bound_returns(frame)
-                    head = backedges
+                    head = self.select(backedges, site)
                     continue
                 if iteration == 0 and len(produced) == len(backedges) == 1:
                     head = backedges
@@ -3992,8 +3989,18 @@ class Checker:
         if len(states) <= 1:
             self.peak_alternatives = max(self.peak_alternatives, len(states))
             return states
-        if len(states) > self.alternatives:
+        unique = self.distinct(states)
+        if len(unique) > self.alternatives:
             discard_unreferenced_rows(states)
+            unique = self.distinct(states)
+        ordered = list(unique.values())
+        self.peak_alternatives = max(self.peak_alternatives, len(ordered))
+        if len(ordered) <= self.alternatives:
+            return ordered
+        self.merges.add(site)
+        return [merge_states(ordered, site)]
+
+    def distinct(self, states: list[State]) -> dict[tuple, State]:
         unique = {}
         cache: CanonicalCache = {}
         for state in states:
@@ -4005,12 +4012,7 @@ class Checker:
                         del kept.assumptions[ref]
             else:
                 unique[key] = state
-        ordered = list(unique.values())
-        self.peak_alternatives = max(self.peak_alternatives, len(ordered))
-        if len(ordered) <= self.alternatives:
-            return ordered
-        self.merges.add(site)
-        return [merge_states(ordered, site)]
+        return unique
 
     def check(self, name: str) -> CheckResult:
         self.unproven.clear()

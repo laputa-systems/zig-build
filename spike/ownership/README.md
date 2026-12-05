@@ -102,7 +102,7 @@ Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSO
 
 The structured corpus runner checks the fixture or client sources before binding default debug output. Printing a byte slice reads the underlying storage. A nonempty slice needs live backing. The corrupt-switch panic contract requires a direct call to the pinned default handler. Structured switches export the selector and each prong body. The checker visits all prongs because the stream does not encode case labels.
 
-For the two pinned intern clients, the Swiss table contracts check the calling pool method, the table specialization and the receiver's initialized state. Insertion retains borrowed string keys. Subsequent lookups check their lifetime. Teardown frees the table and invalidates its receiver.
+The Swiss table contracts bind the `[]const u8` to `u32` specialization by declaration identity alone, for any caller. They check the receiver's initialized state and that the receiver is one frame cell, and anything else is unproven. Insertion retains borrowed string keys. Subsequent lookups check their lifetime. Teardown frees the table and invalidates its receiver.
 
 Run both corpus gates with an absolute compiler path and a clean BPOZ checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. Each command runs the default and strict checker on stripped and unstripped exports. The client gate enforces the expected default verdict and records the strict verdict independently.
 

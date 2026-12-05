@@ -127,17 +127,17 @@
     },
     {
       "pattern": "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.get",
-      "effect": "swiss-get",
+      "effect": "key-table-get",
       "reason": "reads the key and stored key bytes; no ownership effect"
     },
     {
       "pattern": "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.put",
-      "effect": "swiss-put",
+      "effect": "key-table-put",
       "reason": "retains a borrowed key descriptor; table growth does not free key payloads"
     },
     {
       "pattern": "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.deinit",
-      "effect": "swiss-deinit",
+      "effect": "key-table-deinit",
       "reason": "frees table storage without reading or freeing key payloads"
     },
     {

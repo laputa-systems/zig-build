@@ -1,7 +1,7 @@
 import dataclasses
 import operator
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Literal, NotRequired, TypedDict
 
 if __package__:
@@ -199,6 +199,12 @@ class Value:
 def aggregate(fields: tuple[Value, ...]) -> Value:
     return Value(frozenset(token for field in fields for token in field.tokens), fields,
                  poison=any(field.poison for field in fields))
+
+
+def nested_values(value: Value) -> Iterator[Value]:
+    yield value
+    for field in value.fields:
+        yield from nested_values(field)
 
 
 def contains_arena(value: Value, marker: str) -> bool:
@@ -2320,6 +2326,20 @@ class Checker:
             self.use(state, arg)
         return call.done(Value())
 
+    def contract_read_arguments(self, call: ContractCall) -> list[tuple[State, Value]]:
+        state = call.state
+        pointers = set()
+        for argument in call.args:
+            for value in nested_values(argument):
+                self.use(state, value)
+                if not value.tokens and value.length not in ('unknown', 'zero', 0):
+                    self.unknown('argument-provenance')
+                pointers.update(value.tokens)
+        stored = frozenset(token for (region, path), cell in state.memory.items() for pointer in pointers
+                           if region == pointer.region and path[:len(pointer.path)] == pointer.path for token in cell.tokens)
+        self.use(state, Value(stored))
+        return call.done(Value())
+
     def contract_observe(self, call: ContractCall) -> list[tuple[State, Value]]:
         return call.done(Value())
 
@@ -3764,7 +3784,7 @@ CONTRACT_EFFECTS = {
     'arena-deinit': Checker.contract_arena_release,
     'print': Checker.contract_print,
     'print-bytes': Checker.contract_print_bytes,
-    'panic': Checker.contract_reads,
+    'panic': Checker.contract_read_arguments,
     'reads': Checker.contract_reads,
     'observe': Checker.contract_observe,
     'swiss-get': Checker.contract_swiss,

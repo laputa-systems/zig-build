@@ -21,94 +21,28 @@
     {
       "declaration": {
         "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch",
-        "declaration_sha256": "10df88076e5b5e2de860e7e189068aaebe0f4c186e202130fe805966cd84f127",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
-      "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
         "qualified_name": "debug.defaultPanic",
         "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
         "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
-      "message_length": 23
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn ([]const u8, ?usize) noreturn"
+      ],
+      "effect": "panic",
+      "reason": "default panic handler reads its message, then aborts"
     },
     {
       "declaration": {
         "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).unwrapNull",
-        "declaration_sha256": "1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4",
+        "qualified_name": "debug.panicExtra",
+        "declaration_sha256": "2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37",
         "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
+      "every_instance": true,
       "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "message_length": 25
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).copyLenMismatch",
-        "declaration_sha256": "b2f5b7e882404b0fcec69ecafc0d3887d870916c4ec51f8f7944ab39ca36d795",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
-      "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "message_length": 55
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).memcpyAlias",
-        "declaration_sha256": "3be4fdfa68c1b236e61d3c7405ad66942cbe59f15d190bdbc74523a8a678aef6",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn () noreturn"
-      ],
-      "effect": "panic",
-      "reason": "safety check calls the reviewed default panic handler",
-      "capability": "default_panic",
-      "shape": "default-panic",
-      "calls": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "message_length": 23
+      "reason": "formats its arguments into a local buffer, then calls the default panic handler"
     },
     {
       "declaration": {

@@ -41,6 +41,10 @@ FAMILIES = (
      'b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af', DEBUG_ALLOCATOR, 'allocator-deinit', {}, None),
     ('print', 'std:debug.zig::@13485', 'debug.print', 'fn (struct { u8 }) void',
      'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3', DEBUG, 'print', {'print_safe': True}, None),
+    ('panic', 'std:debug.zig::@20733', 'debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
+     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c', DEBUG, 'panic', {}, None),
+    ('formatted-panic', 'std:debug.zig::@19298', 'debug.panicExtra', 'fn (?usize, struct { usize, usize }) noreturn',
+     '2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37', DEBUG, 'panic', {}, None),
     ('error-trace', 'std:lang.zig::@46745', 'lang.returnError', 'noinline fn () void',
      'a3c45fe5c9e0959bf4243f28e771f7b56e30dd329929a32183e0aeaf8ad14866', LANG, 'observe', {}, None),
     ('byte-list', 'std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
@@ -127,30 +131,20 @@ class DeclaredContractTests(unittest.TestCase):
                     self.assertNotIn('callee', checker.contract_instances)
                     self.assertIn('unsupported:unparsed', checker.unproven)
 
-    def test_shaped_contracts_pin_their_callee_declaration_and_file(self):
-        address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
-        optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
-        call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
-                           Operand('byte_slice', 25, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
-        end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
-        panic = Function('panic', [], [address, optional, call, end], 'std:debug.zig::@6283', 'debug.zig', DEBUG,
-                         binding=DefinitionBinding("debug.FullPanic((function 'debug.defaultPanic')).unwrapNull", 'fn () noreturn',
-                                                   '1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4'),
-                         target=TARGET)
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', DEBUG,
-                           binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
-                                                     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
-        functions = {'handler': [handler]}
-        self.assertEqual(structured_contract(panic, 'noreturn', functions, default_panic=True)[1], 'panic')
-        self.assertIsNone(structured_contract(panic, 'noreturn', functions))
-        self.assertIsNone(structured_contract(moved(panic), 'noreturn', functions, default_panic=True))
-        for key, changed in identity_changes(panic).items():
-            self.assertIsNone(structured_contract(changed, 'noreturn', functions, default_panic=True), key)
-        for key in ('declaration_sha256', 'source_digest', 'module'):
-            edited = {'handler': [identity_changes(handler)[key]]}
-            self.assertIsNone(structured_contract(panic, 'noreturn', edited, default_panic=True), key)
-        self.assertIsNone(structured_contract(panic, 'noreturn', {'handler': [moved(handler)]}, default_panic=True))
+    def test_every_instance_contract_binds_each_argument_tuple_of_its_declaration(self):
+        def formatter(signature):
+            return callee('std:debug.zig::@19298', 'debug.panicExtra', signature,
+                          '2dd78b986319317589592d7aea0771d00a05d7c88d8d1bbfd0dea1a0485cbf37', DEBUG)
+        for signature in ('fn (?usize, @TypeOf(.{})) noreturn', 'fn (?usize, struct { u8, u8 }) noreturn',
+                          'fn (?usize, struct { []const u8, usize, [:0]const u8 }) noreturn'):
+            with self.subTest(signature=signature):
+                function = formatter(signature)
+                self.assertEqual(structured_contract(function, 'noreturn', {})[:2], ('std:debug.zig::@19298', 'panic'))
+                self.assertIsNone(structured_contract(function, 'void', {}))
+                for key, changed in identity_changes(function).items():
+                    self.assertIsNone(structured_contract(changed, 'noreturn', {}), key)
 
+    def test_shaped_contracts_pin_their_callee_declaration_and_file(self):
         writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig', WRITER,
                           binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
                                                     '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a'))
@@ -190,9 +184,19 @@ class DeclaredContractTests(unittest.TestCase):
             else:
                 yield 'call site', dict(entry, call={'tag': 'call_never_tail', 'origin': 'error_trace_bookkeeping'})
             if 'shape' in entry:
-                yield 'no shape', without(entry, 'shape', 'calls', 'message_length')
+                yield 'no shape', without(entry, 'shape', 'calls')
             else:
                 yield 'empty-print shape', dict(entry, shape='empty-print', calls=writer)
+            if 'signatures' in entry:
+                yield 'signatures and every instance', dict(entry, every_instance=True)
+                if entry['effect'] != 'panic':
+                    yield 'every instance', dict(without(entry, 'signatures'), every_instance=True)
+            else:
+                yield 'every instance and signatures', dict(entry, signatures=['fn () void'])
+                yield 'no instances', without(entry, 'every_instance')
+                yield 'every instance false', dict(entry, every_instance=False)
+                if entry['effect'] != 'panic':
+                    yield 'listed signatures', dict(without(entry, 'every_instance'), signatures=['fn () void'])
         effects = set()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'contract.json'
@@ -266,8 +270,13 @@ class DeclaredContractTests(unittest.TestCase):
             {'contracts': [dict(entry, message_length=3)]},
             {'contracts': [dict(entry, callers=[])]},
             {'contracts': [dict(entry, effect='swiss-put', capability='intern_pool', callers=[without(declaration, 'source_sha256')])]},
-            {'contracts': [dict(entry, message_length=True, shape='default-panic', capability='default_panic', effect='panic',
-                                calls=declaration, signatures=['fn () noreturn'])]},
+            {'contracts': [dict(entry, effect='panic', shape='pointer-barrier', signatures=['fn () noreturn'])]},
+            {'contracts': [dict(entry, effect='panic', capability='reviewed_fixtures', signatures=['fn () noreturn'])]},
+            {'contracts': [dict(entry, effect='panic', callers=[declaration], signatures=['fn () noreturn'])]},
+            {'contracts': [dict(without(entry, 'signatures'), every_instance=True)]},
+            {'contracts': [dict(entry, every_instance=True)]},
+            {'contracts': [dict(without(entry, 'signatures'), effect='panic', every_instance=1)]},
+            {'contracts': [dict(entry, effect='panic'), dict(without(entry, 'signatures'), effect='panic', every_instance=True)]},
             {'contracts': [entry, dict(entry, reason='again')]},
             {'name_contracts': [{'pattern': '(', 'effect': 'observe', 'reason': 'r'}]},
             {'contracts': []},

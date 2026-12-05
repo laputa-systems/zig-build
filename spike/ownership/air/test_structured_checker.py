@@ -1520,29 +1520,53 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.call(state, call, [aggregate((data,))], 'print', 'caller')
         self.assertIn(('R1', (5, 3), (8, 1), state.loc), checker.violations)
 
-    def test_corrupt_switch_requires_the_reviewed_default_panic_target(self):
+    def test_safety_wrappers_are_interpreted_down_to_the_default_panic_boundary(self):
         address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
         optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
         call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
-                           Operand('byte_slice', 23, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
+                           Operand('byte_slice', 23, '[]const u8'), Operand('ref', '3')), result_type='noreturn',
+                           source=SourceLocation('debug.zig', 188, 17))
         end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
-        wrapper = bound(Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig'),
-                        "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch", 'fn () noreturn')
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', wrapper.source_digest,
-                           binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
-                                                     '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
-        functions = {'handler': [handler]}
+        handler = bound(Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig'),
+                        'debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn')
+        wrapper = Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig', handler.source_digest,
+                           binding=DefinitionBinding("debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch", 'fn () noreturn',
+                                                     '10df88076e5b5e2de860e7e189068aaebe0f4c186e202130fe805966cd84f127'),
+                           target=handler.target)
+        functions = {'handler': [handler], 'wrapper': [wrapper]}
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions))
-        self.assertEqual(structured_contract(wrapper, 'noreturn', functions, default_panic=True)[1], 'panic')
-        handler.declaration = 'root:main.zig::@20733'
-        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
-        handler.declaration = 'std:debug.zig::@20733'
-        handler.source_digest = 'f' * 64
-        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
-        handler.source_digest = wrapper.source_digest
-        self.assertIsNone(structured_contract(dataclasses.replace(wrapper, source_digest='f' * 64), 'noreturn', functions, default_panic=True))
-        wrapper.body.insert(2, call)
-        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
+        self.assertEqual(structured_contract(handler, 'noreturn', functions)[:2], ('std:debug.zig::@20733', 'panic'))
+        checker = Checker(functions, [], lambda _: '')
+        checker.active = ['caller']
+        node = Instruction('1', 'call', '', [], operands=(Operand('function', 'wrapper'),), result_type='noreturn')
+        self.assertEqual(checker.call_outputs(State(), node, [], 'wrapper', 'caller'), [])
+        self.assertEqual((checker.contracts, checker.contract_instances), ({'std:debug.zig::@20733'}, {'handler'}))
+        self.assertIn('wrapper', checker.interpreted_instances)
+        self.assertFalse(checker.unproven | checker.violations)
+
+    def test_panic_boundaries_read_their_arguments(self):
+        handler = bound(Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig'),
+                        'debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn')
+        def formatter(signature):
+            return bound(Function('extra', [], [], 'std:debug.zig::@19298', 'debug.zig'), 'debug.panicExtra', signature)
+        for signature in ('fn (?usize, struct { usize, usize }) noreturn', 'fn (?usize, struct { [:0]const u8 }) noreturn'):
+            self.assertEqual(structured_contract(formatter(signature), 'noreturn', {})[:2], ('std:debug.zig::@19298', 'panic'))
+        extra = formatter('fn (?usize, struct { []const u8 }) noreturn')
+        checker = Checker({'handler': [handler], 'extra': [extra]}, [], lambda _: '')
+        call = Instruction('1', 'call', '', [], operands=(Operand('function', 'handler'),), result_type='noreturn')
+        state = State(status={'message': (8, 1)})
+        message = Value(frozenset({Token('message', (), (5, 3))}), length=8)
+        checker.call(state, call, [message, Value()], 'handler', 'caller')
+        self.assertEqual(checker.violations, {('R1', (5, 3), (8, 1), state.loc)})
+        checker = Checker({'handler': [handler], 'extra': [extra]}, [], lambda _: '')
+        call = dataclasses.replace(call, operands=(Operand('function', 'extra'),))
+        state = State(status={'inner': (9, 1)})
+        state.memory[('outer', (('elem', 0),))] = Value(frozenset({Token('inner', (), (6, 2))}))
+        outer = Value(frozenset({Token('outer', (), (5, 3))}), length=1)
+        checker.call(state, call, [Value(), aggregate((outer,))], 'extra', 'caller')
+        self.assertEqual(checker.violations, {('R1', (6, 2), (9, 1), state.loc)})
+        checker.call(state, call, [Value(), aggregate((Value(length=8),))], 'extra', 'caller')
+        self.assertIn('argument-provenance', checker.unproven)
 
     def test_only_generated_calls_can_bind_the_error_trace_writer(self):
         writer = bound(Function('returnError', [], [], 'std:lang.zig::@46745', 'lang.zig'), 'lang.returnError', 'noinline fn () void')

@@ -5,7 +5,7 @@
   "size": 152957342,
   "url": "https://samate.nist.gov/SARD/downloads/test-suites/2017-10-01-juliet-test-suite-for-c-cplusplus-v1-3.zip"
  },
- "layout": "translated files live at <out>/<path under C/testcases>/<case>.zig; build.py rewrites the zig lib directory, the archive directory and the work directory in the output to <zig-lib>, <juliet> and <work>, so output bytes do not depend on those locations",
+ "layout": "translated files live at <out>/<path under C/testcases>/<case>.zig; build.py rewrites the zig lib directory, the archive directory and the work directory in the output to <zig-lib>, <juliet> and <work>, in absolute form and, for a directory under the current directory, in the relative form zig prints for it, so output bytes do not depend on those locations",
  "plain_compile": "zig build-obj -target x86_64-linux-musl -lc -O Debug -fno-llvm -fno-emit-bin -fno-incremental -fstrip <translated file>; a case whose file fails this compile is excluded because the scorer rejects a source that does not compile",
  "translator": {
   "flags": [

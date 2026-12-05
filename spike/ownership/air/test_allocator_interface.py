@@ -1,15 +1,19 @@
 import dataclasses
 import unittest
+from unittest import mock
 
 from checker import AllocatorHandle, Checker, State, Token, Value
-from declared_contracts import DECLARED
-from parser import Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
+from declared_contracts import DECLARED, Declaration, Implementation
+from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
 
 
 INTERFACE, = DECLARED.interfaces
 TARGET = INTERFACE.target
 TABLE_TYPE = '*const mem.Allocator.VTable'
+ROOT_BINDING = DefinitionBinding('root.main', 'fn () void', 'd' * 64)
+ROOT_IMPLEMENTATION = Implementation(Declaration('root:root.zig', 'root.main', 'd' * 64, 'c' * 64), TARGET, 'any',
+                                     'the test root defines the tables it calls through')
 RESULTS = {'alloc': '?[*]u8', 'resize': 'bool', 'remap': '?[*]u8', 'free': 'void'}
 
 
@@ -66,9 +70,12 @@ def raw(field: str, number: int, handle: int, *operands: Operand) -> Instruction
     return node(number, 'call', RESULTS[field], Operand('function', 'raw' + field), ref(handle), *operands)
 
 
+def root_function(body: list[Instruction]) -> Function:
+    return Function('root', [], body, 'root:root.zig::main', 'root.zig', 'c' * 64, binding=ROOT_BINDING, target=TARGET)
+
+
 def check(body: list[Instruction], tables: dict[str, FunctionTable] | None = None, functions=None, parameters=()) -> dict:
-    root = Function('root', [], [*(node(index, 'arg', parameter) for index, parameter in enumerate(parameters)), *body],
-                    'root:root.zig::main', 'root.zig', 'c' * 64, target=TARGET)
+    root = root_function([*(node(index, 'arg', parameter) for index, parameter in enumerate(parameters)), *body])
     every = {'root': [root], **{'raw' + field.name: [vtable_call(field)] for field in INTERFACE.fields}, **(functions or {})}
     return Checker(every, [], lambda _: '').check('root')
 
@@ -120,6 +127,10 @@ KEPT = [free(16, 1, 6), ret(17)]
 
 class AllocatorInterfaceTests(unittest.TestCase):
     def setUp(self):
+        declared = mock.patch.object(DECLARED, 'interfaces',
+                                     (dataclasses.replace(INTERFACE, implementations=(ROOT_IMPLEMENTATION,)),))
+        declared.start()
+        self.addCleanup(declared.stop)
         self.functions, self.table = implementation('impl')
         other_functions, self.other = implementation('other')
         self.functions.update(other_functions)
@@ -197,7 +208,7 @@ class AllocatorInterfaceTests(unittest.TestCase):
     def test_vtable_of_another_allocator_source_binds_nothing(self):
         functions = dict(self.functions)
         body = handles(self.table) + allocated([free(7, 1, 6), ret(8)])
-        root = Function('root', [], body, 'root:root.zig::main', 'root.zig', 'c' * 64, target=TARGET)
+        root = root_function(body)
         every = {'root': [root], **functions}
         for field in INTERFACE.fields:
             every['raw' + field.name] = [dataclasses.replace(vtable_call(field), source_digest='f' * 64)]
@@ -217,7 +228,7 @@ class AllocatorInterfaceTests(unittest.TestCase):
                     node(1, 'aggregate_init', 'mem.Allocator', ref(0), Operand('function_table', self.table, TABLE_TYPE)),
                     *([raw('alloc', 2, 1, usize(16), alignment(0), usize(0))] if call else []),
                     node(41, 'load', 'u64', ref(0)), node(42, 'ret_safe', 'noreturn', ref(41))]
-            root = Function('root', [], body, 'root:root.zig::main', 'root.zig', 'c' * 64, target=TARGET)
+            root = root_function(body)
             every = {'root': [root], **{'raw' + field.name: [vtable_call(field)] for field in INTERFACE.fields}, **self.functions}
             checker = Checker(every, [], lambda _: '')
             checker.active = ['root']
@@ -225,6 +236,32 @@ class AllocatorInterfaceTests(unittest.TestCase):
             return {value.constant for _, value in exits}
         self.assertEqual(returned(False), {7})
         self.assertEqual(returned(True), {None})
+
+class DeclaredImplementationTests(unittest.TestCase):
+    def test_declared_implementations_pin_the_debug_and_arena_allocator_definers(self):
+        debug = ('heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, '
+                 '.thread_safe = true, .never_unmap = %s, .retain_metadata = %s, .verbose_log = false, '
+                 '.backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, '
+                 '.page_size = 131072 }).allocator')
+        debug_digests = ('923de56ecf190a51142c4defb25a2026c93060cd814df5205592b18c42e53527',
+                         '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f')
+        self.assertEqual([(item.declaration, item.target, item.context) for item in INTERFACE.implementations], [
+            (Declaration('std:heap/debug_allocator.zig', debug % ('false', 'false'), *debug_digests), TARGET, 'reviewed-backing'),
+            (Declaration('std:heap/debug_allocator.zig', debug % ('true', 'true'), *debug_digests), TARGET, 'reviewed-backing'),
+            (Declaration('std:heap/ArenaAllocator.zig', 'heap.ArenaAllocator.allocator',
+                         '4618beaf25704287e9d8255d5cac0285da87776c1b19b7b1d7bcd6f4e1ac3b25',
+                         '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'), TARGET, 'any'),
+        ])
+
+    def test_known_table_of_an_undeclared_definer_is_interpreted_without_trust(self):
+        functions, table = implementation('impl')
+        result = check(handles(table) + allocated([free(7, 1, 6), ret(8)]), functions=functions)
+        self.assertEqual(result['verdict'], 'unproven')
+        self.assertNotIn('unproven-allocation-provider', result['unproven'])
+        self.assertNotIn('root:root.zig::main', result['contracts'])
+        self.assertNotIn(INTERFACE.identity, result['contracts'])
+        self.assertEqual([name for name in result['contract_instances'] if name.startswith('impl.')], [])
+
 
 class ArenaHandleTests(unittest.TestCase):
     def setUp(self):

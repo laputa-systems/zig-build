@@ -31,6 +31,41 @@
           "effect": "allocator-free"
         }
       ],
+      "implementations": [
+        {
+          "declaration": {
+            "source": "std:heap/debug_allocator.zig",
+            "qualified_name": "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).allocator",
+            "declaration_sha256": "923de56ecf190a51142c4defb25a2026c93060cd814df5205592b18c42e53527",
+            "source_sha256": "1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f"
+          },
+          "target": "x86_64-linux.5.10...7.2-musl",
+          "context": "reviewed-backing",
+          "reason": "the default DebugAllocator returns its own table; its callbacks honour the interface while the receiver keeps the reviewed page-allocator backing"
+        },
+        {
+          "declaration": {
+            "source": "std:heap/debug_allocator.zig",
+            "qualified_name": "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = true, .retain_metadata = true, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).allocator",
+            "declaration_sha256": "923de56ecf190a51142c4defb25a2026c93060cd814df5205592b18c42e53527",
+            "source_sha256": "1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f"
+          },
+          "target": "x86_64-linux.5.10...7.2-musl",
+          "context": "reviewed-backing",
+          "reason": "the never_unmap and retain_metadata DebugAllocator used by transfer/double_free_invalid and transfer/double_free_valid; trusted on the same terms as the default configuration"
+        },
+        {
+          "declaration": {
+            "source": "std:heap/ArenaAllocator.zig",
+            "qualified_name": "heap.ArenaAllocator.allocator",
+            "declaration_sha256": "4618beaf25704287e9d8255d5cac0285da87776c1b19b7b1d7bcd6f4e1ac3b25",
+            "source_sha256": "5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb"
+          },
+          "target": "x86_64-linux.5.10...7.2-musl",
+          "context": "any",
+          "reason": "the ArenaAllocator table used by arena/copy_deinit_valid, arena/deinit_invalid, arena/deinit_valid, arena/reset_invalid and arena/reset_valid; the arena-handle contract tracks which receiver owns each allocation"
+        }
+      ],
       "reason": "every mem.Allocator implementation honors the documented alloc, resize, remap and free protocol"
     }
   ]

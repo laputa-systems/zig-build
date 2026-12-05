@@ -77,13 +77,31 @@ class InterfaceField:
     effect: str
 
 
+IMPLEMENTATION_CONTEXTS = ('reviewed-backing', 'any')
+
+
+@dataclasses.dataclass(frozen=True)
+class Implementation:
+    declaration: Declaration
+    target: str
+    context: str
+    reason: str
+
+    def binds(self, function: Function) -> bool:
+        return self.declaration.binds(function) and function.target == self.target
+
+
 @dataclasses.dataclass(frozen=True)
 class Interface:
     declaration: Declaration
     target: str
     handle: str
     fields: tuple[InterfaceField, ...]
+    implementations: tuple[Implementation, ...]
     reason: str
+
+    def implementation(self, definer: Function) -> Implementation | None:
+        return next((implementation for implementation in self.implementations if implementation.binds(definer)), None)
 
     @property
     def identity(self) -> str:
@@ -246,7 +264,7 @@ def _name_contract(value: object, label: str) -> NameContract:
 
 
 def _interface(value: object, label: str) -> Interface:
-    fields = _fields(value, label, {'declaration', 'target', 'handle', 'fields', 'reason'})
+    fields = _fields(value, label, {'declaration', 'target', 'handle', 'fields', 'implementations', 'reason'})
     declaration = _declaration(fields['declaration'], label + ' declaration', file_pinned=True)
     entries = fields['fields']
     if type(entries) is not list or len(entries) != len(INTERFACE_EFFECTS):
@@ -261,8 +279,22 @@ def _interface(value: object, label: str) -> Interface:
         if effect != INTERFACE_EFFECTS[index]:
             raise InvalidContract(f'{label} field {index} must have effect {INTERFACE_EFFECTS[index]!r}')
         members.append(InterfaceField(index, _string(member['name'], f'{label} field {index} name'), '*const ' + signature, effect))
+    implementations = fields['implementations']
+    if type(implementations) is not list or not implementations:
+        raise InvalidContract(f'{label} implementations must be a non-empty list')
+    declared = []
+    for index, entry in enumerate(implementations):
+        item = _fields(entry, f'{label} implementation {index}', {'declaration', 'target', 'context', 'reason'})
+        pinned = _declaration(item['declaration'], f'{label} implementation {index} declaration', file_pinned=True)
+        if (pinned.source, pinned.qualified_name) == (declaration.source, declaration.qualified_name):
+            raise InvalidContract(f'{label} implementation {index} names the interface itself')
+        declared.append(Implementation(pinned, _string(item['target'], f'{label} implementation {index} target'),
+                                       _choice(item['context'], f'{label} implementation {index} context', frozenset(IMPLEMENTATION_CONTEXTS)),
+                                       _string(item['reason'], f'{label} implementation {index} reason')))
+    if len({(item.declaration, item.target) for item in declared}) != len(declared):
+        raise InvalidContract(f'{label} declares an implementation twice')
     return Interface(declaration, _string(fields['target'], label + ' target'), _string(fields['handle'], label + ' handle'),
-                     tuple(members), _string(fields['reason'], label + ' reason'))
+                     tuple(members), tuple(declared), _string(fields['reason'], label + ' reason'))
 
 
 def contract_files(directory: Path = CONTRACT_DIRECTORY) -> list[Path]:

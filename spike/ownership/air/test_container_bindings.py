@@ -9,7 +9,7 @@ from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, 
 
 ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
 ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
-DECLARED_CONTRACTS, _, _ = load_contracts()
+DECLARED_CONTRACTS, _, (DECLARED_INTERFACE,) = load_contracts()
 
 
 def bound(function: Function, qualified_name: str, signature: str) -> Function:
@@ -71,8 +71,11 @@ def debug_provider_functions(identity: str, digest: str = DEBUG_ALLOCATOR_SOURCE
             node(3, 'ptr_cast', '*anyopaque', ref(0)), node(4, 'store_safe', 'void', ref(2), ref(3)),
             node(5, 'struct_field_ptr_index_1', '*' + table_type, ref(1)),
             node(6, 'store_safe', 'void', ref(5), table), node(7, 'ret_load', 'noreturn', ref(1))]
+    implementation = DECLARED_INTERFACE.implementations[0]
+    binding = DefinitionBinding(implementation.declaration.qualified_name, f'fn ({DEBUG_ALLOCATOR_RECEIVER}) mem.Allocator',
+                                implementation.declaration.declaration_sha256)
     functions[identity] = [Function(identity, [], body, 'std:heap/debug_allocator.zig::@14227',
-                                    'heap/debug_allocator.zig', digest)]
+                                    'heap/debug_allocator.zig', digest, binding=binding, target=implementation.target)]
     return functions
 
 

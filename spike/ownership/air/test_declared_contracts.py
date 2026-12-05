@@ -218,10 +218,11 @@ class DeclaredContractTests(unittest.TestCase):
                     with self.assertRaises(InvalidContract):
                         load_contracts(Path(folder))
 
-    def test_interfaces_require_four_ordered_fields_and_a_pinned_file(self):
+    def test_interfaces_require_four_ordered_fields_and_pinned_files(self):
         interface, = json.loads((CONTRACT_DIRECTORY / 'allocator-interface.json').read_text())['interfaces']
         fields = interface['fields']
         declaration = interface['declaration']
+        implementations = interface['implementations']
         invalid = {
             'unpinned file': dict(interface, declaration=without(declaration, 'source_sha256')),
             'no handle': without(interface, 'handle'),
@@ -230,6 +231,12 @@ class DeclaredContractTests(unittest.TestCase):
             'reordered fields': dict(interface, fields=[fields[1], fields[0], *fields[2:]]),
             'unknown effect': dict(interface, fields=[dict(fields[0], effect='allocate-one'), *fields[1:]]),
             'not a signature': dict(interface, fields=[dict(fields[0], signature='usize'), *fields[1:]]),
+            'no implementations': dict(interface, implementations=[]),
+            'unpinned implementation': dict(interface, implementations=[
+                dict(implementations[0], declaration=without(implementations[0]['declaration'], 'source_sha256'))]),
+            'implementation declared twice': dict(interface, implementations=[implementations[0], implementations[0]]),
+            'implementation is the interface': dict(interface, implementations=[dict(implementations[0], declaration=declaration)]),
+            'unknown implementation context': dict(interface, implementations=[dict(implementations[0], context='trusted')]),
         }
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'interface.json'

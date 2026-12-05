@@ -1238,7 +1238,7 @@ class StructuredCheckerTests(unittest.TestCase):
     def check_allocation(self, *, stale: bool, through_slot: bool = False,
                          inline_block: bool = False, declaration_digest: str | None = None, destroy_type: str = '*u8',
                          backing_digest: str = PAGE_ALLOCATOR_SOURCE, backing_table: str = PAGE_TABLE,
-                         stack_free: bool = False, walked: bool = False):
+                         stack_free: bool = False, walked: bool = False, definer_change: str | None = None):
         void = Operand('constant', None, 'void')
         zero = Operand('constant', 0, 'u8')
 
@@ -1346,6 +1346,11 @@ class StructuredCheckerTests(unittest.TestCase):
             records.append({'kind': 'func', 'id': name, 'decl': function.declaration, 'file': function.source_file,
                             'binding': dataclasses.asdict(function.binding) if function.binding else None,
                             'source_digest': function.source_digest, 'body': [encode(node) for node in function.body]})
+        definer, = (record for record in records if record.get('id') == CONSTRUCTOR_ID)
+        if definer_change == 'declaration_sha256':
+            definer['binding'] = dict(definer['binding'], declaration_sha256='f' * 64)
+        elif definer_change == 'source_digest':
+            definer['source_digest'] = 'f' * 64
         data = ''.join(json.dumps(record) + '\n' for record in records).encode()
         footer = {'kind': 'complete', 'functions': len(records) - 1, 'sha256': hashlib.sha256(data).hexdigest()}
         data += (json.dumps(footer) + '\n').encode()
@@ -2429,7 +2434,7 @@ class StructuredCheckerTests(unittest.TestCase):
             with self.subTest(operations=operations):
                 result = self.check_parameter_allocator(operations)
                 self.assertEqual(result['verdict'], 'unproven')
-                self.assertIn('unproven-allocation-provider', result['unproven'])
+                self.assertIn('unresolved-callee', result['unproven'])
 
     def test_parameter_allocator_identity_separates_parameters(self):
         result = self.check_parameter_allocator((('create', 0), ('destroy-new', 1)))
@@ -2476,11 +2481,22 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'accepted')
         self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
 
-    def test_allocation_trusts_the_declaration_defining_the_table_whatever_its_backing(self):
+    def test_allocation_requires_the_reviewed_backing(self):
         for result in (self.check_allocation(stale=False, backing_digest='0' * 64),
                        self.check_allocation(stale=False, backing_table='root:other.zig::@406')):
-            self.assertEqual(result['verdict'], 'accepted')
+            self.assertEqual(result['verdict'], 'unproven')
+            self.assertIn('allocator-backing', result['unproven'])
             self.assertEqual(result['contracts'], ['std:heap/debug_allocator.zig::@14227', 'std:mem/Allocator.zig::mem.Allocator.VTable'])
+
+    def test_edited_debug_allocator_definer_is_interpreted_without_trust(self):
+        for change in ('declaration_sha256', 'source_digest'):
+            with self.subTest(change=change):
+                result = self.check_allocation(stale=False, definer_change=change)
+                self.assertEqual(result['verdict'], 'unproven')
+                self.assertIn('unresolved-callee', result['unproven'])
+                self.assertNotIn('allocator-backing', result['unproven'])
+                self.assertNotIn('std:heap/debug_allocator.zig::@14227', result['contracts'])
+                self.assertEqual(result['contract_instances'], [])
 
     def test_destroy_of_another_size_leaves_the_allocation_live(self):
         result = self.check_allocation(stale=True, destroy_type='*u16')

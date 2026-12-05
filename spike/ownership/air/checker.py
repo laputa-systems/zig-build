@@ -6,7 +6,7 @@ from typing import Literal, NotRequired, TypedDict
 
 if __package__:
     from .contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
-    from .declared_contracts import DECLARED, CallSite, Interface, InterfaceField
+    from .declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
     from .liveness import live_after
     from .table_dispatch import TableDispatch, field_index
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -14,7 +14,7 @@ if __package__:
     from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UnionField
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
-    from declared_contracts import DECLARED, CallSite, Interface, InterfaceField
+    from declared_contracts import DECLARED, CallSite, Implementation, Interface, InterfaceField
     from liveness import live_after
     from table_dispatch import TableDispatch, field_index
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
@@ -2603,17 +2603,30 @@ class Checker:
         definers = self.table_definitions.get(table, frozenset())
         return next(iter(definers)) if len(definers) == 1 else None
 
-    def table_trust(self, definer: str) -> str | None:
-        if definer.startswith('global:decl:'):
-            return definer.removeprefix('global:decl:')
-        return self.functions[definer][0].declaration
+    def declared_implementation(self, interface: Interface, table: FunctionTable) -> tuple[Function, Implementation] | None:
+        definer = self.table_definition(table)
+        if definer is None or definer.startswith('global:decl:'):
+            return None
+        function = self.functions[definer][0]
+        implementation = interface.implementation(function)
+        return (function, implementation) if implementation is not None else None
+
+    def parameter_context(self, state: State, context: Value) -> bool:
+        if context.poison or context.initialization != 'definite' or len(context.tokens) != 1:
+            return False
+        token, = context.tokens
+        return token.region.startswith('param:') and token.path == (('field', 0),) and state.kind.get(token.region) == 'param'
+
+    def reviewed_context(self, state: State, context: Value) -> bool:
+        return (not context.poison and context.initialization == 'definite' and len(context.tokens) == 1
+                and all(not token.path and token.region in state.reviewed_backings for token in context.tokens))
 
     def interface_handle(self, state: State, ctx: Value, table: FunctionTable | None) -> Value | None:
         if ctx.poison or ctx.initialization != 'definite' or len(ctx.tokens) != 1:
             return None
         token, = ctx.tokens
         if table is None:
-            if token.region.startswith('param:') and token.path == (('field', 0),) and state.kind.get(token.region) == 'param':
+            if self.parameter_context(state, ctx):
                 self.requirements.add((ALLOCATOR_INTERFACE, token.region, (), ()))
                 return Value(frozenset({Token(token.region, (), token.borrow, token.identity)}))
             return None
@@ -2633,10 +2646,16 @@ class Checker:
             target = table.fields[field.index].target
             self.reached_instances.add(target)
             self.contract_instances.add(target)
-            definer = self.table_definition(table)
-            trust = self.table_trust(definer) if definer is not None else None
-            if trust is not None:
-                self.contracts.add(trust)
+            declared = self.declared_implementation(interface, table)
+            if declared is None:
+                self.unknown('unproven-allocation-provider')
+                return [(state, Value(poison=True))]
+            definer, implementation = declared
+            if definer.declaration is not None:
+                self.contracts.add(definer.declaration)
+            if implementation.context == 'reviewed-backing' and not self.reviewed_context(state, args[0] if args else Value(poison=True)):
+                self.unknown('allocator-backing')
+                return [(state, Value(poison=True))]
         handle = self.interface_handle(state, args[0], table) if args else None
         provider = interface_provider(handle) if handle is not None else None
         if handle is None or provider is None:
@@ -3270,10 +3289,12 @@ class Checker:
             callback = None if isinstance(address.constant, InterfaceSlot) else self.dispatch.callback(self.active, self.call_sites, node)
             if isinstance(address.constant, InterfaceSlot):
                 out = Value(constant=address.constant)
+            elif callback:
+                out = Value(constant=callback)
             elif self.interface_load(node):
                 out = Value()
             else:
-                out = Value(constant=callback) if callback else self.typed_load(state, address, operands[0])
+                out = self.typed_load(state, address, operands[0])
             if (out.poison and out.origin and not out.tokens and node.result_type in ('[*]u8', '[*]const u8')
                     and self.loaded_empty_slice_pointer(state, node, get(1), out.origin)):
                 out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
@@ -3457,9 +3478,11 @@ class Checker:
                 if callee and callee.kind == 'ref':
                     target = self.value(state, callee)
                     bound = self.interface_call(node)
-                    if bound is not None:
+                    args = [self.value(state, operand) for operand in node.operands[1:]] if bound is not None else []
+                    if bound is not None and (isinstance(target.constant, InterfaceSlot)
+                                              or (not isinstance(target.constant, FunctionPointer) and args
+                                                  and self.parameter_context(state, args[0]))):
                         interface, field = bound
-                        args = [self.value(state, operand) for operand in node.operands[1:]]
                         table = target.constant.table if isinstance(target.constant, InterfaceSlot) else None
                         outcomes = self.interface_effect(state, node, interface, field, table, args, frame)
                         for outcome, result in outcomes:
@@ -3949,8 +3972,9 @@ class Checker:
             token, = base.tokens
             if not token.path and token.region == 'global:decl:' + table.declaration:
                 projected.constant = NamedCallbackSlot(table.declaration, field, table.fields[field])
-        if (isinstance(table, FunctionTable) and 0 <= field < len(table.fields) and not base.poison
-                and base.initialization == 'definite' and self.interface_field(node) is not None):
+        bound = (self.interface_field(node) if isinstance(table, FunctionTable) and 0 <= field < len(table.fields)
+                 and not base.poison and base.initialization == 'definite' else None)
+        if bound is not None and isinstance(table, FunctionTable) and self.declared_implementation(bound[0], table) is not None:
             projected.constant = InterfaceSlot(table, field)
         array = array_pointer_type(node.result_type)
         if (array and array[1] == 'u16' and array[0] <= 64 and self.active

@@ -52,49 +52,9 @@
         "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (@TypeOf(.{})) void"
-      ],
+      "every_instance": true,
       "effect": "print",
-      "reason": "reviewed default debug output with scalar arguments",
-      "capability": "print_safe",
-      "shape": "empty-print",
-      "calls": {
-        "source": "std:Io/Writer.zig",
-        "qualified_name": "Io.Writer.print",
-        "declaration_sha256": "9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a",
-        "source_sha256": "fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d"
-      }
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (struct { u8 }) void"
-      ],
-      "effect": "print",
-      "reason": "reviewed default debug output with scalar arguments",
-      "capability": "print_safe"
-    },
-    {
-      "declaration": {
-        "source": "std:debug.zig",
-        "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
-        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (struct { []const u8 }) void"
-      ],
-      "effect": "print-bytes",
-      "reason": "reviewed default debug output reads its byte slice",
-      "capability": "print_safe"
+      "reason": "default debug output reads its arguments and retains nothing"
     },
     {
       "declaration": {

@@ -2306,19 +2306,7 @@ class Checker:
         node = call.node
         if node.operands is None and not print_scope(node.text):
             self.unknown('contract-scope')
-        return self.contract_reads(call)
-
-    def contract_print_bytes(self, call: ContractCall) -> list[tuple[State, Value]]:
-        state, args = call.state, call.args
-        if (len(args) != 1 or args[0].poison or args[0].initialization != 'definite'
-                or len(args[0].fields) != 1):
-            self.unknown('print-bytes-provenance')
-        else:
-            data = args[0].fields[0]
-            self.use(state, data)
-            if not data.tokens and data.length not in ('zero', 0):
-                self.unknown('print-bytes-provenance')
-        return call.done(Value())
+        return self.contract_read_arguments(call)
 
     def contract_reads(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, args = call.state, call.args
@@ -3783,7 +3771,6 @@ CONTRACT_EFFECTS = {
     'arena-reset': Checker.contract_arena_release,
     'arena-deinit': Checker.contract_arena_release,
     'print': Checker.contract_print,
-    'print-bytes': Checker.contract_print_bytes,
     'panic': Checker.contract_read_arguments,
     'reads': Checker.contract_reads,
     'observe': Checker.contract_observe,

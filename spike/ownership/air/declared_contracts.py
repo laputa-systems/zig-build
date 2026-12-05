@@ -5,14 +5,14 @@ import re
 from collections.abc import Callable
 
 if __package__:
-    from .parser import Function, Instruction, Operand
+    from .parser import Function, Operand
 else:
-    from parser import Function, Instruction, Operand
+    from parser import Function, Operand
 
 CONTRACT_DIRECTORY = Path(__file__).resolve().parents[1] / 'contracts'
 
 EFFECTS = frozenset((
-    'observe', 'reads', 'print', 'print-bytes', 'panic',
+    'observe', 'reads', 'print', 'panic',
     'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-byte-slice', 'free-byte-slice',
     'allocator-handle', 'arena-handle', 'allocator-deinit', 'arena-init', 'arena-reset', 'arena-deinit',
     'list-grow', 'list-append', 'list-add', 'list-push', 'list-slot', 'list-pop', 'list-storage', 'list-deinit',
@@ -63,7 +63,6 @@ class Contract:
     callers: frozenset[Declaration]
     call: CallSite | None
     shape: str | None
-    calls: Declaration | None
 
     def binds_signature(self, signature: str) -> bool:
         return self.signatures is None or signature in self.signatures
@@ -127,9 +126,6 @@ def _declaration(value: object, label: str, *, file_pinned: bool) -> Declaration
                        _digest(fields['source_sha256'], label + ' source_sha256') if 'source_sha256' in fields else None)
 
 
-SHAPE_FIELDS = {None: frozenset(), 'pointer-barrier': frozenset(), 'empty-print': frozenset(('calls',))}
-
-
 @dataclasses.dataclass(frozen=True)
 class Requirement:
     capability: str | None = None
@@ -146,8 +142,7 @@ SQLITE = (Requirement('sqlite'),)
 REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
     'panic': (Requirement(), Requirement(every_instance=True)),
-    'print': (Requirement('print_safe', shape='empty-print'), Requirement('print_safe')),
-    'print-bytes': (Requirement('print_safe'),),
+    'print': (Requirement(every_instance=True),),
     'allocate-one': PLAIN, 'free-one': PLAIN, 'allocate-byte-slice': PLAIN, 'free-byte-slice': PLAIN,
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
     'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
@@ -167,7 +162,7 @@ def name_capability(effect: str) -> str | None:
 
 def _contract(value: object, label: str) -> Contract:
     fields = _fields(value, label, {'declaration', 'target', 'effect', 'reason'},
-                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape', 'calls'})
+                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape'})
     if ('signatures' in fields) == ('every_instance' in fields):
         raise InvalidContract(f'{label} needs exactly one of signatures or every_instance')
     if 'every_instance' in fields and fields['every_instance'] is not True:
@@ -193,21 +188,15 @@ def _contract(value: object, label: str) -> Contract:
     if 'call' in fields:
         site = _fields(fields['call'], label + ' call', {'tag', 'origin'})
         call = CallSite(_string(site['tag'], label + ' call tag'), _string(site['origin'], label + ' call origin'))
-    shape = _choice(fields['shape'], label + ' shape', frozenset(name for name in SHAPE_FIELDS if name)) if 'shape' in fields else None
-    present = frozenset(name for name in ('calls',) if name in fields)
-    if present != SHAPE_FIELDS[shape]:
-        raise InvalidContract(f'{label} shape {shape!r} requires exactly the fields {sorted(SHAPE_FIELDS[shape])}')
+    shape = _choice(fields['shape'], label + ' shape', frozenset(SHAPES)) if 'shape' in fields else None
     declaration = _declaration(fields['declaration'], label + ' declaration', file_pinned=False)
     requirement = Requirement(capability, bool(caller_set), call is not None, shape, declaration.source_sha256 is not None,
                               signatures is None)
     if requirement not in REQUIREMENTS.get(effect, ()):
         raise InvalidContract(f'{label} effect {effect!r} does not allow {requirement}')
-    if effect == 'print' and any(bool(runtime_signature_parameters(signature)) == (shape == 'empty-print') for signature in signatures):
-        raise InvalidContract(f'{label} print takes runtime arguments exactly when it has no empty-print shape')
     return Contract(declaration, _string(fields['target'], label + ' target'),
                     None if signatures is None else frozenset(signatures), effect, _string(fields['reason'], label + ' reason'),
-                    capability, caller_set, call, shape,
-                    _declaration(fields['calls'], label + ' calls', file_pinned=True) if 'calls' in fields else None)
+                    capability, caller_set, call, shape)
 
 
 def _name_contract(value: object, label: str) -> NameContract:
@@ -337,34 +326,8 @@ def pointer_barrier(contract: Contract, function: Function, result_type: str, fu
             and ret.operands == (Operand('constant', None, 'void'),))
 
 
-def single_callee(functions: dict[str, list[Function]], target: Operand) -> Function | None:
-    if target.kind != 'function' or not isinstance(target.value, str):
-        return None
-    entries = functions.get(target.value, [])
-    return entries[0] if len(entries) == 1 else None
-
-
-def empty_print(contract: Contract, function: Function, result_type: str, functions: dict[str, list[Function]]) -> bool:
-    calls = []
-
-    def visit(nodes: list[Instruction]):
-        for node in nodes:
-            if node.tag == 'call' and node.operands and isinstance(node.operands[0], Operand):
-                callee = single_callee(functions, node.operands[0])
-                if callee is not None and contract.calls.binds(callee):
-                    calls.append(node)
-            for arm in node.arms:
-                visit(arm)
-    visit(function.body)
-    if len(calls) != 1 or len(calls[0].operands) != 3:
-        return False
-    argument = calls[0].operands[2]
-    return (isinstance(argument, Operand) and argument.kind == 'aggregate' and argument.value == ()
-            and argument.type_name == '@TypeOf(.{})')
-
-
 SHAPES: dict[str, Callable[[Contract, Function, str, dict[str, list[Function]]], bool]] = {
-    'pointer-barrier': pointer_barrier, 'empty-print': empty_print,
+    'pointer-barrier': pointer_barrier,
 }
 
 

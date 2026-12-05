@@ -4,7 +4,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Connection.openMemory",
-        "declaration_sha256": "ede67a4c531b63ca50f7dc3b7c041bcaa5f5fdf0e123947ecd1e19741f4bcbd1"
+        "declaration_sha256": "ede67a4c531b63ca50f7dc3b7c041bcaa5f5fdf0e123947ecd1e19741f4bcbd1",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -18,7 +19,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Connection.close",
-        "declaration_sha256": "348f42162f1d14e0c57d55de80ed9e90f56945291946b9ddf63cc79140975476"
+        "declaration_sha256": "348f42162f1d14e0c57d55de80ed9e90f56945291946b9ddf63cc79140975476",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -32,7 +34,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Connection.prepare",
-        "declaration_sha256": "b66b1c382317542c434c89892a6de7f47543d216eb043c31025c51361bf7d902"
+        "declaration_sha256": "b66b1c382317542c434c89892a6de7f47543d216eb043c31025c51361bf7d902",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -46,7 +49,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Statement.finalize",
-        "declaration_sha256": "c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62"
+        "declaration_sha256": "c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -60,7 +64,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Statement.parameterName",
-        "declaration_sha256": "bb70d18cff07c077ea2f75c6de48792c0e428d05f2d392012e1b290fc99df30d"
+        "declaration_sha256": "bb70d18cff07c077ea2f75c6de48792c0e428d05f2d392012e1b290fc99df30d",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -74,7 +79,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Statement.reset",
-        "declaration_sha256": "4206323232b58a21a22cbf932bc7f476ae0e3cfe5f8e8327360d5dea86c8fd23"
+        "declaration_sha256": "4206323232b58a21a22cbf932bc7f476ae0e3cfe5f8e8327360d5dea86c8fd23",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -88,7 +94,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Statement.step",
-        "declaration_sha256": "e050c4202ea78666a0f23f6f8a31c80d7f62aeccf826c8353ac0673291b240c3"
+        "declaration_sha256": "e050c4202ea78666a0f23f6f8a31c80d7f62aeccf826c8353ac0673291b240c3",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -102,7 +109,8 @@
       "declaration": {
         "source": "dep/sqlite:root.zig",
         "qualified_name": "root.Row.column",
-        "declaration_sha256": "4f679d61c175526eef11ceec0b2a86ece94a41b93637288088814ad07bf46aca"
+        "declaration_sha256": "4f679d61c175526eef11ceec0b2a86ece94a41b93637288088814ad07bf46aca",
+        "source_sha256": "f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [

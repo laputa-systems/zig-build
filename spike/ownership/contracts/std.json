@@ -4,7 +4,8 @@
       "declaration": {
         "source": "std:lang.zig",
         "qualified_name": "lang.returnError",
-        "declaration_sha256": "a3c45fe5c9e0959bf4243f28e771f7b56e30dd329929a32183e0aeaf8ad14866"
+        "declaration_sha256": "a3c45fe5c9e0959bf4243f28e771f7b56e30dd329929a32183e0aeaf8ad14866",
+        "source_sha256": "80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -21,7 +22,8 @@
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch",
-        "declaration_sha256": "10df88076e5b5e2de860e7e189068aaebe0f4c186e202130fe805966cd84f127"
+        "declaration_sha256": "10df88076e5b5e2de860e7e189068aaebe0f4c186e202130fe805966cd84f127",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -34,7 +36,8 @@
       "calls": {
         "source": "std:debug.zig",
         "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c"
+        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "message_length": 23
     },
@@ -42,7 +45,8 @@
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).unwrapNull",
-        "declaration_sha256": "1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4"
+        "declaration_sha256": "1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -55,7 +59,8 @@
       "calls": {
         "source": "std:debug.zig",
         "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c"
+        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "message_length": 25
     },
@@ -63,7 +68,8 @@
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).copyLenMismatch",
-        "declaration_sha256": "b2f5b7e882404b0fcec69ecafc0d3887d870916c4ec51f8f7944ab39ca36d795"
+        "declaration_sha256": "b2f5b7e882404b0fcec69ecafc0d3887d870916c4ec51f8f7944ab39ca36d795",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -76,7 +82,8 @@
       "calls": {
         "source": "std:debug.zig",
         "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c"
+        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "message_length": 55
     },
@@ -84,7 +91,8 @@
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.FullPanic((function 'debug.defaultPanic')).memcpyAlias",
-        "declaration_sha256": "3be4fdfa68c1b236e61d3c7405ad66942cbe59f15d190bdbc74523a8a678aef6"
+        "declaration_sha256": "3be4fdfa68c1b236e61d3c7405ad66942cbe59f15d190bdbc74523a8a678aef6",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -97,7 +105,8 @@
       "calls": {
         "source": "std:debug.zig",
         "qualified_name": "debug.defaultPanic",
-        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c"
+        "declaration_sha256": "82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "message_length": 23
     },
@@ -105,7 +114,8 @@
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3"
+        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -118,14 +128,16 @@
       "calls": {
         "source": "std:Io/Writer.zig",
         "qualified_name": "Io.Writer.print",
-        "declaration_sha256": "9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a"
+        "declaration_sha256": "9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a",
+        "source_sha256": "fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d"
       }
     },
     {
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3"
+        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -139,7 +151,8 @@
       "declaration": {
         "source": "std:debug.zig",
         "qualified_name": "debug.print",
-        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3"
+        "declaration_sha256": "ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3",
+        "source_sha256": "98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -153,7 +166,8 @@
       "declaration": {
         "source": "std:mem/Allocator.zig",
         "qualified_name": "mem.Allocator.create",
-        "declaration_sha256": "5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a"
+        "declaration_sha256": "5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a",
+        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -166,7 +180,8 @@
       "declaration": {
         "source": "std:mem/Allocator.zig",
         "qualified_name": "mem.Allocator.destroy",
-        "declaration_sha256": "b6f8fd116b3ba5b625ac13a68cfb35b7afa4c496daba81bd588333d778961904"
+        "declaration_sha256": "b6f8fd116b3ba5b625ac13a68cfb35b7afa4c496daba81bd588333d778961904",
+        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -179,7 +194,8 @@
       "declaration": {
         "source": "std:mem/Allocator.zig",
         "qualified_name": "mem.Allocator.alloc",
-        "declaration_sha256": "4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66"
+        "declaration_sha256": "4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66",
+        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -192,7 +208,8 @@
       "declaration": {
         "source": "std:mem/Allocator.zig",
         "qualified_name": "mem.Allocator.free",
-        "declaration_sha256": "2984dfabadd305e844c82af90e1534c71f4beced3bee5619d3b6666215fc46ad"
+        "declaration_sha256": "2984dfabadd305e844c82af90e1534c71f4beced3bee5619d3b6666215fc46ad",
+        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -206,7 +223,8 @@
       "declaration": {
         "source": "std:heap/ArenaAllocator.zig",
         "qualified_name": "heap.ArenaAllocator.allocator",
-        "declaration_sha256": "4618beaf25704287e9d8255d5cac0285da87776c1b19b7b1d7bcd6f4e1ac3b25"
+        "declaration_sha256": "4618beaf25704287e9d8255d5cac0285da87776c1b19b7b1d7bcd6f4e1ac3b25",
+        "source_sha256": "5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -219,7 +237,8 @@
       "declaration": {
         "source": "std:heap/ArenaAllocator.zig",
         "qualified_name": "heap.ArenaAllocator.init",
-        "declaration_sha256": "1ae4928460de9e6c48ec5a3849b760854000ce79fa852b99ec9715105fc00465"
+        "declaration_sha256": "1ae4928460de9e6c48ec5a3849b760854000ce79fa852b99ec9715105fc00465",
+        "source_sha256": "5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -232,7 +251,8 @@
       "declaration": {
         "source": "std:heap/ArenaAllocator.zig",
         "qualified_name": "heap.ArenaAllocator.deinit",
-        "declaration_sha256": "19d48bc80592846ea1cff6ce7dafa92cbbea1a570bc87026d86690e669e67ebc"
+        "declaration_sha256": "19d48bc80592846ea1cff6ce7dafa92cbbea1a570bc87026d86690e669e67ebc",
+        "source_sha256": "5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -245,7 +265,8 @@
       "declaration": {
         "source": "std:heap/ArenaAllocator.zig",
         "qualified_name": "heap.ArenaAllocator.reset",
-        "declaration_sha256": "c5cdd566a9e686e67786729ccdce04713697977c05b59abb89f45d771e313886"
+        "declaration_sha256": "c5cdd566a9e686e67786729ccdce04713697977c05b59abb89f45d771e313886",
+        "source_sha256": "5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -258,7 +279,8 @@
       "declaration": {
         "source": "std:heap/debug_allocator.zig",
         "qualified_name": "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = false, .retain_metadata = false, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).deinit",
-        "declaration_sha256": "b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af"
+        "declaration_sha256": "b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af",
+        "source_sha256": "1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -271,7 +293,8 @@
       "declaration": {
         "source": "std:heap/debug_allocator.zig",
         "qualified_name": "heap.debug_allocator.DebugAllocator(.{ .stack_trace_frames = 6, .enable_memory_limit = false, .safety = true, .thread_safe = true, .never_unmap = true, .retain_metadata = true, .verbose_log = false, .backing_allocator_zeroes = true, .resize_stack_traces = false, .canary = 10534666094765928719, .page_size = 131072 }).deinit",
-        "declaration_sha256": "b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af"
+        "declaration_sha256": "b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af",
+        "source_sha256": "1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -285,7 +308,8 @@
       "declaration": {
         "source": "std:array_list.zig",
         "qualified_name": "array_list.Aligned(u8,null).append",
-        "declaration_sha256": "742e5069dee6e9b692aa5067035e3b90f6115ef3e4a8e44c3ceabd9cf134c7e8"
+        "declaration_sha256": "742e5069dee6e9b692aa5067035e3b90f6115ef3e4a8e44c3ceabd9cf134c7e8",
+        "source_sha256": "28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [
@@ -299,7 +323,8 @@
       "declaration": {
         "source": "std:array_list.zig",
         "qualified_name": "array_list.Aligned(u8,null).deinit",
-        "declaration_sha256": "a0f29d3f204653eb5641691a5966e17534ab53e72e1dbfc7e7e6a60a739fcd97"
+        "declaration_sha256": "a0f29d3f204653eb5641691a5966e17534ab53e72e1dbfc7e7e6a60a739fcd97",
+        "source_sha256": "28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef"
       },
       "target": "x86_64-linux.5.10...7.2-musl",
       "signatures": [

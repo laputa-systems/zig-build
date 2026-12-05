@@ -35,11 +35,13 @@ class Declaration:
     source: str
     qualified_name: str
     declaration_sha256: str
+    source_sha256: str | None
 
     def binds(self, function: Function) -> bool:
         binding = function.binding
         return (binding is not None and not function.unsupported_identity and function.declaration is not None
                 and function.declaration.rpartition('::')[0] == self.source
+                and (self.source_sha256 is None or function.source_digest == self.source_sha256)
                 and binding.qualified_name == self.qualified_name
                 and binding.declaration_sha256 == self.declaration_sha256)
 
@@ -105,19 +107,60 @@ def _choice(value: object, label: str, choices: frozenset[str]) -> str:
     return text
 
 
-def _declaration(value: object, label: str) -> Declaration:
-    fields = _fields(value, label, {'source', 'qualified_name', 'declaration_sha256'})
+def _digest(value: object, label: str) -> str:
+    digest = _string(value, label)
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise InvalidContract(f'{label} must be a lowercase SHA-256 hex digest')
+    return digest
+
+
+def _declaration(value: object, label: str, *, file_pinned: bool) -> Declaration:
+    fields = _fields(value, label, {'source', 'qualified_name', 'declaration_sha256'} | ({'source_sha256'} if file_pinned else set()),
+                     set() if file_pinned else {'source_sha256'})
     source = _string(fields['source'], label + ' source')
     if not re.fullmatch(r'(?:root|std|dep(?:/[A-Za-z0-9_-]+)+):[^:]+', source):
         raise InvalidContract(f'{label} source must name a module file')
-    digest = _string(fields['declaration_sha256'], label + ' declaration_sha256')
-    if not re.fullmatch(r'[0-9a-f]{64}', digest):
-        raise InvalidContract(f'{label} declaration_sha256 must be a lowercase SHA-256 hex digest')
-    return Declaration(source, _string(fields['qualified_name'], label + ' qualified_name'), digest)
+    return Declaration(source, _string(fields['qualified_name'], label + ' qualified_name'),
+                       _digest(fields['declaration_sha256'], label + ' declaration_sha256'),
+                       _digest(fields['source_sha256'], label + ' source_sha256') if 'source_sha256' in fields else None)
 
 
 SHAPE_FIELDS = {None: frozenset(), 'pointer-barrier': frozenset(),
                 'default-panic': frozenset(('calls', 'message_length')), 'empty-print': frozenset(('calls',))}
+
+
+@dataclasses.dataclass(frozen=True)
+class Requirement:
+    capability: str | None = None
+    callers: bool = False
+    call: bool = False
+    shape: str | None = None
+    source_pinned: bool = True
+
+
+PLAIN = (Requirement(),)
+INTERN_POOL = (Requirement('intern_pool', callers=True),)
+SQLITE = (Requirement('sqlite'),)
+REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
+    'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
+    'panic': (Requirement('default_panic', shape='default-panic'),),
+    'print': (Requirement('print_safe', shape='empty-print'), Requirement('print_safe')),
+    'print-bytes': (Requirement('print_safe'),),
+    'allocate-one': PLAIN, 'free-one': PLAIN, 'allocate-byte-slice': PLAIN, 'free-byte-slice': PLAIN,
+    'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
+    'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
+    'list-byte-append': (Requirement('reviewed_fixtures'),), 'list-byte-deinit': (Requirement('reviewed_fixtures'),),
+    'intern-names-grow': INTERN_POOL, 'intern-names-push': INTERN_POOL, 'intern-names-pop': INTERN_POOL,
+    'intern-names-deinit': INTERN_POOL, 'intern-chunks-append': INTERN_POOL, 'intern-chunks-deinit': INTERN_POOL,
+    'swiss-get': INTERN_POOL, 'swiss-put': INTERN_POOL, 'swiss-deinit': INTERN_POOL,
+    'btree-get': PLAIN, 'btree-put': PLAIN, 'btree-clear': PLAIN,
+    'sqlite-open': SQLITE, 'sqlite-prepare': SQLITE, 'sqlite-close': SQLITE, 'sqlite-step': SQLITE,
+    'sqlite-reset': SQLITE, 'sqlite-finalize': SQLITE, 'sqlite-parameter-name': SQLITE, 'sqlite-column': SQLITE,
+}
+
+
+def name_capability(effect: str) -> str | None:
+    return 'sqlite' if effect.startswith('sqlite-') else None
 
 
 def _contract(value: object, label: str) -> Contract:
@@ -126,13 +169,17 @@ def _contract(value: object, label: str) -> Contract:
     signatures = fields['signatures']
     if type(signatures) is not list or not signatures:
         raise InvalidContract(f'{label} signatures must be a non-empty list')
+    for signature in signatures:
+        if signature_parameters(_string(signature, label + ' signature')) is None or signature_result(signature) is None:
+            raise InvalidContract(f'{label} signature {signature!r} is not a function signature')
     if len(set(signatures)) != len(signatures):
         raise InvalidContract(f'{label} signatures repeat')
+    effect = _choice(fields['effect'], label + ' effect', EFFECTS)
     capability = _choice(fields['capability'], label + ' capability', CAPABILITIES) if 'capability' in fields else None
     callers = fields.get('callers')
     if callers is not None and (type(callers) is not list or not callers):
         raise InvalidContract(f'{label} callers must be a non-empty list')
-    caller_set = frozenset(_declaration(caller, f'{label} caller {index}') for index, caller in enumerate(callers or ()))
+    caller_set = frozenset(_declaration(caller, f'{label} caller {index}', file_pinned=True) for index, caller in enumerate(callers or ()))
     if callers is not None and len(caller_set) != len(callers):
         raise InvalidContract(f'{label} callers repeat')
     call = None
@@ -146,11 +193,16 @@ def _contract(value: object, label: str) -> Contract:
     length = fields.get('message_length')
     if length is not None and (type(length) is not int or length <= 0):
         raise InvalidContract(f'{label} message_length must be a positive integer')
-    return Contract(_declaration(fields['declaration'], label + ' declaration'), _string(fields['target'], label + ' target'),
-                    frozenset(_string(signature, label + ' signature') for signature in signatures),
-                    _choice(fields['effect'], label + ' effect', EFFECTS), _string(fields['reason'], label + ' reason'),
+    declaration = _declaration(fields['declaration'], label + ' declaration', file_pinned=False)
+    requirement = Requirement(capability, bool(caller_set), call is not None, shape, declaration.source_sha256 is not None)
+    if requirement not in REQUIREMENTS.get(effect, ()):
+        raise InvalidContract(f'{label} effect {effect!r} does not allow {requirement}')
+    if effect == 'print' and any(bool(runtime_signature_parameters(signature)) == (shape == 'empty-print') for signature in signatures):
+        raise InvalidContract(f'{label} print takes runtime arguments exactly when it has no empty-print shape')
+    return Contract(declaration, _string(fields['target'], label + ' target'),
+                    frozenset(signatures), effect, _string(fields['reason'], label + ' reason'),
                     capability, caller_set, call, shape,
-                    _declaration(fields['calls'], label + ' calls') if 'calls' in fields else None, length)
+                    _declaration(fields['calls'], label + ' calls', file_pinned=True) if 'calls' in fields else None, length)
 
 
 def _name_contract(value: object, label: str) -> NameContract:
@@ -160,8 +212,11 @@ def _name_contract(value: object, label: str) -> NameContract:
         re.compile(pattern)
     except re.error as exc:
         raise InvalidContract(f'{label} pattern: {exc}') from exc
-    return NameContract(pattern, _choice(fields['effect'], label + ' effect', EFFECTS), _string(fields['reason'], label + ' reason'),
-                        _choice(fields['capability'], label + ' capability', CAPABILITIES) if 'capability' in fields else None)
+    effect = _choice(fields['effect'], label + ' effect', EFFECTS)
+    capability = _choice(fields['capability'], label + ' capability', CAPABILITIES) if 'capability' in fields else None
+    if capability != name_capability(effect):
+        raise InvalidContract(f'{label} effect {effect!r} requires capability {name_capability(effect)!r}')
+    return NameContract(pattern, effect, _string(fields['reason'], label + ' reason'), capability)
 
 
 def contract_files(directory: Path = CONTRACT_DIRECTORY) -> list[Path]:
@@ -188,6 +243,9 @@ def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract
                 contracts.append(_contract(entry, label))
             else:
                 names.append(_name_contract(entry, label))
+    patterns = [contract.pattern for contract in names]
+    if len(set(patterns)) != len(patterns):
+        raise InvalidContract('two name contracts share a pattern')
     bindings = set()
     for contract in contracts:
         for signature in contract.signatures:
@@ -211,6 +269,43 @@ def signature_result(signature: str) -> str | None:
             if depth == 0:
                 return text[index + 2:] if text[index + 1:index + 2] == ' ' else None
     return None
+
+
+def signature_parameters(signature: str) -> tuple[str, ...] | None:
+    text = signature.removeprefix('noinline ')
+    if not text.startswith('fn ('):
+        return None
+    parameters, depth, start = [], 0, 4
+    for index in range(4, len(text)):
+        character = text[index]
+        if character in '([{':
+            depth += 1
+        elif character in ')]}':
+            if depth == 0:
+                if character != ')':
+                    return None
+                last = text[start:index].strip()
+                if last:
+                    parameters.append(last)
+                elif parameters:
+                    return None
+                return tuple(parameters)
+            depth -= 1
+        elif character == ',' and depth == 0:
+            parameter = text[start:index].strip()
+            if not parameter:
+                return None
+            parameters.append(parameter)
+            start = index + 1
+    return None
+
+
+ZERO_BIT_PARAMETERS = frozenset(('@TypeOf(.{})',))
+
+
+def runtime_signature_parameters(signature: str) -> tuple[str, ...] | None:
+    parameters = signature_parameters(signature)
+    return None if parameters is None else tuple(parameter for parameter in parameters if parameter not in ZERO_BIT_PARAMETERS)
 
 
 def runtime_parameters(function: Function) -> tuple[str | None, ...]:
@@ -294,7 +389,8 @@ class ContractSet:
     def bind(self, function: Function, result_type: str | None, functions: dict[str, list[Function]],
              capabilities: frozenset[str], *, caller: Function | None = None, call: CallSite | None = None) -> tuple[str, str, str] | None:
         binding = function.binding
-        if binding is None or result_type is None or signature_result(binding.signature) != result_type:
+        if (binding is None or result_type is None or signature_result(binding.signature) != result_type
+                or runtime_parameters(function) != runtime_signature_parameters(binding.signature)):
             return None
         for contract in self.index.get((binding.qualified_name, binding.declaration_sha256), ()):
             if (contract.declaration.binds(function) and function.target == contract.target

@@ -6,51 +6,77 @@ from pathlib import Path
 
 from checker import CONTRACT_EFFECTS, Checker, CorpusCapability, State, Token, Value, structured_contract
 from contracts import DEBUG_ALLOCATOR_RECEIVER, contract_set_digest
-from declared_contracts import EFFECTS, CallSite, InvalidContract, load_contracts, signature_result
+from declared_contracts import (CONTRACT_DIRECTORY, EFFECTS, CallSite, InvalidContract, contract_files, load_contracts,
+                                runtime_signature_parameters, signature_result)
 from parser import DefinitionBinding, Function, Instruction, Operand, SourceLocation
-from test_container_bindings import bound, bound_caller, identity_changes
+from test_container_bindings import identity_changes
 
 
+TARGET = 'x86_64-linux.5.10...7.2-musl'
 TABLE = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
 TREE = 'btree.map.Custom(u32,u32,btree.map.AutoContext(u32),.{ .max = 31, .width = null })'
 NAMES = 'array_list.Aligned([]const u8,null)'
+ALLOCATOR = '25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997'
+ARENA = '5058be0a88a7a4d66513c5b07e005fd5fed98efb2fbfa36b4a5181e96817ddbb'
+DEBUG_ALLOCATOR = '1027468a57f27fe15aa3b8ab254d66fc5d5e29af72ba7779a74906ac4c47220f'
+DEBUG = '98e84c2194011077e8b8156cb3b2cb7b310a08dd34f396ee3654c102796e8f59'
+LANG = '80b809ddaf742757bed5913b82094b5f79569acff886cdfcdabc526fe085dde1'
+ARRAY_LIST = '28680fc88fffc34d890244196532193b7e66f909ed05e4d9f02d889ad60c29ef'
+SWISS = '49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0'
+BTREE = '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce'
+SQLITE = 'f4a6e57a3719244a790aa44578d643fe09c3f7ec842740b54631ae959dc61203'
+WRITER = 'fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d'
+INTERN_CALLER = ('dep/stdx:intern.zig::@2599', 'intern.Pool.intern',
+                 '375f688974ef2a67a87068ea1e0c82dff7edbfb54e94ff8694a608acc507a311',
+                 '2cd20fe3cd195aea3c9a34ee474a8f49112de9ab2118b6a50ff5ac5c2ff311eb')
 FAMILIES = (
-    ('allocator', 'std:mem/Allocator.zig::@6009', 'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8', {}, None),
-    ('byte-slice', 'std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8', {}, None),
-    ('arena', 'std:heap/ArenaAllocator.zig::@1294', 'heap.ArenaAllocator.init', 'fn (mem.Allocator) heap.ArenaAllocator', {}, None),
+    ('allocator', 'std:mem/Allocator.zig::@6009', 'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8',
+     '5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a', ALLOCATOR, 'allocate-one', {}, None),
+    ('byte-slice', 'std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8',
+     '4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66', ALLOCATOR, 'allocate-byte-slice', {}, None),
+    ('arena', 'std:heap/ArenaAllocator.zig::@1294', 'heap.ArenaAllocator.init', 'fn (mem.Allocator) heap.ArenaAllocator',
+     '1ae4928460de9e6c48ec5a3849b760854000ce79fa852b99ec9715105fc00465', ARENA, 'arena-init', {}, None),
     ('debug-allocator', 'std:heap/debug_allocator.zig::@22012', DEBUG_ALLOCATOR_RECEIVER[1:] + '.deinit',
-     f'fn ({DEBUG_ALLOCATOR_RECEIVER}) heap.Check', {}, None),
-    ('print', 'std:debug.zig::@13485', 'debug.print', 'fn (struct { u8 }) void', {'print_safe': True}, None),
-    ('error-trace', 'std:lang.zig::@46745', 'lang.returnError', 'noinline fn () void', {}, None),
+     f'fn ({DEBUG_ALLOCATOR_RECEIVER}) heap.Check',
+     'b3fc4a32c6593af46b6cf4df050685374ab8b4dadd1ffbc9226b51a207a691af', DEBUG_ALLOCATOR, 'allocator-deinit', {}, None),
+    ('print', 'std:debug.zig::@13485', 'debug.print', 'fn (struct { u8 }) void',
+     'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3', DEBUG, 'print', {'print_safe': True}, None),
+    ('error-trace', 'std:lang.zig::@46745', 'lang.returnError', 'noinline fn () void',
+     'a3c45fe5c9e0959bf4243f28e771f7b56e30dd329929a32183e0aeaf8ad14866', LANG, 'observe', {}, None),
     ('byte-list', 'std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
-     'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void', {'reviewed_fixtures': True}, None),
+     'fn (*array_list.Aligned(u8,null), mem.Allocator, u8) error{OutOfMemory}!void',
+     '742e5069dee6e9b692aa5067035e3b90f6115ef3e4a8e44c3ceabd9cf134c7e8', ARRAY_LIST, 'list-byte-append',
+     {'reviewed_fixtures': True}, None),
     ('intern-list', 'std:array_list.zig::@64321', NAMES + '.ensureUnusedCapacity',
-     f'fn (*{NAMES}, mem.Allocator, usize) error{{OutOfMemory}}!void', {'intern_pool': True}, 'intern.Pool.intern'),
+     f'fn (*{NAMES}, mem.Allocator, usize) error{{OutOfMemory}}!void',
+     'a5675901ce5636b6f038fcb7daccb5eb86538d8385a4392c28ad3c6803945702', ARRAY_LIST, 'intern-names-grow',
+     {'intern_pool': True}, INTERN_CALLER),
     ('swiss', 'dep/stdx:swiss/map.zig::@15024', TABLE + '.put',
-     f'fn (*{TABLE}, mem.Allocator, []const u8, u32) error{{OutOfMemory}}!void', {'intern_pool': True}, 'intern.Pool.intern'),
-    ('btree', 'dep/stdx:btree/map.zig::@19603', TREE + '.clearAndFree', f'fn (*{TREE}, mem.Allocator) void', {}, None),
-    ('sqlite', 'dep/sqlite:root.zig::@17928', 'root.Statement.finalize', 'fn (*root.Statement) void', {'sqlite': True}, None),
+     f'fn (*{TABLE}, mem.Allocator, []const u8, u32) error{{OutOfMemory}}!void',
+     '09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5', SWISS, 'swiss-put', {'intern_pool': True}, INTERN_CALLER),
+    ('btree', 'dep/stdx:btree/map.zig::@19603', TREE + '.clearAndFree', f'fn (*{TREE}, mem.Allocator) void',
+     '9105362faefde5342e9e367ae12ec3236017b65848dab9dec88a76d73f121cd5', BTREE, 'btree-clear', {}, None),
+    ('sqlite', 'dep/sqlite:root.zig::@17928', 'root.Statement.finalize', 'fn (*root.Statement) void',
+     'c7786607ffca565a88da0e2f45ea950749a40a9ade595c519fd5f8744a7d0e62', SQLITE, 'sqlite-finalize', {'sqlite': True}, None),
 )
 
 
-def parameter_types(signature: str) -> list[str]:
-    inner = signature.removeprefix('noinline ').removeprefix('fn (')[:-len(signature_result(signature)) - 2]
-    parameters, depth, start = [], 0, 0
-    for index, character in enumerate(inner):
-        depth += character in '({' and 1 or character in ')}' and -1 or 0
-        if character == ',' and depth == 0:
-            parameters.append(inner[start:index].strip())
-            start = index + 1
-    return [*parameters, inner[start:].strip()] if inner else []
-
-
-def callee(declaration: str, name: str, signature: str) -> Function:
+def callee(declaration: str, name: str, signature: str, declaration_sha256: str, source_sha256: str) -> Function:
     location = SourceLocation(declaration.split(':', 1)[1].split('::')[0], 1, 1)
     arguments = [Instruction(str(index), 'arg', '', [], operands=(), result_type=parameter, source=location)
-                 for index, parameter in enumerate(parameter_types(signature))]
+                 for index, parameter in enumerate(runtime_signature_parameters(signature))]
     unsupported = Instruction(str(len(arguments)), 'unparsed', '', [], operands=(Operand('unsupported', 'callee body'),),
                               source=location)
-    return bound(Function('callee', [], [*arguments, unsupported], declaration, location.file, 'a' * 64), name, signature)
+    return Function('callee', [], [*arguments, unsupported], declaration, location.file, source_sha256,
+                    binding=DefinitionBinding(name, signature, declaration_sha256), target=TARGET)
+
+
+def caller_function(identity: tuple[str, str, str, str] | None) -> Function:
+    if identity is None:
+        return Function('caller', [], [], 'dep/stdx:intern.zig::@0', 'intern.zig')
+    declaration, name, declaration_sha256, source_sha256 = identity
+    return Function('caller', [], [], declaration, 'intern.zig', source_sha256,
+                    binding=DefinitionBinding(name, 'fn () void', declaration_sha256), target=TARGET)
 
 
 def moved(function: Function) -> Function:
@@ -58,11 +84,12 @@ def moved(function: Function) -> Function:
     return dataclasses.replace(function, declaration=f'{source}::@{int(offset) + 4096}', source_digest='b' * 64)
 
 
+def without(value: dict, *keys: str) -> dict:
+    return {key: item for key, item in value.items() if key not in keys}
+
+
 class DeclaredContractTests(unittest.TestCase):
-    def call(self, function: Function, flags: dict[str, bool], caller_name: str | None) -> Checker:
-        caller = Function('caller', [], [], 'dep/stdx:intern.zig::@0', 'intern.zig')
-        if caller_name is not None:
-            caller = bound_caller(caller, caller_name, 'fn () void')
+    def call(self, function: Function, flags: dict[str, bool], caller: Function) -> Checker:
         checker = Checker({'callee': [function], 'caller': [caller]}, [], lambda _: '', corpus=CorpusCapability('x', **flags))
         checker.active = ['caller']
         parameters = [node for node in function.body if node.tag == 'arg']
@@ -76,47 +103,130 @@ class DeclaredContractTests(unittest.TestCase):
         checker.call(State(kind={'param:caller:0': 'param'}, reviewed_backings={'param:caller:0'}), node, arguments, 'callee', 'caller')
         return checker
 
-    def test_edit_controls_bind_each_family_by_declaration_identity(self):
-        for label, declaration, name, signature, flags, caller_name in FAMILIES:
-            function = callee(declaration, name, signature)
+    def test_each_family_binds_only_its_reviewed_declaration_and_file(self):
+        for label, declaration, name, signature, declaration_sha256, source_sha256, effect, flags, caller_identity in FAMILIES:
+            function = callee(declaration, name, signature, declaration_sha256, source_sha256)
             result = signature_result(signature)
-            caller = None
-            if caller_name is not None:
-                caller = bound_caller(Function('caller', [], [], 'dep/stdx:intern.zig::@0', 'intern.zig'), caller_name, 'fn () void')
+            caller = caller_function(caller_identity)
             call_site = CallSite('call_never_tail', 'error_trace_bookkeeping') if name == 'lang.returnError' else None
-            def bind(candidate):
-                return structured_contract(candidate, result, {}, caller=caller, call_site=call_site, **flags)
+            def bind(candidate, caller=caller):
+                return structured_contract(candidate, result, {}, caller=caller if caller.binding else None,
+                                           call_site=call_site, **flags)
             with self.subTest(family=label):
-                contract = bind(function)
-                self.assertIsNotNone(contract)
-                above = moved(function)
-                self.assertEqual(bind(above), (above.declaration, *contract[1:]))
-                changes = identity_changes(function)
-                for key in ('declaration_sha256', 'signature', 'target'):
-                    self.assertIsNone(bind(changes[key]), key)
-                self.assertIn('callee', self.call(above, flags, caller_name).contract_instances)
-                edited = self.call(changes['declaration_sha256'], flags, caller_name)
-                self.assertNotIn('callee', edited.contract_instances)
-                self.assertIn('unsupported:unparsed', edited.unproven)
+                self.assertEqual(bind(function)[:2], (declaration, effect))
+                self.assertIsNone(bind(moved(function)))
+                for key, changed in identity_changes(function).items():
+                    self.assertIsNone(bind(changed), key)
+                if caller_identity is not None:
+                    for key in ('declaration_sha256', 'source_digest', 'module'):
+                        self.assertIsNone(bind(function, identity_changes(caller)[key]), key)
+                self.assertIn('callee', self.call(function, flags, caller).contract_instances)
+                for changed in (moved(function), identity_changes(function)['declaration_sha256'],
+                                identity_changes(function)['parameters']):
+                    checker = self.call(changed, flags, caller)
+                    self.assertNotIn('callee', checker.contract_instances)
+                    self.assertIn('unsupported:unparsed', checker.unproven)
 
-    def test_edit_controls_cover_shaped_contracts(self):
+    def test_shaped_contracts_pin_their_callee_declaration_and_file(self):
         address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
         optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
         call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),
                            Operand('byte_slice', 25, '[]const u8'), Operand('ref', '3')), result_type='noreturn')
         end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
-        panic = bound(Function('panic', [], [address, optional, call, end], 'std:debug.zig::@6283', 'debug.zig'),
-                      "debug.FullPanic((function 'debug.defaultPanic')).unwrapNull", 'fn () noreturn')
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig',
+        panic = Function('panic', [], [address, optional, call, end], 'std:debug.zig::@6283', 'debug.zig', DEBUG,
+                         binding=DefinitionBinding("debug.FullPanic((function 'debug.defaultPanic')).unwrapNull", 'fn () noreturn',
+                                                   '1a50b4b901ef907edced935fe2d9422fc49585210a4f31ba89720e7fd5a982d4'),
+                         target=TARGET)
+        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', DEBUG,
                            binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
                                                      '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
         functions = {'handler': [handler]}
-        self.assertEqual(structured_contract(moved(panic), 'noreturn', functions, default_panic=True)[1], 'panic')
-        self.assertEqual(structured_contract(panic, 'noreturn', {'handler': [moved(handler)]}, default_panic=True)[1], 'panic')
-        for key in ('declaration_sha256', 'signature', 'target'):
-            self.assertIsNone(structured_contract(identity_changes(panic)[key], 'noreturn', functions, default_panic=True), key)
-        edited_handler = dataclasses.replace(handler, binding=dataclasses.replace(handler.binding, declaration_sha256='f' * 64))
-        self.assertIsNone(structured_contract(panic, 'noreturn', {'handler': [edited_handler]}, default_panic=True))
+        self.assertEqual(structured_contract(panic, 'noreturn', functions, default_panic=True)[1], 'panic')
+        self.assertIsNone(structured_contract(panic, 'noreturn', functions))
+        self.assertIsNone(structured_contract(moved(panic), 'noreturn', functions, default_panic=True))
+        for key, changed in identity_changes(panic).items():
+            self.assertIsNone(structured_contract(changed, 'noreturn', functions, default_panic=True), key)
+        for key in ('declaration_sha256', 'source_digest', 'module'):
+            edited = {'handler': [identity_changes(handler)[key]]}
+            self.assertIsNone(structured_contract(panic, 'noreturn', edited, default_panic=True), key)
+        self.assertIsNone(structured_contract(panic, 'noreturn', {'handler': [moved(handler)]}, default_panic=True))
+
+        writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig', WRITER,
+                          binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
+                                                    '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a'))
+        write = Instruction('0', 'call', '', [], operands=(Operand('function', 'writer'), Operand('ref', '1'),
+                                                         Operand('aggregate', (), '@TypeOf(.{})')), result_type='void')
+        printer = Function('print', [], [write], 'std:debug.zig::@13485', 'debug.zig', DEBUG,
+                           binding=DefinitionBinding('debug.print', 'fn (@TypeOf(.{})) void',
+                                                     'ef6e9b6266f541bd85b50b6ee4dd9b82430e28aa7c4ec1bdaef2cfe8047c56e3'),
+                           target=TARGET)
+        self.assertEqual(structured_contract(printer, 'void', {'writer': [writer]}, print_safe=True)[1], 'print')
+        self.assertIsNone(structured_contract(moved(printer), 'void', {'writer': [writer]}, print_safe=True))
+        for key in ('declaration_sha256', 'source_digest', 'module'):
+            edited = {'writer': [identity_changes(writer)[key]]}
+            self.assertIsNone(structured_contract(printer, 'void', edited, print_safe=True), key)
+
+    def test_each_contract_rejects_conditions_its_effect_does_not_allow(self):
+        intern_caller = dict(zip(('source', 'qualified_name', 'declaration_sha256', 'source_sha256'),
+                                 (INTERN_CALLER[0].rpartition('::')[0], *INTERN_CALLER[1:])))
+        writer = {'source': 'std:Io/Writer.zig', 'qualified_name': 'Io.Writer.print',
+                  'declaration_sha256': '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a', 'source_sha256': WRITER}
+        def mutations(entry):
+            capability = entry.get('capability')
+            yield 'wrong capability', dict(entry, capability='sqlite' if capability == 'intern_pool' else 'intern_pool')
+            if capability is not None and entry['effect'] != 'allocator-deinit':
+                yield 'no capability', without(entry, 'capability')
+            if 'callers' in entry:
+                yield 'no callers', without(entry, 'callers')
+            else:
+                yield 'callers', dict(entry, callers=[intern_caller])
+            declaration = entry['declaration']
+            if 'source_sha256' in declaration:
+                yield 'unpinned file', dict(entry, declaration=without(declaration, 'source_sha256'))
+            else:
+                yield 'pinned file', dict(entry, declaration=dict(declaration, source_sha256='a' * 64))
+            if 'call' in entry:
+                yield 'no call site', without(entry, 'call')
+            else:
+                yield 'call site', dict(entry, call={'tag': 'call_never_tail', 'origin': 'error_trace_bookkeeping'})
+            if 'shape' in entry:
+                yield 'no shape', without(entry, 'shape', 'calls', 'message_length')
+            else:
+                yield 'empty-print shape', dict(entry, shape='empty-print', calls=writer)
+        effects = set()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'contract.json'
+            for source in contract_files(CONTRACT_DIRECTORY):
+                for index, entry in enumerate(json.loads(source.read_text()).get('contracts', [])):
+                    effects.add(entry['effect'])
+                    path.write_text(json.dumps({'contracts': [entry]}))
+                    self.assertEqual(len(load_contracts(Path(folder))[0]), 1)
+                    for label, mutated in mutations(entry):
+                        with self.subTest(file=source.name, index=index, mutation=label):
+                            path.write_text(json.dumps({'contracts': [mutated]}))
+                            with self.assertRaises(InvalidContract):
+                                load_contracts(Path(folder))
+        self.assertGreaterEqual(len(effects), 30)
+
+    def test_name_contracts_reject_shadowing_and_capability_mismatch(self):
+        names = json.loads((CONTRACT_DIRECTORY / 'textual-air.json').read_text())['name_contracts']
+        sqlite = next(entry for entry in names if entry['effect'].startswith('sqlite-'))
+        plain = next(entry for entry in names if 'capability' not in entry)
+        invalid = (
+            [dict(plain, effect='observe'), *names],
+            [without(sqlite, 'capability')],
+            [dict(plain, capability='sqlite')],
+            [dict(plain, capability='print_safe')],
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'names.json'
+            path.write_text(json.dumps({'name_contracts': names}))
+            self.assertEqual(len(load_contracts(Path(folder))[1]), len(names))
+            for document in invalid:
+                with self.subTest(document=document[0]):
+                    path.write_text(json.dumps({'name_contracts': document}))
+                    with self.assertRaises(InvalidContract):
+                        load_contracts(Path(folder))
 
     def test_checker_dispatches_exactly_the_declared_effect_vocabulary(self):
         self.assertEqual(set(CONTRACT_EFFECTS), EFFECTS)
@@ -125,8 +235,7 @@ class DeclaredContractTests(unittest.TestCase):
 
     def test_contract_set_digest_covers_every_contract_file(self):
         before = contract_set_digest()
-        directory = Path(__file__).resolve().parents[1] / 'contracts'
-        path = directory / 'std.json'
+        path = CONTRACT_DIRECTORY / 'std.json'
         original = path.read_bytes()
         try:
             path.write_bytes(original + b'\n')
@@ -136,8 +245,8 @@ class DeclaredContractTests(unittest.TestCase):
         self.assertEqual(contract_set_digest(), before)
 
     def test_contract_files_are_validated_strictly(self):
-        entry = {'declaration': {'source': 'std:mem.zig', 'qualified_name': 'mem.f', 'declaration_sha256': 'a' * 64},
-                 'target': 'x86_64-linux.5.10...7.2-musl', 'signatures': ['fn () void'], 'effect': 'observe', 'reason': 'r'}
+        declaration = {'source': 'std:mem.zig', 'qualified_name': 'mem.f', 'declaration_sha256': 'a' * 64, 'source_sha256': 'b' * 64}
+        entry = {'declaration': declaration, 'target': TARGET, 'signatures': ['fn () void'], 'effect': 'arena-init', 'reason': 'r'}
         valid = {'contracts': [entry]}
         invalid = (
             {'contracts': [entry], 'extra': 1},
@@ -145,13 +254,20 @@ class DeclaredContractTests(unittest.TestCase):
             {'contracts': [dict(entry, effect='free-everything')]},
             {'contracts': [dict(entry, capability='unknown')]},
             {'contracts': [dict(entry, signatures=[])]},
+            {'contracts': [dict(entry, signatures=[['fn () void']])]},
+            {'contracts': [dict(entry, signatures=['void'])]},
+            {'contracts': [dict(entry, signatures=['fn (u8,) void'])]},
             {'contracts': [dict(entry, signatures=['fn () void', 'fn () void'])]},
-            {'contracts': [dict(entry, declaration=dict(entry['declaration'], declaration_sha256='A' * 64))]},
-            {'contracts': [dict(entry, declaration=dict(entry['declaration'], offset=12))]},
-            {'contracts': [dict(entry, declaration=dict(entry['declaration'], source='std:mem.zig::@12'))]},
+            {'contracts': [dict(entry, declaration=dict(declaration, declaration_sha256='A' * 64))]},
+            {'contracts': [dict(entry, declaration=dict(declaration, source_sha256='b' * 63))]},
+            {'contracts': [dict(entry, declaration=dict(declaration, offset=12))]},
+            {'contracts': [dict(entry, declaration=dict(declaration, source='std:mem.zig::@12'))]},
             {'contracts': [dict(entry, shape='default-panic')]},
             {'contracts': [dict(entry, message_length=3)]},
             {'contracts': [dict(entry, callers=[])]},
+            {'contracts': [dict(entry, effect='swiss-put', capability='intern_pool', callers=[without(declaration, 'source_sha256')])]},
+            {'contracts': [dict(entry, message_length=True, shape='default-panic', capability='default_panic', effect='panic',
+                                calls=declaration, signatures=['fn () noreturn'])]},
             {'contracts': [entry, dict(entry, reason='again')]},
             {'name_contracts': [{'pattern': '(', 'effect': 'observe', 'reason': 'r'}]},
             {'contracts': []},

@@ -3,7 +3,7 @@ import unittest
 
 from checker import AllocatorHandle, CallbackAllocatorHandle, Checker, CorpusCapability, State, Token, Value, aggregate, allocation_provider, clone_state, merge_states, rename_state, state_signature, structured_contract
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE
-from declared_contracts import load_contracts
+from declared_contracts import load_contracts, runtime_signature_parameters
 from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
 
 
@@ -16,22 +16,31 @@ def bound(function: Function, qualified_name: str, signature: str) -> Function:
     contract, = (contract for contract in DECLARED_CONTRACTS
                  if contract.declaration.qualified_name == qualified_name and signature in contract.signatures)
     binding = DefinitionBinding(qualified_name, signature, contract.declaration.declaration_sha256)
-    return dataclasses.replace(function, binding=binding, target=contract.target)
+    body = function.body
+    if not any(node.tag == 'arg' for node in body):
+        body = [*(Instruction(str(index), 'arg', '', [], operands=(), result_type=parameter)
+                  for index, parameter in enumerate(runtime_signature_parameters(signature))), *body]
+    return dataclasses.replace(function, _body=body, binding=binding, target=contract.target,
+                               source_digest=contract.declaration.source_sha256 or function.source_digest)
 
 
 def bound_caller(function: Function, qualified_name: str, signature: str) -> Function:
     declaration, = {caller for contract in DECLARED_CONTRACTS for caller in contract.callers
                     if caller.qualified_name == qualified_name}
-    return dataclasses.replace(function, binding=DefinitionBinding(qualified_name, signature, declaration.declaration_sha256))
+    return dataclasses.replace(function, binding=DefinitionBinding(qualified_name, signature, declaration.declaration_sha256),
+                               source_digest=declaration.source_sha256)
 
 
 def identity_changes(function: Function) -> dict[str, Function]:
     binding = function.binding
     signature = binding.signature.replace('fn (', 'fn (u32' if binding.signature.startswith('fn ()') else 'fn (u32, ', 1)
+    extra = Instruction(str(len(function.body)), 'arg', '', [], operands=(), result_type='u8')
     return {
         'declaration_sha256': dataclasses.replace(function, binding=dataclasses.replace(binding, declaration_sha256='f' * 64)),
+        'source_digest': dataclasses.replace(function, source_digest='f' * 64),
         'module': dataclasses.replace(function, declaration='root:' + function.declaration.split(':', 1)[1]),
         'signature': dataclasses.replace(function, binding=dataclasses.replace(binding, signature=signature)),
+        'parameters': dataclasses.replace(function, _body=[extra, *function.body]),
         'target': dataclasses.replace(function, target='aarch64-macos.15.0...15.0-none'),
     }
 

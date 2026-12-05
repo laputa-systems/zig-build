@@ -1263,10 +1263,13 @@ class StructuredCheckerTests(unittest.TestCase):
             function = Function(name, [], [], f'dep/stdx:btree/map.zig::@{offset}', 'btree/map.zig')
             if digest is None:
                 return bound(function, f'{tree}.{name}', signature)
-            return dataclasses.replace(function, binding=DefinitionBinding(f'{tree}.{name}', signature, digest),
-                                       target='x86_64-linux.5.10...7.2-musl')
-        for offset, name in ((12844, 'init'), (12997, 'deinit')):
-            self.assertIsNone(structured_contract(method(offset, name, f'fn (*{tree}) void', 'e' * 64), 'void', {}))
+            return Function(name, [], [Instruction('0', 'arg', '', [], operands=(), result_type='*' + tree)],
+                            function.declaration, function.source_file,
+                            '46b10944b6b7616c8b824fad7b87b66cb09cbc446d7846ba4a65756daedab8ce',
+                            binding=DefinitionBinding(f'{tree}.{name}', signature, digest), target='x86_64-linux.5.10...7.2-musl')
+        for offset, name, digest in ((12844, 'lockPointers', 'eedefb061571089e62a381e4f297e4dcff6232b891b5596bfcb8074f62e266fd'),
+                                     (12997, 'unlockPointers', 'f5b6002642e9bf59f13484f689e7ea53f9eec1cd42680a101042663dfbee6313')):
+            self.assertIsNone(structured_contract(method(offset, name, f'fn (*{tree}) void', digest), 'void', {}))
         for offset, name, signature, effect in bindings:
             function = method(offset, name, signature)
             result = signature_result(signature)
@@ -1303,7 +1306,7 @@ class StructuredCheckerTests(unittest.TestCase):
         end = Instruction('5', 'unreach', '', [], operands=(), result_type='noreturn')
         wrapper = bound(Function('wrapper', [], [address, optional, call, end], 'std:debug.zig::@8186', 'debug.zig'),
                         "debug.FullPanic((function 'debug.defaultPanic')).corruptSwitch", 'fn () noreturn')
-        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig',
+        handler = Function('handler', [], [], 'std:debug.zig::@20733', 'debug.zig', wrapper.source_digest,
                            binding=DefinitionBinding('debug.defaultPanic', 'fn ([]const u8, ?usize) noreturn',
                                                      '82c610b5b3dde0e4d4cc2fa1cca530b6e1f0a6cf83feb6de4f9c808eacbfab2c'))
         functions = {'handler': [handler]}
@@ -1312,6 +1315,10 @@ class StructuredCheckerTests(unittest.TestCase):
         handler.declaration = 'root:main.zig::@20733'
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
         handler.declaration = 'std:debug.zig::@20733'
+        handler.source_digest = 'f' * 64
+        self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
+        handler.source_digest = wrapper.source_digest
+        self.assertIsNone(structured_contract(dataclasses.replace(wrapper, source_digest='f' * 64), 'noreturn', functions, default_panic=True))
         wrapper.body.insert(2, call)
         self.assertIsNone(structured_contract(wrapper, 'noreturn', functions, default_panic=True))
 
@@ -1340,7 +1347,7 @@ class StructuredCheckerTests(unittest.TestCase):
 
     def test_erased_print_arguments_require_the_empty_tuple(self):
         writer = Function('writer', [], [], 'std:Io/Writer.zig::@28102', 'Io/Writer.zig',
-                          binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
+                          'fe75bdcdb4d8384e03c9e5817da65c033c1c6f6d37c50a9f21667e24e0dca80d', binding=DefinitionBinding('Io.Writer.print', 'fn (*Io.Writer, @TypeOf(.{})) error{WriteFailed}!void',
                                                     '9dbb49362f9e25178f63849b652e61b9b2fab2a1dae0e6e03e8cb96105d4888a'))
         def candidate(argument):
             call = Instruction('0', 'call', '', [], operands=(Operand('function', 'writer'),
@@ -1353,6 +1360,10 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIsNone(structured_contract(candidate(empty), 'void', {}, print_safe=True))
         edited = dataclasses.replace(writer, binding=dataclasses.replace(writer.binding, declaration_sha256='f' * 64))
         self.assertIsNone(structured_contract(candidate(empty), 'void', {'writer': [edited]}, print_safe=True))
+        moved = dataclasses.replace(writer, source_digest='f' * 64)
+        self.assertIsNone(structured_contract(candidate(empty), 'void', {'writer': [moved]}, print_safe=True))
+        self.assertIsNone(structured_contract(dataclasses.replace(candidate(empty), source_digest='f' * 64), 'void',
+                                              {'writer': [writer]}, print_safe=True))
 
     def test_intern_table_contract_checks_both_ends_of_the_call(self):
         table = 'swiss.map.Custom(hash_map.StringContext,[]const u8,u32)'
@@ -1366,7 +1377,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertIsNone(structured_contract(get, '?u32', {}, caller=intern))
         self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True))
         self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True, caller=caller('intern.Pool.deinit')))
-        for key in ('declaration_sha256', 'module'):
+        for key in ('declaration_sha256', 'source_digest', 'module'):
             self.assertIsNone(structured_contract(get, '?u32', {}, intern_pool=True, caller=identity_changes(intern)[key]))
         for changed in identity_changes(get).values():
             self.assertIsNone(structured_contract(changed, '?u32', {}, intern_pool=True, caller=intern))
@@ -1393,7 +1404,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIsNone(structured_contract(callee, result, {}, caller=caller))
                 self.assertIsNone(structured_contract(callee, result, {}, intern_pool=True, caller=other))
                 self.assertIsNone(structured_contract(callee, 'unexpected', {}, intern_pool=True, caller=caller))
-                for key in ('declaration_sha256', 'module'):
+                for key in ('declaration_sha256', 'source_digest', 'module'):
                     self.assertIsNone(structured_contract(callee, result, {}, intern_pool=True, caller=identity_changes(caller)[key]))
                 for changed in identity_changes(callee).values():
                     self.assertIsNone(structured_contract(changed, result, {}, intern_pool=True, caller=caller))

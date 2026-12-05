@@ -31,6 +31,51 @@ def integer_fold(tag: str, result_type: str, *operands: Operand) -> object:
     return state.env['1'].constant
 
 
+ALLOCATOR_SOURCE = SourceLocation('mem/Allocator.zig', 207, 5)
+VTABLE_ALLOC = '*const fn (*anyopaque, usize, mem.Alignment, usize) ?[*]u8'
+VTABLE_RESIZE = '*const fn (*anyopaque, []u8, mem.Alignment, usize, usize) bool'
+VTABLE_REMAP = '*const fn (*anyopaque, []u8, mem.Alignment, usize, usize) ?[*]u8'
+VTABLE_FREE = '*const fn (*anyopaque, []u8, mem.Alignment, usize) void'
+
+
+def allocator_node(index: int, tag: str, result_type: str | None, *operands: Operand, arms=()) -> Instruction:
+    return Instruction(str(index), tag, '', [list(arm) for arm in arms], operands=operands, source=ALLOCATOR_SOURCE,
+                       result_type=result_type)
+
+
+def vtable_call(first: int, field: int, pointer_type: str, result_type: str, *arguments: Operand) -> list[Instruction]:
+    at, ref = allocator_node, lambda index: Operand('ref', str(index))
+    return [at(first, 'alloc', '*mem.Allocator'), at(first + 1, 'store_safe', 'void', ref(first), ref(0)),
+            at(first + 2, 'struct_field_ptr_index_1', '*const *const mem.Allocator.VTable', ref(first)),
+            at(first + 3, 'load', '*const mem.Allocator.VTable', ref(first + 2)),
+            at(first + 4, f'struct_field_ptr_index_{field}', '*const ' + pointer_type, ref(first + 3)),
+            at(first + 5, 'load', pointer_type, ref(first + 4)),
+            at(first + 6, 'struct_field_ptr_index_0', '*const *anyopaque', ref(first)),
+            at(first + 7, 'load', '*anyopaque', ref(first + 6)),
+            at(first + 8, 'call', result_type, ref(first + 5), ref(first + 7), *arguments)]
+
+
+def create_body(pointer_type: str = '*u8', size: int = 1) -> list[Instruction]:
+    at, ref = allocator_node, lambda index: Operand('ref', str(index))
+    result_type = 'error{OutOfMemory}!' + pointer_type
+    return [at(0, 'arg', 'mem.Allocator'),
+            *vtable_call(1, 0, VTABLE_ALLOC, '?[*]u8', Operand('constant', size, 'usize'),
+                         Operand('constant', 0, 'mem.Alignment'), Operand('constant', 0, 'usize')),
+            at(10, 'is_null', 'bool', ref(9)),
+            at(11, 'cond_br', 'noreturn', ref(10), arms=[
+                [at(12, 'ret_safe', 'noreturn', Operand('error_union_error', 'OutOfMemory', result_type))],
+                [at(13, 'optional_payload', '[*]u8', ref(9)), at(14, 'ptr_cast', pointer_type, ref(13)),
+                 at(15, 'wrap_errunion_payload', result_type, ref(14)), at(16, 'ret_safe', 'noreturn', ref(15))]])]
+
+
+def destroy_body(pointer_type: str = '*u8', size: int = 1) -> list[Instruction]:
+    at, ref = allocator_node, lambda index: Operand('ref', str(index))
+    return [at(0, 'arg', 'mem.Allocator'), at(1, 'arg', pointer_type), at(2, 'ptr_cast', '[*]u8', ref(1)),
+            at(3, 'ptr_cast', f'*[{size}]u8', ref(2)), at(4, 'array_to_slice', '[]u8', ref(3)),
+            *vtable_call(5, 3, VTABLE_FREE, 'void', ref(4), Operand('constant', 0, 'mem.Alignment'), Operand('constant', 0, 'usize')),
+            at(14, 'ret_safe', 'noreturn', Operand('constant', None, 'void'))]
+
+
 def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
     context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
     checker = Checker(debug_provider_functions(identity), [], lambda _: '',
@@ -1248,6 +1293,8 @@ class StructuredCheckerTests(unittest.TestCase):
                 record = {operand.kind: value}
                 if isinstance(value, FunctionTable):
                     record = {'function_table': [{'function': field.target, 'type': field.pointer_type} for field in value.fields]}
+                if operand.kind == 'error_union_error':
+                    record = {'error_union': {'error': value}}
                 if operand.type_name is not None:
                     record['type'] = operand.type_name
                 operands.append(record)
@@ -1270,11 +1317,10 @@ class StructuredCheckerTests(unittest.TestCase):
             {'kind': 'func', 'id': ROOT_ID, 'decl': 'root:pair.zig::main', 'file': 'pair.zig',
              'body': [encode(node) for node in body]},
             {'kind': 'func', 'id': CREATE_ID, 'decl': 'std:mem/Allocator.zig::@6009',
-             'file': 'mem/Allocator.zig', 'body': [allocator_arg, unsupported], 'source_digest': ALLOCATOR},
+             'file': 'mem/Allocator.zig', 'body': [encode(node) for node in create_body()], 'source_digest': ALLOCATOR},
             {'kind': 'func', 'id': DESTROY_ID, 'decl': 'std:mem/Allocator.zig::@7141',
-             'file': 'mem/Allocator.zig', 'body': [
-                 allocator_arg, encode(instruction(1, 'arg', result_type=destroy_type)), unsupported,
-             ], 'source_digest': ALLOCATOR},
+             'file': 'mem/Allocator.zig', 'body': [encode(node) for node in destroy_body(destroy_type, {'*u8': 1, '*u16': 2}[destroy_type])],
+             'source_digest': ALLOCATOR},
         ]
         records[1]['body'].insert(1, {
             'index': 14, 'tag': 'store_safe', 'operands': [
@@ -1289,9 +1335,10 @@ class StructuredCheckerTests(unittest.TestCase):
                         'body': [unsupported]})
         for record in records[1:]:
             record['binding'] = None
-        create = bound(Function(CREATE_ID, [], []), 'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8').binding
-        destroy = bound(Function(DESTROY_ID, [], []), 'mem.Allocator.destroy', 'fn (mem.Allocator, *u8) void').binding
-        destroy = dataclasses.replace(destroy, signature=f'fn (mem.Allocator, {destroy_type}) void')
+        create = DefinitionBinding('mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8',
+                                   '5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a')
+        destroy = DefinitionBinding('mem.Allocator.destroy', f'fn (mem.Allocator, {destroy_type}) void',
+                                    'b6f8fd116b3ba5b625ac13a68cfb35b7afa4c496daba81bd588333d778961904')
         for record, binding in ((records[2], create), (records[3], destroy)):
             record['binding'] = {'qualified_name': binding.qualified_name, 'signature': binding.signature,
                                  'declaration_sha256': declaration_digest or binding.declaration_sha256}
@@ -1314,10 +1361,24 @@ class StructuredCheckerTests(unittest.TestCase):
             args = [Instruction(str(i), 'arg', '', [], result_type=parameter, operands=()) for i, parameter in enumerate(parameters)]
             return [bound(Function(str(offset), [], args, f'std:heap/ArenaAllocator.zig::@{offset}', 'heap/ArenaAllocator.zig'),
                           'heap.ArenaAllocator.' + method, f'fn ({", ".join(parameters)}) {result}')]
+        table_type = '*const mem.Allocator.VTable'
+        table = Operand('function_table', FunctionTable(table_type, tuple(
+            FunctionPointer(f'arena.{index}', pointer_type) for index, pointer_type in enumerate((VTABLE_ALLOC, VTABLE_RESIZE, VTABLE_REMAP, VTABLE_FREE)))),
+            table_type)
+        handle_body = [allocator_node(0, 'arg', '*heap.ArenaAllocator'), allocator_node(1, 'ret_ptr', '*mem.Allocator'),
+                       allocator_node(2, 'struct_field_ptr_index_0', '**anyopaque', Operand('ref', '1')),
+                       allocator_node(3, 'ptr_cast', '*anyopaque', Operand('ref', '0')),
+                       allocator_node(4, 'store_safe', 'void', Operand('ref', '2'), Operand('ref', '3')),
+                       allocator_node(5, 'struct_field_ptr_index_1', '*' + table_type, Operand('ref', '1')),
+                       allocator_node(6, 'store_safe', 'void', Operand('ref', '5'), table),
+                       allocator_node(7, 'ret_load', 'noreturn', Operand('ref', '1'))]
         functions = {'init': fn(1294, ('mem.Allocator',), 'init', 'heap.ArenaAllocator'),
-                     'handle': fn(1050, ('*heap.ArenaAllocator',), 'allocator', 'mem.Allocator'),
+                     'handle': [bound(Function('handle', [], handle_body, 'std:heap/ArenaAllocator.zig::@1050', 'heap/ArenaAllocator.zig'),
+                                      'heap.ArenaAllocator.allocator', 'fn (*heap.ArenaAllocator) mem.Allocator')],
                      'deinit': fn(1422, ('heap.ArenaAllocator',), 'deinit', 'void'),
-                     'reset': fn(3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'), 'reset', 'bool')}
+                     'reset': fn(3876, ('*heap.ArenaAllocator', 'heap.ArenaAllocator.ResetMode'), 'reset', 'bool'),
+                     'create': [Function('create', [], create_body(), 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig',
+                                         ALLOCATOR, target='x86_64-linux.5.10...7.2-musl')]}
         def node(number, result):
             return Instruction(str(number), 'call', '', [], operands=(), result_type=result)
         def setup():
@@ -1360,9 +1421,6 @@ class StructuredCheckerTests(unittest.TestCase):
         checker, state, original, copy = setup()
         checker.memory_store(state, copy, checker.memory_load(state, original))
         allocator = checker.call(state, node(3, 'mem.Allocator'), [copy], 'handle', 'frame')[0][1]
-        allocator_args = [Instruction('0', 'arg', '', [], result_type='mem.Allocator', operands=())]
-        checker.functions['create'] = [bound(Function('create', [], allocator_args, 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig'),
-                                             'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8')]
         allocated_state, allocated = checker.call(state, node(4, 'error{OutOfMemory}!*u8'), [allocator], 'create', 'frame')[0]
         allocated_region = next(iter(allocated.tokens)).region
         self.assertEqual(allocated_state.owner[allocated_region], frozenset({'stack:copy'}))
@@ -2329,27 +2387,25 @@ class StructuredCheckerTests(unittest.TestCase):
         unsupported = node(9, 'unparsed', (Operand('unsupported', 'callee body'),))
         functions = {
             ROOT_ID: [Function(ROOT_ID, [], body, 'root:helper.zig::take', 'helper.zig')],
-            CREATE_ID: [bound(Function(CREATE_ID, [], [node(0, 'arg', result_type='mem.Allocator'), unsupported],
-                                       'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig'),
-                              'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8')],
-            DESTROY_ID: [bound(Function(DESTROY_ID, [], [node(0, 'arg', result_type='mem.Allocator'),
-                                                         node(1, 'arg', result_type='*u8'), unsupported],
-                                        'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig'),
-                               'mem.Allocator.destroy', 'fn (mem.Allocator, *u8) void')],
+            CREATE_ID: [Function(CREATE_ID, [], create_body(), 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR,
+                                 target='x86_64-linux.5.10...7.2-musl')],
+            DESTROY_ID: [Function(DESTROY_ID, [], destroy_body(), 'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig', ALLOCATOR,
+                                  target='x86_64-linux.5.10...7.2-musl')],
         }
         return Checker(functions, [], lambda _: '').check(ROOT_ID)
 
     def test_parameter_allocator_frees_through_the_interface_contract(self):
         result = self.check_parameter_allocator((('destroy', 0),))
         self.assertEqual(result['verdict'], 'accepted')
-        self.assertEqual(result['contract_instances'], [DESTROY_ID])
+        self.assertEqual(result['contract_instances'], [])
+        self.assertEqual(result['contracts'], ['std:mem/Allocator.zig::mem.Allocator.VTable'])
         self.assertIn(('free-capable', f'param:{ROOT_ID}:2', (), (f'param:{ROOT_ID}:0',)), result['requirements'])
         self.assertIn(('allocator-interface', f'param:{ROOT_ID}:0', (), ()), result['requirements'])
 
     def test_parameter_allocator_frees_its_own_allocation(self):
         result = self.check_parameter_allocator((('create', 0), ('destroy-new', 0)))
         self.assertEqual(result['verdict'], 'accepted')
-        self.assertEqual(result['contract_instances'], [CREATE_ID, DESTROY_ID])
+        self.assertEqual(result['contracts'], ['std:mem/Allocator.zig::mem.Allocator.VTable'])
         self.assertEqual(result['requirements'], [('allocator-interface', f'param:{ROOT_ID}:0', (), ())])
 
     def test_parameter_allocator_double_free_is_rejected(self):
@@ -2373,7 +2429,7 @@ class StructuredCheckerTests(unittest.TestCase):
             with self.subTest(operations=operations):
                 result = self.check_parameter_allocator(operations)
                 self.assertEqual(result['verdict'], 'unproven')
-                self.assertIn('unsupported:unparsed', result['unproven'])
+                self.assertIn('unproven-allocation-provider', result['unproven'])
 
     def test_parameter_allocator_identity_separates_parameters(self):
         result = self.check_parameter_allocator((('create', 0), ('destroy-new', 1)))
@@ -2387,7 +2443,8 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(stale['violations'], [
             ('R1', (2, 5, 'pair.zig'), (9, 14, 'release.zig', 'inline at pair.zig:10:3-10:11, cleanup', 9, 22), (7, 5, 'pair.zig')),
         ])
-        self.assertEqual(stale['contract_instances'], [CREATE_ID, DESTROY_ID])
+        self.assertEqual(stale['contracts'], ['std:heap/debug_allocator.zig::@14227', 'std:mem/Allocator.zig::mem.Allocator.VTable'])
+        self.assertEqual(stale['contract_instances'], ['1' * 64, '4' * 64])
 
     def test_inline_expansion_applies_teardown_once(self):
         for stale in (False, True):
@@ -2419,17 +2476,17 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(result['verdict'], 'accepted')
         self.assertIn(('live', 'param:root-id:1', (), ()), result['requirements'])
 
-    def test_allocation_requires_the_bound_backing_table_and_source(self):
+    def test_allocation_trusts_the_declaration_defining_the_table_whatever_its_backing(self):
         for result in (self.check_allocation(stale=False, backing_digest='0' * 64),
                        self.check_allocation(stale=False, backing_table='root:other.zig::@406')):
-            self.assertEqual(result['verdict'], 'unproven')
-            self.assertIn('allocator-backing', result['unproven'])
-            self.assertNotIn(CREATE_ID, result['contract_instances'])
+            self.assertEqual(result['verdict'], 'accepted')
+            self.assertEqual(result['contracts'], ['std:heap/debug_allocator.zig::@14227', 'std:mem/Allocator.zig::mem.Allocator.VTable'])
 
-    def test_unreviewed_destroy_specialization_does_not_get_a_contract(self):
+    def test_destroy_of_another_size_leaves_the_allocation_live(self):
         result = self.check_allocation(stale=True, destroy_type='*u16')
         self.assertEqual(result['verdict'], 'unproven')
-        self.assertEqual(result['contract_instances'], [CREATE_ID])
+        self.assertEqual(result['unproven'], ['free-extent'])
+        self.assertEqual(result['violations'], [])
 
     def test_ordered_effects_keep_the_reviewed_backing(self):
         for walked in (False, True):
@@ -2439,7 +2496,7 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertEqual(result['unproven'], [])
                 self.assertEqual([violation[0] for violation in result['violations']], ['R2'])
 
-    def test_unreviewed_declaration_does_not_get_a_contract(self):
+    def test_wrappers_are_interpreted_whatever_their_declaration_digest(self):
         result = self.check_allocation(stale=False, declaration_digest='f' * 64)
-        self.assertEqual(result['verdict'], 'unproven')
-        self.assertEqual(result['contract_instances'], [])
+        self.assertEqual(result['verdict'], 'accepted')
+        self.assertEqual(result['contract_instances'], ['1' * 64, '4' * 64])

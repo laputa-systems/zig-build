@@ -73,34 +73,6 @@
     {
       "declaration": {
         "source": "std:mem/Allocator.zig",
-        "qualified_name": "mem.Allocator.create",
-        "declaration_sha256": "5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a",
-        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator) error{OutOfMemory}!*u8"
-      ],
-      "effect": "allocate-one",
-      "reason": "reviewed allocator vtable allocation for u8"
-    },
-    {
-      "declaration": {
-        "source": "std:mem/Allocator.zig",
-        "qualified_name": "mem.Allocator.destroy",
-        "declaration_sha256": "b6f8fd116b3ba5b625ac13a68cfb35b7afa4c496daba81bd588333d778961904",
-        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "signatures": [
-        "fn (mem.Allocator, *u8) void"
-      ],
-      "effect": "free-one",
-      "reason": "reviewed allocator vtable destruction for u8"
-    },
-    {
-      "declaration": {
-        "source": "std:mem/Allocator.zig",
         "qualified_name": "mem.Allocator.alloc",
         "declaration_sha256": "4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66",
         "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"

@@ -30,8 +30,6 @@ INTERN_CALLER = ('dep/stdx:intern.zig::@2599', 'intern.Pool.intern',
                  '375f688974ef2a67a87068ea1e0c82dff7edbfb54e94ff8694a608acc507a311',
                  '2cd20fe3cd195aea3c9a34ee474a8f49112de9ab2118b6a50ff5ac5c2ff311eb')
 FAMILIES = (
-    ('allocator', 'std:mem/Allocator.zig::@6009', 'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8',
-     '5449641ac9c4dec6cfa1c53d8ce5dc781825049491a583c74c8f36d3d1e5ee0a', ALLOCATOR, 'allocate-one', {}, None),
     ('byte-slice', 'std:mem/Allocator.zig::@7994', 'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8',
      '4e4eed72af22ff708b2c828103c055b985105d8eb74ef2c3c56ced91ee8eae66', ALLOCATOR, 'allocate-byte-slice', {}, None),
     ('arena', 'std:heap/ArenaAllocator.zig::@1294', 'heap.ArenaAllocator.init', 'fn (mem.Allocator) heap.ArenaAllocator',

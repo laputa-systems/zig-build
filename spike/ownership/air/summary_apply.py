@@ -23,7 +23,6 @@ class InProgress:
 IN_PROGRESS = InProgress()
 
 type Entry = I.Inferred | I.Opaque | InProgress
-type ArgCell = tuple[str, int]
 
 
 @dataclass

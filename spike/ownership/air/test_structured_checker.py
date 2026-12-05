@@ -2532,6 +2532,68 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.use(state, loaded.fields[1].fields[0])
         self.assertIn('unknown-provenance', checker.unproven)
 
+    def test_field_left_out_of_an_undefined_aggregate_stays_uninitialized(self):
+        source = SourceLocation('pair.zig', 1, 1)
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), source=source, result_type=result_type)
+        def read_right(written: tuple[int, ...], whole: Operand) -> tuple[Value, Checker]:
+            nodes = [node(0, 'alloc', (), '*Pair'), node(1, 'store_safe', (ref(0), whole))]
+            for field in written:
+                nodes += [node(10 + field, f'struct_field_ptr_index_{field}', (ref(0),), '*u8'),
+                          node(20 + field, 'store_safe', (ref(10 + field), Operand('constant', field + 1, 'u8')))]
+            nodes.append(node(30, 'struct_field_ptr_index_1', (ref(0),), '*u8'))
+            checker = Checker({}, [], lambda _: '')
+            state = State()
+            for instruction in nodes:
+                checker.instruction(state, instruction, 'main', 1)
+            loaded = checker.memory_load(state, state.env['30'])
+            checker.use(state, loaded)
+            return loaded, checker
+        undefined = Operand('undefined', None, 'Pair')
+        loaded, checker = read_right((0,), undefined)
+        self.assertEqual(loaded.initialization, 'partial')
+        self.assertTrue(loaded.poison)
+        self.assertIn('unknown-provenance', checker.unproven)
+        loaded, checker = read_right((0, 1), undefined)
+        self.assertEqual((loaded.constant, loaded.initialization, loaded.poison), (2, 'definite', False))
+        self.assertEqual(checker.unproven, set())
+        loaded, checker = read_right((), undefined)
+        self.assertEqual(loaded.initialization, 'partial')
+        self.assertIn('unknown-provenance', checker.unproven)
+        known = Operand('aggregate', (Operand('constant', 5, 'u8'), Operand('constant', 6, 'u8')), 'Pair')
+        loaded, checker = read_right((0,), known)
+        self.assertEqual((loaded.constant, loaded.initialization), (6, 'definite'))
+        self.assertEqual(checker.unproven, set())
+
+    def test_callee_local_stored_in_caller_memory_is_a_stack_escape(self):
+        ref = lambda index: Operand('ref', str(index))
+        def node(index, tag, operands=(), result_type=None, line=1):
+            return Instruction(str(index), tag, '', [], operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('frame.zig', line, index + 1))
+        def check(setter: list[Instruction]) -> dict:
+            set_fn = Function('set', [], setter, 'root:frame.zig::set', 'frame.zig')
+            main = Function('main', [], [
+                node(0, 'alloc', (), '*u8', line=10), node(1, 'store_safe', (ref(0), Operand('constant', 0, 'u8')), line=10),
+                node(2, 'alloc', (), '*Context', line=11), node(3, 'struct_field_ptr_index_0', (ref(2),), '**u8', line=11),
+                node(4, 'store_safe', (ref(3), ref(0)), line=11),
+                node(5, 'call', (Operand('function', 'set'), ref(2), ref(0)), 'void', line=12),
+                node(6, 'struct_field_ptr_index_0', (ref(2),), '**u8', line=13), node(7, 'load', (ref(6),), '*u8', line=13),
+                node(8, 'load', (ref(7),), 'u8', line=13), node(9, 'ret_safe', (Operand('constant', None, 'void'),), line=14)],
+                'root:frame.zig::main', 'frame.zig')
+            return Checker({'set': [set_fn], 'main': [main]}, [], lambda _: '').check('main')
+        prefix = [node(0, 'arg', (), '*Context', line=2), node(1, 'arg', (), '*u8', line=2),
+                  node(2, 'alloc', (), '*u8', line=3), node(3, 'store_safe', (ref(2), Operand('constant', 7, 'u8')), line=3),
+                  node(4, 'struct_field_ptr_index_0', (ref(0),), '**u8', line=4)]
+        ret = node(9, 'ret_safe', (Operand('constant', None, 'void'),), line=5)
+        escaping = check(prefix + [node(5, 'store_safe', (ref(4), ref(2)), line=4), ret])
+        self.assertEqual(escaping['verdict'], 'rejected')
+        self.assertEqual(escaping['violations'], [('R3', (3, 3, 'frame.zig'), (5, 10, 'frame.zig'), (5, 10, 'frame.zig'))])
+        self.assertEqual(check(prefix + [node(5, 'store_safe', (ref(4), ref(1)), line=4), ret])['verdict'], 'accepted')
+        restored = check(prefix + [node(5, 'store_safe', (ref(4), ref(2)), line=4),
+                                   node(6, 'store_safe', (ref(4), ref(1)), line=4), ret])
+        self.assertEqual(restored['verdict'], 'accepted')
+
     def test_error_union_literal_preserves_exit_and_payload_provenance(self):
         checker = Checker({}, [], lambda _: '')
         state = State()

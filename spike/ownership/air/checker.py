@@ -3595,7 +3595,7 @@ class Checker:
                 if token.region.startswith('stack:' + frame + ':'):
                     self.violation(state, 'R3', token.borrow, state.loc, state.loc)
             for (region, _), value in state.memory.items():
-                if region.startswith(('global:', 'param:')):
+                if region.startswith(('global:', 'param:')) or outlives_frame(state, region, frame):
                     for token in value.tokens:
                         if token.region.startswith('stack:' + frame + ':'):
                             self.violation(state, 'R3', token.borrow, state.loc, state.loc)
@@ -4424,10 +4424,27 @@ def read_cell(memory: Memory, region: str, path: Path) -> Value:
                if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path
                and key[1][len(path)][0] == 'field' and isinstance(key[1][len(path)][1], int)}
     if not indices:
-        return Value()
+        return covering_content(memory, region, path)
     fields = tuple(read_cell(memory, region, path + (('field', i),)) if i in indices else Value(poison=True)
                    for i in range(max(indices) + 1))
     return aggregate(fields)
+
+
+def covering_content(memory: Memory, region: str, path: Path) -> Value:
+    """What the nearest stored ancestor of an unwritten path says about it.
+
+    A store of a whole value (for example `undefined`) and later stores to some of its fields
+    leave the other fields without a cell. Their bytes are still the ancestor's, so a value that
+    may be uninitialized there stays so; an ancestor with field values is resolved by read_cell.
+    """
+    for depth in range(len(path) - 1, -1, -1):
+        ancestor = memory.get((region, path[:depth]))
+        if ancestor is None:
+            continue
+        if ancestor.initialization == 'partial':
+            return Value(ancestor.tokens, poison=True, initialization='partial')
+        return Value()
+    return Value()
 
 
 def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_type: str | None = None):
@@ -4601,6 +4618,12 @@ def collect_unreachable_stack(state: State, pending: Value) -> None:
     state.byte_regions.difference_update(unreachable)
     state.uncertain.difference_update(unreachable)
     state.suspended = {token: at for token, at in state.suspended.items() if token.region not in unreachable}
+
+
+def outlives_frame(state: State, region: str, frame: str) -> bool:
+    """A live stack region of a caller frame: storage that a callee interpreted in its caller's state can reach and that outlives the callee's return."""
+    return (state.kind.get(region) == 'stack' and not region.startswith(frame_stack(frame))
+            and (region not in state.status or region in state.uncertain))
 
 
 def discard_frame(memory: Memory, frame: str):

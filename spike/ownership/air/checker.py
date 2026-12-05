@@ -155,6 +155,11 @@ class UnionPayload:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class EmptySlicePointer:
+    pointer_type: str
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class NamedUnionTag:
     tag_type: str
     number: int | None
@@ -169,7 +174,7 @@ class ActiveUnionField:
     capture: tuple[str, str, str] | None = None
 
 
-type Constant = NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
+type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
 
 
 @dataclasses.dataclass
@@ -961,6 +966,8 @@ class Checker:
                     self.unknown('unresolved-ssa-reference')
                     return Value(poison=True)
                 value = state.env[operand.value]
+                if isinstance(value.constant, EmptySlicePointer):
+                    return Value(poison=True)
                 if isinstance(value.constant, NamedUnionTag):
                     return dataclasses.replace(value, constant=value.constant.number)
                 return value
@@ -1466,6 +1473,42 @@ class Checker:
         if pointer_type(result_type) and not value.tokens and value.length != 'zero':
             value.poison = True
         return value
+
+    def loaded_empty_slice_pointer(self, state: State, node: Instruction, address: Value,
+                                   origin: tuple[str, Path]) -> bool:
+        if not self.active or not node.operands or not node.result_type:
+            return False
+        region, path = origin
+        if (address.poison or address.initialization != 'definite' or len(address.tokens) != 1
+                or state.kind.get(region) != 'stack' or region.endswith(SUMMARY)
+                or region in state.status or region in state.uncertain or path[-1:] != (('slice', 'ptr'),)
+                or any(step != 'field' for step, _ in path[:-1])):
+            return False
+        source = self.dispatch.body(self.active[-1]).source(node)
+        if (source is None or source.tag != 'ptr_slice_ptr_ptr' or not source.operands
+                or source.result_type != '*const ' + node.result_type
+                or self.source_type(source.operands[0]) != '*const []' + node.result_type[3:]):
+            return False
+        descriptor = path[:-1]
+        parent = state.memory.get((region, descriptor))
+        if (parent is None or parent.length != 'zero' or parent.initialization != 'definite'
+                or parent.poison or parent.tokens or parent.fields):
+            return False
+        return not any(owner == region and any(step != 'field' for step, _ in location)
+                       for owner, location in state.memory)
+
+    def empty_slice_pointer(self, state: State, node: Instruction) -> EmptySlicePointer | None:
+        if not self.active or not node.operands:
+            return None
+        source = self.dispatch.body(self.active[-1]).source(node)
+        if source is None or source.tag not in ('ptr_add', 'load'):
+            return None
+        value = state.env.get(source.number)
+        if (value is not None and value.poison and value.initialization == 'definite'
+                and not value.tokens and isinstance(value.constant, EmptySlicePointer)
+                and value.constant.pointer_type == source.result_type):
+            return value.constant
+        return None
 
     def conditional_pointer_return(self, state: State, node: Instruction) -> bool:
         if state.callers or node.operands is None or len(node.operands) != 1 or not self.active:
@@ -2844,6 +2887,9 @@ class Checker:
         elif tag == 'load':
             callback = self.dispatch.callback(self.active, self.call_sites, node)
             out = Value(constant=callback) if callback else self.typed_load(state, get(1), operands[0])
+            if (out.poison and out.origin and not out.tokens and node.result_type in ('[*]u8', '[*]const u8')
+                    and self.loaded_empty_slice_pointer(state, node, get(1), out.origin)):
+                out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
         elif tag == 'wrap_errunion_err':
             out = dataclasses.replace(get(len(operands) - 1), exit_kind='error') if operands else Value(exit_kind='error')
         elif tag == 'unwrap_errunion_err':
@@ -3257,12 +3303,26 @@ class Checker:
             else:
                 view = dataclasses.replace(view, length=size.constant)
             out = Value(out.tokens, poison=out.poison, length=length, constant=view)
+            if (length == 'zero' and out.poison and node.result_type in ('[]u8', '[]const u8')
+                    and node.operands and len(node.operands) == 2 and self.source_type(node.operands[1]) == 'usize'
+                    and not size.tokens and not size.fields):
+                pointer = self.empty_slice_pointer(state, node)
+                if pointer and pointer.pointer_type == '[*]' + node.result_type[2:]:
+                    out = Value(length='zero')
             if byte_type(operands[0]):
                 for token in out.tokens:
                     state.byte_regions.add(token.region)
         elif tag in ('ptr_add', 'ptr_sub'):
             base = get(1)
             out = Value(frozenset(element(t) for t in base.tokens), poison=base.poison)
+            if tag == 'ptr_add' and base.poison and node.operands and len(node.operands) == 2:
+                index = get(2)
+                if (type(index.constant) is int and index.constant == 0 and not index.poison
+                        and index.initialization == 'definite' and not index.tokens and not index.fields
+                        and self.source_type(node.operands[1]) == 'usize'):
+                    pointer = self.empty_slice_pointer(state, node)
+                    if pointer and pointer.pointer_type == node.result_type:
+                        out = Value(poison=True, constant=pointer)
             if tag == 'ptr_add' and isinstance(base.constant, WordRange) and node.result_type in ('[*]u16', '[*]const u16'):
                 index = get(2)
                 view = base.constant

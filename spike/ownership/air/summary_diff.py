@@ -67,7 +67,7 @@ def structured_bundle(bundle: Path, manifest: dict) -> Bundle:
     inventory = structured_corpus.fixture_inventory(inventory_paths, inventory_root)
     if inventory != manifest['source_inventory_sha256']:
         raise BundleError(f'{bundle}: {kind} sources changed since capture')
-    print_safe = inventory == reviewed_inventory
+    reviewed = inventory == reviewed_inventory
     exports = []
     for entry in sorted(manifest['exports'], key=lambda entry: (entry['case'], entry['strip'])):
         source = inventory_root / (entry['case'] + '.zig')
@@ -76,7 +76,7 @@ def structured_bundle(bundle: Path, manifest: dict) -> Bundle:
         compressed = bundle / export_name(entry['export_sha256'])
         if not compressed.is_file():
             raise BundleError(f'{bundle}: missing export for {entry["case"]} strip={entry["strip"]}: {compressed.name}')
-        capability = structured_corpus.corpus_capability(entry['export_sha256'], kind, entry['case'], entry['modules'], print_safe)
+        capability = structured_corpus.corpus_capability(entry['export_sha256'], kind, entry['case'], entry['modules'], reviewed)
         exports.append(Export(f'{entry["case"]} strip={entry["strip"]}', entry['export_sha256'], compressed, True, None,
                               source, kind == 'clients', None if capability is None else dataclasses.asdict(capability)))
     return Bundle(f'structured-{kind}', structured_corpus.BUDGET, exports,

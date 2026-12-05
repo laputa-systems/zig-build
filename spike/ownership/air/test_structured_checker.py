@@ -1530,7 +1530,7 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual([(len(result.tokens), result.poison) for _, result in out], [(0, False)])
         self.assertEqual(state.memory[('node', (('field', 1),))], Value(constant=3))
 
-    def test_safety_wrappers_are_interpreted_down_to_the_default_panic_boundary(self):
+    def test_safety_wrappers_are_interpreted_down_to_the_panic_handler_boundary(self):
         address = Instruction('2', 'ret_addr', '', [], operands=(), result_type='usize')
         optional = Instruction('3', 'wrap_optional', '', [], operands=(Operand('ref', '2'),), result_type='?usize')
         call = Instruction('4', 'call', '', [], operands=(Operand('function', 'handler'),

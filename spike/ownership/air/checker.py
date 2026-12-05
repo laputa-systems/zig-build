@@ -35,8 +35,6 @@ REGION_LIMIT = 4096
 class CorpusCapability:
     export_digest: str
     sqlite: bool = False
-    print_safe: bool = False
-    default_panic: bool = False
     reviewed_fixtures: bool = False
     intern_pool: bool = False
 
@@ -577,9 +575,8 @@ def counted_iterations(node: Instruction, state: State) -> int | None:
     return max(0, bound.value - initial.constant) + 1
 
 
-def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, print_safe: bool = False, default_panic: bool = False, reviewed_fixtures: bool = False, intern_pool: bool = False, caller: Function | None = None, call_site: CallSite | None = None) -> tuple[str, str, str] | None:
-    enabled = (('sqlite', sqlite), ('print_safe', print_safe), ('default_panic', default_panic),
-               ('reviewed_fixtures', reviewed_fixtures), ('intern_pool', intern_pool))
+def structured_contract(function: Function, result_type: str | None, functions: dict[str, list[Function]], *, sqlite: bool = False, reviewed_fixtures: bool = False, intern_pool: bool = False, caller: Function | None = None, call_site: CallSite | None = None) -> tuple[str, str, str] | None:
+    enabled = (('sqlite', sqlite), ('reviewed_fixtures', reviewed_fixtures), ('intern_pool', intern_pool))
     return DECLARED.bind(function, result_type, functions, frozenset(name for name, flag in enabled if flag),
                          caller=caller, call=call_site)
 
@@ -2403,9 +2400,7 @@ class Checker:
             callers = self.functions.get(self.active[-1], []) if self.active and len(parameters) == len(args) else []
             contract = structured_contract(
                 callee, node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite,
-                print_safe=self.corpus is not None and self.corpus.print_safe,
                 reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures,
-                default_panic=self.corpus is not None and self.corpus.default_panic,
                 intern_pool=self.corpus is not None and self.corpus.intern_pool,
                 caller=callers[0] if callers else None,
                 call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
@@ -2851,7 +2846,7 @@ class Checker:
                 else:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
-                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, print_safe=self.corpus is not None and self.corpus.print_safe, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
+                    contract = structured_contract(entries[0], node.result_type, self.functions, sqlite=self.corpus is not None and self.corpus.sqlite, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
                 if contract and contract[1] == 'free-byte-slice':
                     return None
                 if contract and contract[1] in ('free-one', 'free-many'):

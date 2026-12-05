@@ -208,7 +208,7 @@ class DeclaredContractTests(unittest.TestCase):
             [dict(plain, effect='observe'), *names],
             [without(sqlite, 'capability')],
             [dict(plain, capability='sqlite')],
-            [dict(plain, capability='print_safe')],
+            [dict(plain, capability='reviewed_fixtures')],
         )
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'names.json'

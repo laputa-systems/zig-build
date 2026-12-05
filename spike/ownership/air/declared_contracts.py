@@ -23,7 +23,7 @@ EFFECTS = frozenset((
     'sqlite-open', 'sqlite-prepare', 'sqlite-close', 'sqlite-step', 'sqlite-reset', 'sqlite-finalize',
     'sqlite-parameter-name', 'sqlite-column',
 ))
-CAPABILITIES = frozenset(('sqlite', 'print_safe', 'default_panic', 'reviewed_fixtures', 'intern_pool'))
+CAPABILITIES = frozenset(('sqlite', 'reviewed_fixtures', 'intern_pool'))
 
 
 class InvalidContract(ValueError):

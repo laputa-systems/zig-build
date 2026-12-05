@@ -174,7 +174,13 @@ class ActiveUnionField:
     capture: tuple[str, str, str] | None = None
 
 
-type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | None
+@dataclasses.dataclass(frozen=True, order=True)
+class PointerOrder:
+    left: str
+    right: str
+
+
+type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -984,6 +990,50 @@ class Checker:
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
             return Value(constant=(constants[0] == constants[1]) == (tag == 'cmp_eq'))
         return Value()
+
+    def copy_alias_pattern(self, check: Instruction) -> tuple[Instruction, Instruction] | None:
+        if check.tag != 'bit_or':
+            return None
+        body = self.dispatch.body(self.active[-1])
+        compares = (body.source(check, 0), body.source(check, 1))
+        if any(compare is None or compare.tag != 'cmp_gte' for compare in compares):
+            return None
+        first, second = compares
+        bounds = (body.source(first, 1), body.source(second, 1))
+        if any(bound is None or bound.tag != 'ptr_add' or len(bound.operands) != 2 for bound in bounds):
+            return None
+        if (bounds[0].operands[0] != second.operands[0] or bounds[1].operands[0] != first.operands[0]
+                or bounds[0].operands[1] != bounds[1].operands[1]):
+            return None
+        return first, second
+
+    def copy_alias_check(self, state: State, node: Instruction, out: Value, frame: str) -> Value:
+        if not self.active or node.operands is None:
+            return out
+        if node.tag == 'cmp_gte':
+            users = self.dispatch.body(self.active[-1]).uses[node.number]
+            if len(users) != 1 or self.copy_alias_pattern(users[0][0]) is None:
+                return out
+            sides = [self.value(state, operand) for operand in node.operands]
+            if all(len(side.tokens) == 1 and not side.poison and side.initialization == 'definite' for side in sides):
+                return Value(constant=PointerOrder(*(next(iter(side.tokens)).region for side in sides)))
+            return out
+        pattern = self.copy_alias_pattern(node)
+        if pattern is None:
+            return out
+        first, second = (state.env.get(compare.number, Value()).constant for compare in pattern)
+        if not isinstance(first, PointerOrder) or not isinstance(second, PointerOrder):
+            return out
+        regions = (first.left, first.right)
+        if (first.left.rsplit('#', 1)[0] == first.right.rsplit('#', 1)[0]
+                or any(state.kind.get(region) not in ('stack', 'heap') or region.endswith(SUMMARY)
+                       or region in state.status or region in state.uncertain for region in regions)):
+            return out
+        for region in regions:
+            owner = region.removeprefix('stack:').rsplit(':', 1)[0]
+            if state.kind[region] == 'stack' and owner != frame and not frame.startswith(owner + '/'):
+                return out
+        return Value(constant=True)
 
     def integer_operand(self, operand: InputOperand, number: int) -> bool:
         name = self.source_type(operand)
@@ -3539,6 +3589,8 @@ class Checker:
                             out = Value(constant=left - right)
         elif tag in SCALAR_TAGS:
             out = self.scalar(state, tag, operands, node.result_type)
+            if tag in ('cmp_gte', 'bit_or'):
+                out = self.copy_alias_check(state, node, out, frame)
         else:
             self.unknown('unsupported:' + tag)
             out.poison = True

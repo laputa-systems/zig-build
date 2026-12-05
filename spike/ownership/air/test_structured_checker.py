@@ -829,6 +829,75 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(math_mul(5, 2**62), (True, 2**62))
         self.assertEqual(math_mul(24, 16), (False, 384))
 
+    def test_memcpy_alias_check_folds_only_for_two_distinct_live_allocations(self):
+        # Sema.zirMemcpy (Zig 0.17.1 src/Sema.zig:24871-24878) guards @memcpy with
+        # bit_or(cmp_gte(dest, src + len), cmp_gte(src, dest + len)) before calling panic.memcpyAlias.
+        def check(dest, source, *, kinds=None, status=(), uncertain=(), first_base='2', second_base='1',
+                  second_length=None, first_bound='ptr_add', first_compare='cmp_gte', user='bit_or', extra_use=False,
+                  frame='copy'):
+            length = Operand('constant', 4, 'usize')
+            def node(number, tag, result_type, *operands):
+                return Instruction(str(number), tag, '', [], operands=operands, result_type=result_type)
+            body = [node(0, 'arg', '[*]u32'), node(1, 'arg', '[*]u32'), node(2, 'arg', '[*]const u32'),
+                    node(3, first_bound, '[*]const u32', Operand('ref', first_base), length),
+                    node(4, 'ptr_add', '[*]u32', Operand('ref', second_base), second_length or length),
+                    node(5, first_compare, 'bool', Operand('ref', '1'), Operand('ref', '3')),
+                    node(6, 'cmp_gte', 'bool', Operand('ref', '2'), Operand('ref', '4')),
+                    node(7, user, 'bool', Operand('ref', '5'), Operand('ref', '6'))]
+            if extra_use:
+                body.append(node(8, 'bool_not', 'bool', Operand('ref', '6')))
+            checker = Checker({'copy': [Function('copy', [], body)]}, [], lambda _: '')
+            checker.active = ['copy']
+            state = State(env={'0': pointer('heap:copy:c#1'), '1': dest, '2': source},
+                          kind=kinds if kinds is not None else {'stack:copy:a#1': 'stack', 'heap:copy:b#1': 'heap',
+                                                                'heap:copy:c#1': 'heap'},
+                          status={region: (1, 1) for region in status}, uncertain=set(uncertain))
+            for instruction in body[3:]:
+                checker.instruction(state, instruction, frame, 1)
+            witnesses = [type(state.env[ref].constant).__name__ for ref in ('5', '6')]
+            return state.env['7'].constant, witnesses
+
+        def pointer(*regions, path=(), **fields):
+            return Value(frozenset(Token(region, path, (1, 1)) for region in regions), **fields)
+
+        dest, source = pointer('stack:copy:a#1'), pointer('heap:copy:b#1')
+        self.assertEqual(check(dest, source), (True, ['PointerOrder', 'PointerOrder']))
+        self.assertIs(check(source, dest)[0], True)
+        self.assertIs(check(dest, pointer('stack:copy:d#2'), kinds={'stack:copy:a#1': 'stack', 'stack:copy:d#2': 'stack'})[0], True)
+        self.assertIs(check(dest, pointer('stack:copy/3:d#1'), kinds={'stack:copy:a#1': 'stack', 'stack:copy/3:d#1': 'stack'},
+                            frame='copy/3')[0], True)
+        for label, arguments, options in (
+            ('same region', (dest, pointer('stack:copy:a#1', path=(('elem', 8),))), {}),
+            ('summary region', (pointer('stack:copy:a#0'), source), {'kinds': {'stack:copy:a#0': 'stack', 'heap:copy:b#1': 'heap'}}),
+            ('two destination tokens', (pointer('stack:copy:a#1', 'heap:copy:c#1'), source), {}),
+            ('two source tokens', (dest, pointer('heap:copy:b#1', 'heap:copy:c#1')), {}),
+            ('poisoned destination', (pointer('stack:copy:a#1', poison=True), source), {}),
+            ('poisoned source', (dest, pointer('heap:copy:b#1', poison=True)), {}),
+            ('partially initialized source', (dest, pointer('heap:copy:b#1', initialization='partial')), {}),
+            ('partially initialized destination', (pointer('stack:copy:a#1', initialization='partial'), source), {}),
+            ('unknown destination provenance', (Value(), source), {}),
+            ('unknown source provenance', (dest, Value()), {}),
+            ('freed source', (dest, source), {'status': ('heap:copy:b#1',)}),
+            ('possibly freed without a recorded free', (dest, source), {'uncertain': ('heap:copy:b#1',)}),
+            ('caller-provided source', (dest, pointer('param:copy:2')), {'kinds': {'stack:copy:a#1': 'stack', 'param:copy:2': 'param'}}),
+            ('global source', (dest, pointer('global:table')), {'kinds': {'stack:copy:a#1': 'stack', 'global:table': 'global'}}),
+            ('unrecorded region', (dest, source), {'kinds': {'stack:copy:a#1': 'stack'}}),
+            ('different lengths', (dest, source), {'second_length': Operand('constant', 5, 'usize')}),
+            ('first bound built from a third pointer', (dest, source), {'first_base': '0'}),
+            ('earlier generation of the same stack slot', (dest, pointer('stack:copy:a#2')), {'kinds': {'stack:copy:a#1': 'stack', 'stack:copy:a#2': 'stack'}}),
+            ('stack slot of an exited frame', (pointer('stack:copy/9:e#1'), source), {'kinds': {'stack:copy/9:e#1': 'stack', 'heap:copy:b#1': 'heap'}}),
+            ('stack slot of a sibling frame', (dest, pointer('stack:cop:e#1')), {'kinds': {'stack:copy:a#1': 'stack', 'stack:cop:e#1': 'stack'}}),
+            ('second bound built from the source', (dest, source), {'second_base': '2'}),
+            ('bound below the source', (dest, source), {'first_bound': 'ptr_sub'}),
+        ):
+            with self.subTest(label):
+                self.assertIsNone(check(*arguments, **options)[0])
+        for label, options, witnesses in (('strict comparison', {'first_compare': 'cmp_gt'}, ['NoneType', 'NoneType']),
+                                          ('conjunction', {'user': 'bit_and'}, ['NoneType', 'NoneType']),
+                                          ('comparison with another user', {'extra_use': True}, ['PointerOrder', 'NoneType'])):
+            with self.subTest(label):
+                self.assertEqual(check(dest, source, **options), (None, witnesses))
+
     def test_region_budget_counts_stack_slots_that_can_still_be_reached(self):
         from checker import Frame
         checker = Checker({}, [], lambda _: '')

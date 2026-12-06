@@ -579,6 +579,18 @@ class StructuredCheckerTests(unittest.TestCase):
         checker, state = run(Value(frozenset({Token('heap:data', (), (2, 1))}), length=1), load)
         self.assertEqual({violation[0] for violation in checker.violations}, {'R1'})
 
+    def test_empty_slice_pointer_survives_a_cast_between_many_pointers(self):
+        source = SourceLocation('empty.zig', 1, 1)
+        for result_type, kept in (('[*]u32', True), ('[*]const u32', True), ('*u32', False), ('[*]align(1) u32', False)):
+            with self.subTest(result_type=result_type):
+                checker = Checker({}, [], lambda _: '')
+                state = State()
+                state.env['0'] = Value(poison=True, constant=EmptySlicePointer('[*]u8'))
+                checker.instruction(state, Instruction('1', 'ptr_cast', '', [], operands=(Operand('ref', '0'),),
+                                                       result_type=result_type, source=source), 'root', 1)
+                self.assertEqual(state.env['1'].constant == EmptySlicePointer(result_type), kept)
+                self.assertTrue(state.env['1'].poison)
+
     def test_pointer_plus_zero_keeps_the_allocation_base(self):
         source = SourceLocation('base.zig', 1, 1)
         handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}))
@@ -1047,6 +1059,16 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(integer_fold('div_trunc', 'i8', *typed_integers('i8', -127, -1)), 127)
         self.assertEqual(integer_fold('rem', 'i8', *typed_integers('i8', -7, 2)), -1)
         self.assertIsNone(integer_fold('div_trunc', 'u8', *typed_integers('u8', 512, 2)))
+
+    def test_unsigned_division_folds_and_inexact_exact_division_has_no_value(self):
+        # Zig langref "@divExact": a remainder is illegal behavior, so the quotient is not a known value.
+        for tag, numerator, denominator, expected in (
+            ('div_exact', 24, 8, 3), ('div_exact', 25, 8, None), ('div_floor', 25, 8, 3),
+            ('div_trunc', 25, 8, 3), ('rem', 25, 8, 1), ('mod', 24, 8, 0),
+        ):
+            with self.subTest(tag=tag, numerator=numerator, denominator=denominator):
+                self.assertEqual(integer_fold(tag, 'usize', *typed_integers('usize', numerator, denominator)), expected)
+        self.assertIsNone(integer_fold('div_exact', 'usize', *typed_integers('usize', 24, 0)))
 
     def test_saturating_arithmetic_clamps_to_the_result_type(self):
         # Zig langref "Saturating Arithmetic": +| and -| clamp to the result type's minimum and maximum.

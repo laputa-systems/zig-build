@@ -172,6 +172,11 @@ class IntegerAddress:
     address: int
 
 
+def many_pointer_type(name: str | None) -> bool:
+    """A plain many-item pointer type, `[*]T` or `[*]const T`, without alignment, sentinel or address space."""
+    return name is not None and name.startswith('[*]') and not name.startswith(('[*]align(', '[*]const align(', '[*]addrspace('))
+
+
 def integer_address(operand: InputOperand) -> IntegerAddress | None:
     if (isinstance(operand, Operand) and operand.kind == 'pointer' and isinstance(operand.value, ConstantPointer)
             and operand.value.base == 'integer' and operand.value.target is None and operand.value.index is None
@@ -998,6 +1003,15 @@ class Checker:
             return Value(constant=known if tag == 'is_non_null' else not known)
         if tag == 'int_from_bool' and constants and isinstance(constants[0], bool):
             return Value(constant=int(constants[0]))
+        if (tag in ('div_trunc', 'div_floor', 'div_exact', 'rem', 'mod') and len(constants) == 2 and integers
+                and constants[1] > 0 and constants[0] >= 0 and result_type is not None and result_type.startswith('u')
+                and all(self.source_type(operand) == result_type for operand in operands)):
+            # Unsigned division and remainder by a positive divisor. Division that is exact by contract has no
+            # value when it leaves a remainder: that is illegal behavior.
+            quotient, remainder = divmod(constants[0], constants[1])
+            if tag == 'div_exact' and remainder:
+                return Value()
+            return Value(constant=remainder if tag in ('rem', 'mod') else quotient)
         if tag in ('div_trunc', 'rem') and len(constants) == 2:
             numerator, denominator = constants
             integer_literals = all(
@@ -1697,7 +1711,7 @@ class Checker:
         if not self.active or not node.operands:
             return None
         source = self.dispatch.body(self.active[-1]).source(node)
-        if source is None or source.tag not in ('ptr_add', 'load'):
+        if source is None or source.tag not in ('ptr_add', 'load', 'ptr_cast'):
             return None
         value = state.env.get(source.number)
         if (value is not None and value.poison and value.initialization == 'definite'
@@ -3326,7 +3340,7 @@ class Checker:
                 out = Value()
             else:
                 out = self.typed_load(state, address, operands[0])
-            if (out.poison and out.origin and not out.tokens and node.result_type in ('[*]u8', '[*]const u8')
+            if (out.poison and out.origin and not out.tokens and many_pointer_type(node.result_type)
                     and self.loaded_empty_slice_pointer(state, node, get(1), out.origin)):
                 out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
         elif tag == 'wrap_errunion_err':
@@ -3370,6 +3384,11 @@ class Checker:
                 out = Value(constant=integer.constant)
         elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
             out = get(len(operands) - 1)
+            raw = state.env.get(operand_ref(operands[-1]) or '')
+            if (tag == 'ptr_cast' and raw is not None and isinstance(raw.constant, EmptySlicePointer) and not raw.tokens
+                    and many_pointer_type(node.result_type)):
+                # The address of an empty slice viewed as other elements is still that address.
+                out = Value(poison=True, constant=EmptySlicePointer(node.result_type))
             if tag == 'bit_cast' and not pointer_type(operands[0]):
                 integer = out
                 out = Value()
@@ -3779,7 +3798,8 @@ class Checker:
             out = Value(out.tokens, poison=out.poison, length=length, constant=view)
             if address is not None:
                 out = Value(length='zero') if length == 'zero' else Value(poison=True)
-            if (length == 'zero' and out.poison and node.result_type in ('[]u8', '[]const u8')
+            if (length == 'zero' and out.poison and node.result_type is not None and many_pointer_type('[*]' + node.result_type[2:])
+                    and node.result_type.startswith('[]')
                     and node.operands and len(node.operands) == 2 and self.source_type(node.operands[1]) == 'usize'
                     and not size.tokens and not size.fields):
                 pointer = self.empty_slice_pointer(state, node)

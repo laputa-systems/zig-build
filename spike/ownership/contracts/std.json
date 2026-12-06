@@ -85,18 +85,6 @@
     },
     {
       "declaration": {
-        "source": "std:mem/Allocator.zig",
-        "qualified_name": "mem.Allocator.free",
-        "declaration_sha256": "2984dfabadd305e844c82af90e1534c71f4beced3bee5619d3b6666215fc46ad",
-        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "every_instance": true,
-      "effect": "free-slice",
-      "reason": "frees a whole allocation of the slice's child type; its body reaches the interface only through mem.Alignment.fromByteUnits and the allocator's table, which would add both to every client's trust"
-    },
-    {
-      "declaration": {
         "source": "std:heap/ArenaAllocator.zig",
         "qualified_name": "heap.ArenaAllocator.allocator",
         "declaration_sha256": "4618beaf25704287e9d8255d5cac0285da87776c1b19b7b1d7bcd6f4e1ac3b25",

@@ -10,7 +10,7 @@ from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALL
 from declared_contracts import DECLARED, CallSite, TablePolicy, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
 from parser import ConstantPointer, DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
-from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, bound, bound_caller, debug_provider_functions, identity_changes
+from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, allocation_provider, bound, bound_caller, debug_allocator_handle, debug_provider_functions, free_functions, identity_changes
 from table_dispatch import TableDispatch
 from structured import read_export
 
@@ -75,18 +75,6 @@ def destroy_body(pointer_type: str = '*u8', size: int = 1) -> list[Instruction]:
             at(3, 'ptr_cast', f'*[{size}]u8', ref(2)), at(4, 'array_to_slice', '[]u8', ref(3)),
             *vtable_call(5, 3, VTABLE_FREE, 'void', ref(4), Operand('constant', 0, 'mem.Alignment'), Operand('constant', 0, 'usize')),
             at(14, 'ret_safe', 'noreturn', Operand('constant', None, 'void'))]
-
-
-def debug_allocator_handle(identity: str = CONSTRUCTOR_ID) -> Value:
-    context = Value(frozenset({Token('stack:gpa', (), (1, 1))}))
-    checker = Checker(debug_provider_functions(identity), [], lambda _: '',
-                      corpus=CorpusCapability('test', reviewed_fixtures=True))
-    checker.active = ['root']
-    node = Instruction('1', 'call', '', [], operands=(Operand('function', identity),), result_type='mem.Allocator')
-    state = State(kind={'stack:gpa': 'stack'})
-    return checker.call(state, node, [context], identity, 'root')[0][1]
-
-
 
 
 class StructuredCheckerTests(unittest.TestCase):
@@ -1352,11 +1340,7 @@ class StructuredCheckerTests(unittest.TestCase):
         def node(number, tag, operands=(), result_type='void', arms=()):
             return Instruction(str(number), tag, '', list(arms), operands=tuple(operands),
                                result_type=result_type, source=loc)
-        free_id = 'f' * 64
-        free = bound(Function(free_id, [], [node(0, 'arg', result_type='mem.Allocator'),
-                                           node(1, 'arg', result_type='[]u8')],
-                              declaration='std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR),
-                     'mem.Allocator.free', 'fn (mem.Allocator, []u8) void')
+        free_id = 'b' * 64
         loop = node(16, 'loop', arms=([node(17, 'load', (ref(8),), 'usize'),
             node(18, 'block', arms=([node(19, 'bit_cast', (ref(17),), 'u64'),
                 node(20, 'bit_cast', (ref(14),), 'u64'),
@@ -1378,13 +1362,17 @@ class StructuredCheckerTests(unittest.TestCase):
         function = Function('pool', [], body, declaration='dep/stdx:intern.zig::@3667')
         for duplicate in (False, True):
             with self.subTest(duplicate=duplicate):
-                checker = Checker({'pool': [function], free_id: [free]}, [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
+                checker = Checker({'pool': [function], **free_functions(free_id, '[]u8'), **debug_provider_functions('f' * 64)},
+                                  [], lambda _: '', corpus=CorpusCapability('x', intern_pool=True))
                 checker.active = ['pool']
+                allocator = debug_allocator_handle()
                 allocations = {f'heap:payload#{i}': 4 if i <= 2 else 8 for i in range(1, 5)}
-                state = State(kind={'heap:chunks': 'heap', 'stack:allocator': 'stack', **dict.fromkeys(allocations, 'heap')},
-                              owner=dict.fromkeys(allocations, frozenset({'stack:allocator'})),
+                state = State(kind={'heap:chunks': 'heap', 'stack:gpa': 'stack', **dict.fromkeys(allocations, 'heap')},
+                              owner=dict.fromkeys(allocations, frozenset({'stack:gpa'})),
                               extent={'heap:chunks': 'many', **dict.fromkeys(allocations, 'many')},
-                              allocation_lengths={'heap:chunks': 48, **allocations}, generation={'heap:payload': 4})
+                              allocation_lengths={'heap:chunks': 48, **allocations}, generation={'heap:payload': 4},
+                              allocation_providers=dict.fromkeys(allocations, allocation_provider(allocator)),
+                              reviewed_backings={'stack:gpa'})
                 for label, region in (('survivor', 'heap:payload#1'), ('released', 'heap:payload#2')):
                     state.memory[('global:' + label, ())] = Value(frozenset({Token(region, (), (1, 1))}))
                 second = 'heap:payload#2' if duplicate else 'heap:payload#3'
@@ -1393,15 +1381,14 @@ class StructuredCheckerTests(unittest.TestCase):
                     payload = Value(frozenset({Token(region, (), (1, 1))}), length=allocations[region])
                     checker.memory_store(state, slot, aggregate((payload, Value(constant=0))))
                 chunks = Value(frozenset({Token('heap:chunks', (), (1, 1))}), length=2)
-                allocator = Value(frozenset({Token('stack:allocator', (), (1, 1))}),
-                                  constant=AllocatorHandle('std:heap/debug_allocator.zig::@14227'))
                 normal, errors = checker.function(function, state, [chunks, allocator], 'pool')
                 self.assertFalse(errors)
                 self.assertEqual(len(normal), 1)
                 final = normal[0][0]
                 self.assertEqual(any(rule == 'R2' for rule, *_ in checker.violations), duplicate)
+                before = set(checker.violations)
                 checker.use(final, final.memory[('global:survivor', ())])
-                self.assertFalse(any(rule == 'R1' for rule, *_ in checker.violations))
+                self.assertEqual(checker.violations, before)
                 checker.use(final, final.memory[('global:released', ())])
                 self.assertTrue(any(rule == 'R1' for rule, *_ in checker.violations))
                 self.assertEqual('heap:payload#3' in final.status, not duplicate)
@@ -2417,8 +2404,6 @@ class StructuredCheckerTests(unittest.TestCase):
     def test_sqlite_copy_preserves_provider_identity_through_release(self):
         args = [Instruction(str(i), 'arg', '', [], result_type=t, operands=())
                 for i, t in enumerate(('mem.Allocator', '[]const u8'))]
-        free = bound(Function('free', [], args, 'std:mem/Allocator.zig::@17875', source_digest=ALLOCATOR),
-                     'mem.Allocator.free', 'fn (mem.Allocator, []const u8) void')
         source = Instruction('0', 'arg', '', [], operands=(), result_type='root.Value')
         selector = Instruction('1', 'get_union_tag', '', [], operands=(Operand('ref', '0'),),
                           result_type='@typeInfo(root.Value).@"union".tag_type.?')
@@ -2427,9 +2412,10 @@ class StructuredCheckerTests(unittest.TestCase):
         root = Function('root', [], [source, selector, branch, count])
         alloc = bound(Function('alloc', [], [args[0], count], 'std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
                       'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8')
-        checker = Checker({'alloc': [alloc], 'free': [free], 'root': [root]}, [], lambda _: '')
+        checker = Checker({'alloc': [alloc], **free_functions('free', '[]const u8'), **debug_provider_functions(CONSTRUCTOR_ID),
+                           'root': [root]}, [], lambda _: '')
         checker.active = ['root']
-        state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row'})
+        state = State(kind={'stack:gpa': 'stack', 'row': 'sqlite-row'}, reviewed_backings={'stack:gpa'})
         node = Instruction('3', 'call', '', [], operands=(Operand('function', 'free'),), result_type='void')
         row = aggregate((Value(frozenset({Token('row', (), (1, 1))})),))
         allocator = debug_allocator_handle()
@@ -2441,11 +2427,17 @@ class StructuredCheckerTests(unittest.TestCase):
         self.assertEqual(failure.exit_kind, 'error')
         storage, = copied.tokens
         copy = dataclasses.replace(column, fields=(*column.fields[:3], copied, copied), tokens=copied.tokens)
-        for change in ('none', 'other-constructor', 'missing-provider', 'different-blob', 'overwritten-union',
+        moved = frozenset({Token('stack:other', (), (1, 1))})
+        other_context = dataclasses.replace(allocator, tokens=moved,
+                                            fields=(dataclasses.replace(allocator.fields[0], tokens=moved), allocator.fields[1]))
+        released = ('none', 'other-constructor')
+        for change in ('none', 'other-constructor', 'other-context', 'missing-provider', 'different-blob', 'overwritten-union',
                        'shortened', 'unknown-extent', 'aged'):
             with self.subTest(change=change):
                 probe = clone_state(state)
-                release = debug_allocator_handle('a' * 64) if change == 'other-constructor' else allocator
+                probe.kind['stack:other'] = 'stack'
+                probe.reviewed_backings.add('stack:other')
+                release = {'other-constructor': debug_allocator_handle('a' * 64), 'other-context': other_context}.get(change, allocator)
                 value = copy
                 if change == 'missing-provider':
                     del probe.allocation_providers[storage.region]
@@ -2467,11 +2459,13 @@ class StructuredCheckerTests(unittest.TestCase):
                 payload = selected_union.fields[3]
                 if change == 'shortened':
                     payload = dataclasses.replace(payload, length=1)
-                checker.call(selected, node, [release, payload], 'free', 'root')
-                self.assertEqual(bool(selected.status), change == 'none')
-                self.assertEqual(bool(checker.unproven), change != 'none')
-                if change == 'none':
-                    self.assertIn(storage.region, selected.uncertain)
+                outcomes = checker.call(selected, node, [release, payload], 'free', 'root')
+                freed = [after for after, _ in outcomes if after.status]
+                self.assertEqual(len(freed), int(change in released))
+                self.assertEqual(bool(checker.unproven or checker.violations), change not in released)
+                if change in released:
+                    self.assertEqual(len(outcomes), 2)
+                checker.violations.clear()
 
 
     def test_sqlite_column_default_arm_cannot_reenter_a_byte_payload_case(self):

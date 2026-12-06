@@ -203,7 +203,7 @@ class DeclaredContractTests(unittest.TestCase):
                             path.write_text(json.dumps({'contracts': [mutated]}))
                             with self.assertRaises(InvalidContract):
                                 load_contracts(Path(folder))
-        self.assertGreaterEqual(len(effects), 29)
+        self.assertGreaterEqual(len(effects), 28)
 
     def test_sqlite_contracts_reject_a_capability(self):
         entries = json.loads((CONTRACT_DIRECTORY / 'sqlite.json').read_text())['contracts']

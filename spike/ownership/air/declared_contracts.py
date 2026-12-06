@@ -13,7 +13,7 @@ CONTRACT_DIRECTORY = Path(__file__).resolve().parents[1] / 'contracts'
 
 EFFECTS = frozenset((
     'observe', 'reads', 'print', 'panic', 'alignment-units',
-    'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-slice', 'free-slice',
+    'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-slice',
     'allocator-handle', 'arena-handle', 'allocator-deinit', 'arena-init', 'arena-reset', 'arena-deinit',
     'list-grow', 'list-append', 'list-add', 'list-push', 'list-slot', 'list-pop', 'list-storage', 'list-deinit',
     'list-byte-append',
@@ -243,7 +243,7 @@ REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'print': (Requirement(every_instance=True),),
     'alignment-units': PLAIN,
     'allocate-one': PLAIN, 'free-one': PLAIN,
-    'allocate-slice': (Requirement(every_instance=True),), 'free-slice': (Requirement(every_instance=True),),
+    'allocate-slice': (Requirement(every_instance=True),),
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
     'allocator-deinit': PLAIN,
     'list-byte-append': (Requirement('reviewed_fixtures'),),

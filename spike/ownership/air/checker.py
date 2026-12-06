@@ -160,6 +160,12 @@ class UnionPayload:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class CountTest:
+    count: ObservedByteCount
+    zero_when: bool
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class EmptySlicePointer:
     pointer_type: str
 
@@ -185,7 +191,7 @@ class PointerOrder:
     right: str
 
 
-type Constant = EmptySlicePointer | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
+type Constant = EmptySlicePointer | CountTest | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -435,6 +441,11 @@ def integer_bounds(name: str | None) -> tuple[int, int] | None:
     if match[1] == 'u':
         return 0, (1 << bits) - 1
     return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if bits else (0, 0)
+
+
+def integer_bytes(name: str) -> int | None:
+    match = re.fullmatch(r'[ui](size|8|16|32|64|128)', name)
+    return None if match is None else 8 if match[1] == 'size' else int(match[1]) // 8
 
 
 def wrap_integer(number: int, bounds: tuple[int, int]) -> int:
@@ -798,6 +809,7 @@ class Checker:
         self.teardown_depth = 0
         self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
+        self.interface_releases: dict[str, bool] = {}
         self.summaries: dict[str, ParameterReturn | OrderedEffects | None] = {}
         self.engine = summary_apply.Engine(self) if summaries == 'general' else None
         self.inference: summary_infer.Recorder | None = None
@@ -952,6 +964,9 @@ class Checker:
         bounds = integer_bounds(result_type)
         integers = (bounds is not None and len(constants) == 2
                     and all(type(c) is int and bounds[0] <= c <= bounds[1] for c in constants))
+        count = self.neutral_count(state, tag, operands, values, result_type)
+        if count is not None:
+            return Value(constant=count)
         if tag in ('bool_not', 'not') and len(constants) == 1 and isinstance(constants[0], bool):
             return Value(constant=not constants[0])
         if tag in ('is_non_null', 'is_null') and values:
@@ -1022,6 +1037,12 @@ class Checker:
                 and constants[0] == constants[1] and state.kind.get(constants[0].region) == 'byte-count'
                 and not constants[0].region.endswith(SUMMARY)):
             return Value(constant=tag == 'cmp_eq')
+        if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and result_type == 'bool':
+            for subject, zero in ((0, 1), (1, 0)):
+                count = self.symbolic_count(state, values[subject])
+                if (count is not None and type(constants[zero]) is int and constants[zero] == 0 and not values[zero].tokens
+                        and self.source_type(operands[zero]) in ('usize', 'u64') and self.source_type(operands[subject]) in ('usize', 'u64')):
+                    return Value(constant=CountTest(count, tag == 'cmp_eq'))
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, NullPointer) for c in constants):
             return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
@@ -1078,6 +1099,33 @@ class Checker:
             return all(owner == frame or frame.startswith(owner + '/')
                        for owner in (region.removeprefix('stack:').rsplit(':', 1)[0] for region in regions))
         return 'heap' in classes
+
+    def symbolic_count(self, state: State, value: Value) -> ObservedByteCount | None:
+        count = value.constant
+        if (isinstance(count, ObservedByteCount) and not value.poison and value.initialization == 'definite'
+                and not value.tokens and not value.fields and state.kind.get(count.region) == 'byte-count'
+                and not count.region.endswith(SUMMARY)):
+            return count
+        return None
+
+    def neutral_count(self, state: State, tag: str, operands: tuple[InputOperand, ...], values: list[Value],
+                      result_type: str | None) -> ObservedByteCount | None:
+        """A symbolic count combined with the neutral constant of an integer operation is that count:
+        `n + 0`, `0 + n`, `n - 0`, `n * 1` and `1 * n`, in every checked, wrapping or saturating form."""
+        family = tag.removesuffix('_safe').removesuffix('_wrap').removesuffix('_sat')
+        if (family not in ('add', 'sub', 'mul') or len(values) != 2 or result_type != 'usize'
+                or any(self.source_type(operand) != 'usize' for operand in operands)):
+            return None
+        neutral = 1 if family == 'mul' else 0
+        for count, other in ((0, 1), (1, 0)):
+            if family == 'sub' and count == 1:
+                continue
+            symbol = self.symbolic_count(state, values[count])
+            constant = values[other]
+            if (symbol is not None and type(constant.constant) is int and constant.constant == neutral and not constant.poison
+                    and constant.initialization == 'definite' and not constant.tokens and not constant.fields):
+                return symbol
+        return None
 
     def integer_operand(self, operand: InputOperand, number: int) -> bool:
         name = self.source_type(operand)
@@ -1729,6 +1777,8 @@ class Checker:
                     state.ambiguous_arenas.add(arena_marker)
         if self.inference is not None and state.trace is not None:
             self.inference.on_store(state, pointer, value, store_type, definite)
+        if not pointer.tokens:
+            self.unknown('unknown-provenance')
         self.use(state, pointer, write=True)
         for token in pointer.tokens:
             unknown_index = any(step[1] == '?' for step in token.path)
@@ -2161,50 +2211,12 @@ class Checker:
         if not state.owner[region]:
             self.unknown('allocator-handle')
         state.extent[region] = element.extent
-        if size is not None:
-            state.allocation_lengths[region] = size
+        width = 1 if element.child == 'u8' else integer_bytes(element.child)
+        if size is not None and width is not None:
+            state.allocation_lengths[region] = size if width == 1 else size * width
         state.status.pop(region, None)
         state.uncertain.discard(region)
         return call.done(Value(frozenset([Token(region, (), state.loc)]), length=size if size is not None else 'unknown'))
-
-    def contract_free_slice(self, call: ContractCall) -> list[tuple[State, Value]]:
-        state, args = call.state, call.args
-        parameters = [node.result_type for node in call.callee.body if node.tag == 'arg']
-        if len(args) < 2 or len(parameters) != 2:
-            self.unknown('missing-effect')
-            return call.done(Value())
-        element = slice_element(parameters[1] or '')
-        memory = args[1]
-        if element is None:
-            self.unknown('missing-effect')
-            return call.done(Value())
-        if memory.length in ('zero', 0) and memory.initialization == 'definite' and not memory.poison and element.sentinel is None:
-            return call.done(Value())
-        length = memory.length
-        exact_size = type(length) is int
-        if element.child == 'u8' and isinstance(length, ObservedByteCount) and len(memory.tokens) == 1:
-            storage, = memory.tokens
-            provider = state.allocation_providers.get(storage.region)
-            exact_size = (not storage.path and not storage.region.endswith(SUMMARY) and provider is not None
-                          and provider == allocation_provider(args[0]) and state.kind.get(length.region) == 'byte-count'
-                          and not length.region.endswith(SUMMARY))
-        if (element.sentinel is not None or memory.poison or memory.initialization != 'definite' or not exact_size or not memory.tokens
-                or any(state.allocation_lengths.get(token.region) != length for token in memory.tokens)):
-            self.unknown('free-extent')
-            return call.done(Value())
-        owners = handle_regions(args[0]) if not args[0].poison and args[0].initialization == 'definite' else frozenset()
-        if len(owners) != 1 or any(len(state.owner.get(token.region, ())) != 1 for token in memory.tokens):
-            self.unknown('allocator-handle')
-            return call.done(Value())
-        conditional = None
-        if isinstance(length, ObservedByteCount):
-            storage, = memory.tokens
-            if storage.region not in state.status:
-                conditional = storage.region
-        self.free(state, memory, args[0], element.extent, state.loc)
-        if conditional is not None and conditional in state.status:
-            state.uncertain.add(conditional)
-        return call.done(Value())
 
     def contract_allocate(self, call: ContractCall) -> list[tuple[State, Value]]:
         state, node, args, frame, effect = call.state, call.node, call.args, call.frame, call.effect
@@ -2406,7 +2418,7 @@ class Checker:
                 call_site=CallSite(node.tag, node.origin) if node.origin is not None else None,
             )
             if contract and contract[1] in ('allocate-one', 'free-one', 'allocate-many', 'free-many',
-                                             'allocate-slice', 'free-slice'):
+                                             'allocate-slice'):
                 provider = interface_provider(args[0]) if args else None
                 if provider is None:
                     contract = None
@@ -2526,6 +2538,37 @@ class Checker:
             return None
         return DECLARED.bind_interface(self.source_type(projection.operands[0]), index, projection.result_type[len('*const '):],
                                        self.source_digests, entries[0].target)
+
+    def releases_through_interface(self, node: Instruction) -> bool:
+        bound = self.interface_call(node)
+        return bound is not None and bound[1].effect in INTERFACE_RELEASES
+
+    def reaches_interface_release(self, name: str) -> bool:
+        """Whether interpreting instance `name` can free or move an allocation through the allocator interface:
+        its body, or a body it reaches through direct calls that bind no contract, calls the interface's free or remap."""
+        if name in self.interface_releases:
+            return self.interface_releases[name]
+        self.interface_releases[name] = False
+        self.active.append(name)
+        try:
+            pending = list(self.functions[name][0].body)
+            found = False
+            while pending and not found:
+                node = pending.pop()
+                pending.extend(child for arm in node.arms for child in arm)
+                if node.tag not in ('call', 'call_never_tail', 'call_always_tail', 'call_never_inline') or not node.operands:
+                    continue
+                callee = node.operands[0]
+                if callee.kind == 'function' and isinstance(callee.value, str):
+                    entries = self.functions.get(callee.value, [])
+                    found = (len(entries) == 1 and structured_contract(entries[0], node.result_type, self.functions) is None
+                             and self.reaches_interface_release(callee.value))
+                else:
+                    found = self.releases_through_interface(node)
+        finally:
+            self.active.pop()
+        self.interface_releases[name] = found
+        return found
 
     def interface_call(self, node: Instruction) -> tuple[Interface, InterfaceField] | None:
         if not self.active or not node.operands:
@@ -2682,7 +2725,9 @@ class Checker:
             return [(state, Value())]
         memory = args[1]
         region = self.interface_region(state, memory, handle)
-        if region != '':
+        if region and isinstance(memory.length, ObservedByteCount) and region not in state.allocation_providers:
+            self.unknown('unproven-allocation-provider')
+        elif region != '':
             self.free(state, memory, handle, state.extent.get(region, 'many') if region else 'many', state.loc)
         return [(state, Value())]
 
@@ -2911,12 +2956,17 @@ class Checker:
             if selector and selector.tag == 'get_union_tag' and selector.operands:
                 source = operand_ref(selector.operands[0])
         value = state.env.get(source) if source is not None else None
+        zero_count = None
+        if conditional and truth is None and isinstance(known.constant, CountTest) and not known.poison:
+            zero_count = known.constant.count, 0 if known.constant.zero_when else 1
         for index in indices:
             if conditional and truth is not None and (index == 0) != truth:
                 continue
             seed = clone_state(state)
             seed.flow = ''
             seed.result = Value()
+            if zero_count is not None and index == zero_count[1]:
+                substitute_count(seed, zero_count[0], 0)
             if self.inference is not None and seed.trace is not None:
                 self.inference.on_branch(seed, ref if conditional and truth is None else None, index == 0)
             if conditional and ref and truth is None:
@@ -3097,8 +3147,9 @@ class Checker:
                     callee = node.operands[0] if node.operands else None
                     entries = self.functions.get(callee.value, []) if callee and callee.kind == 'function' and isinstance(callee.value, str) else []
                     contract = structured_contract(entries[0], node.result_type, self.functions, reviewed_fixtures=self.corpus is not None and self.corpus.reviewed_fixtures) if len(entries) == 1 else None
-                if contract and contract[1] == 'free-slice':
-                    return None
+                    if contract is None and (self.releases_through_interface(node) or len(entries) == 1
+                                             and self.reaches_interface_release(callee.value)):
+                        return None
                 if contract and contract[1] in ('free-one', 'free-many'):
                     sources = [ref for ref in refs if ref in tainted]
                     if sources:
@@ -3292,6 +3343,9 @@ class Checker:
             if (type(integer.constant) is int and integer.initialization == 'definite'
                     and not integer.poison and not integer.tokens and not integer.fields
                     and node.integer_cast.contains(integer.constant)):
+                out = Value(constant=integer.constant)
+            elif (node.integer_cast.bits == 64 and not node.integer_cast.signed and self.symbolic_count(state, integer) is not None
+                    and self.source_type(operands[-1]) in ('usize', 'u64')):
                 out = Value(constant=integer.constant)
         elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
             out = get(len(operands) - 1)
@@ -3688,6 +3742,9 @@ class Checker:
             length = size.constant if not size.poison and size.initialization == 'definite' else None
             if type(length) is int and length >= 0:
                 length = 'zero' if length == 0 else length
+            elif (node.operands is not None and len(node.operands) == 2 and self.symbolic_count(state, size) is not None
+                    and self.source_type(node.operands[1]) == 'usize'):
+                length = size.constant
             else:
                 length = 'unknown' if node.operands is not None else out.length
             view = out.constant
@@ -3860,6 +3917,10 @@ class Checker:
                 exact = arithmetic(values[0].constant, values[1].constant)
                 out = aggregate((Value(constant=wrap_integer(exact, bounds)),
                                  Value(constant=int(not bounds[0] <= exact <= bounds[1]))))
+            elif shape and len(operands) == 2 and tag != 'shl_with_overflow':
+                count = self.neutral_count(state, tag.removesuffix('_with_overflow'), operands, values, shape[1])
+                if count is not None:
+                    out = aggregate((Value(constant=count), Value(constant=0)))
         elif tag == 'slice_len':
             value = get(len(operands) - 1)
             if value.poison:
@@ -3867,11 +3928,11 @@ class Checker:
             length = 0 if value.length == 'zero' else value.length
             out = Value(constant=length if (type(length) is int or isinstance(length, ObservedByteCount)) and not value.poison and value.initialization == 'definite' else None)
         elif (node.operands is not None and node.result_type
-              and (tag == 'clz' or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
+              and (tag in ('clz', 'ctz') or tag in ('shl', 'shr', 'div_trunc', 'mul_safe', 'add_safe', 'sub_safe')
                    and node.result_type.startswith('u'))):
             widths = [unsigned_width(self.source_type(operand)) for operand in operands]
             width = widths[0] if widths else 0
-            if tag == 'clz':
+            if tag in ('clz', 'ctz'):
                 typed = len(widths) == 1 and node.result_type == f'u{width.bit_length()}'
             else:
                 typed = (len(widths) == 2 and width == unsigned_width(node.result_type)
@@ -3885,6 +3946,8 @@ class Checker:
                     left = values[0].constant
                     if tag == 'clz':
                         out = Value(constant=width - left.bit_length())
+                    elif tag == 'ctz':
+                        out = Value(constant=(left & -left).bit_length() - 1 if left else width)
                     else:
                         right = values[1].constant
                         if tag == 'shl' and right < width:
@@ -4069,11 +4132,11 @@ INTERFACE_EFFECTS = {
     'allocator-remap': Checker.interface_remap,
     'allocator-free': Checker.interface_free,
 }
+INTERFACE_RELEASES = frozenset(('allocator-free', 'allocator-remap'))
 
 
 CONTRACT_EFFECTS = {
     'allocate-slice': Checker.contract_allocate_slice,
-    'free-slice': Checker.contract_free_slice,
     'allocate-one': Checker.contract_allocate,
     'allocate-many': Checker.contract_allocate,
     'free-one': Checker.contract_free,
@@ -4214,6 +4277,24 @@ def rename_value(value: Value, old: str, new: str) -> Value:
     if length_changes:
         length = 'unknown'
     return Value(tokens, fields, origin, value.poison, value.exit_kind, length, None if count_changes else value.constant, value.initialization, value.array)
+
+
+def substitute_value(value: Value, count: ObservedByteCount, number: int) -> Value:
+    if value.constant != count and value.length != count and not value.fields:
+        return value
+    return dataclasses.replace(value, fields=tuple(substitute_value(field, count, number) for field in value.fields),
+                               constant=number if value.constant == count else value.constant,
+                               length=('zero' if number == 0 else number) if value.length == count else value.length)
+
+
+def substitute_count(state: State, count: ObservedByteCount, number: int):
+    """Records on one path that the symbolic `count` equals `number`: every value that names it takes the number."""
+    state.memory = {key: substitute_value(value, count, number) for key, value in state.memory.items()}
+    state.env = {key: substitute_value(value, count, number) for key, value in state.env.items()}
+    state.callers = [Frame({key: substitute_value(value, count, number) for key, value in frame.env.items()},
+                           dict(frame.assumptions)) for frame in state.callers]
+    state.result = substitute_value(state.result, count, number)
+    state.allocation_lengths = {region: number if length == count else length for region, length in state.allocation_lengths.items()}
 
 
 def rename_region(state: State, old: str, new: str):

@@ -68,7 +68,8 @@
         "fn (usize) mem.Alignment"
       ],
       "effect": "alignment-units",
-      "reason": "returns the base-two logarithm of a power-of-two byte alignment; the export omits the operand of its ctz"
+      "reason": "returns the base-two logarithm of a power-of-two byte alignment; binds only an export that omits the operand of its ctz",
+      "export_gap": true
     },
     {
       "declaration": {
@@ -81,18 +82,6 @@
       "every_instance": true,
       "effect": "allocate-slice",
       "reason": "allocates n elements of the slice's child type; its body multiplies the length with math.mul, whose overflow-builtin operands the export omits"
-    },
-    {
-      "declaration": {
-        "source": "std:mem/Allocator.zig",
-        "qualified_name": "mem.Allocator.free",
-        "declaration_sha256": "2984dfabadd305e844c82af90e1534c71f4beced3bee5619d3b6666215fc46ad",
-        "source_sha256": "25099a1aaed1fe80b811e1eaedf8c3e2059a3fe7b6c29db868a68da3085b7997"
-      },
-      "target": "x86_64-linux.5.10...7.2-musl",
-      "every_instance": true,
-      "effect": "free-slice",
-      "reason": "frees a whole allocation of the slice's child type; its body reaches the interface only through mem.Alignment.fromByteUnits and the allocator's table, which would add both to every client's trust"
     },
     {
       "declaration": {

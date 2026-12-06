@@ -2,10 +2,10 @@ import dataclasses
 import unittest
 from unittest import mock
 
-from checker import AllocatorHandle, Checker, State, Token, Value
+from checker import AllocatorHandle, Checker, State, Token, Value, integer_bytes, slice_element
 from declared_contracts import DECLARED, Declaration, Implementation
-from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation
-from test_container_bindings import ALLOCATOR, bound
+from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation
+from test_container_bindings import ALLOCATOR, bound, debug_allocator_handle, debug_provider_functions, free_functions
 
 
 INTERFACE, = DECLARED.interfaces
@@ -309,8 +309,27 @@ class ArenaHandleTests(unittest.TestCase):
 
 
 class AlignmentUnitsTests(unittest.TestCase):
+    @staticmethod
+    def from_byte_units(count: Operand) -> Function:
+        body = [node(0, 'arg', 'usize', file='mem.zig'), node(1, 'ctz', 'u7', count, file='mem.zig'),
+                node(2, 'int_cast_safe', 'u6', ref(1), file='mem.zig'),
+                dataclasses.replace(node(3, 'bit_cast_safe', 'mem.Alignment', ref(2), file='mem.zig'), integer_cast=IntegerCast(6, False)),
+                node(4, 'ret_safe', 'noreturn', ref(3), file='mem.zig')]
+        return bound(Function('units', [], body, 'std:mem.zig::@1', 'mem.zig'), 'mem.Alignment.fromByteUnits', 'fn (usize) mem.Alignment')
+
+    def test_an_export_with_the_ctz_operand_interprets_the_body(self):
+        checker = Checker({'units': [self.from_byte_units(ref(0))]}, [], lambda _: '')
+        checker.active = ['root']
+        call = Instruction('1', 'call', '', [], operands=(), result_type='mem.Alignment')
+        for argument, exponent in ((Value(constant=1), 0), (Value(constant=8), 3), (Value(constant=4096), 12), (Value(), None)):
+            with self.subTest(argument=argument):
+                (_, result), = checker.call(State(), call, [argument], 'units', 'frame')
+                self.assertEqual(result.constant, exponent)
+        self.assertEqual(checker.contracts, set())
+        self.assertEqual(checker.unproven, set())
+
     def test_from_byte_units_returns_the_exponent_of_a_known_power_of_two(self):
-        units = bound(Function('units', [], [], 'std:mem.zig::@1', 'mem.zig'), 'mem.Alignment.fromByteUnits', 'fn (usize) mem.Alignment')
+        units = self.from_byte_units(Operand('unsupported', 'instruction'))
         checker = Checker({'units': [units]}, [], lambda _: '')
         checker.active = ['root']
         call = Instruction('1', 'call', '', [], operands=(), result_type='mem.Alignment')
@@ -325,22 +344,22 @@ class AlignmentUnitsTests(unittest.TestCase):
 
 class SliceWrapperTests(unittest.TestCase):
     def run_pair(self, child: str, parameter: str, length: int = 4) -> tuple[Checker, State, str]:
-        def function(identity, offset, types, name, signature):
-            args = [Instruction(str(index), 'arg', '', [], result_type=type_name, operands=()) for index, type_name in enumerate(types)]
-            return [bound(Function(identity, [], args, declaration=f'std:mem/Allocator.zig::@{offset}', source_digest=ALLOCATOR),
-                          name, signature)]
-        checker = Checker({'alloc': function('alloc', 7994, ('mem.Allocator', 'usize'), 'mem.Allocator.alloc',
-                                             f'fn (mem.Allocator, usize) error{{OutOfMemory}}![]{child}'),
-                           'free': function('free', 17875, ('mem.Allocator', parameter), 'mem.Allocator.free',
-                                            f'fn (mem.Allocator, {parameter}) void')}, [], lambda _: '')
+        args = [Instruction(str(index), 'arg', '', [], result_type=type_name, operands=())
+                for index, type_name in enumerate(('mem.Allocator', 'usize'))]
+        alloc = bound(Function('alloc', [], args, declaration='std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
+                      'mem.Allocator.alloc', f'fn (mem.Allocator, usize) error{{OutOfMemory}}![]{child}')
+        element = slice_element(parameter)
+        size = 1 if element.child == 'u8' else integer_bytes(element.child)
+        checker = Checker({'alloc': [alloc], **free_functions('free', parameter, size), **debug_provider_functions('f' * 64)},
+                          [], lambda _: '')
         checker.active = ['root']
-        handle = Value(frozenset({Token('stack:allocator', (), (1, 1))}), constant=AllocatorHandle('impl'))
-        state = State(kind={'stack:allocator': 'stack'})
+        handle = debug_allocator_handle()
+        state = State(kind={'stack:gpa': 'stack'}, reviewed_backings={'stack:gpa'})
         call = Instruction('1', 'call', '', [], operands=(Operand('function', 'alloc'),), result_type=f'error{{OutOfMemory}}![]{child}')
         state, allocated = checker.call(state, call, [handle, Value(constant=4)], 'alloc', 'root')[0]
         region, = (token.region for token in allocated.tokens)
         release = Instruction('2', 'call', '', [], operands=(Operand('function', 'free'),), result_type='void')
-        checker.call(state, release, [handle, Value(allocated.tokens, length=length)], 'free', 'root')
+        (state, _), = checker.call(state, release, [handle, Value(allocated.tokens, length=length)], 'free', 'root')
         return checker, state, region
 
     def test_free_of_the_allocated_child_type_ends_the_allocation(self):

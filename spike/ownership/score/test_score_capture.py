@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from compression import zstd
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -51,6 +52,10 @@ def write_export(source: Path, functions: list[tuple[str, str, str]], complete: 
 
 def comparable(path: Path) -> list[dict]:
     return [{key: value for key, value in json.loads(line).items() if key != 'checker_seconds'} for line in path.read_text().splitlines()]
+
+
+def comparable_records(path: Path) -> list[dict]:
+    return [{key: value for key, value in row.items() if key not in ('plain_seconds', 'export_seconds')} for row in comparable(path)]
 
 
 def comparable_summary(path: Path) -> dict:
@@ -106,6 +111,12 @@ class CaptureReplayTest(unittest.TestCase):
         cls.bundle = cls.root / 'capture'
         cls.live_status, cls.live_stderr = cls.run_score('--compiler', cls.compiler, '--input', f'tests={cls.inputs}',
                                                          '--capture', cls.bundle, '--out', cls.live, '--jobs', '2')
+        cls.only_bundle = cls.root / 'only-capture'
+        cls.only_out = cls.root / 'only-out'
+        cls.only_out.mkdir()
+        (cls.only_out / 'records.jsonl').write_text('{"stale": true}\n')
+        cls.only_status, cls.only_stderr = cls.run_score('--compiler', cls.compiler, '--input', f'tests={cls.inputs}', '--capture-only',
+                                                         '--capture', cls.only_bundle, '--out', cls.only_out, '--jobs', '2')
         cls.dev_bundle = cls.root / 'dev-capture'
         status, stderr = cls.run_score('--compiler', cls.compiler, '--input', f'tests={cls.inputs}', '--slice', 'dev',
                                        '--capture', cls.dev_bundle, '--out', cls.root / 'dev-live')
@@ -281,6 +292,102 @@ class CaptureReplayTest(unittest.TestCase):
         self.assertIn('capture directory already exists', stderr)
         self.assertEqual(list(existing.iterdir()), [])
 
+    def test_capture_only_manifest_matches_a_full_capture(self) -> None:
+        def without_timing(bundle: Path) -> dict:
+            manifest = json.loads((bundle / 'manifest.json').read_text())
+            for build in manifest['builds']:
+                for outcome in [build['module'], *(build['package'] or {'tests': []})['tests']]:
+                    outcome['timing'] = sorted(outcome['timing'])
+            return manifest
+        self.assertEqual(without_timing(self.only_bundle), without_timing(self.bundle))
+        self.assertEqual(sorted(path.name for path in self.only_bundle.iterdir()), sorted(path.name for path in self.bundle.iterdir()))
+        package, = [build for build in json.loads((self.only_bundle / 'manifest.json').read_text())['builds'] if build['package']]
+        self.assertEqual([test['selections'] for test in package['package']['tests']],
+                         [{'bpoz-modules/library': {'roots': roots, 'package_roots': True}} for roots in ([mock.ANY], [])])
+
+    def test_capture_only_replays_like_a_full_capture(self) -> None:
+        self.assertFalse(self.inputs.exists())
+        full_status, full_stderr, full = self.replay(self.bundle, '--jobs', '2')
+        only_status, only_stderr, only = self.replay(self.only_bundle, '--jobs', '2')
+        self.assertEqual((only_status, only_stderr), (full_status, full_stderr))
+        self.assertEqual(comparable_records(only / 'records.jsonl'), comparable_records(full / 'records.jsonl'))
+        self.assertEqual(comparable_records(only / 'records.jsonl'), comparable_records(self.live / 'records.jsonl'))
+        self.assertEqual(comparable_summary(only / 'summary.json').keys(), comparable_summary(full / 'summary.json').keys())
+
+    def test_capture_only_writes_no_verdicts(self) -> None:
+        self.assertEqual(self.only_status, 1, self.only_stderr)
+        self.assertIn('score: compile:error (1)', self.only_stderr)
+        self.assertEqual(sorted(path.name for path in self.only_out.iterdir()), ['summary.json'])
+        written = json.loads((self.only_out / 'summary.json').read_text())
+        self.assertNotIn('summary', written)
+        self.assertIs(written['run']['scored'], False)
+        capture = written['capture']
+        self.assertEqual((capture['builds'], capture['cases'], capture['package_builds'], capture['exports'], capture['unselected_cases']),
+                         (6, 7, 1, 6, 1))
+        self.assertEqual(capture['failure_reasons'], {'compile:error': 1, 'export:unsupported-thing': 1})
+        self.assertGreater(capture['compressed_bytes'], 0)
+
+    def test_capture_only_never_checks(self) -> None:
+        self.moved.rename(self.inputs)
+        modes = []
+        original = score.check_roots
+
+        def spy(*args, **kwargs):
+            modes.append(kwargs.get('check', True))
+            return original(*args, **kwargs)
+        try:
+            with patch('score.check_roots', spy):
+                status, stderr = self.run_score('--compiler', self.compiler, '--input', f'tests={self.inputs}', '--corpus', 'other',
+                                                '--capture-only', '--capture', self.work / 'capture', '--out', self.work / 'out')
+        finally:
+            self.inputs.rename(self.moved)
+        self.assertEqual(status, 0, stderr)
+        self.assertEqual(modes, [False])
+
+    def test_capture_only_refusals(self) -> None:
+        self.moved.rename(self.inputs)
+        source = self.inputs / 'single.zig'
+        facts = source.with_suffix('.facts')
+        original = facts.read_text()
+        existing = self.work / 'existing'
+        existing.mkdir()
+        try:
+            status, stderr = self.run_score('--compiler', self.compiler, '--input', f'tests={self.inputs}', '--corpus', 'other',
+                                            '--capture-only', '--capture', existing, '--out', self.work / 'out')
+            self.assertEqual(status, 1)
+            self.assertIn('capture directory already exists', stderr)
+            self.assertEqual(list(existing.iterdir()), [])
+            text = source.read_text()
+            source.write_text(text + '// edited after export\n')
+            write_export(source, [('func', 'root', 'pub fn single(')])
+            source.write_text(text)
+            bundle = self.work / 'capture'
+            status, stderr = self.run_score('--compiler', self.compiler, '--input', f'tests={self.inputs}', '--corpus', 'other',
+                                            '--capture-only', '--capture', bundle, '--out', self.work / 'out')
+            self.assertEqual(status, 1)
+            self.assertIn('checker failed', stderr)
+            self.assertFalse(bundle.exists())
+        finally:
+            facts.write_text(original)
+            self.inputs.rename(self.moved)
+        lock = self.lock.read_text()
+        self.write_corpus('empty', [])
+        try:
+            status, stderr = self.run_score('--compiler', self.compiler, '--corpus', 'empty', '--capture-only',
+                                            '--capture', self.work / 'empty', '--out', self.work / 'out')
+        finally:
+            shutil.rmtree(self.corpora / 'empty')
+            self.lock.write_text(lock)
+        self.assertEqual(status, 1)
+        self.assertIn('corpus is empty', stderr)
+        self.assertFalse((self.work / 'empty').exists())
+        script = str(Path(score.__file__))
+        for argv, message in ((['--compiler', str(self.compiler), '--capture-only'], '--capture-only needs --capture DIR'),
+                              (['--replay', str(self.bundle), '--capture-only'], '--replay takes neither')):
+            result = subprocess.run([sys.executable, '-B', script, *argv, '--out', str(self.work / 'out')], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(message, result.stderr)
+
     def test_replay_command_line(self) -> None:
         script = str(Path(score.__file__))
         missing = self.work / 'missing'
@@ -295,7 +402,7 @@ class CaptureReplayTest(unittest.TestCase):
         self.assertIn('--replay takes neither --input nor --capture', result.stderr)
         result = subprocess.run([sys.executable, '-B', script, '--help'], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0)
-        for option in ('--replay DIR', '--capture DIR', 'score.py --replay'):
+        for option in ('--replay DIR', '--capture DIR', '--capture-only', 'score.py --replay'):
             self.assertIn(option, result.stdout)
 
 

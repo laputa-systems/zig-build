@@ -289,7 +289,7 @@ def check_functions(functions: dict[str, list[Function]], export_digest: str, ca
 
 
 def check_entries(export: Path, cases: list[Case], budget: int, given: list[dict | None] | None = None,
-                  selected: Path | None = None) -> list[list[dict]]:
+                  selected: Path | None = None, check: bool = True) -> list[list[dict]]:
     from structured import read_export
 
     functions, digest = read_export(export)
@@ -302,6 +302,8 @@ def check_entries(export: Path, cases: list[Case], budget: int, given: list[dict
         if missing:
             raise ScoreError(f'the capture holds no root selection for {", ".join(missing)}; capture again')
         selections = given
+    if not check:
+        return []
     return [check_functions(functions, digest, case, selection, budget) for case, selection in zip(cases, selections, strict=True)]
 
 
@@ -363,6 +365,32 @@ def check_build(cases: list[Case], builds: Builds, scratch: Path, budget: int) -
                 records = package_records(records)
         builds.finish(cases, module, package)
         return records
+
+
+def capture_build(cases: list[Case], builds: Builds, scratch: Path) -> list[Record]:
+    """Compile, export and select roots as check_build does, but check nothing and return no records.
+
+    Package tests run under the same condition as in check_build: a single-case package build whose export
+    selects no root, which is exactly when check_build records export:no-root-instance."""
+    case = cases[0]
+    with tempfile.TemporaryDirectory(prefix='score-', dir=scratch) as directory:
+        work = Path(directory)
+        module = builds.module(cases, work)
+        select_outcome(cases, module, work)
+        package = None
+        selection = module['selections'].get(case_key(case))
+        if case.package is not None and len(cases) == 1 and selection is not None and not selection['roots']:
+            package, targets = builds.package(case, work)
+            if package['reason'] is None:
+                for index, (target, outcome) in enumerate(zip(targets, package['tests'], strict=True)):
+                    select_outcome([target], outcome, work / str(index))
+        builds.finish(cases, module, package)
+        return []
+
+
+def select_outcome(cases: list[Case], outcome: dict, work: Path) -> None:
+    if outcome['reason'] is None:
+        check_roots(cases, work / 'facts.jsonl', work, 0, outcome['timing'], outcome['selections'], False, check=False)
 
 
 def outcome_records(cases: list[Case], outcome: dict, work: Path, budget: int, replayed: bool) -> list[Record]:
@@ -547,7 +575,10 @@ def package_records(records: list[Record]) -> list[Record]:
 
 
 def check_roots(cases: list[Case], export: Path, work: Path, budget: int, timing: dict,
-                selections: dict[str, dict | None], replayed: bool) -> list[Record]:
+                selections: dict[str, dict | None], replayed: bool, *, check: bool = True) -> list[Record]:
+    """Run the capped worker over one export. With check=False the worker selects roots, which are kept
+    in selections, and checks nothing; the result is then always empty."""
+    assert check or not replayed
     entries = work / 'entries.jsonl'
     entries.write_text(''.join(encode_case(case, work) + '\n' for case in cases))
     selected = work / 'selections.json'
@@ -561,14 +592,19 @@ def check_roots(cases: list[Case], export: Path, work: Path, budget: int, timing
 
     try:
         worker_status, _ = run_capped([sys.executable, '-B', __file__, '--check-export', str(export), str(entries), str(budget),
-                                       str(selected), 'replay' if replayed else 'select'],
+                                       str(selected), 'replay' if replayed else 'select' if check else 'select-only'],
                                       work / 'checker.json', work / 'checker.err')
     except MemoryLimitExceeded:
         keep_selections()
         if len(cases) > 1:
-            return [record for case in cases for record in check_roots([case], export, work, budget, timing, selections, replayed)]
+            return [record for case in cases
+                    for record in check_roots([case], export, work, budget, timing, selections, replayed, check=check)]
+        if not check:
+            return []
         return [case_record(cases[0], root='-', verdict='unproven', reasons=('checker:memory-limit',), **timing)]
     keep_selections()
+    if not check and worker_status in (0, os.EX_DATAERR):
+        return []
     if worker_status == os.EX_DATAERR:
         return [case_record(case, root='-', verdict='unproven', reasons=('export:invalid-stream',), **timing)
                 for case in cases]
@@ -700,6 +736,7 @@ def parser() -> argparse.ArgumentParser:
         epilog='Examples:\n'
                '  score.py --compiler /path/to/zig --corpus clients --input bpoz=/path/to/big-pile-of-zig --out .work/tmp/score-out\n'
                '  score.py --compiler /path/to/zig --input bpoz=DIR --input juliet=DIR --input mutants=DIR --capture .work/capture/score --out .work/tmp/score-out\n'
+               '  score.py --compiler /path/to/zig --input bpoz=DIR --corpus bpoz-modules --capture .work/capture/bpoz --capture-only --out .work/tmp/score-capture\n'
                '  score.py --replay .work/capture/score --slice dev --jobs 8 --out .work/tmp/score-replay',
         formatter_class=argparse.RawDescriptionHelpFormatter)
     source = result.add_mutually_exclusive_group(required=True)
@@ -712,6 +749,11 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument('--capture', type=Path, metavar='DIR',
                         help='with --compiler: also keep each export zstd-compressed in DIR, which must not exist, with the root selection '
                              'and compile and export outcomes of every scored build, and write DIR/manifest.json when the run completes')
+    result.add_argument('--capture-only', action='store_true',
+                        help='with --capture: compile, export and select roots exactly as a capture does, but check nothing. '
+                             'Writes the same manifest, which --replay scores like any capture; --out gets no records.jsonl (a stale one is removed) '
+                             'and a summary.json whose run.scored is false and whose capture member counts builds, exports and failure reasons '
+                             'instead of verdicts. Exits 1 on a compilation or export failure')
     result.add_argument('--corpus', action='append', help='corpus to run; repeat for several; default is every pinned corpus')
     result.add_argument('--slice', choices=('dev', 'held-out', 'all'), default='all', help='cases to run')
     result.add_argument('--input', action='append', default=[], metavar='NAME=PATH',
@@ -740,7 +782,11 @@ def score_live(args: argparse.Namespace, roots: dict[str, Path]) -> tuple[list[R
 
     def run(capture: Capture | None) -> tuple[list[Record], dict]:
         with tempfile.TemporaryDirectory(prefix='score-run-', dir=scratch_directory()) as scratch:
-            check = functools.partial(check_build, builds=LiveBuilds(compiler, capture), scratch=Path(scratch), budget=args.budget)
+            builds = LiveBuilds(compiler, capture)
+            if args.capture_only:
+                check = functools.partial(capture_build, builds=builds, scratch=Path(scratch))
+            else:
+                check = functools.partial(check_build, builds=builds, scratch=Path(scratch), budget=args.budget)
             return score(cases, check, args.jobs, verify=verify_source, key=build_key)
 
     if args.capture is None:
@@ -748,8 +794,27 @@ def score_live(args: argparse.Namespace, roots: dict[str, Path]) -> tuple[list[R
     with new_capture(args.capture, 'score') as directory:
         capture = Capture(directory)
         records, summary = run(capture)
-        write_manifest(directory, capture.manifest(cases, compiler_digest, corpora, roots, args.slice))
+        manifest = capture.manifest(cases, compiler_digest, corpora, roots, args.slice)
+        write_manifest(directory, manifest)
+    if args.capture_only:
+        return records, capture_summary(manifest, directory), identity | {'scored': False}
     return records, summary, identity
+
+
+def capture_summary(manifest: dict, directory: Path) -> dict:
+    outcomes = [(build, outcome) for build in manifest['builds']
+                for outcome in [build['module'], *(build['package'] or {'tests': []})['tests']]]
+    exports = {outcome['export_sha256']: outcome['timing']['export_bytes'] for _, outcome in outcomes if outcome['reason'] is None}
+    reasons = collections.Counter(outcome['reason'] for _, outcome in outcomes if outcome['reason'] is not None)
+    reasons.update(build['package']['reason'] for build in manifest['builds']
+                   if build['package'] is not None and build['package']['reason'] is not None)
+    unselected = sum(outcome['selections'].get(f'{case["corpus"]}/{case["id"]}') is None
+                     for build, outcome in outcomes if outcome['reason'] is None for case in build['cases'])
+    return {'builds': len(manifest['builds']), 'cases': sum(len(build['cases']) for build in manifest['builds']),
+            'package_builds': sum(build['package'] is not None for build in manifest['builds']),
+            'exports': len(exports), 'export_bytes': sum(exports.values()),
+            'compressed_bytes': sum(path.stat().st_size for path in directory.glob('*.jsonl.zst')),
+            'unselected_cases': unselected, 'failure_reasons': dict(reasons.most_common())}
 
 
 def check_outcome(outcome: object, where: str) -> None:
@@ -843,15 +908,17 @@ def main() -> int:
             with Path(entries).open() as lines:
                 cases = [decode_case(line) for line in lines]
             given = json.loads(Path(selections).read_text()) if mode == 'replay' else None
-            json.dump(check_entries(Path(export), cases, int(budget), given, Path(selections)), sys.stdout)
+            json.dump(check_entries(Path(export), cases, int(budget), given, Path(selections), mode != 'select-only'), sys.stdout)
         except InvalidExport as error:
             print(error, file=sys.stderr)
             return os.EX_DATAERR
         return 0
     arguments = parser()
     args = arguments.parse_args()
-    if args.replay is not None and (args.input or args.capture is not None):
-        arguments.error('--replay takes neither --input nor --capture')
+    if args.replay is not None and (args.input or args.capture is not None or args.capture_only):
+        arguments.error('--replay takes neither --input nor --capture nor --capture-only')
+    if args.capture_only and args.capture is None:
+        arguments.error('--capture-only needs --capture DIR')
     roots = {'repo': SPIKE}
     for item in args.input:
         name, separator, path = item.partition('=')
@@ -865,6 +932,15 @@ def main() -> int:
         print(f'score: {error}', file=sys.stderr)
         return 1
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.capture_only:
+        (args.out / 'records.jsonl').unlink(missing_ok=True)
+        write_atomically(args.out / 'summary.json', [json.dumps({'run': identity, 'capture': summary}, indent=1, sort_keys=True) + '\n'])
+        print(json.dumps(summary, indent=1, sort_keys=True))
+        failed = [f'{reason} ({count})' for reason, count in sorted(summary['failure_reasons'].items())
+                  if reason.startswith(('compile:', 'export:'))]
+        for failure in failed:
+            print(f'score: {failure}', file=sys.stderr)
+        return int(bool(failed))
     write_atomically(args.out / 'records.jsonl', (
         json.dumps(dataclasses.asdict(record) | {'outcome': record.outcome, 'trusted_instances': record.trusted_instances},
                    sort_keys=True) + '\n' for record in records))

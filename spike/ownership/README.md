@@ -266,6 +266,12 @@ make ownership-score OWNERSHIP_REPLAY=.work/capture/score OWNERSHIP_SCORE_ARGS="
 
 `--capture DIR` scores normally and also keeps each export zstd-compressed as `DIR/<export-sha256>.jsonl.zst`. A build that several cases share is stored once. `DIR` must not exist. A failed or interrupted capture removes it, and `DIR/manifest.json` is written only when the run completes. The manifest records the compiler SHA-256, the `corpora.lock.json` pin of each captured corpus, each input path with its pinned revision, and every scored build. For each build it records the case IDs, slices, and source digests. It also records the plain compilation and export outcome, with any failure reason, timings, export size and export digest, and the root selection of each case. A failed compilation or export replays as the same `compile:` or `export:` record.
 
+To capture without scoring, add `--capture-only` to `--capture DIR`. The run compiles, exports and selects roots exactly as a capture does, with root selection in the same capped worker, but it checks nothing. `DIR` gets the same manifest and exports as a full capture of the same inputs, and the manifest does not record the mode, so replay treats both alike. The refusals above apply unchanged. The run writes no `records.jsonl` and removes a stale one from `--out`. Its `summary.json` has `run.scored` set to false and, instead of a `summary`, a `capture` member with the build, case, package build and export counts, raw and compressed export bytes, the number of exported cases without a root selection, and the compile and export failure reasons. It exits 1 on a compilation or export failure. Use it on large corpora, where the checker dominates a full run, and score the capture later with `--replay`.
+
+```sh
+make ownership-score OWNERSHIP_ZIG=<zig> OWNERSHIP_SCORE_ARGS="--input bpoz=<bpoz-dir> --corpus bpoz-modules --capture .work/capture/bpoz-modules --capture-only"
+```
+
 Replay keeps `--corpus`, `--slice`, `--budget` and `--jobs`, so one corpus or the development slice can be scored from a full capture. It writes `records.jsonl` and `summary.json` in the same shape as a compiler run. In replayed records, `plain_seconds`, `export_seconds` and `export_bytes` are the captured values, so `export_over_plain_compile` describes the capture run. `checker_seconds` is measured again. The summary's `run.replay` names the manifest SHA-256 and the captured fields.
 
 Replay stops with exit 1 before it checks any case if any of the following holds:

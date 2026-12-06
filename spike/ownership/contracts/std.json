@@ -81,7 +81,8 @@
       "target": "x86_64-linux.5.10...7.2-musl",
       "every_instance": true,
       "effect": "allocate-slice",
-      "reason": "allocates n elements of the slice's child type; its body multiplies the length with math.mul, whose overflow-builtin operands the export omits"
+      "reason": "allocates n elements of the slice's child type; binds only an export that omits the operands of the overflow builtin in math.mul, which its body calls",
+      "export_gap": true
     },
     {
       "declaration": {

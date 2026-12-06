@@ -5,12 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import subsume_zero_instances, UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
 from declared_contracts import DECLARED, CallSite, TablePolicy, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
 from parser import ConstantPointer, DefinitionBinding, UnionField, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SourceLocation, SourceSpan
-from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, allocation_provider, bound, bound_caller, debug_allocator_handle, debug_provider_functions, free_functions, identity_changes
+from test_container_bindings import ALLOCATOR, DECLARED_CONTRACTS, allocation_provider, bound, bound_caller, debug_allocator_handle, debug_provider_functions, free_functions, identity_changes, omitted_operand
 from table_dispatch import TableDispatch
 from structured import read_export
 
@@ -782,7 +782,7 @@ class StructuredCheckerTests(unittest.TestCase):
             Operand('bytes', 4, '[4]u8'),
             Operand('union', (Operand('constant', 0, 'Tag'), Operand('constant', 1, 'u8')), 'Choice'),
             Operand('bitpack', (Operand('constant', 3, 'u8'),), 'Flags'),
-            address,
+            Operand('pointer', ConstantPointer('integer', None, None, 0), '?[*]const u32'),
             Operand('slice', (address, Operand('constant', 1, 'usize')), '[]const u32'),
         )
         for constant in constants:
@@ -796,6 +796,63 @@ class StructuredCheckerTests(unittest.TestCase):
             checker.instruction(State(), Instruction('1', 'cmp_eq', '', [], operands=(Operand('constant', 0, 'u8'), constant),
                                                      result_type='bool'), 'root', 1)
             self.assertIn('unsupported-structured-operand', checker.unproven)
+
+    def test_zero_instance_of_another_alternative_is_subsumed(self):
+        count = ObservedByteCount('byte-count:n#1')
+        heap = 'heap:root:7#1'
+        def general() -> State:
+            return State(kind={count.region: 'byte-count', heap: 'heap', 'stack:root:1#1': 'stack'}, owner={heap: frozenset({'stack:gpa'})},
+                         extent={heap: 'many'}, allocation_lengths={heap: count}, generation={'heap:root:7': 1},
+                         env={'5': Value(frozenset({Token(heap, (), (1, 1))}), length=count)},
+                         memory={('stack:root:1#1', ()): Value()})
+        def empty() -> State:
+            return State(kind={count.region: 'byte-count', 'stack:root:1#1': 'stack'}, env={'5': Value(length='zero')},
+                         memory={('stack:root:1#1', ()): Value(constant=0)})
+        kept, = subsume_zero_instances([empty(), general()])
+        self.assertIn(heap, kept.kind)
+        dead = general()
+        dead.status[heap] = (2, 2)
+        self.assertEqual(len(subsume_zero_instances([empty(), dead])), 1)
+        checker = Checker({}, [], lambda _: '', alternatives=1)
+        self.assertEqual(len(checker.select([empty(), general()], 'test')), 1)
+        self.assertFalse(checker.merges)
+        for change in ('known-scalar', 'other-region', 'dead-elsewhere', 'nonzero'):
+            with self.subTest(change=change):
+                specific, wider = empty(), general()
+                if change == 'known-scalar':
+                    wider.memory[('stack:root:1#1', ())] = Value(constant=1)
+                elif change == 'other-region':
+                    specific.env['5'] = Value(frozenset({Token('stack:root:1#1', (), (1, 1))}), length='zero')
+                elif change == 'dead-elsewhere':
+                    specific.status['stack:root:1#1'] = (3, 3)
+                else:
+                    specific.env['5'] = Value(length=1)
+                self.assertEqual(len(subsume_zero_instances([specific, wider])), 2)
+
+    def test_integer_address_names_no_object(self):
+        address = Operand('pointer', ConstantPointer('integer', None, None, 2**64 - 4), '[*]align(4) u8')
+        source = SourceLocation('alloc.zig', 1, 1)
+        def node(number: str, tag: str, operands: tuple[Operand, ...], result_type: str) -> Instruction:
+            return Instruction(number, tag, '', [], operands=operands, source=source, result_type=result_type)
+        for length, expected in ((0, Value(length='zero')), (1, Value(poison=True))):
+            with self.subTest(length=length):
+                checker = Checker({}, [], lambda _: '')
+                checker.active = ['root']
+                state = State()
+                for instruction in (node('1', 'ptr_add', (address, Operand('constant', 0, 'usize')), '[*]u8'),
+                                    node('2', 'slice', (Operand('ref', '1'), Operand('constant', length, 'usize')), '[]u8')):
+                    state, = checker.instruction(state, instruction, 'root', 1)
+                self.assertEqual(checker.unproven, set())
+                self.assertFalse(state.env['1'].tokens)
+                self.assertEqual(state.env['2'], expected)
+        load = node('1', 'load', (address,), 'u8')
+        store = node('2', 'store_safe', (address, Operand('constant', 1, 'u8')), 'void')
+        for instruction in (load, store):
+            with self.subTest(tag=instruction.tag):
+                checker = Checker({'root': [Function('root', [], [instruction])]}, [], lambda _: '')
+                checker.active = ['root']
+                checker.instruction(State(), instruction, 'root', 1)
+                self.assertEqual(checker.unproven, {'unknown-provenance'})
 
     def test_structured_loop_switch_is_not_walked_as_a_plain_loop(self):
         source = SourceLocation('dispatch.zig', 1, 1)
@@ -2410,7 +2467,7 @@ class StructuredCheckerTests(unittest.TestCase):
         branch = Instruction('2', 'switch_br', '', [[], []], operands=(Operand('ref', '1'),), switch_cases=(((3, 3), (4, 4)),))
         count = Instruction('4', 'arg', '', [], operands=(), result_type='usize')
         root = Function('root', [], [source, selector, branch, count])
-        alloc = bound(Function('alloc', [], [args[0], count], 'std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
+        alloc = bound(Function('alloc', [], omitted_operand([args[0], count]), 'std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
                       'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8')
         checker = Checker({'alloc': [alloc], **free_functions('free', '[]const u8'), **debug_provider_functions(CONSTRUCTOR_ID),
                            'root': [root]}, [], lambda _: '')
@@ -2464,7 +2521,9 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertEqual(len(freed), int(change in released))
                 self.assertEqual(bool(checker.unproven or checker.violations), change not in released)
                 if change in released:
-                    self.assertEqual(len(outcomes), 2)
+                    # The zero arm (n = 0) returns without freeing; it is the zero instance of the freed arm, so
+                    # the join keeps the freed arm alone.
+                    self.assertEqual(len(outcomes), 1)
                 checker.violations.clear()
 
 

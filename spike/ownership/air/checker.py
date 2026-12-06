@@ -11,7 +11,7 @@ if __package__:
     from .table_dispatch import TableDispatch, field_index
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from .parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
+    from .parser import ConstantPointer, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from .structured import TYPE_PREFIX_TAGS
 else:
     from contracts import DEBUG_ALLOCATOR_RECEIVER, RETAINED_DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, reviewed_debug_table, has_reviewed_page_table, initializes_reviewed_backing
@@ -20,7 +20,7 @@ else:
     from table_dispatch import TableDispatch, field_index
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
-    from parser import ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
+    from parser import ConstantPointer, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from structured import TYPE_PREFIX_TAGS
 
 
@@ -166,6 +166,22 @@ class CountTest:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class IntegerAddress:
+    """A constant pointer made from a nonzero integer, such as the aligned address a zero-byte allocation returns.
+    It names no object: a load or store through it is unknown-provenance, and a slice of it can only be empty."""
+    address: int
+
+
+def integer_address(operand: InputOperand) -> IntegerAddress | None:
+    if (isinstance(operand, Operand) and operand.kind == 'pointer' and isinstance(operand.value, ConstantPointer)
+            and operand.value.base == 'integer' and operand.value.target is None and operand.value.index is None
+            and 0 < operand.value.offset < 2**64 and operand.type_name is not None
+            and operand.type_name.startswith(('*', '[*]'))):
+        return IntegerAddress(operand.value.offset)
+    return None
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class EmptySlicePointer:
     pointer_type: str
 
@@ -191,7 +207,7 @@ class PointerOrder:
     right: str
 
 
-type Constant = EmptySlicePointer | CountTest | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
+type Constant = IntegerAddress | EmptySlicePointer | CountTest | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -1182,6 +1198,9 @@ class Checker:
                 region = 'global:decl:' + operand.value
                 state.kind.setdefault(region, 'global')
                 return Value(frozenset([Token(region, (), state.loc)]))
+            address = integer_address(operand)
+            if address is not None:
+                return Value(constant=address)
             if operand.kind in UNINTERPRETED_OPERAND_KINDS:
                 self.unknown('unsupported-structured-operand')
                 return Value(poison=True)
@@ -1640,6 +1659,8 @@ class Checker:
                     return aggregate(tuple(Value(constant=word) for word in words))
             return Value(poison=True)
         if isinstance(value.constant, FunctionTable) and value.constant.pointer_type == operand_type(result_type):
+            return value
+        if isinstance(value.constant, IntegerAddress) and pointer_type(result_type) and not value.tokens and not value.poison:
             return value
         if isinstance(value.constant, NullPointer):
             if value.constant.type_name == operand_type(result_type):
@@ -3265,7 +3286,7 @@ class Checker:
             state.loc = self.anchored_location(node)
             if node.source is None and tag in SOURCE_TAGS and node.origin != 'error_trace_bookkeeping':
                 self.unknown('missing-source')
-            if any(operand.kind in UNINTERPRETED_OPERAND_KINDS for operand in node.operands):
+            if any(operand.kind in UNINTERPRETED_OPERAND_KINDS and integer_address(operand) is None for operand in node.operands):
                 self.unknown('unsupported-structured-operand')
             needs_type = tag in TYPE_PREFIX_TAGS or tag.startswith('struct_field_ptr_index_')
             if needs_type and (not operands or node.operands[0].kind != 'type'):
@@ -3754,7 +3775,10 @@ class Checker:
                 view = None
             else:
                 view = dataclasses.replace(view, length=size.constant)
+            address = out.constant if isinstance(out.constant, IntegerAddress) and not out.tokens and not out.poison else None
             out = Value(out.tokens, poison=out.poison, length=length, constant=view)
+            if address is not None:
+                out = Value(length='zero') if length == 'zero' else Value(poison=True)
             if (length == 'zero' and out.poison and node.result_type in ('[]u8', '[]const u8')
                     and node.operands and len(node.operands) == 2 and self.source_type(node.operands[1]) == 'usize'
                     and not size.tokens and not size.fields):
@@ -3772,6 +3796,10 @@ class Checker:
                     and offset.constant == 0 and not offset.poison and offset.initialization == 'definite'
                     and not offset.tokens and not offset.fields):
                 out = dataclasses.replace(base, length='unknown', array=None)
+            if isinstance(base.constant, IntegerAddress) and not base.tokens:
+                zero = (type(offset.constant) is int and offset.constant == 0 and not offset.poison
+                        and offset.initialization == 'definite' and not offset.tokens and not offset.fields)
+                out = base if zero and not base.poison else Value(poison=True)
             if tag == 'ptr_add' and base.poison and node.operands and len(node.operands) == 2:
                 index = get(2)
                 if (type(index.constant) is int and index.constant == 0 and not index.poison
@@ -4059,7 +4087,7 @@ class Checker:
         if len(unique) > self.alternatives:
             discard_unreferenced_rows(states)
             unique = self.distinct(states)
-        ordered = list(unique.values())
+        ordered = subsume_zero_instances(list(unique.values()))
         self.peak_alternatives = max(self.peak_alternatives, len(ordered))
         if len(ordered) <= self.alternatives:
             return ordered
@@ -4295,6 +4323,154 @@ def substitute_count(state: State, count: ObservedByteCount, number: int):
                            dict(frame.assumptions)) for frame in state.callers]
     state.result = substitute_value(state.result, count, number)
     state.allocation_lengths = {region: number if length == count else length for region, length in state.allocation_lengths.items()}
+
+
+def named_counts(state: State) -> frozenset[ObservedByteCount]:
+    """The symbolic counts a state's values and allocation records name."""
+    found: set[ObservedByteCount] = set()
+
+    def visit(value: Value):
+        if isinstance(value.constant, ObservedByteCount):
+            found.add(value.constant)
+        if isinstance(value.length, ObservedByteCount):
+            found.add(value.length)
+        for field in value.fields:
+            visit(field)
+    for value in [*state.env.values(), *state.memory.values(), state.result,
+                  *(value for frame in state.callers for value in frame.env.values())]:
+        visit(value)
+    found.update(length for length in state.allocation_lengths.values() if isinstance(length, ObservedByteCount))
+    return frozenset(found)
+
+
+def strip_regions(value: Value, regions: set[str]) -> Value:
+    if not value.fields and not any(token.region in regions for token in value.tokens) and not (value.origin and value.origin[0] in regions):
+        return value
+    return dataclasses.replace(value, tokens=frozenset(token for token in value.tokens if token.region not in regions),
+                               fields=tuple(strip_regions(field, regions) for field in value.fields),
+                               origin=None if value.origin and value.origin[0] in regions else value.origin)
+
+
+def erase_empty_allocations(state: State):
+    """Removes every heap allocation whose recorded byte length is zero. Such an allocation has no bytes, so no
+    load, store or copy can reach it, and freeing it is a no-op in the zero arm of every free wrapper: what is left
+    of it is the address, which is all a zero-byte allocation returns."""
+    regions = {region for region, length in state.allocation_lengths.items()
+               if type(length) is int and length == 0 and state.kind.get(region) == 'heap' and not region.endswith(SUMMARY)}
+    if not regions:
+        return
+    for table in (state.allocation_lengths, state.kind, state.owner, state.extent, state.allocation_providers, state.status,
+                  state.word_contents):
+        for region in regions:
+            table.pop(region, None)
+    state.uncertain -= regions
+    state.byte_regions -= regions
+    state.reviewed_backings -= regions
+    state.byte_contents = {key: value for key, value in state.byte_contents.items() if key[0] not in regions}
+    state.memory = {key: strip_regions(value, regions) for key, value in state.memory.items() if key[0] not in regions}
+    state.env = {key: strip_regions(value, regions) for key, value in state.env.items()}
+    state.callers = [Frame({key: strip_regions(value, regions) for key, value in frame.env.items()}, dict(frame.assumptions))
+                     for frame in state.callers]
+    state.result = strip_regions(state.result, regions)
+    state.suspended = {token: suspension for token, suspension in state.suspended.items() if token.region not in regions}
+    for region in sorted(regions, key=lambda name: -int(name.rsplit('#', 1)[1]) if name.rsplit('#', 1)[1].isdigit() else 0):
+        site, _, number = region.rpartition('#')
+        if number.isdigit() and state.generation.get(site) == int(number):
+            if int(number) == 1:
+                del state.generation[site]
+            else:
+                state.generation[site] = int(number) - 1
+
+
+def zero_instance(state: State, count: ObservedByteCount | None) -> State:
+    """The state with `count` equal to zero, as the zero arm of a test on it would see it, without its empty
+    allocations and its unreachable stack slots. Generation counters only name future objects, so they are
+    cleared."""
+    instance = clone_state(state)
+    if count is not None:
+        substitute_count(instance, count, 0)
+    erase_empty_allocations(instance)
+    collect_unreachable_stack(instance, Value())
+    instance.generation = {}
+    return instance
+
+
+def covers(general: Value, specific: Value, cache: CanonicalCache) -> bool:
+    """Whether `general` describes every value `specific` describes: they are equal, except that an unknown
+    integer or boolean in `general` stands for any known one in `specific`."""
+    if canonical(general, cache) == canonical(specific, cache):
+        return True
+    if (general.tokens != specific.tokens or general.origin != specific.origin or general.poison != specific.poison
+            or general.exit_kind != specific.exit_kind or general.length != specific.length
+            or general.initialization != specific.initialization or general.array != specific.array
+            or len(general.fields) != len(specific.fields)):
+        return False
+    if general.constant != specific.constant and not (general.constant is None and type(specific.constant) in (int, bool)):
+        return False
+    return all(covers(left, right, cache) for left, right in zip(general.fields, specific.fields, strict=True))
+
+
+def generalized(specific: State, general: State) -> State:
+    """`specific` with each memory cell and SSA value that `general` covers replaced by `general`'s."""
+    result = clone_state(specific)
+    cache: CanonicalCache = {}
+    for key, value in specific.memory.items():
+        wider = general.memory.get(key)
+        if wider is not None and wider is not value and covers(wider, value, cache):
+            result.memory[key] = wider
+    for key, value in specific.env.items():
+        wider = general.env.get(key)
+        if wider is not None and wider is not value and covers(wider, value, cache):
+            result.env[key] = wider
+    if len(specific.callers) == len(general.callers):
+        for frame, wider_frame in zip(result.callers, general.callers, strict=True):
+            for key, value in list(frame.env.items()):
+                wider = wider_frame.env.get(key)
+                if wider is not None and wider is not value and covers(wider, value, cache):
+                    frame.env[key] = wider
+    return result
+
+
+def subsume_zero_instances(states: list[State]) -> list[State]:
+    """Drops each alternative that is the zero instance of another one.
+
+    An alternative S0 is subsumed by S1 when S1 names a symbolic count n that S0 does not, and S0 equals S1 with
+    n replaced by zero, up to allocations of zero bytes. S1 keeps no fact that n is nonzero (the nonzero arm of a
+    count test records nothing), so every later transfer on S1 also covers n = 0, and a later test of n splits S1
+    into an arm that is S0 again. The typical pair is a zero-length request, which returns an address and
+    allocates nothing, beside the allocation of n bytes. Summary inference traces its states lazily, so states
+    that carry a trace are left alone."""
+    if len(states) < 2 or any(state.trace is not None for state in states):
+        return states
+    counts = [named_counts(state) for state in states]
+    kept = list(states)
+    dropped: set[int] = set()
+    plain: dict[int, State] = {}
+    for low, candidate in enumerate(states):
+        for high, general in enumerate(states):
+            if low == high or high in dropped or low in dropped:
+                continue
+            extra = counts[high] - counts[low]
+            if not extra or not counts[low] <= counts[high]:
+                continue
+            for count in sorted(extra):
+                if (general.kind.get(count.region) != 'byte-count' or candidate.kind.get(count.region) != 'byte-count'
+                        or count.region.endswith(SUMMARY)):
+                    continue
+                if low not in plain:
+                    plain[low] = zero_instance(candidate, None)
+                instance = zero_instance(general, count)
+                if (state_signature(generalized(plain[low], instance), soft=False, cache={})
+                        == state_signature(instance, soft=False, cache={})):
+                    dropped.add(low)
+                    for ref, value in list(general.assumptions.items()):
+                        if candidate.assumptions.get(ref) != value:
+                            del general.assumptions[ref]
+                    general.merges = general.merges | candidate.merges
+                    break
+            if low in dropped:
+                break
+    return [state for index, state in enumerate(kept) if index not in dropped]
 
 
 def rename_region(state: State, old: str, new: str):

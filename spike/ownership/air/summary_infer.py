@@ -1,16 +1,20 @@
 import dataclasses
 import re
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 if __package__:
     from . import checker as C
     from . import summary as S
+    from . import summary_consult as K
 else:
     import checker as C
     import summary as S
+    import summary_consult as K
 
 INPUT_BORROW: C.Location = (0, 0, '<input>')
+ANCHOR: C.Location = (0, 0, '<anchor>')
 OPAQUE_KINDS = frozenset({'stack', 'heap', 'param', 'global', 'const', 'internal'})
 
 
@@ -29,6 +33,7 @@ class Free:
     extent: str
     at: C.Location
     shape: 'Shape'
+    interface: bool
 
 
 @dataclass(frozen=True)
@@ -70,14 +75,19 @@ class Shape:
     length: object
     origin: tuple[str, C.Path] | None
     plain: bool
+    array: tuple[int, str, str] | None = None
+    source: S.Path | None = None
+    copied: frozenset[str] = frozenset()
 
 
 def shape(value: C.Value) -> Shape:
-    plain = (not value.fields and not value.poison and value.initialization == 'definite' and value.array is None
-             and value.exit_kind in ('normal', 'success') and (value.constant is None or type(value.constant) in (int, bool))
+    constant = value.constant
+    plain = (not value.fields and not value.poison and value.initialization == 'definite'
+             and (value.array is None or type(value.array) is tuple)
+             and value.exit_kind in ('normal', 'success') and (constant is None or type(constant) in (int, bool, C.AddressAlignment))
              and (value.length in ('unknown', 'zero') or type(value.length) is int))
-    constant = value.constant if type(value.constant) in (int, bool) else None
-    return Shape(frozenset(value.tokens), constant, value.length, value.origin, plain)
+    source, copied = K.copied(value)
+    return Shape(frozenset(value.tokens), constant if plain else None, value.length, value.origin, plain, value.array, source, copied)
 
 
 def barrier(item: Item) -> bool:
@@ -132,16 +142,6 @@ def slice_type(text: str) -> bool:
     return re.match(r'^\??(?:\[\]|\[:)', text) is not None
 
 
-def input_kind(text: str) -> str:
-    if handle_type(text):
-        return 'provider'
-    if slice_type(text):
-        return 'length'
-    if 'fn (' in text or 'VTable' in text:
-        return 'table'
-    return 'constant'
-
-
 def local_site(key: str, frame: str) -> str:
     kind = 'stack' if key.startswith('stack') else 'heap'
     return kind + ':' + frame + key[len(kind):].rsplit('#', 1)[0]
@@ -180,13 +180,23 @@ def record_steps(path: C.Path) -> tuple[S.Step, ...] | None:
 class Input:
     path: S.Path
     shape: str
-    kind: str
     text: str
 
 
+@dataclass(frozen=True)
+class Context:
+    kinds: tuple[tuple[int, str], ...] = ()
+    constants: tuple[tuple[int, C.AddressAlignment], ...] = ()
+
+    def key(self) -> str:
+        return ''.join(f'|{index}={kind}' for index, kind in self.kinds) + ''.join(f'|{index}@{constant.bytes}'
+                                                                                  for index, constant in self.constants)
+
+
 class Recorder:
-    def __init__(self, checker: C.Checker, fn: C.Function):
+    def __init__(self, checker: C.Checker, fn: C.Function, context: Context):
         self.checker = checker
+        self.context = context
         self.fn = fn
         self.name = fn.name
         self.regions: dict[str, S.Path] = {}
@@ -198,21 +208,29 @@ class Recorder:
         self.opaque: str | None = None
         self.muted = False
         self.dependencies: set[S.Dependency] = set()
+        self.consults = K.Consults(self.input_region_name)
+        self.byte_params: list[int] = []
+        self.pointees: dict[int, S.Path] = {}
+
+    def input_region_name(self, region: str) -> bool:
+        return region in self.regions or (region.startswith('global:') and not region.endswith(C.SUMMARY))
 
     def fail(self, reason: str):
         if self.opaque is None:
             self.opaque = reason
 
     def entry(self) -> tuple[C.State, list[C.Value]]:
-        state = C.State(trace=Trace())
+        state = K.recording_state(self.consults)(trace=Trace())
         args = []
         for index, node in enumerate(self.parameters):
             text = node.text if node.operands is None else node.result_type or ''
             self.parameter_refs[node.number] = index
             root = S.Path(S.Param(index))
+            if C.byte_type(text):
+                self.byte_params.append(index)
             if C.pointer_type(text) or 'mem.Allocator' in text:
                 region = 'param:' + self.name + ':' + node.number
-                state.kind[region] = 'param'
+                state.kind[region] = dict(self.context.kinds).get(index, 'param')
                 if handle_type(text):
                     self.regions[region] = root
                     self.handles.add(region)
@@ -220,11 +238,18 @@ class Recorder:
                     self.regions[region] = S.Path(S.Param(index), (S.Slice('ptr'), S.Deref()))
                 else:
                     self.regions[region] = S.Path(S.Param(index), (S.Deref(),))
-                args.append(C.Value(frozenset([C.Token(region, (), INPUT_BORROW)])))
-                self.inputs[root] = Input(root, 'token', input_kind(text), text)
+                if not handle_type(text):
+                    self.pointees[index] = self.regions[region]
+                token = C.Token(region, (), INPUT_BORROW)
+                value = C.parameter_handle(token) if text in self.checker.interface_handles else C.Value(frozenset([token]))
+                constant = dict(self.context.constants).get(index)
+                if constant is not None:
+                    value = dataclasses.replace(value, constant=constant)
+                args.append(K.tainted(value, root, self.consults))
+                self.inputs[root] = Input(root, 'token', text)
             else:
-                args.append(C.Value())
-                self.inputs[root] = Input(root, 'scalar', input_kind(text), text)
+                args.append(K.tainted(C.Value(), root, self.consults))
+                self.inputs[root] = Input(root, 'scalar', text)
         return state, args
 
     def place(self, token: C.Token) -> S.Path | None:
@@ -277,8 +302,12 @@ class Recorder:
         if len(value.tokens) != 1:
             self.fail('ambiguous-free')
         identity = handle.fields[0] if handle.fields else handle
-        plain = not handle.fields and handle.constant is None and not handle.poison and handle.initialization == 'definite'
-        state.trace = state.trace.add(Free(targets, frozenset(identity.tokens), plain, extent, loc, shape(value)))
+        fields = K.peek(handle, 'fields')
+        plain = (K.peek(handle, 'constant') is None and not K.peek(handle, 'poison') and K.peek(handle, 'initialization') == 'definite'
+                 and (not fields or (len(identity.tokens) == 1
+                                     and list(map(K.raw, fields)) == list(map(K.raw, C.parameter_handle(next(iter(identity.tokens))).fields)))))
+        interface = any(scope[3] == 'interface-free' for scope in self.consults.scopes)
+        state.trace = state.trace.add(Free(targets, frozenset(identity.tokens), plain, extent, loc, shape(value), interface))
 
     def on_diag(self, state: C.State, rule: str, borrow: C.Location, invalidated: C.Location, use: C.Location):
         state.trace = state.trace.add(Diag(rule, borrow, invalidated, use))
@@ -289,6 +318,7 @@ class Recorder:
     def on_branch(self, state: C.State, ref: str | None, truth: bool):
         subject = self.subject(state, ref) if ref is not None and len(self.checker.active) == 1 else None
         if subject is not None:
+            self.consults.absolve(sys._getframe(1), subject)
             state.trace = state.trace.assume(S.Eq(subject, S.Bool(truth)))
 
     def subject(self, state: C.State, ref: str) -> S.Path | None:
@@ -328,9 +358,11 @@ class Recorder:
             return C.Value(poison=True)
         if C.pointer_type(text) or 'mem.Allocator' in text:
             self.note_input(place, 'token', text)
-            return C.Value(frozenset([C.Token(self.input_region(state, place, text), (), INPUT_BORROW)]))
+            token = C.Token(self.input_region(state, place, text), (), INPUT_BORROW)
+            value = C.parameter_handle(token) if text in self.checker.interface_handles else C.Value(frozenset([token]))
+            return K.tainted(value, place, self.consults)
         self.note_input(place, 'scalar', text)
-        return C.Value()
+        return K.tainted(C.Value(), place, self.consults)
 
     def note_input(self, place: S.Path, shape_name: str, text: str):
         if place.family or not isinstance(place.root, (S.Param, S.Global)):
@@ -339,7 +371,7 @@ class Recorder:
         known = self.inputs.get(place)
         if known is not None and (known.shape, known.text) != (shape_name, text):
             self.fail('input-shape')
-        self.inputs[place] = Input(place, shape_name, input_kind(text), text)
+        self.inputs[place] = Input(place, shape_name, text)
 
     def input_region(self, state: C.State, place: S.Path, text: str) -> str:
         if place.family:
@@ -409,10 +441,13 @@ class LocalOrigin:
 @dataclass(frozen=True)
 class Rebuild:
     atoms: tuple[Atom, ...]
-    constant: int | bool | None
+    constant: int | bool | C.AddressAlignment | None
     length: object
     origin: S.Path | LocalOrigin | None
     poison: bool = False
+    array: tuple[int, str, str] | None = None
+    source: S.Path | None = None
+    copied: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -441,6 +476,7 @@ class FreeStep:
     event: S.Free
     meta: Meta
     value: Rebuild
+    interface: bool
 
 
 @dataclass(frozen=True)
@@ -495,6 +531,13 @@ class Inferred:
     exits: tuple[ExitReplay, ...]
     dead_ends: tuple[ExitReplay, ...]
     inputs: tuple[Input, ...]
+    residual: tuple[S.Sensitivity, ...]
+    values: tuple[tuple[S.Path, frozenset[str]], ...]
+    tables: tuple[tuple[S.Path, frozenset[str]], ...]
+    growth: int | None
+    byte_params: tuple[int, ...]
+    pointees: tuple[tuple[int, S.Path], ...]
+    context: 'Context'
     kinds: tuple[tuple[str, str], ...]
     byte_places: tuple[S.Path, ...]
     byte_regions: tuple[str, ...]
@@ -511,14 +554,19 @@ class Inexpressible(Exception):
     pass
 
 
-def top(parameters: int, inputs: tuple[Input, ...]) -> Inferred:
+def top(parameters: int, inputs: tuple[Input, ...], regions: Iterable[S.Path]) -> Inferred:
     budget = S.Ordered((S.Unproven('budget:visits', None),))
     poison = S.ValueExpr(frozenset({S.Poison()}))
     exits = (S.Exit('normal', frozenset(), poison, budget), S.Exit('error', frozenset(), poison, budget, S.ANY_ERROR))
-    summary = S.Summary(parameters, frozenset(exits), frozenset(S.Sensitivity(item.kind, item.path) for item in inputs))
+    sensitivity = {S.Sensitivity(kind, item.path) for item in inputs for kind in ('constant', 'length')}
+    sensitivity |= {S.Sensitivity(kind, path) for path in regions for kind in K.REGION_KINDS}
+    summary = S.Summary(parameters, frozenset(exits), frozenset(sensitivity))
     replays = tuple(ExitReplay(exit, (EventStep(budget.events[0]),), Rebuild((), None, 'unknown', None, True), ()) for exit in exits)
     nothing = Observations(frozenset(), frozenset(), frozenset())
-    return Inferred(summary, S.digest(summary), replays, (), inputs, (), (), (), (), nothing)
+    every = frozenset(K.TABLE_KINDS)
+    tables = tuple((path, every) for path in regions)
+    values = tuple((item.path, frozenset(K.VALUE_KINDS)) for item in inputs)
+    return Inferred(summary, S.digest(summary), replays, (), inputs, (), values, tables, None, (), (), Context(), (), (), (), (), nothing)
 
 
 class Reader:
@@ -572,7 +620,7 @@ class Reader:
                 origin = self.recorder.place(C.Token(region, path, INPUT_BORROW))
                 if origin is None:
                     raise Inexpressible('origin')
-        return Rebuild(tuple(atoms), value.constant, value.length, origin)
+        return Rebuild(tuple(atoms), value.constant, value.length, origin, array=value.array, source=value.source, copied=value.copied)
 
     def expression(self, rebuild: Rebuild) -> S.ValueExpr:
         atoms: set[S.Atom] = {S.Address(atom.path) if atom.path is not None else S.Fresh(atom.fresh) for atom in rebuild.atoms}
@@ -609,13 +657,13 @@ class Reader:
                     rebuild = self.rebuild(value)
                     out.append(StoreStep(S.Store(self.path(token), self.expression(rebuild), 'must', at), self.meta(token), rebuild,
                                          store_type, definite))
-                case Free(tokens, handle, plain, extent, at, value):
+                case Free(tokens, handle, plain, extent, at, value, interface):
                     token = self.single(tokens, 'free')
                     if not plain:
                         raise Inexpressible('free-handle')
                     rebuild = self.rebuild(dataclasses.replace(value, tokens=frozenset()))
                     provider = S.Provider(self.handle(handle))
-                    out.append(FreeStep(S.Free(self.path(token), provider, extent, 'must', at), self.meta(token), rebuild))
+                    out.append(FreeStep(S.Free(self.path(token), provider, extent, 'must', at), self.meta(token), rebuild, interface))
                 case Diag(rule, borrow, invalidated, use):
                     if borrow != INPUT_BORROW:
                         out.append(EventStep(S.Diag(rule, borrow, invalidated, use, 'must')))
@@ -647,7 +695,7 @@ class Reader:
 
     def check_generations(self, state: C.State, steps: tuple[Step, ...], collapsed: bool):
         internal = {region for region in state.kind if self.recorder.internal(region)}
-        if collapsed and internal - set(self.entry.kind):
+        if collapsed and any(not region.startswith('stack:') for region in internal - set(self.entry.kind)):
             raise Inexpressible('loop-allocation')
         made: dict[str, int] = {}
         for step in steps:
@@ -731,7 +779,7 @@ class Reader:
         elif kind == 'noreturn':
             rebuild = Rebuild((), None, 'unknown', None)
         else:
-            rebuild = self.rebuild(shape(dataclasses.replace(result, exit_kind='normal')))
+            rebuild = self.rebuild(shape(K.retaint(dataclasses.replace(result, exit_kind='normal'), result)))
         events = [step.event for step in steps if not isinstance(step, SlotStep)]
         effects = S.normalize_effects(S.Ordered(tuple(events)) if not trace.collapsed else S.Footprint(frozenset(events)))
         exit = S.Exit(kind, trace.guard, self.expression(rebuild), effects, errors)
@@ -745,7 +793,8 @@ def kind_of(result: C.Value) -> S.ExitKind:
 def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.Value]], errors: list[C.State]) -> Inferred | Opaque:
     checker = recorder.checker
     if 'budget:visits' in checker.unproven:
-        return top(len(recorder.parameters), tuple(sorted(recorder.inputs.values(), key=lambda item: S.path_key(item.path))))
+        regions = [path for path in recorder.regions.values() if not path.family]
+        return top(len(recorder.parameters), tuple(sorted(recorder.inputs.values(), key=lambda item: S.path_key(item.path))), regions)
     if checker.unproven:
         return Opaque('unknown:' + sorted(checker.unproven)[0])
     if recorder.opaque is not None:
@@ -792,9 +841,11 @@ def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.V
             if place is None or handles:
                 raise Inexpressible('requirement')
             requirements.append(Requirement(kind, place, ()))
+        globals_seen = {region for state in [entry] + states for region in dict.keys(state.kind) if recorder.input_region_name(region)
+                        and region.startswith('global:')}
+        found = consulted(recorder, globals_seen, exits + dead_ends)
     except Inexpressible as error:
         return Opaque(str(error))
-    sensitivity = frozenset(S.Sensitivity(item.kind, item.path) for item in inputs)
     record_exits = []
     for kind in S.EXIT_KINDS:
         alternatives = [replay.exit for replay in exits + dead_ends if replay.exit.kind == kind]
@@ -803,9 +854,55 @@ def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.V
             for other in alternatives[1:]:
                 joined = S.join_exit(joined, other)
             record_exits.append(joined)
-    summary = S.normalize(S.Summary(len(recorder.parameters), frozenset(record_exits), sensitivity, frozenset(recorder.dependencies)))
+    summary = S.normalize(S.Summary(len(recorder.parameters), frozenset(record_exits), found.sensitivity,
+                                    frozenset(recorder.dependencies)))
     observations = Observations(frozenset(checker.reached_instances), frozenset(checker.discharged),
                                 frozenset(checker.interpreted_instances))
-    return Inferred(summary, S.digest(summary), tuple(exits), tuple(dead_ends), inputs, tuple(sorted(set(kinds))),
+    growth = None if recorder.consults.region_peak is None else recorder.consults.region_peak - len(dict.keys(entry.kind))
+    return Inferred(summary, S.digest(summary), tuple(exits), tuple(dead_ends), inputs, found.residual, found.values, found.tables, growth,
+                    tuple(recorder.byte_params), tuple(sorted(recorder.pointees.items())), recorder.context,
+                    tuple(sorted(set(kinds))),
                     tuple(sorted(set(byte_places), key=S.path_key)), tuple(sorted(set(byte_regions))),
                     tuple(sorted(set(requirements), key=repr)), observations)
+
+
+def region_path(recorder: Recorder, region: str) -> S.Path:
+    if region in recorder.regions:
+        path = recorder.regions[region]
+        if path.family:
+            raise Inexpressible('consulted-family')
+        return path
+    return S.Path(S.Global(region.removeprefix('global:')))
+
+
+@dataclass(frozen=True)
+class Consulted:
+    sensitivity: frozenset[S.Sensitivity]
+    residual: tuple[S.Sensitivity, ...]
+    values: tuple[tuple[S.Path, frozenset[str]], ...]
+    tables: tuple[tuple[S.Path, frozenset[str]], ...]
+
+
+def grouped(pairs: dict[S.Path, set[str]]) -> tuple[tuple[S.Path, frozenset[str]], ...]:
+    return tuple(sorted(((path, frozenset(names)) for path, names in pairs.items()), key=lambda item: S.path_key(item[0])))
+
+
+def consulted(recorder: Recorder, globals_seen: set[str], replays: list[ExitReplay]) -> Consulted:
+    consults = recorder.consults
+    values: dict[S.Path, set[str]] = {}
+    for (attribute, path), count in consults.values.items():
+        if count > 0:
+            values.setdefault(path, set()).add(attribute)
+    out = {S.Sensitivity(K.RECORD_KINDS[attribute], path) for path, attributes in values.items() for attribute in attributes}
+    tables: dict[S.Path, set[str]] = {}
+    pairs = set(consults.regions)
+    if consults.every:
+        regions = set(recorder.regions) | globals_seen | {region for _, region in consults.regions}
+        pairs |= {(name, region) for name in consults.every for region in regions}
+    for name, region in pairs:
+        path = region_path(recorder, region)
+        tables.setdefault(path, set()).add(name)
+        out.add(S.Sensitivity(K.TABLE_KINDS[name], path))
+    guarded = {predicate.subject for replay in replays for predicate in replay.exit.guard if not isinstance(predicate, S.CalleeError)}
+    residual = tuple(sorted((item for item in out if item.kind == 'constant' and item.path in guarded), key=repr))
+    return Consulted(frozenset(out), residual, grouped(values), grouped(tables))

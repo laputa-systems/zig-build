@@ -19,7 +19,7 @@ CERTAINTIES = ('must', 'may')
 EXTENTS = ('one', 'many')
 EXIT_KINDS = ('normal', 'error', 'unknown', 'noreturn')
 RULES = ('R1', 'R2', 'R3', 'R4', 'R5', 'R6')
-SENSITIVITY_KINDS = ('constant', 'length', 'provider', 'table')
+SENSITIVITY_KINDS = ('constant', 'length', 'provider', 'container', 'liveness')
 TRUST_LEVELS = ('trusted', 'checked')
 ANY_ERROR = 'any'
 HEX = frozenset('0123456789abcdef')
@@ -446,7 +446,7 @@ class Exit:
 
 @dataclass(frozen=True)
 class Sensitivity:
-    kind: Literal['constant', 'length', 'provider', 'table']
+    kind: Literal['constant', 'length', 'provider', 'container', 'liveness']
     path: Path
 
     def __post_init__(self):

@@ -21,12 +21,12 @@ const Body = @import("Body.zig");
 pub const max_iterations = 32;
 
 /// The reference's loop transfer without the teardown shape, which only a
-/// loop that calls a free contract has.
+/// loop that calls a function with a free contract has.
 pub fn transfer(c: *Checker, state: *State, position: u32, node: Body.Node) Error![]*State {
     if (node.arms.len == 0) return c.single(state);
     const body = c.body.arm(position, 0);
     const limit = try countedIterations(c, position, node, state);
-    if (limit == null and containsCall(c, body)) return c.portMissing(.calls);
+    if (limit == null and callsContractCandidate(c, body)) return c.portMissing(.contracts);
     const join_model: Join = .{ .tables = c.tables, .arena = c.arena };
     const rounds: u64 = if (limit) |counted| @min(counted, c.options.visit_budget + 1) else max_iterations;
 
@@ -122,16 +122,23 @@ fn signatureSet(c: *Checker, states: []const *State) Error![]const [32]u8 {
     return keys[0..kept];
 }
 
-fn containsCall(c: *Checker, range: facts.Range) bool {
+fn callsContractCandidate(c: *Checker, range: facts.Range) bool {
     for (range.start..range.end()) |p| {
         const position: u32 = @intCast(p);
         const node = c.body.at(position);
         if (node.tag == .air) switch (node.tag.air) {
-            .call, .call_always_tail, .call_never_inline, .call_never_tail => return true,
+            .call, .call_always_tail, .call_never_inline, .call_never_tail => {
+                const real = c.body.operands(position);
+                if (real.len != 0 and real[0].value == .function) {
+                    if (c.instances.get(real[0].value.function)) |found| {
+                        if (found.count == 1 and c.contract_candidates[found.first]) return true;
+                    }
+                }
+            },
             else => {},
         };
         for (0..node.arms.len) |index| {
-            if (containsCall(c, c.body.arm(position, index))) return true;
+            if (callsContractCandidate(c, c.body.arm(position, index))) return true;
         }
     }
     return false;

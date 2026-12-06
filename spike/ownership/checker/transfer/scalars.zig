@@ -459,8 +459,7 @@ fn distinctStorage(c: *Checker, state: *const State, left: value_.RegionId, righ
         if (std.mem.endsWith(u8, name, "#0") or state.status.contains(region) or state.uncertain.contains(region)) return false;
     }
     if (classes[0] == .stack and classes[1] == .stack) {
-        var buffer: facts.FunctionNameBuffer = undefined;
-        const frame = c.tables.functionName(c.root, &buffer);
+        const frame = try c.tables.frameAlloc(c.arena, c.frame);
         for (names) |name| {
             const rest = if (std.mem.startsWith(u8, name, "stack:")) name["stack:".len..] else name;
             const owner = if (std.mem.lastIndexOfScalar(u8, rest, ':')) |colon| rest[0..colon] else rest;

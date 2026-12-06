@@ -2,9 +2,12 @@
 the Zig port's --trace output records: an event line for every unknown reason,
 budget overrun, violation and select, and with --trace 2 the state digest after
 every instruction. A root stops at the first feature whose family the port has
-not ported yet; its record names that family and carries no result. The
-teardown analysis of a loop reads the contracts of the calls in its body, so
-such a loop needs the calls family. A slice_ptr of an empty slice that
+not ported yet; its record names that family and carries no result. A call
+to a function whose binding a declared contract names needs the contracts
+family, and so does a loop whose teardown analysis reads such a call; a call
+through a function pointer needs the dispatch family, a call that returns a
+mem.Allocator the allocators family, and a call that would enter a body below
+CALL_DEPTH active functions the call-depth family. A slice_ptr of an empty slice that
 yields an EmptySlicePointer needs the empty-slices family. A vector sum outside the
 signed 64-bit range is recorded with the family integers, which the facts
 integer form cannot hold."""
@@ -19,6 +22,7 @@ from typing import TextIO, override
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
 from checker import REGION_LIMIT, Checker, EmptySlicePointer, State, Value
+from declared_contracts import DECLARED
 from ordered_effects import OrderedEffects, infer_ordered_effects
 from checker import infer_parameter_return
 from parser import Function, FunctionTable, Instruction
@@ -27,10 +31,17 @@ from structured import read_export
 from state_digest import UNPORTED_FIELDS, state_digest
 
 ALTERNATIVES = 4
+CALL_TAGS = frozenset(('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'))
+CALL_DEPTH = 32
 
 
 def text(item: object) -> str:
     return json.dumps(item, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+
+
+def contract_candidate(function: Function) -> bool:
+    binding = function.binding
+    return binding is not None and (binding.qualified_name, binding.declaration_sha256) in DECLARED.index
 
 
 class Missing(Exception):
@@ -121,6 +132,24 @@ class Observer(Checker):
             self.feature('summaries')
         return super().function(fn, state, args, frame)
 
+    def callee(self, operand: object) -> Function | None:
+        if getattr(operand, 'kind', None) != 'function' or not isinstance(operand.value, str):
+            return None
+        entries = self.functions.get(operand.value, [])
+        return entries[0] if len(entries) == 1 else None
+
+    @override
+    def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list:
+        entries = self.functions.get(name, []) if name else []
+        if len(entries) == 1:
+            if contract_candidate(entries[0]):
+                self.feature('contracts')
+            if node.result_type == 'mem.Allocator':
+                self.feature('allocators')
+            if name not in self.active and len(self.active) >= CALL_DEPTH:
+                self.feature('call-depth')
+        return super().call(state, node, args, name, frame)
+
     @override
     def enter_block(self, states: list[State], node: Instruction, frame: str, baseline: int) -> list[State]:
         self.current.append(int(node.number))
@@ -136,6 +165,8 @@ class Observer(Checker):
         try:
             self.feature(self.families.of(node.tag))
             if node.tag == 'load' and (node.result_type or '').startswith('*const fn '):
+                self.feature('dispatch')
+            if node.tag in CALL_TAGS and node.operands and node.operands[0].kind == 'ref':
                 self.feature('dispatch')
             if node.tag == 'sub_wrap' and (node.result_type or '').startswith('@Vector('):
                 self.feature('vectors')
@@ -157,8 +188,10 @@ class Observer(Checker):
         pending = list(body)
         while pending:
             node = pending.pop()
-            if self.families.of(node.tag) == 'calls':
-                self.feature('calls')
+            if node.tag in CALL_TAGS and node.operands:
+                callee = self.callee(node.operands[0])
+                if callee is not None and contract_candidate(callee):
+                    self.feature('contracts')
             for arm in node.arms:
                 pending.extend(arm)
         return super().teardown(state, body)

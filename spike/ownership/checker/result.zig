@@ -1,9 +1,10 @@
 //! The result of checking one root, with the keys and canonical JSON of the
 //! reference's CheckResult. The reference writes it as
 //! json.dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=True);
-//! write produces the same bytes. Keys that only the call path populates
-//! (contracts, contract_instances, missing, unresolved, discharged,
-//! trusted_only_instances) are present and empty.
+//! write produces the same bytes. Keys that only contract calls populate
+//! (contracts, contract_instances, trusted_only_instances) are present and
+//! empty, and so is missing, which only a function without a declaration
+//! fills.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -83,6 +84,26 @@ pub const Requirement = struct {
     }
 };
 
+/// The reference's (function, location, callee) record of a call it could
+/// not resolve to one exported body.
+pub const Unresolved = struct {
+    function: value_.FunctionIndex,
+    loc: LocationId,
+    /// The external symbol, the callee's name or "<indirect>".
+    callee: []const u8,
+
+    /// Python's order of the tuples.
+    pub fn order(tables: *const Tables, a: Unresolved, b: Unresolved) std.math.Order {
+        var x: facts.FunctionNameBuffer = undefined;
+        var y: facts.FunctionNameBuffer = undefined;
+        const name = std.mem.order(u8, tables.functionName(a.function, &x), tables.functionName(b.function, &y));
+        if (name != .eq) return name;
+        const loc = tables.locationOrder(a.loc, b.loc);
+        if (loc != .eq) return loc;
+        return std.mem.order(u8, a.callee, b.callee);
+    }
+};
+
 pub const Result = struct {
     function: value_.FunctionIndex,
     verdict: Verdict,
@@ -97,24 +118,41 @@ pub const Result = struct {
     merges: []const []const u8,
     visits: u64,
     iterations: u64,
-    /// Whether the root was interpreted: it visited an instruction or entered a block.
-    interpreted: bool,
+    /// Each sorted by name.
+    reached: []const value_.FunctionIndex,
+    /// The functions whose bodies visited an instruction or entered a block.
+    interpreted: []const value_.FunctionIndex,
+    discharged: []const value_.FunctionIndex,
+    /// Sorted by Unresolved.order.
+    unresolved: []const Unresolved,
+
+    fn writeNames(tables: *const Tables, w: *Writer, functions: []const value_.FunctionIndex) Writer.Error!void {
+        var buffer: facts.FunctionNameBuffer = undefined;
+        try w.writeByte('[');
+        for (functions, 0..) |function, index| {
+            if (index != 0) try w.writeByte(',');
+            try pyjson.writeString(w, tables.functionName(function, &buffer));
+        }
+        try w.writeByte(']');
+    }
 
     pub fn writeJson(r: Result, tables: *const Tables, w: *Writer) Writer.Error!void {
         var buffer: facts.FunctionNameBuffer = undefined;
         const name = tables.functionName(r.function, &buffer);
-        try w.print("{{\"alternatives\":{d},\"contract_instances\":[],\"contracts\":[],\"discharged\":[],\"function\":", .{r.alternatives});
+        try w.print("{{\"alternatives\":{d},\"contract_instances\":[],\"contracts\":[],\"discharged\":", .{r.alternatives});
+        try writeNames(tables, w, r.discharged);
+        try w.writeAll(",\"function\":");
         try pyjson.writeString(w, name);
-        try w.print(",\"interpreted_instance_count\":{d},\"interpreted_instances\":[", .{@intFromBool(r.interpreted)});
-        if (r.interpreted) try pyjson.writeString(w, name);
-        try w.print("],\"iterations\":{d},\"merges\":[", .{r.iterations});
+        try w.print(",\"interpreted_instance_count\":{d},\"interpreted_instances\":", .{r.interpreted.len});
+        try writeNames(tables, w, r.interpreted);
+        try w.print(",\"iterations\":{d},\"merges\":[", .{r.iterations});
         for (r.merges, 0..) |site, index| {
             if (index != 0) try w.writeByte(',');
             try pyjson.writeString(w, site);
         }
-        try w.writeAll("],\"missing\":[],\"reached_instances\":[");
-        try pyjson.writeString(w, name);
-        try w.writeAll("],\"requirements\":[");
+        try w.writeAll("],\"missing\":[],\"reached_instances\":");
+        try writeNames(tables, w, r.reached);
+        try w.writeAll(",\"requirements\":[");
         for (r.requirements, 0..) |requirement, index| {
             if (index != 0) try w.writeByte(',');
             try requirement.writeJson(tables, w);
@@ -124,7 +162,18 @@ pub const Result = struct {
             if (index != 0) try w.writeByte(',');
             try pyjson.writeString(w, reason);
         }
-        try w.writeAll("],\"unresolved\":[],\"verdict\":");
+        try w.writeAll("],\"unresolved\":[");
+        for (r.unresolved, 0..) |record, index| {
+            if (index != 0) try w.writeByte(',');
+            try w.writeByte('[');
+            try pyjson.writeString(w, tables.functionName(record.function, &buffer));
+            try w.writeByte(',');
+            try tables.writeLocationJson(w, record.loc);
+            try w.writeByte(',');
+            try pyjson.writeString(w, record.callee);
+            try w.writeByte(']');
+        }
+        try w.writeAll("],\"verdict\":");
         try pyjson.writeString(w, @tagName(r.verdict));
         try w.writeAll(",\"violations\":[");
         for (r.violations, 0..) |violation, index| {

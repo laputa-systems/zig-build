@@ -42,10 +42,18 @@ pub const Family = enum {
     @"library-state",
     /// Integers the reference holds that do not fit the facts integer form.
     integers,
+    /// Calls to a function whose binding a declared contract may match, and
+    /// loops whose teardown analysis reads such a call.
+    contracts,
+    /// Calls that return a mem.Allocator.
+    allocators,
+    /// Calls that would enter a body below Checker.call_depth active
+    /// functions.
+    @"call-depth",
 
     pub fn ported(family: Family) bool {
         return switch (family) {
-            .bookkeeping, .memory, .control, .casts, .fields, .scalars, .slices, .optionals, .unions, .errors, .branches, .joins, .loops, .memops, .vectors, .atomics, .@"function-tables" => true,
+            .bookkeeping, .memory, .control, .casts, .fields, .scalars, .slices, .optionals, .unions, .errors, .branches, .joins, .loops, .memops, .vectors, .atomics, .@"function-tables", .calls => true,
             else => false,
         };
     }

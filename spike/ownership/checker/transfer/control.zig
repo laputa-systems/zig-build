@@ -1,6 +1,8 @@
 //! The checker of one root: the walk over structured control, blocks, joins
-//! and select(), the instruction dispatch, and the result. It mirrors the
-//! reference Checker for a root that calls nothing; every family that is
+//! and select(), the instruction dispatch, direct calls into exported bodies,
+//! and the result. A call interprets the callee in a frame named after the
+//! call instruction, with the caller's bindings saved in State.callers, by
+//! recursion of the walk; Checker.call_depth bounds it. Every family that is
 //! not ported ends the root with the unproven reason port-missing:FAMILY.
 
 const std = @import("std");
@@ -84,8 +86,25 @@ pub const Checker = struct {
     /// exported instance of the interface's file carries its pinned digest.
     interface_handles: []const *const contracts_.Interface,
 
+    /// The functions of each defined identity, by the digest that names it.
+    instances: std.AutoHashMapUnmanaged(facts.DigestId, Instances),
+    /// Per function: a contract is declared for its binding's declaration,
+    /// so a call to it needs the contracts family.
+    contract_candidates: []const bool,
+    /// Per function: a span anchor or a bound interface's file covers it,
+    /// so a finding inside it reports the call that entered the file.
+    anchors: []const bool,
+
     arena: Allocator = undefined,
     root: value_.FunctionIndex = undefined,
+    /// The function and frame being interpreted: the root's, or a callee's.
+    function: value_.FunctionIndex = undefined,
+    frame: value_.FrameId = undefined,
+    /// The functions on the active-call stack, the root first, with the
+    /// location of the call that entered each callee.
+    active: std.ArrayList(value_.FunctionIndex) = .empty,
+    call_sites: std.ArrayList(value_.LocationId) = .empty,
+    bodies: std.AutoHashMapUnmanaged(value_.FunctionIndex, *Callee) = .empty,
     body: Body = undefined,
     liveness: ?liveness_.Liveness = null,
     unproven: std.StringArrayHashMapUnmanaged(void) = .empty,
@@ -93,7 +112,10 @@ pub const Checker = struct {
     requirements: std.ArrayList(result_.Requirement) = .empty,
     visits: u64 = 0,
     peak: usize = 0,
-    interpreted: bool = false,
+    reached: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
+    interpreted: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
+    discharged: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
+    unresolved: std.ArrayList(result_.Unresolved) = .empty,
     exits: std.ArrayList(Exit) = .empty,
     current: std.ArrayList(Inst) = .empty,
     missing: ?Family = null,
@@ -111,6 +133,7 @@ pub const Checker = struct {
         var diagnostic: contracts_.Diagnostic = .{};
         const set = try contracts_.embedded(contract_arena.allocator(), &diagnostic);
         const handles = try boundInterfaces(contract_arena.allocator(), tables.f, set);
+        const derived = try derive(contract_arena.allocator(), tables.f, set, handles);
         return .{
             .gpa = gpa,
             .tables = tables,
@@ -121,6 +144,9 @@ pub const Checker = struct {
             .contract_arena = contract_arena,
             .contracts = set,
             .interface_handles = handles,
+            .instances = derived.instances,
+            .contract_candidates = derived.contract_candidates,
+            .anchors = derived.anchors,
         };
     }
 
@@ -142,7 +168,17 @@ pub const Checker = struct {
         c.requirements = .empty;
         c.visits = 0;
         c.peak = 0;
-        c.interpreted = false;
+        c.function = root;
+        c.frame = try c.tables.frame(.{ .root = root });
+        c.active = .empty;
+        c.call_sites = .empty;
+        c.bodies = .empty;
+        c.reached = .empty;
+        c.interpreted = .empty;
+        c.discharged = .empty;
+        c.unresolved = .empty;
+        try c.active.append(c.arena, root);
+        try c.reached.put(c.arena, root, {});
         c.exits = .empty;
         c.current = .empty;
         c.missing = null;
@@ -169,10 +205,7 @@ pub const Checker = struct {
             try c.unknown("unsupported:instance-identity");
             return;
         }
-        c.body = Body.init(c.arena, f, c.root) catch |err| switch (err) {
-            error.NumberRange => return c.portMissing(.integers),
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+        c.body = (try c.callee(c.root)).body;
         var args: std.ArrayList(*const Value) = .empty;
         for (c.body.top.start..c.body.top.end()) |p| {
             const position: u32 = @intCast(p);
@@ -192,7 +225,32 @@ pub const Checker = struct {
                 try args.append(c.arena, try value_.make(c.arena, .{}));
             }
         }
-        try c.functionRoot(state, args.items);
+        _ = try c.interpret(c.root, state, args.items);
+    }
+
+    const Callee = struct {
+        body: Body,
+        liveness: ?liveness_.Liveness,
+    };
+
+    /// The function's body and liveness, built on first use in the root.
+    fn callee(c: *Checker, function: value_.FunctionIndex) Error!*Callee {
+        const entry = try c.bodies.getOrPut(c.arena, function);
+        if (entry.found_existing) return entry.value_ptr.*;
+        const built = try c.arena.create(Callee);
+        built.body = Body.init(c.arena, c.tables.f, function) catch |err| switch (err) {
+            error.NumberRange => {
+                _ = c.bodies.remove(function);
+                return c.portMissing(.integers);
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        built.liveness = liveness_.compute(c.arena, &built.body) catch |err| switch (err) {
+            error.UnsupportedControl => null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        entry.value_ptr.* = built;
+        return built;
     }
 
     pub fn interfaceHandle(c: *const Checker, type_name: []const u8) ?*const contracts_.Interface {
@@ -202,11 +260,21 @@ pub const Checker = struct {
         return null;
     }
 
-    fn functionRoot(c: *Checker, state: *State, args: []const *const Value) Error!void {
-        c.liveness = liveness_.compute(c.arena, &c.body) catch |err| switch (err) {
-            error.UnsupportedControl => null,
-            error.OutOfMemory => return error.OutOfMemory,
-        };
+    const FunctionExits = struct {
+        /// Each state's result is the value it returns.
+        normal: []*State,
+        errors: []*State,
+    };
+
+    /// The reference's function(): interprets the body in the current frame
+    /// with the arguments bound, and selects its normal and error exits,
+    /// whose states leave the frame's stack cells and bindings behind.
+    fn interpret(c: *Checker, function_index: value_.FunctionIndex, state: *State, args: []const *const Value) Error!FunctionExits {
+        const entry = try c.callee(function_index);
+        c.body = entry.body;
+        c.liveness = entry.liveness;
+        c.flow = null;
+        c.exits = .empty;
         if (c.liveness == null) try c.unknown("unsupported-structured-cfg");
         if (try c.summaryApplies(state)) return c.portMissing(.summaries);
 
@@ -228,14 +296,9 @@ pub const Checker = struct {
         states[0] = state;
         const leftover = try c.walk(states, c.body.top);
         for (c.exits.items) |exit| {
-            var i: usize = 0;
-            while (i < exit.state.memory.count()) {
-                if (c.tables.inFrame(exit.state.memory.keys()[i].region, c.root)) {
-                    exit.state.memory.orderedRemoveAt(i);
-                } else i += 1;
-            }
-            exit.state.env.clearRetainingCapacity();
-            exit.state.assumptions.clearRetainingCapacity();
+            c.discardFrame(exit.state);
+            exit.state.env = .empty;
+            exit.state.assumptions = .empty;
         }
         for (leftover) |remaining| {
             try c.unknown(if (remaining.flow == .br) "unresolved-branch" else "missing-return");
@@ -243,13 +306,29 @@ pub const Checker = struct {
         var errors: std.ArrayList(*State) = .empty;
         var normal: std.ArrayList(*State) = .empty;
         for (c.exits.items) |exit| {
-            if (exit.result.exit_kind == .@"error" or exit.result.exit_kind == .unknown) try errors.append(c.arena, exit.state);
+            switch (exit.result.exit_kind) {
+                .@"error" => try errors.append(c.arena, exit.state),
+                .unknown => try errors.append(c.arena, try exit.state.clone(c.arena)),
+                else => {},
+            }
         }
-        _ = try c.select(errors.items, .error_return);
+        const selected_errors = try c.select(errors.items, .error_return);
         for (c.exits.items) |exit| {
             if (exit.result.exit_kind != .@"error") try normal.append(c.arena, exit.state);
         }
-        _ = try c.select(normal.items, .@"return");
+        const selected_normal = try c.select(normal.items, .@"return");
+        return .{ .normal = selected_normal, .errors = selected_errors };
+    }
+
+    /// The reference's discard_frame: the cells of the frame's stack regions
+    /// and of the frames it called.
+    fn discardFrame(c: *Checker, state: *State) void {
+        var i: usize = 0;
+        while (i < state.memory.count()) {
+            if (c.tables.inFrameStack(state.memory.keys()[i].region, c.frame)) {
+                state.memory.orderedRemoveAt(i);
+            } else i += 1;
+        }
     }
 
     fn summaryApplies(c: *Checker, state: *const State) Allocator.Error!bool {
@@ -287,6 +366,12 @@ pub const Checker = struct {
         const requirements = try c.arena.alloc(result_.Requirement, keyed.len);
         for (requirements, keyed) |*slot, item| slot.* = item.requirement;
         const merges = try c.sortedMerges(c.merges.keys());
+        const unresolved = try c.arena.dupe(result_.Unresolved, c.unresolved.items);
+        std.mem.sort(result_.Unresolved, unresolved, tables, struct {
+            fn lessThan(t: *const Tables, a: result_.Unresolved, b: result_.Unresolved) bool {
+                return result_.Unresolved.order(t, a, b) == .lt;
+            }
+        }.lessThan);
         return .{
             .function = c.root,
             .verdict = if (violations.len != 0) .rejected else if (unproven.len != 0) .unproven else .accepted,
@@ -297,8 +382,23 @@ pub const Checker = struct {
             .merges = merges,
             .visits = c.visits,
             .iterations = c.iterations,
-            .interpreted = c.interpreted,
+            .reached = try c.sortedFunctions(c.reached.keys()),
+            .interpreted = try c.sortedFunctions(c.interpreted.keys()),
+            .discharged = try c.sortedFunctions(c.discharged.keys()),
+            .unresolved = unresolved,
         };
+    }
+
+    fn sortedFunctions(c: *Checker, functions: []const value_.FunctionIndex) Allocator.Error![]const value_.FunctionIndex {
+        const sorted = try c.arena.dupe(value_.FunctionIndex, functions);
+        std.mem.sort(value_.FunctionIndex, sorted, c.tables, struct {
+            fn lessThan(t: *const Tables, a: value_.FunctionIndex, b: value_.FunctionIndex) bool {
+                var x: facts.FunctionNameBuffer = undefined;
+                var y: facts.FunctionNameBuffer = undefined;
+                return std.mem.order(u8, t.functionName(a, &x), t.functionName(b, &y)) == .lt;
+            }
+        }.lessThan);
+        return sorted;
     }
 
     /// The root's def-use structure, built on first use.
@@ -412,7 +512,7 @@ pub const Checker = struct {
             try c.unknown("budget:visits");
             return false;
         }
-        c.interpreted = true;
+        try c.interpreted.put(c.arena, c.function, {});
         return true;
     }
 
@@ -476,7 +576,7 @@ pub const Checker = struct {
                 try entering.append(c.arena, state);
             } else try outputs.append(c.arena, state);
         }
-        if (entering.items.len != 0) c.interpreted = true;
+        if (entering.items.len != 0) try c.interpreted.put(c.arena, c.function, {});
         for (entering.items) |state| {
             if (node.arms.len == 0) {
                 try state.env.put(c.arena, node.number, try value_.make(c.arena, .{}));
@@ -528,7 +628,7 @@ pub const Checker = struct {
 
     fn writeSite(c: *Checker, w: *Writer, site: Site) Writer.Error!void {
         var buffer: facts.FunctionNameBuffer = undefined;
-        const name = c.tables.functionName(c.root, &buffer);
+        const name = c.tables.functionName(c.function, &buffer);
         switch (site) {
             .join => |join_site| {
                 const prefix = switch (join_site.kind) {
@@ -536,7 +636,9 @@ pub const Checker = struct {
                     .branch => "branch",
                     .loop, .loop_exit => "loop",
                 };
-                try w.print("{s}:{s}:{d}", .{ prefix, name, join_site.inst });
+                try w.print("{s}:", .{prefix});
+                try c.tables.writeFrame(w, c.frame);
+                try w.print(":{d}", .{join_site.inst});
                 if (join_site.kind == .loop_exit) try w.writeAll(":exit");
                 if (join_site.flow != .next) {
                     try w.writeByte(':');
@@ -659,14 +761,9 @@ pub const Checker = struct {
         const Group = struct { kind: value_.ExitKind, states: std.ArrayList(*State) };
         var groups: std.ArrayList(Group) = .empty;
         for (c.exits.items) |exit| {
-            var i: usize = 0;
-            while (i < exit.state.memory.count()) {
-                if (c.tables.inFrame(exit.state.memory.keys()[i].region, c.root)) {
-                    exit.state.memory.orderedRemoveAt(i);
-                } else i += 1;
-            }
-            exit.state.env.clearRetainingCapacity();
-            exit.state.assumptions.clearRetainingCapacity();
+            c.discardFrame(exit.state);
+            exit.state.env = .empty;
+            exit.state.assumptions = .empty;
             for (groups.items) |*group| {
                 if (group.kind == exit.result.exit_kind) {
                     try group.states.append(c.arena, exit.state);
@@ -712,7 +809,7 @@ pub const Checker = struct {
         const f = c.tables.f;
         _ = state.assumptions.orderedRemove(node.number);
         if (tag == .arg) return c.single(state);
-        state.loc = try operands_.location(c, node.source);
+        state.loc = try c.anchoredLocation(node.source);
         if (node.source == null and sourceTag(tag) and node.origin != .error_trace_bookkeeping) try c.unknown("missing-source");
         const real = c.body.operands(position);
         for (real) |operand| {
@@ -790,15 +887,15 @@ pub const Checker = struct {
                 state.result = if (tag == .ret_load) try memory.memoryLoad(c, state, operand) else operand;
                 if (state.result.poison and !try c.conditionalPointerReturn(state, real)) try c.unknown("unknown-provenance");
                 for (state.result.tokens) |token| {
-                    if (c.tables.inFrame(token.region, c.root)) try c.violation(state, .R3, token.borrow, state.loc, state.loc);
+                    if (c.tables.inFrame(token.region, c.frame)) try c.violation(state, .R3, token.borrow, state.loc, state.loc);
                 }
                 for (state.memory.keys(), state.memory.values()) |place, stored| {
                     switch (c.tables.regionKey(place.region)) {
                         .global_decl, .literal_bytes, .param => {},
-                        else => continue,
+                        else => if (!c.outlivesFrame(state, place.region)) continue,
                     }
                     for (stored.tokens) |token| {
-                        if (c.tables.inFrame(token.region, c.root)) try c.violation(state, .R3, token.borrow, state.loc, state.loc);
+                        if (c.tables.inFrame(token.region, c.frame)) try c.violation(state, .R3, token.borrow, state.loc, state.loc);
                     }
                 }
                 state.flow = .@"return";
@@ -806,6 +903,7 @@ pub const Checker = struct {
                 return &.{};
             },
             .unreach, .trap => return &.{},
+            .call, .call_always_tail, .call_never_inline, .call_never_tail => return c.call(state, position, node, ops),
             .cond_br, .switch_br => return branches.transfer(c, state, position, node, ops, tag),
             .loop_switch_br => {
                 try c.unknown("unsupported:loop_switch_br");
@@ -859,10 +957,170 @@ pub const Checker = struct {
         return v;
     }
 
-    /// The reference's conditional_pointer_return for a root, which has no
-    /// callers.
+    /// The reference's anchored_location: inside a function a span anchor
+    /// covers, the location of the call that entered the outermost such
+    /// callee.
+    fn anchoredLocation(c: *Checker, source: ?facts.SourceId) Allocator.Error!value_.LocationId {
+        for (c.active.items[1..], 0..) |function, depth| {
+            if (c.anchors[function]) return c.call_sites.items[depth];
+        }
+        return operands_.location(c, source);
+    }
+
+    /// The deepest call the port interprets: a call that would enter a
+    /// body below this many active functions ends the root with the reason
+    /// port-missing:call-depth, as the reference observer records it.
+    pub const call_depth = 32;
+
+    /// The reference's call and call_outputs for a call whose callee is a
+    /// function or external operand.
+    fn call(c: *Checker, state: *State, position: u32, node: Body.Node, ops: Operands) Error![]*State {
+        const real = ops.real;
+        if (real.len != 0 and real[0].value == .ref) return c.portMissing(.dispatch);
+        const resolved: ?value_.FunctionIndex = if (real.len != 0 and real[0].value == .function)
+            (if (c.instances.get(real[0].value.function)) |found| (if (found.count == 1) found.first else null) else null)
+        else
+            null;
+        var args: std.ArrayList(*const Value) = .empty;
+        for (1..real.len) |index| try args.append(c.arena, try operands_.get(c, state, ops, index));
+        const result_type = c.body.resultType(position);
+
+        const outcomes = try c.callOutcomes(state, node, real, resolved, args.items, result_type);
+        if (result_type != null and std.mem.eql(u8, result_type.?, "noreturn")) return &.{};
+        const outputs = try c.arena.alloc(*State, outcomes.len);
+        for (outputs, outcomes) |*slot, outcome| {
+            try outcome.state.env.put(c.arena, node.number, outcome.result);
+            slot.* = outcome.state;
+        }
+        return outputs;
+    }
+
+    const Outcome = struct { state: *State, result: *const Value };
+
+    fn callOutcomes(c: *Checker, state: *State, node: Body.Node, real: []const facts.Operand, resolved: ?value_.FunctionIndex, given: []const *const Value, result_type: ?[]const u8) Error![]Outcome {
+        const f = c.tables.f;
+        const index = resolved orelse {
+            const external = real.len != 0 and real[0].value == .external;
+            const callee_name: []const u8 = if (external)
+                f.string(real[0].value.external.symbol)
+            else if (real.len != 0 and real[0].value == .function)
+                try c.arena.dupe(u8, &std.fmt.bytesToHex(f.digest(real[0].value.function).*, .lower))
+            else
+                "<indirect>";
+            const record: result_.Unresolved = .{ .function = c.function, .loc = state.loc, .callee = callee_name };
+            const known = for (c.unresolved.items) |existing| {
+                if (existing.function == record.function and existing.loc == record.loc and std.mem.eql(u8, existing.callee, record.callee)) break true;
+            } else false;
+            if (!known) try c.unresolved.append(c.arena, record);
+            try c.unknown(if (external) "undeclared-external" else "unresolved-callee");
+            return c.oneOutcome(state, &Value.poisoned);
+        };
+        if (c.contract_candidates[index]) return c.portMissing(.contracts);
+        if (result_type != null and std.mem.eql(u8, result_type.?, "mem.Allocator")) return c.portMissing(.allocators);
+        const recursive = std.mem.indexOfScalar(value_.FunctionIndex, c.active.items, index) != null;
+        if (!recursive and c.active.items.len >= call_depth) return c.portMissing(.@"call-depth");
+        try c.reached.put(c.arena, index, {});
+        if (result_type == null) try c.unknown("missing-call-type");
+        if (recursive) {
+            try c.unknown("recursive-summary");
+            return c.oneOutcome(state, &Value.poisoned);
+        }
+        const entry = try c.callee(index);
+        var parameters: std.ArrayList(u32) = .empty;
+        for (entry.body.top.start..entry.body.top.end()) |p| {
+            const at = entry.body.at(@intCast(p));
+            if (at.tag == .air and at.tag.air == .arg) try parameters.append(c.arena, @intCast(p));
+        }
+        var args = given;
+        if (parameters.items.len != 0 and entry.body.at(parameters.items[0]).detail == .parameter_index) {
+            const ordered = try c.arena.alloc(*const Value, parameters.items.len);
+            for (ordered, parameters.items) |*slot, p| {
+                const position_ = switch (entry.body.at(p).detail) {
+                    .parameter_index => |n| n,
+                    else => null,
+                };
+                if (position_ == null or position_.? >= given.len) {
+                    try c.unknown("call-argument-position");
+                    return c.oneOutcome(state, &Value.poisoned);
+                }
+                slot.* = given[position_.?];
+            }
+            args = ordered;
+        } else if (parameters.items.len != 0 and parameters.items.len != given.len) {
+            try c.unknown("call-argument-position");
+            return c.oneOutcome(state, &Value.poisoned);
+        }
+
+        const before_loc = state.loc;
+        const callers = try c.arena.alloc(state_.CallerFrame, state.callers.len + 1);
+        @memcpy(callers[0..state.callers.len], state.callers);
+        callers[state.callers.len] = .{ .env = state.env, .assumptions = state.assumptions };
+        state.callers = callers;
+        state.env = .empty;
+        state.assumptions = .empty;
+
+        const saved = .{ c.function, c.frame, c.body, c.liveness, c.flow, c.exits };
+        try c.active.append(c.arena, index);
+        try c.call_sites.append(c.arena, try operands_.location(c, node.source));
+        try c.discharged.put(c.arena, index, {});
+        c.function = index;
+        c.frame = try c.tables.frame(.{ .call = .{ .parent = saved[1], .inst = node.number } });
+        const exits = try c.interpret(index, state, args);
+        c.function, c.frame, c.body, c.liveness, c.flow, c.exits = saved;
+        _ = c.call_sites.pop();
+        _ = c.active.pop();
+
+        const fallible = result_type != null and std.mem.indexOfScalar(u8, result_type.?, '!') != null;
+        var outcomes: std.ArrayList(Outcome) = .empty;
+        for (exits.normal) |exit_state| {
+            var result = exit_state.result;
+            if (fallible) {
+                var copy = result.*;
+                copy.exit_kind = .success;
+                result = try value_.make(c.arena, copy);
+            }
+            try outcomes.append(c.arena, .{ .state = resume_(exit_state, before_loc), .result = result });
+        }
+        for (exits.errors) |error_state| {
+            const result = if (error_state.result.exit_kind == .@"error") error_state.result else try value_.make(c.arena, .{ .exit_kind = .@"error" });
+            try outcomes.append(c.arena, .{ .state = resume_(error_state, before_loc), .result = result });
+        }
+        return outcomes.items;
+    }
+
+    fn oneOutcome(c: *Checker, state: *State, result: *const Value) Allocator.Error![]Outcome {
+        const one = try c.arena.alloc(Outcome, 1);
+        one[0] = .{ .state = state, .result = result };
+        return one;
+    }
+
+    /// The reference's resume: the caller's bindings back, at the call.
+    fn resume_(state: *State, loc: value_.LocationId) *State {
+        if (state.callers.len != 0) {
+            const frame = state.callers[state.callers.len - 1];
+            state.callers = state.callers[0 .. state.callers.len - 1];
+            state.env = frame.env;
+            state.assumptions = frame.assumptions;
+        } else {
+            state.env = .empty;
+            state.assumptions = .empty;
+        }
+        state.loc = loc;
+        state.flow = .next;
+        state.result = &Value.empty;
+        return state;
+    }
+
+    /// The reference's outlives_frame: a live stack region of a calling
+    /// frame, which a callee's cell can reach and which outlives its return.
+    fn outlivesFrame(c: *Checker, state: *const State, region: value_.RegionId) bool {
+        return state.kind.get(region) == .stack and !c.tables.inFrameStack(region, c.frame) and
+            (!state.status.contains(region) or state.uncertain.contains(region));
+    }
+
+    /// The reference's conditional_pointer_return.
     fn conditionalPointerReturn(c: *Checker, state: *State, real: []const facts.Operand) Error!bool {
-        if (real.len != 1) return false;
+        if (state.callers.len != 0 or real.len != 1) return false;
         const ref = Body.ref(real[0]) orelse return false;
         const origin = state.result.origin orelse return false;
         if (state.kind.get(origin.region) != .param) return false;
@@ -972,6 +1230,59 @@ fn boundInterfaces(arena: Allocator, f: *const facts.Facts, set: contracts_.Set)
         if (seen and uniform) try bound.append(arena, interface);
     }
     return bound.items;
+}
+
+pub const Instances = struct {
+    first: value_.FunctionIndex,
+    count: u32,
+};
+
+const Derived = struct {
+    instances: std.AutoHashMapUnmanaged(facts.DigestId, Instances),
+    contract_candidates: []const bool,
+    anchors: []const bool,
+};
+
+/// What the checker reads per function of the export: the functions of each
+/// name, the functions a declared contract may bind, and the anchored ones.
+fn derive(arena: Allocator, f: *const facts.Facts, set: contracts_.Set, handles: []const *const contracts_.Interface) Allocator.Error!Derived {
+    var instances: std.AutoHashMapUnmanaged(facts.DigestId, Instances) = .empty;
+    const candidates = try arena.alloc(bool, f.functions.len);
+    const anchors = try arena.alloc(bool, f.functions.len);
+    const target = f.string(f.target);
+    for (f.functions, 0..) |function, index| {
+        candidates[index] = false;
+        anchors[index] = false;
+        const defined = switch (function.identity) {
+            .defined => |defined| defined,
+            .unsupported_identity => continue,
+        };
+        const entry = try instances.getOrPut(arena, defined.id);
+        if (entry.found_existing) {
+            entry.value_ptr.count += 1;
+        } else entry.value_ptr.* = .{ .first = @intCast(index), .count = 1 };
+        if (defined.binding) |binding| {
+            const declaration_hex = std.fmt.bytesToHex(f.digest(binding.declaration_sha256).*, .lower);
+            for (set.contracts) |contract| {
+                if (std.mem.eql(u8, contract.declaration.qualified_name, f.string(binding.qualified_name)) and
+                    std.mem.eql(u8, contract.declaration.declaration_sha256, &declaration_hex))
+                {
+                    candidates[index] = true;
+                    break;
+                }
+            }
+        }
+        const digest = function.source_digest orelse continue;
+        const source_hex = std.fmt.bytesToHex(f.digest(digest).*, .lower);
+        const source = declarationSource(f.string(function.declaration));
+        for (handles) |interface| {
+            if (std.mem.eql(u8, interface.declaration.source, source) and std.mem.eql(u8, interface.declaration.source_sha256.?, &source_hex)) anchors[index] = true;
+        }
+        for (set.span_anchors) |anchor| {
+            if (std.mem.eql(u8, anchor.source, source) and std.mem.eql(u8, anchor.source_sha256, &source_hex) and std.mem.eql(u8, anchor.target, target)) anchors[index] = true;
+        }
+    }
+    return .{ .instances = instances, .contract_candidates = candidates, .anchors = anchors };
 }
 
 /// The reference's parameter_handle: the parameter's token, with the

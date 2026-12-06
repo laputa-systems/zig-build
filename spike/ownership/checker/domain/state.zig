@@ -9,6 +9,7 @@
 //! own canonical text, so the order of insertion never shows.
 //!
 //!   state = {"assumptions": [[REF, BOOL]...], "byte_regions": [REGION...],
+//!            "callers": [[[[REF, VALUE]...], [[REF, BOOL]...]]...],
 //!            "env": [[REF, VALUE]...], "flow": FLOW,
 //!            "generation": [[SITE, COUNT]...], "kind": [[REGION, KIND]...],
 //!            "memory": [[[REGION, PATH], VALUE]...], "merges": [SITE...],
@@ -36,7 +37,9 @@
 //!   LOCATION = the reference's Location tuple as an array of 2, 3, 4 or 6
 //!   REF = the instruction number as a decimal string; REGION, SITE, FLOW,
 //!   IDENTITY = the reference's strings; "merges" holds the join sites whose
-//!   alternatives were merged into the state.
+//!   alternatives were merged into the state. "callers" holds the bindings
+//!   and assumptions of each calling frame, outermost first, and is present
+//!   only while a call is active.
 //!
 //! The location of the state is not part of the digest, as it is not part of
 //! the reference's state_signature. The reference's state_signature is the
@@ -98,19 +101,30 @@ pub const Flow = union(enum) {
 
 pub const Memory = std.ArrayHashMapUnmanaged(Place, *const Value, std.array_hash_map.AutoContext(Place), false);
 
+pub const Env = std.AutoArrayHashMapUnmanaged(Inst, *const Value);
+pub const Assumptions = std.AutoArrayHashMapUnmanaged(Inst, bool);
+
+/// The bindings of a calling function while its callee runs.
+pub const CallerFrame = struct {
+    env: Env = .empty,
+    assumptions: Assumptions = .empty,
+};
+
 /// All maps keep the reference's dict insertion order: a removal keeps the
 /// order of the remaining entries.
 pub const State = struct {
-    env: std.AutoArrayHashMapUnmanaged(Inst, *const Value) = .empty,
+    env: Env = .empty,
     memory: Memory = .empty,
     status: std.AutoArrayHashMapUnmanaged(RegionId, LocationId) = .empty,
     uncertain: std.AutoArrayHashMapUnmanaged(RegionId, void) = .empty,
     kind: std.AutoArrayHashMapUnmanaged(RegionId, Kind) = .empty,
     generation: std.AutoArrayHashMapUnmanaged(SiteKey, u32) = .empty,
     suspended: std.AutoArrayHashMapUnmanaged(Token, Suspension) = .empty,
-    assumptions: std.AutoArrayHashMapUnmanaged(Inst, bool) = .empty,
+    assumptions: Assumptions = .empty,
     byte_regions: std.AutoArrayHashMapUnmanaged(RegionId, void) = .empty,
     merges: std.AutoArrayHashMapUnmanaged(value_.TextId, void) = .empty,
+    /// The active calls, outermost first.
+    callers: []CallerFrame = &.{},
     loc: LocationId = .unknown,
     flow: Flow = .next,
     result: *const Value = &Value.empty,
@@ -129,10 +143,14 @@ pub const State = struct {
             .assumptions = try state.assumptions.clone(arena),
             .byte_regions = try state.byte_regions.clone(arena),
             .merges = try state.merges.clone(arena),
+            .callers = try arena.alloc(CallerFrame, state.callers.len),
             .loc = state.loc,
             .flow = state.flow,
             .result = state.result,
         };
+        for (copy.callers, state.callers) |*slot, frame| {
+            slot.* = .{ .env = try frame.env.clone(arena), .assumptions = try frame.assumptions.clone(arena) };
+        }
         return copy;
     }
 };
@@ -152,27 +170,25 @@ pub fn writeCanonical(tables: *const Tables, scratch: Allocator, state: *const S
     try w.writeByte('{');
     if (section != .signature) {
         try w.writeAll("\"assumptions\":");
-        var items = try e.list(state.assumptions.count());
-        for (state.assumptions.keys(), state.assumptions.values()) |ref, truth| {
-            const out = try items.next();
-            try out.print("[\"{d}\",{s}]", .{ ref, if (truth) "true" else "false" });
-        }
-        try items.finish(w);
+        try e.assumptions(&state.assumptions, w);
         try w.writeByte(',');
     }
     try w.writeAll("\"byte_regions\":");
     try e.regionSet(state.byte_regions.keys(), w);
-    try w.writeAll(",\"env\":");
-    {
-        var items = try e.list(state.env.count());
-        for (state.env.keys(), state.env.values()) |ref, v| {
-            const out = try items.next();
-            try out.print("[\"{d}\",", .{ref});
-            try e.value(out, v);
-            try out.writeByte(']');
+    if (state.callers.len != 0) {
+        try w.writeAll(",\"callers\":[");
+        for (state.callers, 0..) |frame, index| {
+            if (index != 0) try w.writeByte(',');
+            try w.writeByte('[');
+            try e.env(&frame.env, w);
+            try w.writeByte(',');
+            try e.assumptions(&frame.assumptions, w);
+            try w.writeByte(']');
         }
-        try items.finish(w);
+        try w.writeByte(']');
     }
+    try w.writeAll(",\"env\":");
+    try e.env(&state.env, w);
     try w.writeAll(",\"flow\":");
     {
         var buffer: [32]u8 = undefined;
@@ -185,11 +201,12 @@ pub fn writeCanonical(tables: *const Tables, scratch: Allocator, state: *const S
         var items = try e.list(state.generation.count());
         for (state.generation.keys(), state.generation.values()) |site, count| {
             const out = try items.next();
-            var buffer: @import("../facts.zig").FunctionNameBuffer = undefined;
-            var text: [96]u8 = undefined;
-            const rendered = std.fmt.bufPrint(&text, "stack:{s}:{d}", .{ tables.functionName(site.frame, &buffer), site.inst }) catch unreachable;
+            var text: Writer.Allocating = .init(scratch);
+            try text.writer.writeAll("stack:");
+            try tables.writeFrame(&text.writer, site.frame);
+            try text.writer.print(":{d}", .{site.inst});
             try out.writeByte('[');
-            try pyjson.writeString(out, rendered);
+            try pyjson.writeString(out, text.written());
             try out.print(",{d}]", .{count});
         }
         try items.finish(w);
@@ -314,6 +331,26 @@ const Emitter = struct {
         return .{ .scratch = e.scratch, .items = try e.scratch.alloc(Writer.Allocating, count) };
     }
 
+    fn env(e: *Emitter, bindings: *const Env, w: *Writer) (Writer.Error || Allocator.Error)!void {
+        var items = try e.list(bindings.count());
+        for (bindings.keys(), bindings.values()) |ref, v| {
+            const out = try items.next();
+            try out.print("[\"{d}\",", .{ref});
+            try e.value(out, v);
+            try out.writeByte(']');
+        }
+        try items.finish(w);
+    }
+
+    fn assumptions(e: *Emitter, facts_: *const Assumptions, w: *Writer) (Writer.Error || Allocator.Error)!void {
+        var items = try e.list(facts_.count());
+        for (facts_.keys(), facts_.values()) |ref, truth| {
+            const out = try items.next();
+            try out.print("[\"{d}\",{s}]", .{ ref, if (truth) "true" else "false" });
+        }
+        try items.finish(w);
+    }
+
     fn regionSet(e: *Emitter, regions: []const RegionId, w: *Writer) (Writer.Error || Allocator.Error)!void {
         var items = try e.list(regions.len);
         for (regions) |region| try e.tables.writeRegionJson(try items.next(), region);
@@ -381,9 +418,8 @@ const Emitter = struct {
                 try pyjson.writeString(w, tables.f.string(active.field.payload_type));
                 try w.writeAll("],");
                 if (active.capture) |capture| {
-                    var buffer: @import("../facts.zig").FunctionNameBuffer = undefined;
                     try w.writeByte('[');
-                    try pyjson.writeString(w, tables.functionName(capture.frame, &buffer));
+                    try pyjson.writeString(w, try tables.frameAlloc(e.scratch, capture.frame));
                     try w.print(",\"{d}\",\"{d}\"]]", .{ capture.source, capture.projection });
                 } else try w.writeAll("null]");
             },

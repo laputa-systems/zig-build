@@ -134,7 +134,7 @@ fn captureUnion(c: *Checker, seed: *State, position: u32, index: usize, labels: 
     }
     if (!covered) return;
     var selected = active;
-    selected.capture = .{ .frame = c.root, .source = source, .projection = capture.number };
+    selected.capture = .{ .frame = c.frame, .source = source, .projection = capture.number };
     var copy = union_value.*;
     copy.constant = .{ .active_union_field = selected };
     try seed.env.put(c.arena, source, try value_.make(c.arena, copy));

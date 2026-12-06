@@ -18,11 +18,11 @@ const casts = @import("casts.zig");
 const facts = @import("../facts.zig");
 
 pub fn stackAddress(c: *Checker, state: *State, inst: value_.Inst, array: ?value_.Array, alignment: ?u64) Error!*const Value {
-    const site: value_.SiteKey = .{ .frame = c.root, .inst = inst };
+    const site: value_.SiteKey = .{ .frame = c.frame, .inst = inst };
     const entry = try state.generation.getOrPut(c.arena, site);
     const generation = if (entry.found_existing) entry.value_ptr.* + 1 else 1;
     entry.value_ptr.* = generation;
-    const region = try c.tables.region(.{ .stack = .{ .frame = c.root, .inst = inst, .generation = generation } });
+    const region = try c.tables.region(.{ .stack = .{ .frame = c.frame, .inst = inst, .generation = generation } });
     try state.kind.put(c.arena, region, .stack);
     const tokens = try c.arena.alloc(Token, 1);
     tokens[0] = .{ .region = region, .path = .empty, .borrow = state.loc, .identity = null };

@@ -15,7 +15,7 @@ from parser import FunctionTable
 
 UNPORTED_FIELDS = ('allocation_providers', 'allocation_lengths', 'reviewed_backings', 'word_contents',
                    'byte_contents', 'arena_slots', 'ambiguous_arenas', 'maps', 'lists', 'list_storage',
-                   'callers', 'owner', 'extent')
+                   'owner', 'extent')
 
 
 def text(item: object) -> str:
@@ -99,6 +99,10 @@ def canonical(state: State, *, signature: bool = False) -> str:
         'suspended': ordered([[token(item), [certainty, list(location)]] for item, (certainty, location) in state.suspended.items()]),
         'uncertain': ordered(list(state.uncertain)),
     }
+    if state.callers:
+        document['callers'] = [[ordered([[ref, value(item)] for ref, item in frame.env.items()]),
+                                ordered([[ref, truth] for ref, truth in frame.assumptions.items()])]
+                               for frame in state.callers]
     if signature:
         del document['merges']
     else:

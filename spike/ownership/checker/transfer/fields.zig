@@ -45,7 +45,7 @@ fn fieldOrigin(node: Body.Node) ?facts.FieldOrigin {
 /// function-tables family creates.
 fn fieldAddress(c: *Checker, state: *State, position: u32, node: Body.Node, base: *const Value, field: u32) Error!*const Value {
     if (c.options.strict and state.env.contains(node.number)) try c.unknown("loop-borrow-reuse");
-    var projected = try projectField(c, base, field, state.loc, .{ .frame = c.root, .inst = node.number }, fieldOrigin(node));
+    var projected = try projectField(c, base, field, state.loc, .{ .frame = c.frame, .inst = node.number }, fieldOrigin(node));
     const result_type = c.body.resultType(position) orelse "";
     const array = types.arrayPointer(result_type) catch |err| switch (err) {
         error.IntegerRange => null,
@@ -127,7 +127,7 @@ pub fn elementPointer(c: *Checker, state: *State, position: u32, node: Body.Node
             .region = token.region,
             .path = try c.tables.append(token.path, .{ .kind = kind, .index = index }),
             .borrow = state.loc,
-            .identity = .{ .frame = c.root, .inst = node.number },
+            .identity = .{ .frame = c.frame, .inst = node.number },
         };
     }
     var out: Value = .{ .tokens = value_.tokenSet(tokens), .poison = base.poison };
@@ -201,7 +201,7 @@ fn unionPayload(c: *Checker, position: u32, node: Body.Node, ops: Operands, base
         else => null,
     };
     const same_field = index != null and index.? == active.field.index and member != null and member.?.eql(active.number);
-    const grouped = member != null and active.capture != null and active.capture.?.frame == c.root and
+    const grouped = member != null and active.capture != null and active.capture.?.frame == c.frame and
         active.capture.?.projection == node.number and switch (ops.at(0)) {
         .real => |real| Body.ref(real) == active.capture.?.source,
         .type_prefix => false,

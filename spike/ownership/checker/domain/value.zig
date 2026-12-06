@@ -16,6 +16,14 @@ pub const Inst = u32;
 pub const FunctionIndex = u32;
 
 pub const TextId = enum(u32) { _ };
+/// A call frame of the reference: the root's name, then "/CALL" per call
+/// instruction on the active-call stack.
+pub const FrameId = enum(u32) { _ };
+
+pub const Frame = union(enum) {
+    root: FunctionIndex,
+    call: struct { parent: FrameId, inst: Inst },
+};
 pub const RegionId = enum(u32) { _ };
 pub const PathId = enum(u32) {
     empty = 0,
@@ -42,7 +50,7 @@ pub const Region = union(enum) {
 };
 
 pub const Site = struct {
-    frame: FunctionIndex,
+    frame: FrameId,
     inst: Inst,
     generation: u32,
 };
@@ -54,7 +62,7 @@ pub const Param = struct {
 
 /// The generation counter key of a stack site, stack:FRAME:INST.
 pub const SiteKey = struct {
-    frame: FunctionIndex,
+    frame: FrameId,
     inst: Inst,
 };
 
@@ -94,7 +102,7 @@ pub const Location = struct {
 
 /// The function instance and instruction that produced a borrow.
 pub const Identity = struct {
-    frame: FunctionIndex,
+    frame: FrameId,
     inst: Inst,
 };
 
@@ -110,7 +118,7 @@ pub const Token = struct {
         if (a.borrow != b.borrow) return std.math.order(@intFromEnum(a.borrow), @intFromEnum(b.borrow));
         const x = a.identity orelse return if (b.identity == null) .eq else .lt;
         const y = b.identity orelse return .gt;
-        if (x.frame != y.frame) return std.math.order(x.frame, y.frame);
+        if (x.frame != y.frame) return std.math.order(@intFromEnum(x.frame), @intFromEnum(y.frame));
         return std.math.order(x.inst, y.inst);
     }
 
@@ -174,7 +182,7 @@ pub const ActiveUnionField = struct {
     capture: ?Capture = null,
 
     pub const Capture = struct {
-        frame: FunctionIndex,
+        frame: FrameId,
         source: Inst,
         projection: Inst,
     };
@@ -382,6 +390,7 @@ pub const Tables = struct {
     arena: std.heap.ArenaAllocator,
     f: *const facts.Facts,
     regions: interning.Values(RegionId, Region) = .{},
+    frames: interning.Values(FrameId, Frame) = .{},
     locations: interning.Values(LocationId, Location) = .{},
     text: interning.Strings(TextId) = .{},
     paths: std.ArrayHashMapUnmanaged([]const Step, void, PathContext, true) = .empty,
@@ -396,6 +405,7 @@ pub const Tables = struct {
 
     pub fn deinit(tables: *Tables) void {
         tables.regions.deinit(tables.gpa);
+        tables.frames.deinit(tables.gpa);
         tables.locations.deinit(tables.gpa);
         tables.text.deinit(tables.gpa);
         tables.paths.deinit(tables.gpa);
@@ -466,10 +476,49 @@ pub const Tables = struct {
         return tables.f.functionName(tables.f.functions[function], buffer);
     }
 
+    pub fn frame(tables: *Tables, key: Frame) Allocator.Error!FrameId {
+        return tables.frames.intern(tables.gpa, key);
+    }
+
+    pub fn writeFrame(tables: *const Tables, w: *Writer, id: FrameId) Writer.Error!void {
+        switch (tables.frames.get(id)) {
+            .root => |function| {
+                var buffer: facts.FunctionNameBuffer = undefined;
+                try w.writeAll(tables.functionName(function, &buffer));
+            },
+            .call => |call| {
+                try tables.writeFrame(w, call.parent);
+                try w.print("/{d}", .{call.inst});
+            },
+        }
+    }
+
+    pub fn frameAlloc(tables: *const Tables, arena: Allocator, id: FrameId) Allocator.Error![]const u8 {
+        var out: Writer.Allocating = .init(arena);
+        tables.writeFrame(&out.writer, id) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    /// Whether frame is ancestor or one of its callees, directly or not.
+    pub fn frameWithin(tables: *const Tables, frame_: FrameId, ancestor: FrameId) bool {
+        var current = frame_;
+        while (true) {
+            if (current == ancestor) return true;
+            switch (tables.frames.get(current)) {
+                .root => return false,
+                .call => |call| current = call.parent,
+            }
+        }
+    }
+
     pub fn renderRegion(tables: *const Tables, w: *Writer, id: RegionId) Writer.Error!void {
         var buffer: facts.FunctionNameBuffer = undefined;
         switch (tables.regionKey(id)) {
-            .stack => |site| try w.print("stack:{s}:{d}#{d}", .{ tables.functionName(site.frame, &buffer), site.inst, site.generation }),
+            .stack => |site| {
+                try w.writeAll("stack:");
+                try tables.writeFrame(w, site.frame);
+                try w.print(":{d}#{d}", .{ site.inst, site.generation });
+            },
             .param => |param| try w.print("param:{s}:{d}", .{ tables.functionName(param.function, &buffer), param.inst }),
             .global_decl => |declaration| try w.print("global:decl:{s}", .{tables.f.string(declaration)}),
             .literal_bytes => try w.writeAll("global:literal-bytes#0"),
@@ -495,9 +544,18 @@ pub const Tables = struct {
     }
 
     /// Whether the region name starts with "stack:FRAME:".
-    pub fn inFrame(tables: *const Tables, id: RegionId, frame: FunctionIndex) bool {
+    pub fn inFrame(tables: *const Tables, id: RegionId, frame_: FrameId) bool {
         return switch (tables.regionKey(id)) {
-            .stack => |site| site.frame == frame,
+            .stack => |site| site.frame == frame_,
+            else => false,
+        };
+    }
+
+    /// The reference's frame_stack prefixes: a stack region of the frame or
+    /// of a frame it called.
+    pub fn inFrameStack(tables: *const Tables, id: RegionId, frame_: FrameId) bool {
+        return switch (tables.regionKey(id)) {
+            .stack => |site| tables.frameWithin(site.frame, frame_),
             else => false,
         };
     }
@@ -589,10 +647,18 @@ pub const Tables = struct {
 
     pub fn writeIdentityJson(tables: *const Tables, w: *Writer, identity: ?Identity) Writer.Error!void {
         const known = identity orelse return pyjson.writeString(w, "");
-        var buffer: facts.FunctionNameBuffer = undefined;
-        var text: [96]u8 = undefined;
-        const rendered = std.fmt.bufPrint(&text, "{s}:{d}", .{ tables.functionName(known.frame, &buffer), known.inst }) catch unreachable;
-        try pyjson.writeString(w, rendered);
+        var buffer: [1024]u8 = undefined;
+        var fixed: Writer = .fixed(&buffer);
+        if (tables.writeFrame(&fixed, known.frame)) {
+            if (fixed.print(":{d}", .{known.inst})) {
+                return pyjson.writeString(w, fixed.buffered());
+            } else |_| {}
+        } else |_| {}
+        var allocating: Writer.Allocating = .init(tables.gpa);
+        defer allocating.deinit();
+        tables.writeFrame(&allocating.writer, known.frame) catch return error.WriteFailed;
+        allocating.writer.print(":{d}", .{known.inst}) catch return error.WriteFailed;
+        try pyjson.writeString(w, allocating.written());
     }
 
     pub fn writeTokenJson(tables: *const Tables, w: *Writer, token: Token) Writer.Error!void {

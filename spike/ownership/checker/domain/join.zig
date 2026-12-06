@@ -89,15 +89,17 @@ pub const Join = struct {
             } else try target.env.put(arena, ref, v);
         }
         for (other.byte_regions.keys()) |region| try target.byte_regions.put(arena, region, {});
-        var index: usize = 0;
-        while (index < target.assumptions.count()) {
-            const ref = target.assumptions.keys()[index];
-            const truth = target.assumptions.values()[index];
-            const theirs = other.assumptions.get(ref);
-            if (theirs != null and theirs.? == truth) {
-                index += 1;
-            } else target.assumptions.orderedRemoveAt(index);
-        }
+        intersectFacts(&target.assumptions, &other.assumptions);
+        if (target.callers.len == other.callers.len) {
+            for (target.callers, other.callers) |*frame, theirs| {
+                for (theirs.env.keys(), theirs.env.values()) |ref, v| {
+                    if (frame.env.getPtr(ref)) |slot| {
+                        slot.* = try value_.join(arena, &.{ slot.*, v });
+                    } else try frame.env.put(arena, ref, v);
+                }
+                intersectFacts(&frame.assumptions, &theirs.assumptions);
+            }
+        } else target.callers = &.{};
     }
 
     pub const Status = struct {
@@ -175,7 +177,8 @@ pub const Join = struct {
     }
 
     /// A place that holds a value, as the reference's ReferenceSlot tuple:
-    /// ("memory", REGION, STEP...), ("ssa", REF) or ("result",), each
+    /// ("memory", REGION, STEP...), ("ssa", REF), ("caller", INDEX, REF) or
+    /// ("result",), each
     /// followed by a ("field", INDEX) step per nested field.
     pub const Slot = []const SlotItem;
 
@@ -183,6 +186,7 @@ pub const Join = struct {
         memory,
         ssa,
         result,
+        caller: usize,
         region: RegionId,
         ref: Inst,
         step: Step,
@@ -191,6 +195,7 @@ pub const Join = struct {
             if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
             return switch (a) {
                 .memory, .ssa, .result => true,
+                .caller => |index| index == b.caller,
                 .region => |region| region == b.region,
                 .ref => |ref| ref == b.ref,
                 .step => |step| step.eql(b.step),
@@ -220,6 +225,14 @@ pub const Join = struct {
             slot[0] = .ssa;
             slot[1] = .{ .ref = ref };
             try j.visitSlot(&out, v, slot);
+        }
+        for (state.callers, 0..) |frame, index| {
+            for (frame.env.keys(), frame.env.values()) |ref, v| {
+                const slot = try j.arena.alloc(SlotItem, 2);
+                slot[0] = .{ .caller = index };
+                slot[1] = .{ .ref = ref };
+                try j.visitSlot(&out, v, slot);
+            }
         }
         const result_slot = try j.arena.alloc(SlotItem, 1);
         result_slot[0] = .result;
@@ -314,8 +327,7 @@ pub const Join = struct {
     }
 
     fn siteName(j: Join, site: SiteKey) Allocator.Error![]const u8 {
-        var buffer: @import("../facts.zig").FunctionNameBuffer = undefined;
-        return std.fmt.allocPrint(j.arena, "stack:{s}:{d}", .{ j.tables.functionName(site.frame, &buffer), site.inst });
+        return std.fmt.allocPrint(j.arena, "stack:{s}:{d}", .{ try j.tables.frameAlloc(j.arena, site.frame), site.inst });
     }
 
     /// The reference's generations: the generations of the site's regions
@@ -348,6 +360,9 @@ pub const Join = struct {
         }
         state.memory = memory;
         for (state.env.values()) |*slot| slot.* = try renameValue(arena, slot.*, old, new);
+        for (state.callers) |*frame| {
+            for (frame.env.values()) |*slot| slot.* = try renameValue(arena, slot.*, old, new);
+        }
         state.result = try renameValue(arena, state.result, old, new);
         const existed = state.kind.contains(new);
         if (state.status.get(old)) |at| {
@@ -369,6 +384,19 @@ pub const Join = struct {
         if (state.byte_regions.orderedRemove(old)) try state.byte_regions.put(arena, new, {});
     }
 };
+
+/// The reference's intersect_facts.
+fn intersectFacts(target: *state_.Assumptions, other: *const state_.Assumptions) void {
+    var index: usize = 0;
+    while (index < target.count()) {
+        const ref = target.keys()[index];
+        const truth = target.values()[index];
+        const theirs = other.get(ref);
+        if (theirs != null and theirs.? == truth) {
+            index += 1;
+        } else target.orderedRemoveAt(index);
+    }
+}
 
 fn partialWithoutConstant(arena: Allocator, v: *const Value) Allocator.Error!*const Value {
     var copy = v.*;

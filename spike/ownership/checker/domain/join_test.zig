@@ -31,12 +31,16 @@ const Fixture = struct {
     tables: Tables,
     arena_state: std.heap.ArenaAllocator,
 
+    const root_frame: value_.FrameId = @enumFromInt(0);
+
     fn init(fixture: *Fixture) !void {
         var input: std.Io.Reader = .fixed(export_text);
         var diagnostic: jsonl.Diagnostic = .{};
         fixture.facts = try jsonl.read(testing.allocator, &input, &diagnostic);
         errdefer fixture.facts.deinit();
         fixture.tables = try Tables.init(testing.allocator, &fixture.facts);
+        errdefer fixture.tables.deinit();
+        std.debug.assert(try fixture.tables.frame(.{ .root = 0 }) == root_frame);
         fixture.arena_state = .init(testing.allocator);
     }
 
@@ -55,7 +59,7 @@ const Fixture = struct {
     }
 
     fn stack(fixture: *Fixture, inst: value_.Inst, generation: u32) !RegionId {
-        return fixture.tables.region(.{ .stack = .{ .frame = 0, .inst = inst, .generation = generation } });
+        return fixture.tables.region(.{ .stack = .{ .frame = root_frame, .inst = inst, .generation = generation } });
     }
 
     fn parameter(fixture: *Fixture) !RegionId {
@@ -95,7 +99,7 @@ const Fixture = struct {
     }
 
     fn site(inst: value_.Inst) value_.SiteKey {
-        return .{ .frame = 0, .inst = inst };
+        return .{ .frame = root_frame, .inst = inst };
     }
 
     fn expectDigest(fixture: *Fixture, expected: []const u8, state: *const State) !void {

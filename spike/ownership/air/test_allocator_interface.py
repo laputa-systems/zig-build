@@ -5,7 +5,7 @@ from unittest import mock
 from checker import AllocatorHandle, Checker, State, Token, Value, integer_bytes, slice_element
 from declared_contracts import DECLARED, Declaration, Implementation
 from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation
-from test_container_bindings import ALLOCATOR, bound, debug_allocator_handle, debug_provider_functions, free_functions
+from test_container_bindings import ALLOCATOR, bound, debug_allocator_handle, debug_provider_functions, free_functions, omitted_operand
 
 
 INTERFACE, = DECLARED.interfaces
@@ -346,7 +346,7 @@ class SliceWrapperTests(unittest.TestCase):
     def run_pair(self, child: str, parameter: str, length: int = 4) -> tuple[Checker, State, str]:
         args = [Instruction(str(index), 'arg', '', [], result_type=type_name, operands=())
                 for index, type_name in enumerate(('mem.Allocator', 'usize'))]
-        alloc = bound(Function('alloc', [], args, declaration='std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
+        alloc = bound(Function('alloc', [], omitted_operand(args), declaration='std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
                       'mem.Allocator.alloc', f'fn (mem.Allocator, usize) error{{OutOfMemory}}![]{child}')
         element = slice_element(parameter)
         size = 1 if element.child == 'u8' else integer_bytes(element.child)

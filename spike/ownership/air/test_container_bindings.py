@@ -91,6 +91,13 @@ def debug_allocator_handle(identity: str = 'f' * 64) -> Value:
     return checker.call(state, node, [context], identity, 'root')[0][1]
 
 
+def omitted_operand(arguments: list[Instruction]) -> list[Instruction]:
+    """A body whose overflow builtin lost its operands, as `mem.Allocator.alloc` reaches `math.mul` in exports
+    before version 18; the `allocate-slice` contract binds only such a body."""
+    return [*arguments, Instruction(str(len(arguments)), 'mul_with_overflow', '', [], operands=(Operand('unsupported', 'instruction'),),
+                                    result_type='struct { usize, u1 }')]
+
+
 def free_functions(identity: str, parameter: str, size: int = 1, alignment: int = 1) -> dict[str, list[Function]]:
     # Shapes copied from the version 18 export of mem.Allocator.free, mem.absorbSentinel and
     # mem.Alignment.fromByteUnits (std 0.17.1 mem/Allocator.zig, mem.zig).
@@ -594,12 +601,14 @@ class ContainerBindingsTests(unittest.TestCase):
         self.assertFalse([contract for contract in DECLARED_CONTRACTS if contract.declaration.qualified_name == 'mem.Allocator.free'])
         for decl, name, signature, result, effect in cases:
             with self.subTest(decl=decl):
-                function = bound(Function(name, [], [], decl, decl.split(':', 1)[1].split('::')[0]), name, signature)
+                function = bound(Function(name, [], omitted_operand([]), decl, decl.split(':', 1)[1].split('::')[0]), name, signature)
                 self.assertEqual(structured_contract(function, result, {})[1], effect)
+                interpreted = bound(Function(name, [], [], decl, function.source_file), name, signature)
+                self.assertIsNone(structured_contract(interpreted, result, {}))
                 for changed in identity_changes(function).values():
                     self.assertIsNone(structured_contract(changed, result, {}))
                 self.assertIsNone(structured_contract(function, 'void!' + result, {}))
-                widened = bound(Function(name, [], [], decl, function.source_file), name, signature.replace('u8', 'u16'))
+                widened = bound(Function(name, [], omitted_operand([]), decl, function.source_file), name, signature.replace('u8', 'u16'))
                 self.assertEqual(structured_contract(widened, result.replace('u8', 'u16'), {})[1], effect)
         for decl, name, signature, result, effect in (
             ('std:array_list.zig::@47740', 'array_list.Aligned(u8,null).append',
@@ -615,7 +624,7 @@ class ContainerBindingsTests(unittest.TestCase):
         alloc_id, free_id = 'a' * 64, 'b' * 64
         args = [Instruction(str(i), 'arg', '', [], result_type=ty, operands=()) for i, ty in enumerate(('mem.Allocator', 'usize'))]
         functions = {
-            alloc_id: [bound(Function(alloc_id, [], args, declaration='std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
+            alloc_id: [bound(Function(alloc_id, [], omitted_operand(args), declaration='std:mem/Allocator.zig::@7994', source_digest=ALLOCATOR),
                              'mem.Allocator.alloc', 'fn (mem.Allocator, usize) error{OutOfMemory}![]u8')],
             **free_functions(free_id, '[]u8'), **debug_provider_functions('f' * 64),
         }

@@ -3,9 +3,9 @@ import re
 from typing import Literal
 
 if __package__:
-    from .parser import Function, Instruction, Operand
+    from .parser import Function, Instruction, Operand, UNINTERPRETED_OPERAND_KINDS
 else:
-    from parser import Function, Instruction, Operand
+    from parser import Function, Instruction, Operand, UNINTERPRETED_OPERAND_KINDS
 
 
 @dataclass(frozen=True)
@@ -72,7 +72,7 @@ def guarded_exit(block: Instruction) -> GuardedExit | None:
         return None
     branch, = block.arms[0]
     if (branch.tag != 'cond_br' or not branch.operands or len(branch.operands) != 1
-            or branch.operands[0].kind == 'unsupported' or len(branch.arms) != 2
+            or branch.operands[0].kind in UNINTERPRETED_OPERAND_KINDS or len(branch.arms) != 2
             or any(len(arm) != 1 for arm in branch.arms)):
         return None
     first, second = (arm[0] for arm in branch.arms)
@@ -118,7 +118,7 @@ def infer_ordered_effects(function: Function) -> OrderedEffects | None:
         if not effects and node.tag == 'arg' and not node.operands:
             parameters.append(node)
             continue
-        if node.source is None or any(operand.kind == 'unsupported' for operand in node.operands):
+        if node.source is None or any(operand.kind in UNINTERPRETED_OPERAND_KINDS for operand in node.operands):
             return None
         if node.tag in ('store', 'store_safe') and len(node.operands) == 2:
             effects.append(WriteEffect(node, *node.operands))

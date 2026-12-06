@@ -102,7 +102,7 @@ Select roots by exact declaration or instance ID. Add `--strict` for R4. The JSO
 
 The structured corpus runner checks the fixture or client sources before binding default debug output. Printing a byte slice reads the underlying storage. A nonempty slice needs live backing. The corrupt-switch panic contract requires a direct call to the pinned default handler. Structured switches export the selector and each prong body. The checker visits all prongs because the stream does not encode case labels.
 
-For the two pinned intern clients, the Swiss table contracts check the calling pool method, the table specialization and the receiver's initialized state. Insertion retains borrowed string keys. Subsequent lookups check their lifetime. Teardown frees the table and invalidates its receiver.
+The Swiss table contracts bind the `[]const u8` to `u32` specialization by declaration identity alone, for any caller. They check the receiver's initialized state and that the receiver is one frame cell, and anything else is unproven. Insertion retains borrowed string keys. Subsequent lookups check their lifetime. Teardown frees the table and invalidates its receiver.
 
 Run both corpus gates with an absolute compiler path and a clean BPOZ checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`. Each command runs the default and strict checker on stripped and unstripped exports. The client gate enforces the expected default verdict and records the strict verdict independently.
 
@@ -238,7 +238,7 @@ Never run `zig translate-c`, `zig run`, or a `zig build-exe` that emits a binary
 
 1. Prepare the three external inputs.
    - `bpoz`: a `big-pile-of-zig` checkout at `391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa`.
-   - `juliet`: on x86-64 Linux, download the archive named in `corpora/juliet/juliet.lock.json`, extract it into a new empty directory, and run `corpora/juliet/build.py --archive <dir> --compiler <zig> --out <juliet-dir> --work <scratch>`.
+   - `juliet`: on x86-64 Linux, download the archive named in `corpora/juliet/juliet.lock.json`, extract it into a new empty directory, and run `corpora/juliet/build.py --archive <dir> --compiler <translator> --out <juliet-dir> --work <scratch>`. The translator is the pinned compiler in the lock's `translator` entry, the version 17 Stage 1 ownership compiler of patch level 0069, run from its installation so its `lib/zig` tree is beside `bin/zig`. `build.py` refuses any other compiler, because `cases.jsonl` pins each translated file's digest and only the pinned translator is known to reproduce them. Translation is a separate step from scoring: translate once with the pinned translator, then pass the translated directory as `--input juliet=<juliet-dir>` and score it with any export-version compiler.
    - `mutants`: run `corpora/mutants/generate.py --seed 20261202 --count 450 --cases corpora/mutants/cases.jsonl --out <mutants-dir>`.
 2. Run the scoreboard from the repository root.
 
@@ -300,7 +300,7 @@ ZIG_GLOBAL_CACHE_DIR="$PWD/.work/tmp/ownership-checker/global-cache" \
 
 `ownership-checker facts EXPORT` prints `facts HEX`; `--functions` adds one digest per function, `--canonical` prints the stream and `--function=NAME` prints one function's block. It exits 1 for a rejected export and names the rejection reason.
 
-Compare both readers over every `*.jsonl` under the given directories and over about 51,000 malformed mutants of small valid exports for every header version from 4 to 17:
+Compare both readers over every `*.jsonl` under the given directories and over about 53,000 malformed mutants of small valid exports for every header version from 4 to 17, including every tag with too few operands:
 
 ```sh
 TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/compare_facts.py \
@@ -311,7 +311,7 @@ It prints the first differing function and canonical line for a mismatched expor
 
 ## Check roots with the Zig checker
 
-`ownership-checker check --export FILE --root ID` checks one exported function instance as `air/checker.py` checks a root and prints its result as canonical JSON, byte for byte what `json.dumps(result, sort_keys=True, separators=(',', ':'))` prints for the reference's `CheckResult`. `--bundle DIR --digest SHA256` reads the export from a capture bundle and verifies it against the manifest; `--all-roots` checks every instance; `--trace 1` prints the unknown reasons, violations, selects and budget events before each result, and `--trace 2` adds the state digest that `checker/domain/state.zig` specifies after every instruction. The port covers bookkeeping, memory, control and cast instructions. A root that needs anything else ends with the unproven reason `port-missing:FAMILY`; `ownership-checker families` prints the tag-to-family table.
+`ownership-checker check --export FILE --root ID` checks one exported function instance as `air/checker.py` checks a root and prints its result as canonical JSON, byte for byte what `json.dumps(result, sort_keys=True, separators=(',', ':'))` prints for the reference's `CheckResult`. `--bundle DIR --digest SHA256` reads the export from a capture bundle and verifies it against the manifest; `--all-roots` checks every instance; `--trace 1` prints the unknown reasons, violations, selects and budget events before each result, and `--trace 2` adds the state digest that `checker/domain/state.zig` specifies after every instruction. The port covers bookkeeping, memory, control, branch, loop, cast, vector, atomic and memset/memcpy/memmove instructions and function table operands, and merges alternatives past the bound at joins. Loops run to a fixpoint or the iteration bound; a counted loop needs the scalar family, and a loop whose body calls needs the call family. A root that needs anything else ends with the unproven reason `port-missing:FAMILY`; `ownership-checker families` prints the tag-to-family table.
 
 Compare it with the reference over every root of every export:
 
@@ -321,7 +321,7 @@ TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/check_parit
     --export FILE... --bundle DIR... --trace 2 --measure
 ```
 
-`parity/reference.py` runs a subclass of the reference `Checker` that logs the same events and stops a root at the first family the port lacks. The driver compares the result and events of every root the reference finishes, under `PYTHONHASHSEED` 0 and 1. It prints parity by family and the out-of-scope roots by missing family, and for each mismatch the first differing event. It exits 1 on any mismatch.
+`parity/reference.py` runs a subclass of the reference `Checker` that logs the same events and stops a root at the first family the port lacks. The driver compares the result and events of every root the reference finishes, under `PYTHONHASHSEED` 0 and 1, over the given exports and the synthetic exports in `checker/parity/fixtures/`, which exercise rules no captured root reaches. It prints parity by family and the out-of-scope roots by missing family, and for each mismatch the first differing event. It exits 1 on any mismatch.
 
 ## Compare summary configurations
 

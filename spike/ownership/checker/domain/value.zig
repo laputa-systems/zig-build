@@ -139,10 +139,20 @@ pub const Constant = union(enum) {
     error_name: facts.StringId,
     /// AddressAlignment(bytes)
     alignment: u64,
+    /// FunctionTable(pointer_type, fields, declaration)
+    function_table: FunctionTable,
 
     pub fn eql(a: Constant, b: Constant) bool {
         return std.meta.eql(a, b);
     }
+};
+
+/// A function table by content: canonical is the interned text of its
+/// canonical constant form, ["FunctionTable", POINTER_TYPE, [[TARGET,
+/// POINTER_TYPE]...], DECLARATION], so equal tables are equal constants.
+pub const FunctionTable = struct {
+    canonical: TextId,
+    pointer_type: facts.StringId,
 };
 
 pub const Length = union(enum) {

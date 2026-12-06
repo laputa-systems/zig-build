@@ -26,9 +26,6 @@ pub const Family = enum {
     unsupported,
     /// Tags the export carries that are not AIR tags of the pinned compiler.
     @"other-tags",
-    /// Instructions on which the reference raises IndexError: a pointer cast
-    /// or a store without operands.
-    @"reference-raises",
     /// Merging more than the alternative bound of states at a join.
     joins,
     /// The ParameterReturn and OrderedEffects shortcuts of function().
@@ -48,7 +45,7 @@ pub const Family = enum {
 
     pub fn ported(family: Family) bool {
         return switch (family) {
-            .bookkeeping, .memory, .control, .casts => true,
+            .bookkeeping, .memory, .control, .casts, .branches, .joins, .loops, .memops, .vectors, .atomics, .@"function-tables" => true,
             else => false,
         };
     }

@@ -127,33 +127,18 @@
     },
     {
       "pattern": "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.get",
-      "effect": "swiss-get",
+      "effect": "key-table-get",
       "reason": "reads the key and stored key bytes; no ownership effect"
     },
     {
       "pattern": "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.put",
-      "effect": "swiss-put",
+      "effect": "key-table-put",
       "reason": "retains a borrowed key descriptor; table growth does not free key payloads"
     },
     {
       "pattern": "swiss\\.map\\.Custom\\(.*StringContext.*\\)\\.deinit",
-      "effect": "swiss-deinit",
+      "effect": "key-table-deinit",
       "reason": "frees table storage without reading or freeing key payloads"
-    },
-    {
-      "pattern": "btree\\.map\\.Custom\\(u32,u32,btree\\.map\\.AutoContext\\(u32\\),\\.\\{ \\.max = 31, \\.width = null \\}\\)\\.put",
-      "effect": "btree-put",
-      "reason": "creates the first leaf in an empty tree"
-    },
-    {
-      "pattern": "btree\\.map\\.Custom\\(u32,u32,btree\\.map\\.AutoContext\\(u32\\),\\.\\{ \\.max = 31, \\.width = null \\}\\)\\.getPtr",
-      "effect": "btree-get",
-      "reason": "returns an interior pointer to the matching value in the single leaf"
-    },
-    {
-      "pattern": "btree\\.map\\.Custom\\(u32,u32,btree\\.map\\.AutoContext\\(u32\\),\\.\\{ \\.max = 31, \\.width = null \\}\\)\\.clearAndFree",
-      "effect": "btree-clear",
-      "reason": "frees the single leaf when no stability guard remains"
     },
     {
       "pattern": "root\\.Connection\\.openMemory",

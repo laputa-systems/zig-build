@@ -81,7 +81,7 @@ pub fn orderedEffects(body: *const Body, arena: std.mem.Allocator) std.mem.Alloc
         const ops = body.operands(position);
         if (effects == 0 and tag == .arg and ops.len == 0) continue;
         if (node.source == null) return false;
-        for (ops) |operand| if (operand.value == .unsupported) return false;
+        for (ops) |operand| if (operand.uninterpreted()) return false;
         const known = tag orelse return false;
         switch (known) {
             .store, .store_safe => if (ops.len != 2) return false,
@@ -118,7 +118,7 @@ fn guardedExit(body: *const Body, position: u32) bool {
     const branch: u32 = arm.start;
     const branch_node = body.at(branch);
     const ops = body.operands(branch);
-    if (air(body, branch) != .cond_br or ops.len != 1 or ops[0].value == .unsupported or branch_node.arms.len != 2) return false;
+    if (air(body, branch) != .cond_br or ops.len != 1 or ops[0].uninterpreted() or branch_node.arms.len != 2) return false;
     const first = body.arm(branch, 0);
     const second = body.arm(branch, 1);
     if (first.len != 1 or second.len != 1) return false;

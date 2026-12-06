@@ -34,10 +34,22 @@ class FunctionTable:
 
 
 @dataclasses.dataclass(frozen=True)
+class ConstantPointer:
+    base: str
+    target: str | Operand | None
+    index: int | None
+    offset: int
+
+
+@dataclasses.dataclass(frozen=True)
 class Operand:
     kind: str
-    value: str | int | bool | None | ExternalFunction | FunctionTable | tuple[Operand, ...]
+    value: str | int | bool | None | ExternalFunction | FunctionTable | ConstantPointer | tuple[Operand, ...]
     type_name: str | None = None
+
+
+UNINTERPRETED_OPERAND_KINDS = frozenset(('unsupported', 'optional', 'float', 'integer', 'bytes', 'union', 'bitpack',
+                                         'pointer', 'slice'))
 
 
 @dataclasses.dataclass(frozen=True)

@@ -12,19 +12,20 @@ else:
 CONTRACT_DIRECTORY = Path(__file__).resolve().parents[1] / 'contracts'
 
 EFFECTS = frozenset((
-    'observe', 'reads', 'print', 'panic',
-    'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-byte-slice', 'free-byte-slice',
+    'observe', 'reads', 'print', 'panic', 'alignment-units',
+    'allocate-one', 'allocate-many', 'free-one', 'free-many', 'allocate-slice', 'free-slice',
     'allocator-handle', 'arena-handle', 'allocator-deinit', 'arena-init', 'arena-reset', 'arena-deinit',
     'list-grow', 'list-append', 'list-add', 'list-push', 'list-slot', 'list-pop', 'list-storage', 'list-deinit',
-    'list-byte-append', 'list-byte-deinit',
+    'list-byte-append',
     'intern-names-grow', 'intern-names-push', 'intern-names-pop', 'intern-names-deinit',
     'intern-chunks-append', 'intern-chunks-deinit',
-    'swiss-get', 'swiss-put', 'swiss-deinit', 'btree-get', 'btree-put', 'btree-clear',
+    'key-table-get', 'key-table-put', 'key-table-deinit',
     'sqlite-open', 'sqlite-prepare', 'sqlite-close', 'sqlite-step', 'sqlite-reset', 'sqlite-finalize',
     'sqlite-parameter-name', 'sqlite-column',
 ))
 CAPABILITIES = frozenset(('sqlite', 'reviewed_fixtures', 'intern_pool'))
 STRUCTURED_CAPABILITIES = frozenset(('reviewed_fixtures', 'intern_pool'))
+INTERFACE_EFFECTS = ('allocator-alloc', 'allocator-resize', 'allocator-remap', 'allocator-free')
 
 
 class InvalidContract(ValueError):
@@ -64,9 +65,103 @@ class Contract:
     callers: frozenset[Declaration]
     call: CallSite | None
     shape: str | None
+    table_policy: 'TablePolicy | None' = None
 
     def binds_signature(self, signature: str) -> bool:
         return self.signatures is None or signature in self.signatures
+
+
+@dataclasses.dataclass(frozen=True)
+class TablePolicy:
+    """Bucket policy of a key table: the first allocation holds `initial` buckets, a table of b buckets holds
+    b // load[1] * load[0] entries, and an insertion of a new key into a full table multiplies the bucket count by
+    `growth`. Only the `key-table-put` effect reads it, to prove that an insertion cannot allocate."""
+    initial: int
+    load: tuple[int, int]
+    growth: int
+
+    def capacity(self, buckets: int) -> int:
+        return buckets // self.load[1] * self.load[0]
+
+    def grown(self, buckets: int) -> int:
+        return self.initial if buckets == 0 else buckets * self.growth
+
+    def reachable(self, buckets: int) -> bool:
+        if buckets == 0:
+            return True
+        size = self.initial
+        while size < buckets:
+            size *= self.growth
+        return size == buckets
+
+
+class BoundContract(tuple):
+    """The (declaration, effect, reason) triple of a bound contract, carrying the contract's table policy."""
+    table_policy: TablePolicy | None
+
+    def __new__(cls, declaration: str, effect: str, reason: str, table_policy: TablePolicy | None = None):
+        bound = super().__new__(cls, (declaration, effect, reason))
+        bound.table_policy = table_policy
+        return bound
+
+
+@dataclasses.dataclass(frozen=True)
+class InterfaceField:
+    index: int
+    name: str
+    pointer_type: str
+    effect: str
+
+
+IMPLEMENTATION_CONTEXTS = ('reviewed-backing', 'any')
+
+
+@dataclasses.dataclass(frozen=True)
+class Implementation:
+    declaration: Declaration
+    target: str
+    context: str
+    reason: str
+
+    def binds(self, function: Function) -> bool:
+        return self.declaration.binds(function) and function.target == self.target
+
+
+@dataclasses.dataclass(frozen=True)
+class Interface:
+    declaration: Declaration
+    target: str
+    handle: str
+    fields: tuple[InterfaceField, ...]
+    implementations: tuple[Implementation, ...]
+    reason: str
+
+    def implementation(self, definer: Function) -> Implementation | None:
+        return next((implementation for implementation in self.implementations if implementation.binds(definer)), None)
+
+    @property
+    def identity(self) -> str:
+        return self.declaration.source + '::' + self.declaration.qualified_name
+
+    def field(self, table_pointer_type: str | None, index: int, pointer_type: str | None, source_digests: frozenset[str],
+              target: str | None) -> InterfaceField | None:
+        if (table_pointer_type != '*const ' + self.declaration.qualified_name or target != self.target
+                or source_digests != {self.declaration.source_sha256} or not 0 <= index < len(self.fields)):
+            return None
+        field = self.fields[index]
+        return field if field.pointer_type == pointer_type else None
+
+
+@dataclasses.dataclass(frozen=True)
+class SpanAnchor:
+    source: str
+    source_sha256: str
+    target: str
+    reason: str
+
+    def covers(self, function: Function) -> bool:
+        return (function.declaration is not None and function.declaration.rpartition('::')[0] == self.source
+                and function.source_digest == self.source_sha256 and function.target == self.target)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -139,18 +234,20 @@ class Requirement:
 
 PLAIN = (Requirement(),)
 INTERN_POOL = (Requirement('intern_pool', callers=True),)
+TABLE_POLICY_EFFECTS = frozenset(('key-table-put',))
 REQUIREMENTS: dict[str, tuple[Requirement, ...]] = {
     'observe': (Requirement(shape='pointer-barrier', source_pinned=False), Requirement(call=True)),
     'panic': (Requirement(), Requirement(every_instance=True)),
     'print': (Requirement(every_instance=True),),
-    'allocate-one': PLAIN, 'free-one': PLAIN, 'allocate-byte-slice': PLAIN, 'free-byte-slice': PLAIN,
+    'alignment-units': PLAIN,
+    'allocate-one': PLAIN, 'free-one': PLAIN,
+    'allocate-slice': (Requirement(every_instance=True),), 'free-slice': (Requirement(every_instance=True),),
     'arena-handle': PLAIN, 'arena-init': PLAIN, 'arena-deinit': PLAIN, 'arena-reset': PLAIN,
-    'allocator-deinit': (Requirement(), Requirement('reviewed_fixtures')),
-    'list-byte-append': (Requirement('reviewed_fixtures'),), 'list-byte-deinit': (Requirement('reviewed_fixtures'),),
+    'allocator-deinit': PLAIN,
+    'list-byte-append': (Requirement('reviewed_fixtures'),),
     'intern-names-grow': INTERN_POOL, 'intern-names-push': INTERN_POOL, 'intern-names-pop': INTERN_POOL,
     'intern-names-deinit': INTERN_POOL, 'intern-chunks-append': INTERN_POOL, 'intern-chunks-deinit': INTERN_POOL,
-    'swiss-get': INTERN_POOL, 'swiss-put': INTERN_POOL, 'swiss-deinit': INTERN_POOL,
-    'btree-get': PLAIN, 'btree-put': PLAIN, 'btree-clear': PLAIN,
+    'key-table-get': PLAIN, 'key-table-put': PLAIN, 'key-table-deinit': PLAIN,
     'sqlite-open': PLAIN, 'sqlite-prepare': PLAIN, 'sqlite-close': PLAIN, 'sqlite-step': PLAIN,
     'sqlite-reset': PLAIN, 'sqlite-finalize': PLAIN, 'sqlite-parameter-name': PLAIN, 'sqlite-column': PLAIN,
 }
@@ -162,7 +259,7 @@ def name_capability(effect: str) -> str | None:
 
 def _contract(value: object, label: str) -> Contract:
     fields = _fields(value, label, {'declaration', 'target', 'effect', 'reason'},
-                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape'})
+                     {'signatures', 'every_instance', 'capability', 'callers', 'call', 'shape', 'table_policy'})
     if ('signatures' in fields) == ('every_instance' in fields):
         raise InvalidContract(f'{label} needs exactly one of signatures or every_instance')
     if 'every_instance' in fields and fields['every_instance'] is not True:
@@ -194,9 +291,32 @@ def _contract(value: object, label: str) -> Contract:
                               signatures is None)
     if requirement not in REQUIREMENTS.get(effect, ()):
         raise InvalidContract(f'{label} effect {effect!r} does not allow {requirement}')
+    policy = None
+    if 'table_policy' in fields:
+        if effect not in TABLE_POLICY_EFFECTS:
+            raise InvalidContract(f'{label} effect {effect!r} takes no table_policy')
+        policy = _table_policy(fields['table_policy'], label + ' table_policy')
     return Contract(declaration, _string(fields['target'], label + ' target'),
                     None if signatures is None else frozenset(signatures), effect, _string(fields['reason'], label + ' reason'),
-                    capability, caller_set, call, shape)
+                    capability, caller_set, call, shape, policy)
+
+
+def _count(value: object, label: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise InvalidContract(f'{label} must be an integer of at least {minimum}')
+    return value
+
+
+def _table_policy(value: object, label: str) -> TablePolicy:
+    fields = _fields(value, label, {'initial_buckets', 'load', 'growth_factor'})
+    load = fields['load']
+    if type(load) is not list or len(load) != 2:
+        raise InvalidContract(f'{label} load must be [numerator, denominator]')
+    numerator, denominator = _count(load[0], label + ' load numerator', 1), _count(load[1], label + ' load denominator', 1)
+    if numerator >= denominator:
+        raise InvalidContract(f'{label} load must leave a bucket empty')
+    initial = _count(fields['initial_buckets'], label + ' initial_buckets', denominator)
+    return TablePolicy(initial, (numerator, denominator), _count(fields['growth_factor'], label + ' growth_factor', 2))
 
 
 def _name_contract(value: object, label: str) -> NameContract:
@@ -213,28 +333,92 @@ def _name_contract(value: object, label: str) -> NameContract:
     return NameContract(pattern, effect, _string(fields['reason'], label + ' reason'), capability)
 
 
+def _interface(value: object, label: str) -> Interface:
+    fields = _fields(value, label, {'declaration', 'target', 'handle', 'fields', 'implementations', 'reason'})
+    declaration = _declaration(fields['declaration'], label + ' declaration', file_pinned=True)
+    entries = fields['fields']
+    if type(entries) is not list or len(entries) != len(INTERFACE_EFFECTS):
+        raise InvalidContract(f'{label} fields must list {len(INTERFACE_EFFECTS)} function pointer fields')
+    members = []
+    for index, entry in enumerate(entries):
+        member = _fields(entry, f'{label} field {index}', {'name', 'signature', 'effect'})
+        signature = _string(member['signature'], f'{label} field {index} signature')
+        if signature_parameters(signature) is None or signature_result(signature) is None:
+            raise InvalidContract(f'{label} field {index} signature {signature!r} is not a function signature')
+        effect = _choice(member['effect'], f'{label} field {index} effect', frozenset(INTERFACE_EFFECTS))
+        if effect != INTERFACE_EFFECTS[index]:
+            raise InvalidContract(f'{label} field {index} must have effect {INTERFACE_EFFECTS[index]!r}')
+        members.append(InterfaceField(index, _string(member['name'], f'{label} field {index} name'), '*const ' + signature, effect))
+    implementations = fields['implementations']
+    if type(implementations) is not list or not implementations:
+        raise InvalidContract(f'{label} implementations must be a non-empty list')
+    declared = []
+    for index, entry in enumerate(implementations):
+        item = _fields(entry, f'{label} implementation {index}', {'declaration', 'target', 'context', 'reason'})
+        pinned = _declaration(item['declaration'], f'{label} implementation {index} declaration', file_pinned=True)
+        if (pinned.source, pinned.qualified_name) == (declaration.source, declaration.qualified_name):
+            raise InvalidContract(f'{label} implementation {index} names the interface itself')
+        declared.append(Implementation(pinned, _string(item['target'], f'{label} implementation {index} target'),
+                                       _choice(item['context'], f'{label} implementation {index} context', frozenset(IMPLEMENTATION_CONTEXTS)),
+                                       _string(item['reason'], f'{label} implementation {index} reason')))
+    if len({(item.declaration, item.target) for item in declared}) != len(declared):
+        raise InvalidContract(f'{label} declares an implementation twice')
+    return Interface(declaration, _string(fields['target'], label + ' target'), _string(fields['handle'], label + ' handle'),
+                     tuple(members), tuple(declared), _string(fields['reason'], label + ' reason'))
+
+
+def _span_anchor(value: object, label: str) -> SpanAnchor:
+    fields = _fields(value, label, {'source', 'source_sha256', 'target', 'reason'})
+    source = _string(fields['source'], label + ' source')
+    if not re.fullmatch(r'(?:root|std|dep(?:/[A-Za-z0-9_-]+)+):[^:]+', source):
+        raise InvalidContract(f'{label} source must name a module file')
+    return SpanAnchor(source, _digest(fields['source_sha256'], label + ' source_sha256'),
+                      _string(fields['target'], label + ' target'), _string(fields['reason'], label + ' reason'))
+
+
 def contract_files(directory: Path = CONTRACT_DIRECTORY) -> list[Path]:
     return sorted(directory.glob('*.json'))
 
 
-def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract, ...], tuple[NameContract, ...]]:
-    contracts: list[Contract] = []
-    names: list[NameContract] = []
+def contract_documents(directory: Path) -> list[tuple[str, str, list[object]]]:
+    documents = []
     for path in contract_files(directory):
         try:
             document = json.loads(path.read_bytes(), object_pairs_hook=_unique_object)
         except json.JSONDecodeError as exc:
             raise InvalidContract(f'{path.name}: {exc}') from exc
-        fields = _fields(document, path.name, set(), {'contracts', 'name_contracts'})
+        fields = _fields(document, path.name, set(), {'contracts', 'name_contracts', 'interfaces', 'span_anchors'})
         if len(fields) != 1:
-            raise InvalidContract(f'{path.name} must hold exactly one of contracts or name_contracts')
+            raise InvalidContract(f'{path.name} must hold exactly one of contracts, name_contracts, interfaces or span_anchors')
         (kind, entries), = fields.items()
         if type(entries) is not list or not entries:
             raise InvalidContract(f'{path.name} {kind} must be a non-empty list')
+        documents.append((path.name, kind, entries))
+    return documents
+
+
+def load_span_anchors(directory: Path = CONTRACT_DIRECTORY) -> tuple[SpanAnchor, ...]:
+    anchors = [_span_anchor(entry, f'{name} {kind}[{index}]')
+               for name, kind, entries in contract_documents(directory) if kind == 'span_anchors'
+               for index, entry in enumerate(entries)]
+    if len({(anchor.source, anchor.target) for anchor in anchors}) != len(anchors):
+        raise InvalidContract('two span anchors name the same file')
+    return tuple(anchors)
+
+
+def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract, ...], tuple[NameContract, ...], tuple[Interface, ...]]:
+    contracts: list[Contract] = []
+    names: list[NameContract] = []
+    interfaces: list[Interface] = []
+    for name, kind, entries in contract_documents(directory):
+        if kind == 'span_anchors':
+            continue
         for index, entry in enumerate(entries):
-            label = f'{path.name} {kind}[{index}]'
+            label = f'{name} {kind}[{index}]'
             if kind == 'contracts':
                 contracts.append(_contract(entry, label))
+            elif kind == 'interfaces':
+                interfaces.append(_interface(entry, label))
             else:
                 names.append(_name_contract(entry, label))
     patterns = [contract.pattern for contract in names]
@@ -251,7 +435,10 @@ def load_contracts(directory: Path = CONTRACT_DIRECTORY) -> tuple[tuple[Contract
     for declaration, target, signature in bindings:
         if signature is not None and (declaration, target) in generic:
             raise InvalidContract(f'two contracts bind {declaration.qualified_name} {signature}')
-    return tuple(contracts), tuple(names)
+    declarations = [(interface.declaration.source, interface.declaration.qualified_name, interface.target) for interface in interfaces]
+    if len(set(declarations)) != len(declarations):
+        raise InvalidContract('two interfaces bind the same declaration')
+    return tuple(contracts), tuple(names), tuple(interfaces)
 
 
 def signature_result(signature: str) -> str | None:
@@ -332,8 +519,11 @@ SHAPES: dict[str, Callable[[Contract, Function, str, dict[str, list[Function]]],
 
 
 class ContractSet:
-    def __init__(self, contracts: tuple[Contract, ...], names: tuple[NameContract, ...]):
+    def __init__(self, contracts: tuple[Contract, ...], names: tuple[NameContract, ...], interfaces: tuple[Interface, ...],
+                 span_anchors: tuple[SpanAnchor, ...] = ()):
         self.names = names
+        self.interfaces = interfaces
+        self.span_anchors = span_anchors
         self.index: dict[tuple[str, str], list[Contract]] = {}
         for contract in contracts:
             self.index.setdefault((contract.declaration.qualified_name, contract.declaration.declaration_sha256), []).append(contract)
@@ -351,7 +541,16 @@ class ContractSet:
                     and (not contract.callers or caller is not None and any(declaration.binds(caller) for declaration in contract.callers))
                     and (contract.call is None or call == contract.call)
                     and (contract.shape is None or SHAPES[contract.shape](contract, function, result_type, functions))):
-                return function.declaration, contract.effect, contract.reason
+                return BoundContract(function.declaration, contract.effect, contract.reason, contract.table_policy)
+        return None
+
+    def bind_interface(self, table_pointer_type: str | None, index: int, pointer_type: str | None,
+                       source_digests: dict[str, frozenset[str]], target: str | None) -> tuple[Interface, InterfaceField] | None:
+        for interface in self.interfaces:
+            field = interface.field(table_pointer_type, index, pointer_type,
+                                    source_digests.get(interface.declaration.source, frozenset()), target)
+            if field is not None:
+                return interface, field
         return None
 
     def bind_name(self, name: str, capabilities: frozenset[str]) -> tuple[str, str, str] | None:
@@ -361,4 +560,4 @@ class ContractSet:
         return None
 
 
-DECLARED = ContractSet(*load_contracts())
+DECLARED = ContractSet(*load_contracts(), span_anchors=load_span_anchors())

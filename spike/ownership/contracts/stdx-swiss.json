@@ -1,0 +1,51 @@
+{
+  "contracts": [
+    {
+      "declaration": {
+        "source": "dep/stdx:swiss/map.zig",
+        "qualified_name": "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).get",
+        "declaration_sha256": "b9736c9f2edb3ea2d8068fddcdb00bd56a64959c60f8e12a6102558d3f195845",
+        "source_sha256": "49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0"
+      },
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn (*const swiss.map.Custom(hash_map.StringContext,[]const u8,u32), []const u8) ?u32"
+      ],
+      "effect": "key-table-get",
+      "reason": "lookup reads the receiver, the query bytes and every retained key, and changes nothing"
+    },
+    {
+      "declaration": {
+        "source": "dep/stdx:swiss/map.zig",
+        "qualified_name": "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).put",
+        "declaration_sha256": "09d439b3c6b502cff28d6754a2d2170a7d724a5675fea42a924938db7a78ddd5",
+        "source_sha256": "49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0"
+      },
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn (*swiss.map.Custom(hash_map.StringContext,[]const u8,u32), mem.Allocator, []const u8, u32) error{OutOfMemory}!void"
+      ],
+      "effect": "key-table-put",
+      "reason": "insertion retains the borrowed key slice, reads every retained key, and may allocate table storage through the allocator argument; failure changes nothing",
+      "table_policy": {
+        "initial_buckets": 8,
+        "load": [7, 8],
+        "growth_factor": 2
+      }
+    },
+    {
+      "declaration": {
+        "source": "dep/stdx:swiss/map.zig",
+        "qualified_name": "swiss.map.Custom(hash_map.StringContext,[]const u8,u32).deinit",
+        "declaration_sha256": "c1f3ce8b3364016f198b1b70c391b56d454d625f4d64a6f69b83c9fecf64b895",
+        "source_sha256": "49f007fdea945f586362e2b6b41523eb24cac11b28c7380890429cdd25cfb4c0"
+      },
+      "target": "x86_64-linux.5.10...7.2-musl",
+      "signatures": [
+        "fn (*swiss.map.Custom(hash_map.StringContext,[]const u8,u32), mem.Allocator) void"
+      ],
+      "effect": "key-table-deinit",
+      "reason": "teardown frees the table storage through the allocator argument, leaves the retained keys alone and undefines the receiver"
+    }
+  ]
+}

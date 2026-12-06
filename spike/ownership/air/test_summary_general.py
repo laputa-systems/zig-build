@@ -6,6 +6,7 @@ import summary_infer as I
 from checker import Checker
 from parser import Function, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
+from test_structured_checker import create_body, destroy_body
 
 CREATE = 'c' * 64
 DESTROY = 'd' * 64
@@ -40,10 +41,9 @@ def function(name: str, *body: Instruction) -> Function:
 
 
 def allocator_functions() -> dict[str, list[Function]]:
-    create = bound(Function(CREATE, [], [], declaration='std:mem/Allocator.zig::@6009', source_digest=ALLOCATOR),
-                   'mem.Allocator.create', 'fn (mem.Allocator) error{OutOfMemory}!*u8')
-    destroy = bound(Function(DESTROY, [], [], declaration='std:mem/Allocator.zig::@6043', source_digest=ALLOCATOR),
-                    'mem.Allocator.destroy', 'fn (mem.Allocator, *u8) void')
+    target = 'x86_64-linux.5.10...7.2-musl'
+    create = Function(CREATE, [], create_body(), 'std:mem/Allocator.zig::@6009', 'mem/Allocator.zig', ALLOCATOR, target=target)
+    destroy = Function(DESTROY, [], destroy_body(), 'std:mem/Allocator.zig::@7141', 'mem/Allocator.zig', ALLOCATOR, target=target)
     return {CREATE: [create], DESTROY: [destroy]}
 
 
@@ -98,7 +98,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(5, 'call', call('reader', ref(2)), 'u8'), ret(6))
         report, checker = self.compare({'reader': [reader], 'root': [root]})
         self.assertEqual(report['verdict'], 'rejected')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'reader': 1})
 
     def test_free_event_replays_through_the_caller_allocator(self):
         release = function('release', arg(0, ALLOCATOR_TYPE), arg(1, '*u8'), destroy(2, 0, 1), ret(3))
@@ -106,7 +106,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(5, 'load', (ref(2),), 'u8'), ret(6))
         report, checker = self.compare({'release': [release], 'root': [root]})
         self.assertEqual(report['verdict'], 'rejected')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, 'release': 1})
 
     def test_store_event_writes_the_caller_cell(self):
         put = function('put', arg(0, '**u8'), arg(1, '*u8'), inst(2, 'store_safe', (ref(0), ref(1))), ret(3))
@@ -115,7 +115,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(7, 'load', (ref(1),), '*u8'), inst(8, 'load', (ref(7),), 'u8'), ret(9))
         report, checker = self.compare({'put': [put], 'root': [root]})
         self.assertEqual(report['verdict'], 'rejected')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'put': 1})
 
     def test_alloc_event_names_the_region_as_body_interpretation_does(self):
         make = function('make', arg(0, ALLOCATOR_TYPE), inst(1, 'call', call(CREATE, ref(0)), 'error{OutOfMemory}!*u8'), ret(2, ref(1)))
@@ -125,7 +125,7 @@ class GeneralSummaryTests(unittest.TestCase):
         report, checker = self.compare({'make': [make], 'root': [root]})
         self.assertEqual(report['verdict'], 'rejected')
         self.assertEqual(report['violations'][0][0], 'R2')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {DESTROY: 2, 'make': 1})
         entry = checker.engine.memo.entries['make']
         self.assertEqual({exit.kind for exit in entry.summary.exits}, {'normal', 'error'})
 
@@ -134,7 +134,7 @@ class GeneralSummaryTests(unittest.TestCase):
         root = function('root', arg(0, ALLOCATOR_TYPE), inst(1, 'call', call('bad', ref(0)), 'void'), ret(2))
         report, checker = self.compare({'bad': [bad], 'root': [root]})
         self.assertEqual(report['verdict'], 'rejected')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {'bad': 1})
         normal, = checker.engine.memo.entries['bad'].exits
         self.assertIn(S.Diag, [type(step.event) for step in normal.steps if isinstance(step, I.EventStep)])
 
@@ -156,7 +156,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(2, 'call', call('many', ref(0)), 'void'), ret(3))
         reference, _ = run({'many': [many], 'root': [root]}, 'root', 'off')
         report, checker = self.compare({'many': [many], 'root': [root]})
-        self.assertEqual(checker.engine.counts['applied'], 2)
+        self.assertEqual(dict(checker.engine.applied), {'many': 2})
         self.assertLess(report['visits'], 10)
         self.assertGreater(reference['visits'], 60)
 
@@ -167,7 +167,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(2, 'call', call('log', ref(1)), 'void'), ret(3))
         report, checker = self.compare({PRINT: [printer], 'log': [log], 'root': [root]})
         self.assertTrue(report['contracts'])
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {'log': 1})
 
     def test_concrete_inputs_fall_back_for_sensitivity(self):
         get = function('get', arg(0, '*bool'), inst(1, 'load', (ref(0),), 'bool'), ret(2, ref(1)))
@@ -198,7 +198,7 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual(report['verdict'], 'accepted')
         exit, = checker.engine.memo.entries['sweep'].summary.exits
         self.assertIsInstance(exit.effects, S.Footprint)
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 2, 'sweep': 1})
 
     def test_loop_footprints_fall_back_when_a_free_overlaps_a_use(self):
         loop = inst(16, 'loop', (), 'void', ([inst(17, 'load', (ref(2),), 'u8'),
@@ -214,7 +214,7 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual(report['verdict'], 'accepted')
         exit, = checker.engine.memo.entries['sweep'].summary.exits
         self.assertIsInstance(exit.effects, S.Footprint)
-        self.assertEqual((checker.engine.counts['applied'], checker.engine.counts['fallback:footprint']), (1, 1))
+        self.assertEqual((dict(checker.engine.applied), checker.engine.counts['fallback:footprint']), ({CREATE: 2, DESTROY: 1, 'sweep': 1}, 1))
 
     def test_bool_parameter_branches_become_guards(self):
         pick = function('pick', arg(0, ALLOCATOR_TYPE), arg(1, '*u8'), arg(2, 'bool'),
@@ -224,7 +224,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(5, 'load', (ref(2),), 'u8'), ret(6))
         report, checker = self.compare({'pick': [pick], 'root': [root]})
         self.assertEqual(report['verdict'], 'accepted')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, 'pick': 1})
         exits = checker.engine.memo.entries['pick'].summary.exits
         self.assertEqual({(exit.kind, len(exit.guard)) for exit in exits}, {('normal', 1), ('noreturn', 1)})
 
@@ -236,7 +236,7 @@ class GeneralSummaryTests(unittest.TestCase):
                         inst(5, 'call', call('pick', ref(0), ref(3), ref(1)), 'void'), inst(6, 'load', (ref(3),), 'u8'), ret(7))
         report, checker = self.compare({'pick': [pick], 'root': [root]})
         self.assertEqual(report['verdict'], 'rejected')
-        self.assertEqual(checker.engine.counts['applied'], 1)
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, 'pick': 1})
         entry = checker.engine.memo.entries['pick']
         self.assertEqual(len(entry.exits), 2)
         exit, = entry.summary.exits
@@ -276,14 +276,86 @@ class GeneralSummaryTests(unittest.TestCase):
 
     def test_region_facts_make_a_token_input_concrete(self):
         import summary_apply
-        from checker import State, Token, Value
-        pointer = Value(frozenset({Token('heap:x#1', (), (1, 1))}))
-        self.assertTrue(summary_apply.equivalent(State(kind={'heap:x#1': 'heap'}), pointer, 'token', 'constant', '*u8'))
-        for facts in ({'allocation_lengths': {'heap:x#1': 4}}, {'word_contents': {'heap:x#1': ((), (1,))}},
-                      {'byte_contents': {('heap:x#1', 0): b'a'}}, {'reviewed_backings': {'heap:x#1'}},
-                      {'arena_slots': {'arena:a': ('heap:x#1', ())}}, {'list_storage': {frozenset({('heap:x#1', ())}): 'heap:y#1'}}):
-            with self.subTest(facts=facts):
-                self.assertFalse(summary_apply.equivalent(State(kind={'heap:x#1': 'heap'}, **facts), pointer, 'token', 'constant', '*u8'))
+        from checker import State
+        region = 'heap:x#1'
+        facts = {'kind': {'kind': {region: 'heap'}}, 'owner': {'owner': {region: frozenset({'param:root:0'})}},
+                 'allocation_providers': {'allocation_providers': {region: None}}, 'reviewed_backings': {'reviewed_backings': {region}},
+                 'extent': {'extent': {region: 'one'}}, 'allocation_lengths': {'allocation_lengths': {region: 4}},
+                 'maps': {'maps': {frozenset({(region, ())}): summary_apply.C.MapSummary()}},
+                 'lists': {'lists': {frozenset({(region, ())}): (0, 0)}},
+                 'list_storage': {'list_storage': {frozenset({('heap:y#1', ())}): region}},
+                 'arena_slots': {'arena_slots': {'arena:a': (region, ())}}, 'byte_contents': {'byte_contents': {(region, 0): b'a'}},
+                 'word_contents': {'word_contents': {region: ((), (1,))}}, 'byte_regions': {'byte_regions': {region}},
+                 'ambiguous_arenas': {'ambiguous_arenas': {region}}, 'status': {'status': {region: (1, 1)}},
+                 'uncertain': {'uncertain': {region}}, 'suspended': {'suspended': {summary_apply.C.Token(region, (), (1, 1)): ('definite', (1, 1))}}}
+        self.assertEqual(set(facts), set(summary_apply.K.TABLE_KINDS))
+        for name, fields in facts.items():
+            with self.subTest(table=name):
+                self.assertFalse(summary_apply.table_concrete(State(kind={region: 'param'}), name, region, 'param', frozenset()))
+                self.assertTrue(summary_apply.table_concrete(State(**({'kind': {region: 'param'}} | fields)), name, region, 'param',
+                                                             frozenset()))
+        self.assertFalse(summary_apply.table_concrete(State(byte_regions={region}), 'byte_regions', region, 'param', frozenset({region})))
+        self.assertFalse(summary_apply.table_concrete(State(kind={region: 'heap'}), 'kind', region, 'heap', frozenset()))
+
+    def test_a_literal_argument_falls_back_and_keeps_the_folded_result(self):
+        inc = function('inc', arg(0, 'u8'), inst(1, 'add', (ref(0), Operand('constant', 1, 'u8')), 'u8'), ret(2, ref(1)))
+        root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, 'u8'), *create(2, 0), destroy(5, 0, 3),
+                        inst(6, 'call', call('inc', Operand('constant', 3, 'u8')), 'u8'),
+                        inst(7, 'cmp_eq', (ref(6), Operand('constant', 4, 'u8')), 'bool'),
+                        inst(8, 'cond_br', (ref(7),), 'noreturn', ([inst(9, 'call', call('inc', ref(1)), 'u8'), ret(10)],
+                                                                   [inst(11, 'load', (ref(3),), 'u8'), ret(12)])))
+        report, checker = self.compare({'inc': [inc], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'inc': 1})
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
+        self.assertIn(S.Sensitivity('constant', S.Path(S.Param(0))), checker.engine.memo.entries['inc'].summary.sensitivity)
+
+    def test_a_known_slice_length_falls_back(self):
+        size = function('size', arg(0, '[]u8'), inst(1, 'slice_len', (ref(0),), 'usize'), ret(2, ref(1)))
+        root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, '[]u8'), *create(2, 0), destroy(5, 0, 3),
+                        inst(6, 'alloc', (), '*[4]u8'), inst(7, 'ptr_cast', (ref(6),), '[*]u8'),
+                        inst(15, 'slice', (ref(7), Operand('constant', 4, 'usize')), '[]u8'),
+                        inst(8, 'call', call('size', ref(15)), 'usize'),
+                        inst(9, 'cmp_eq', (ref(8), Operand('constant', 4, 'usize')), 'bool'),
+                        inst(10, 'cond_br', (ref(9),), 'noreturn', ([inst(11, 'call', call('size', ref(1)), 'usize'), ret(12)],
+                                                                    [inst(13, 'load', (ref(3),), 'u8'), ret(14)])))
+        report, checker = self.compare({'size': [size], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'size': 1})
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
+        self.assertIn(S.Sensitivity('length', S.Path(S.Param(0))), checker.engine.memo.entries['size'].summary.sensitivity)
+
+    def test_a_region_kind_the_callee_reads_falls_back(self):
+        view = function('view', arg(0, '*u8'), inst(1, 'ptr_cast', (ref(0),), '[*]u8'), inst(2, 'ptr_cast', (ref(1),), '*[1]u8'),
+                        inst(3, 'array_to_slice', (ref(2),), '[]u8'), inst(4, 'slice_len', (ref(3),), 'usize'), ret(5, ref(4)))
+        root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, '*u8'), *create(2, 0), destroy(5, 0, 3),
+                        inst(6, 'call', call('view', Operand('static_address', 'g')), 'usize'),
+                        inst(7, 'cmp_eq', (ref(6), Operand('constant', 1, 'usize')), 'bool'),
+                        inst(8, 'cond_br', (ref(7),), 'noreturn', ([inst(9, 'call', call('view', ref(1)), 'usize'), ret(10)],
+                                                                   [inst(11, 'load', (ref(3),), 'u8'), ret(12)])))
+        report, checker = self.compare({'view': [view], 'root': [root]})
+        self.assertEqual(report['verdict'], 'rejected')
+        self.assertEqual(dict(checker.engine.applied), {CREATE: 1, DESTROY: 1, 'view': 1})
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
+        entry = checker.engine.memo.entries['view']
+        self.assertIn(S.Sensitivity('provider', S.Path(S.Param(0), (S.Deref(),))), entry.summary.sensitivity)
+    def test_each_fact_table_read_is_a_consult_of_its_kind(self):
+        from checker import Token
+        import summary_consult as K
+        probe = function('probe', arg(0, '*u8'), ret(1))
+        checker = Checker({'probe': [probe]}, [], lambda _: '', summaries='general')
+        keys = {'maps': lambda region: frozenset({(region, ())}), 'lists': lambda region: frozenset({(region, ())}),
+                'list_storage': lambda region: frozenset({(region, ())}), 'byte_contents': lambda region: (region, 0),
+                'suspended': lambda region: Token(region, (), (1, 1))}
+        pointee = S.Path(S.Param(0), (S.Deref(),))
+        for name, kind in K.TABLE_KINDS.items():
+            with self.subTest(table=name):
+                recorder = I.Recorder(checker, probe, I.Context())
+                state, _ = recorder.entry()
+                region, = recorder.regions
+                self.assertNotIn(S.Sensitivity(kind, pointee), I.consulted(recorder, set(), []).sensitivity)
+                _ = keys.get(name, lambda region: region)(region) in getattr(state, name)
+                self.assertIn(S.Sensitivity(kind, pointee), I.consulted(recorder, set(), []).sensitivity)
 
 
 if __name__ == '__main__':

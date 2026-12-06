@@ -31,7 +31,7 @@ def check_pair(stream: Path, source: Path) -> None:
                 continue
             callee = functions[node.operands[0].value][0]
             contract = structured_contract(callee, node.result_type, functions)
-            if contract and contract[1] == 'free-one':
+            if callee.binding is not None and callee.binding.qualified_name == 'mem.Allocator.destroy' and contract is None:
                 releases.append(node.source)
             if contract and contract[1] == 'allocator-deinit':
                 cleanups.append(node.source)
@@ -40,7 +40,7 @@ def check_pair(stream: Path, source: Path) -> None:
                                for site in cleanups):
             raise ValueError(f'{name} lost its deferred allocator cleanup site')
         if len(releases) != 1 or releases[0] is None:
-            raise ValueError(f'{name} must call one reviewed deallocation inside release')
+            raise ValueError(f'{name} must call mem.Allocator.destroy once inside release')
         release = releases[0]
         if ((release.file, release.line, release.column) != ('root:inline_release.zig', 4, 22)
                 or not any(site.file == f'root:{source.name}' and site.line == line for site in release.inline_calls)):

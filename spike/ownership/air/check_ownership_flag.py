@@ -63,7 +63,8 @@ def compile_program(zig: Path, mode: str, source: Path, work: Path, cache: Path,
 
 
 def fresh(cache: Path) -> Path:
-    shutil.rmtree(cache, ignore_errors=True)
+    if cache.exists():
+        shutil.rmtree(cache)
     return cache
 
 

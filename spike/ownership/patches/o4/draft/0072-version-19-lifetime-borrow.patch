@@ -382,27 +382,26 @@
                  };
              },
  
-@@ -8381,6 +8387,60 @@
-     return block.addTyOp(.unwrap_errunion_err_ptr, result_ty, operand);
- }
+@@ -8379,6 +8385,57 @@
  
+     try sema.requireRuntimeBlock(block, src, null);
+     return block.addTyOp(.unwrap_errunion_err_ptr, result_ty, operand);
++}
++
 +/// Upstream `zirFunc` does not skip a generic return type's trailing body, so for such a
 +/// function it reads `SrcLocs` that many words early, from instruction indices that end
 +/// the function body. Debug info takes its line from them. Ownership markers renumber
 +/// instructions, so this returns the words read from the same ZIR without markers, which
 +/// keeps the binary identical with and without `-fownership`.
++fn isOwnershipMarker(code: Zir, index: u32) bool {
++    if (code.instructions.items(.tag)[index] != .extended) return false;
++    return switch (code.instructions.items(.data)[index].extended.opcode) {
++        .ownership_borrow, .ownership_lifetime_end => true,
++        else => false,
++    };
++}
++
 +fn unmarkedSrcLocs(arena: Allocator, code: Zir, ret_start: usize, ret_len: u32, body_len: u32) !Zir.Inst.Func.SrcLocs {
-+    const tags = code.instructions.items(.tag);
-+    const datas = code.instructions.items(.data);
-+    const isMarker = struct {
-+        fn f(t: []const Zir.Inst.Tag, d: []const Zir.Inst.Data, index: u32) bool {
-+            if (t[index] != .extended) return false;
-+            return switch (d[index].extended.opcode) {
-+                .ownership_borrow, .ownership_lifetime_end => true,
-+                else => false,
-+            };
-+        }
-+    }.f;
 +    const SrcLocs = Zir.Inst.Func.SrcLocs;
 +    const src_locs_len = @typeInfo(SrcLocs).@"struct".field_names.len;
 +    const words = code.extra[ret_start..][0 .. ret_len + body_len + src_locs_len];
@@ -416,7 +415,7 @@
 +    }
 +    const below = try arena.alloc(u32, highest + 1);
 +    below[0] = 0;
-+    for (0..highest) |i| below[i + 1] = below[i] + @intFromBool(isMarker(tags, datas, @intCast(i)));
++    for (0..highest) |i| below[i + 1] = below[i] + @intFromBool(isOwnershipMarker(code, @intCast(i)));
 +    var plain: std.ArrayList(u32) = try .initCapacity(arena, words.len);
 +    var plain_body_len: u32 = 0;
 +    for (words, 0..) |word, i| {
@@ -431,19 +430,17 @@
 +            const renumbered: Zir.Inst.Index = @fromBackingInt(@backingInt(index) - below[@backingInt(index)]);
 +            plain.appendAssumeCapacity(@backingInt(renumbered.toRef()));
 +        } else {
-+            if (isMarker(tags, datas, word)) continue;
++            if (isOwnershipMarker(code, word)) continue;
 +            plain.appendAssumeCapacity(word - below[word]);
 +            if (i >= ret_len) plain_body_len += 1;
 +        }
 +    }
 +    const read = plain.items[plain_body_len..][0..src_locs_len];
 +    return .{ .lbrace_line = read[0], .rbrace_line = read[1], .columns = read[2] };
-+}
-+
+ }
+ 
  fn zirFunc(
-     sema: *Sema,
-     block: *Block,
-@@ -8425,6 +8485,8 @@
+@@ -8425,6 +8482,8 @@
      if (has_body) {
          extra_index += extra.data.body_len;
          src_locs = sema.code.extraData(Zir.Inst.Func.SrcLocs, extra_index).data;
@@ -452,7 +449,7 @@
      }
  
      // If this instruction has a body, then it's a function declaration, and we decide
-@@ -25641,6 +25703,29 @@
+@@ -25641,8 +25700,31 @@
      if (sema.branch_hint == null) {
          sema.branch_hint = try sema.interpretStdLangType(block, operand_src, hint_val, std.lang.BranchHint);
      }
@@ -468,8 +465,8 @@
 +    source.setLocation(borrow, block.nodeOffset(extra.node));
 +    try source.markers.put(sema.gpa, borrow.toIndex().?, .borrow);
 +    return borrow;
-+}
-+
+ }
+ 
 +fn zirOwnershipLifetimeEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
 +    const extra = sema.code.extraData(Zir.Inst.OwnershipLifetimeEnd, extended.operand).data;
 +    const source = sema.ownership_source orelse return;
@@ -479,9 +476,11 @@
 +    const end = try block.addUnOp(.set_err_return_trace, pointer);
 +    source.setLocation(end, block.tokenOffset(extra.src_tok));
 +    try source.markers.put(sema.gpa, end.toIndex().?, .lifetime_end);
- }
- 
++}
++
  fn zirFloatOpResultType(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+     const pt = sema.pt;
+     const zcu = pt.zcu;
 --- a/src/OwnershipSource.zig
 +++ b/src/OwnershipSource.zig
 @@ -27,7 +27,10 @@
@@ -558,8 +557,8 @@
          .inputs_sha256 = header.inputs_sha256,
          .target = header.target,
 --- /dev/null
-+++ b/src/OwnershipStrip.zig
-@@ -0,0 +1,298 @@
++++ b/src/ownership_strip.zig
+@@ -0,0 +1,302 @@
 +const std = @import("std");
 +const Air = @import("Air.zig");
 +const InternPool = @import("InternPool.zig");
@@ -783,6 +782,7 @@
 +        const hints_len = @divCeil(cases_len + 1, 10);
 +        var lengths: std.ArrayList(u32) = .empty;
 +        defer lengths.deinit(strip.gpa);
++
 +        var changed = false;
 +        var position: usize = hints_start + hints_len;
 +        for (0..cases_len) |_| {
@@ -821,7 +821,8 @@
 +/// every operand that refers to a borrow refers to the borrowed pointer instead, two statement
 +/// markers that a removed placeholder kept apart merge as Sema merges them, and the remaining
 +/// instructions are renumbered without gaps, so that the backends see the indices of a build
-+/// without placeholders.
++/// without placeholders. It rewrites `instructions` and `extra` in place; after
++/// `error.OutOfMemory` they are partly rewritten and must not reach code generation.
 +pub fn removeMarkers(
 +    gpa: std.mem.Allocator,
 +    zcu: *const Zcu,
@@ -832,24 +833,26 @@
 +    const len = instructions.len;
 +    var removed: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, len);
 +    defer removed.deinit(gpa);
++
 +    var iterator = markers.keyIterator();
 +    while (iterator.next()) |index| removed.set(@backingInt(index.*));
-+    var s: Strip = .{ .gpa = gpa, .zcu = zcu, .instructions = instructions.slice(), .extra = extra, .markers = markers, .removed = &removed };
++    var pass: Strip = .{ .gpa = gpa, .zcu = zcu, .instructions = instructions.slice(), .extra = extra, .markers = markers, .removed = &removed };
 +    const main_block = extra.items[@backingInt(Air.ExtraIndex.main_block)];
-+    try s.trailingBody(main_block, Air.Block, "body_len");
++    try pass.trailingBody(main_block, Air.Block, "body_len");
 +
 +    const moved = try gpa.alloc(Air.Inst.Index, len);
 +    defer gpa.free(moved);
++
 +    var next: u32 = 0;
 +    for (moved, 0..) |*slot, index| {
 +        slot.* = @fromBackingInt(next);
 +        if (!removed.isSet(index)) next += 1;
 +    }
-+    s.moved = moved;
-+    try s.trailingBody(main_block, Air.Block, "body_len");
++    pass.moved = moved;
++    try pass.trailingBody(main_block, Air.Block, "body_len");
 +
-+    const tags = s.instructions.items(.tag);
-+    const datas = s.instructions.items(.data);
++    const tags = pass.instructions.items(.tag);
++    const datas = pass.instructions.items(.data);
 +    for (0..len) |index| {
 +        if (removed.isSet(index)) continue;
 +        const to = @backingInt(moved[index]);
@@ -877,7 +880,7 @@
              },
          };
 +        if (ownership_source.markers.count() != 0) {
-+            try @import("../OwnershipStrip.zig").removeMarkers(gpa, zcu, &sema.air_instructions, &sema.air_extra, &ownership_source.markers);
++            try @import("../ownership_strip.zig").removeMarkers(gpa, zcu, &sema.air_instructions, &sema.air_extra, &ownership_source.markers);
 +        }
      }
  

@@ -69,16 +69,20 @@
      };
      defer astgen.deinit(gpa);
  
-@@ -955,7 +967,7 @@
+@@ -955,7 +967,11 @@
                      else => .none,
                  },
              }, operand_node);
 -            return rvalue(gz, ri, result, node);
-+            return rvalue(gz, ri, try ownershipBorrow(gz, scope, node, operand_node, result), node);
++            const pointer = switch (ri.rl) {
++                .ref, .ref_const, .ref_coerced_ty => result,
++                else => try ownershipBorrow(gz, scope, node, operand_node, result),
++            };
++            return rvalue(gz, ri, pointer, node);
          },
          .optional_type => {
              const operand = try typeExpr(gz, scope, tree.nodeData(node).node);
-@@ -2212,7 +2224,7 @@
+@@ -2212,7 +2228,7 @@
                  // We have a `break` operand.
                  const operand = try reachableExpr(parent_gz, parent_scope, gen_zir.break_result_info, rhs, node);
  
@@ -87,7 +91,7 @@
  
                  // As our last action before the break, "pop" the error trace if needed
                  if (!gen_zir.is_comptime) {
-@@ -2235,7 +2247,7 @@
+@@ -2235,7 +2251,7 @@
              } else {
                  _ = try rvalue(parent_gz, gen_zir.break_result_info, .void_value, node);
  
@@ -96,7 +100,7 @@
  
                  // As our last action before the break, "pop" the error trace if needed
                  if (!gen_zir.is_comptime)
-@@ -2324,7 +2336,7 @@
+@@ -2324,7 +2340,7 @@
              switch (gen_zir.continue_target) {
                  .none => unreachable, // should have failed or continued to parent scopes by now
                  .@"break" => |block| {
@@ -105,7 +109,7 @@
  
                      const break_tag: Zir.Inst.Tag = if (gen_zir.is_inline)
                          .break_inline
-@@ -2345,7 +2357,7 @@
+@@ -2345,7 +2361,7 @@
                      const rhs = opt_rhs.unwrap().?; // checked above
                      const operand = try reachableExpr(parent_gz, parent_scope, gen_zir.continue_result_info, rhs, node);
  
@@ -114,7 +118,7 @@
  
                      // As our last action before the continue, "pop" the error trace if needed
                      if (!gen_zir.is_comptime) {
-@@ -2646,7 +2658,8 @@
+@@ -2646,7 +2662,8 @@
      }
  
      if (noreturn_src_node == .none) {
@@ -124,7 +128,7 @@
      }
      try checkUsed(gz, parent_scope, scope);
  }
-@@ -3001,13 +3014,17 @@
+@@ -3001,13 +3018,17 @@
      outer_scope: *Scope,
      inner_scope: *Scope,
      which_ones: enum { normal_only, normal_and_error },
@@ -143,20 +147,18 @@
              .defer_normal => |defer_scope| {
                  scope = defer_scope.parent;
                  try gz.addDefer(defer_scope.index, defer_scope.len);
-@@ -3025,8 +3042,54 @@
-             .top => unreachable,
-         }
+@@ -3027,6 +3048,83 @@
      }
-+}
-+
+ }
+ 
 +fn endLifetime(gz: *GenZir, local: *Scope.LocalPtr, exit_token: Ast.TokenIndex) InnerError!void {
 +    if (!gz.astgen.ownership_markers or gz.is_comptime or gz.is_typeof) return;
 +    _ = try gz.addExtendedPayload(.ownership_lifetime_end, Zir.Inst.OwnershipLifetimeEnd{
 +        .src_tok = gz.tokenIndexToRelative(exit_token),
 +        .operand = local.ptr,
 +    });
- }
- 
++}
++
 +fn ownershipBorrow(
 +    gz: *GenZir,
 +    scope: *Scope,
@@ -189,6 +191,37 @@
 +    });
 +}
 +
++/// The storage pointer a borrow marker was made from, or `ref` itself. A
++/// reference to a borrow keys the reference table and takes its operand from
++/// the storage pointer, so that it is placed and shared as without markers.
++fn ownershipBorrowOperand(astgen: *const AstGen, ref: Zir.Inst.Ref) Zir.Inst.Ref {
++    if (!astgen.ownership_markers) return ref;
++    const index = ref.toIndex() orelse return ref;
++    if (astgen.instructions.items(.tag)[@backingInt(index)] != .extended) return ref;
++    const extended = astgen.instructions.items(.data)[@backingInt(index)].extended;
++    if (extended.opcode != .ownership_borrow) return ref;
++    return @fromBackingInt(astgen.extra.items[extended.operand + std.meta.fieldIndex(Zir.Inst.UnNode, "operand").?]);
++}
++
++/// The number of ownership markers that end `gz`. A `dbg_stmt` before them is updated
++/// in place as it would be without markers, so instruction numbering is unchanged.
++fn ownershipTrailingMarkers(gz: *const GenZir) usize {
++    const astgen = gz.astgen;
++    if (!astgen.ownership_markers) return 0;
++    const tags = astgen.instructions.items(.tag);
++    const datas = astgen.instructions.items(.data);
++    var count: usize = 0;
++    while (gz.instructions.items.len - count > gz.instructions_top) : (count += 1) {
++        const index = @backingInt(gz.instructions.items[gz.instructions.items.len - 1 - count]);
++        if (tags[index] != .extended) break;
++        switch (datas[index].extended.opcode) {
++            .ownership_borrow, .ownership_lifetime_end => {},
++            else => break,
++        }
++    }
++    return count;
++}
++
 +fn blockExitToken(tree: *const Ast, last_statement: Ast.Node.Index) Ast.TokenIndex {
 +    var token = tree.lastToken(last_statement) + 1;
 +    while (tree.tokenTag(token) != .r_brace) token += 1;
@@ -198,7 +231,7 @@
  fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!void {
      const astgen = gz.astgen;
  
-@@ -5857,7 +5920,7 @@
+@@ -5857,7 +5955,7 @@
          else => Zir.Inst.Tag.err_union_code,
      };
      const err_code = try else_scope.addUnNode(err_tag, operand, node);
@@ -207,7 +240,7 @@
      try emitDbgStmt(&else_scope, try_lc);
      _ = try else_scope.addUnNode(.ret_node, err_code, node);
  
-@@ -8002,7 +8065,7 @@
+@@ -8002,7 +8100,7 @@
  
      const operand_node = tree.nodeData(node).opt_node.unwrap() orelse {
          // Returning a void value; skip error defers.
@@ -216,7 +249,7 @@
  
          // As our last action before the return, "pop" the error trace if needed
          _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
-@@ -8016,7 +8079,7 @@
+@@ -8016,7 +8114,7 @@
          // for detecting whether to add something to the function's inferred error set.
          const ident_token = tree.nodeMainToken(operand_node) + 2;
          const err_name_str_index = try astgen.identAsString(ident_token);
@@ -225,7 +258,7 @@
          try emitDbgStmt(gz, ret_lc);
          _ = try gz.addStrTok(.ret_err_value, err_name_str_index, ident_token);
          return .unreachable_value;
-@@ -8035,7 +8098,7 @@
+@@ -8035,7 +8133,7 @@
      switch (nodeMayEvalToError(tree, operand_node)) {
          .never => {
              // Returning a value that cannot be an error; skip error defers.
@@ -234,7 +267,7 @@
  
              // As our last action before the return, "pop" the error trace if needed
              _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
-@@ -8046,7 +8109,7 @@
+@@ -8046,7 +8144,7 @@
          },
          .always => {
              // Value is always an error. Emit both error defers and regular defers.
@@ -243,7 +276,7 @@
              try emitDbgStmt(gz, ret_lc);
              try gz.addRet(ri, operand, node);
              return Zir.Inst.Ref.unreachable_value;
-@@ -8054,7 +8117,7 @@
+@@ -8054,7 +8152,7 @@
          .maybe => {
              if (!anyErrdefers(defer_outer, scope)) {
                  // Only regular defers; no branch needed.
@@ -252,7 +285,7 @@
                  try emitDbgStmt(gz, ret_lc);
  
                  // As our last action before the return, "pop" the error trace if needed
-@@ -8073,7 +8136,7 @@
+@@ -8073,7 +8171,7 @@
              var then_scope = gz.makeSubBlock(scope);
              defer then_scope.unstack();
  
@@ -261,7 +294,7 @@
  
              // As our last action before the return, "pop" the error trace if needed
              _ = try then_scope.addRestoreErrRetIndex(.ret, .always, node);
-@@ -8084,7 +8147,7 @@
+@@ -8084,7 +8182,7 @@
              var else_scope = gz.makeSubBlock(scope);
              defer else_scope.unstack();
  
@@ -270,6 +303,47 @@
              try emitDbgStmt(&else_scope, ret_lc);
              try else_scope.addRet(ri, operand, node);
  
+@@ -10588,11 +10686,11 @@
+             const astgen = gz.astgen;
+             const tree = astgen.tree;
+             const src_token = tree.firstToken(src_node);
+-            const result_index = coerced_result.toIndex() orelse
++            const result_index = ownershipBorrowOperand(astgen, coerced_result).toIndex() orelse
+                 return gz.addUnTok(.ref, coerced_result, src_token);
+             const gop = try astgen.ref_table.getOrPut(astgen.gpa, result_index);
+             if (!gop.found_existing) {
+-                gop.value_ptr.* = try gz.makeUnTok(.ref, coerced_result, src_token);
++                gop.value_ptr.* = try gz.makeUnTok(.ref, result_index.toRef(), src_token);
+             }
+             return gop.value_ptr.*.toRef();
+         },
+@@ -13334,9 +13432,9 @@
+ 
+ fn emitDbgStmt(gz: *GenZir, lc: LineColumn) !void {
+     if (gz.is_comptime) return;
+-    if (gz.instructions.items.len > gz.instructions_top) {
++    if (gz.instructions.items.len - ownershipTrailingMarkers(gz) > gz.instructions_top) {
+         const astgen = gz.astgen;
+-        const last = gz.instructions.items[gz.instructions.items.len - 1];
++        const last = gz.instructions.items[gz.instructions.items.len - 1 - ownershipTrailingMarkers(gz)];
+         if (astgen.instructions.items(.tag)[@backingInt(last)] == .dbg_stmt) {
+             astgen.instructions.items(.data)[@backingInt(last)].dbg_stmt = .{
+                 .line = lc[0],
+@@ -13360,10 +13458,11 @@
+ /// instructions; fix up Sema so we don't need it!
+ fn emitDbgStmtForceCurrentIndex(gz: *GenZir, lc: LineColumn) !void {
+     const astgen = gz.astgen;
+-    if (gz.instructions.items.len > gz.instructions_top and
+-        @backingInt(gz.instructions.items[gz.instructions.items.len - 1]) == astgen.instructions.len - 1)
++    const markers = ownershipTrailingMarkers(gz);
++    if (gz.instructions.items.len - markers > gz.instructions_top and
++        @backingInt(gz.instructions.items[gz.instructions.items.len - 1 - markers]) == astgen.instructions.len - 1 - markers)
+     {
+-        const last = astgen.instructions.len - 1;
++        const last = astgen.instructions.len - 1 - markers;
+         if (astgen.instructions.items(.tag)[last] == .dbg_stmt) {
+             astgen.instructions.items(.data)[last].dbg_stmt = .{
+                 .line = lc[0],
 --- a/src/print_zir.zig
 +++ b/src/print_zir.zig
 @@ -567,6 +567,7 @@
@@ -308,10 +382,82 @@
                  };
              },
  
-@@ -25643,6 +25649,29 @@
-     }
+@@ -8381,6 +8387,60 @@
+     return block.addTyOp(.unwrap_errunion_err_ptr, result_ty, operand);
  }
  
++/// Upstream `zirFunc` does not skip a generic return type's trailing body, so for such a
++/// function it reads `SrcLocs` that many words early, from instruction indices that end
++/// the function body. Debug info takes its line from them. Ownership markers renumber
++/// instructions, so this returns the words read from the same ZIR without markers, which
++/// keeps the binary identical with and without `-fownership`.
++fn unmarkedSrcLocs(arena: Allocator, code: Zir, ret_start: usize, ret_len: u32, body_len: u32) !Zir.Inst.Func.SrcLocs {
++    const tags = code.instructions.items(.tag);
++    const datas = code.instructions.items(.data);
++    const isMarker = struct {
++        fn f(t: []const Zir.Inst.Tag, d: []const Zir.Inst.Data, index: u32) bool {
++            if (t[index] != .extended) return false;
++            return switch (d[index].extended.opcode) {
++                .ownership_borrow, .ownership_lifetime_end => true,
++                else => false,
++            };
++        }
++    }.f;
++    const SrcLocs = Zir.Inst.Func.SrcLocs;
++    const src_locs_len = @typeInfo(SrcLocs).@"struct".field_names.len;
++    const words = code.extra[ret_start..][0 .. ret_len + body_len + src_locs_len];
++    var highest: u32 = 0;
++    for (words[0 .. ret_len + body_len], 0..) |word, i| {
++        const index = if (i == 0 and ret_len == 1)
++            (@as(Zir.Inst.Ref, @fromBackingInt(word)).toIndex() orelse continue)
++        else
++            @as(Zir.Inst.Index, @fromBackingInt(word));
++        highest = @max(highest, @backingInt(index) + 1);
++    }
++    const below = try arena.alloc(u32, highest + 1);
++    below[0] = 0;
++    for (0..highest) |i| below[i + 1] = below[i] + @intFromBool(isMarker(tags, datas, @intCast(i)));
++    var plain: std.ArrayList(u32) = try .initCapacity(arena, words.len);
++    var plain_body_len: u32 = 0;
++    for (words, 0..) |word, i| {
++        if (i >= ret_len + body_len) {
++            plain.appendAssumeCapacity(word);
++        } else if (i == 0 and ret_len == 1) {
++            const ref: Zir.Inst.Ref = @fromBackingInt(word);
++            const index = ref.toIndex() orelse {
++                plain.appendAssumeCapacity(word);
++                continue;
++            };
++            const renumbered: Zir.Inst.Index = @fromBackingInt(@backingInt(index) - below[@backingInt(index)]);
++            plain.appendAssumeCapacity(@backingInt(renumbered.toRef()));
++        } else {
++            if (isMarker(tags, datas, word)) continue;
++            plain.appendAssumeCapacity(word - below[word]);
++            if (i >= ret_len) plain_body_len += 1;
++        }
++    }
++    const read = plain.items[plain_body_len..][0..src_locs_len];
++    return .{ .lbrace_line = read[0], .rbrace_line = read[1], .columns = read[2] };
++}
++
+ fn zirFunc(
+     sema: *Sema,
+     block: *Block,
+@@ -8425,6 +8485,8 @@
+     if (has_body) {
+         extra_index += extra.data.body_len;
+         src_locs = sema.code.extraData(Zir.Inst.Func.SrcLocs, extra_index).data;
++        if (extra.data.ret_ty.is_generic and comp.capturesOwnership())
++            src_locs = try unmarkedSrcLocs(sema.arena, sema.code, extra.end, extra.data.ret_ty.body_len, extra.data.body_len);
+     }
+ 
+     // If this instruction has a body, then it's a function declaration, and we decide
+@@ -25641,6 +25703,29 @@
+     if (sema.branch_hint == null) {
+         sema.branch_hint = try sema.interpretStdLangType(block, operand_src, hint_val, std.lang.BranchHint);
+     }
++}
++
 +fn zirOwnershipBorrow(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
 +    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
 +    const pointer = sema.resolveInst(extra.operand);
@@ -333,11 +479,9 @@
 +    const end = try block.addUnOp(.set_err_return_trace, pointer);
 +    source.setLocation(end, block.tokenOffset(extra.src_tok));
 +    try source.markers.put(sema.gpa, end.toIndex().?, .lifetime_end);
-+}
-+
+ }
+ 
  fn zirFloatOpResultType(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
-     const pt = sema.pt;
-     const zcu = pt.zcu;
 --- a/src/OwnershipSource.zig
 +++ b/src/OwnershipSource.zig
 @@ -27,7 +27,10 @@
@@ -415,7 +559,7 @@
          .target = header.target,
 --- /dev/null
 +++ b/src/OwnershipStrip.zig
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,298 @@
 +const std = @import("std");
 +const Air = @import("Air.zig");
 +const InternPool = @import("InternPool.zig");
@@ -430,6 +574,10 @@
 +    instructions: std.MultiArrayList(Air.Inst).Slice,
 +    extra: *std.ArrayList(u32),
 +    markers: *const Markers,
++    /// The placeholders and the statement markers merged into an earlier one.
++    removed: *std.DynamicBitSetUnmanaged,
++    /// Set for the second walk: the index each kept instruction moves to.
++    moved: ?[]const Air.Inst.Index = null,
 +
 +    fn view(strip: *const Strip) Air {
 +        return .{ .instructions = strip.instructions, .extra = strip.extra.* };
@@ -437,8 +585,15 @@
 +
 +    fn fix(strip: *const Strip, ref: *Air.Inst.Ref) void {
 +        const index = ref.toIndexAllowNone() orelse return;
-+        if (strip.markers.get(index) != .borrow) return;
-+        ref.* = strip.instructions.items(.data)[@backingInt(index)].ty_op.operand;
++        if (strip.moved) |moved| {
++            ref.* = moved[@backingInt(index)].toRef();
++        } else if (strip.markers.get(index) == .borrow) {
++            ref.* = strip.instructions.items(.data)[@backingInt(index)].ty_op.operand;
++        }
++    }
++
++    fn target(strip: *const Strip, index: *Air.Inst.Index) void {
++        if (strip.moved) |moved| index.* = moved[@backingInt(index.*)];
 +    }
 +
 +    fn fixExtra(strip: *const Strip, position: usize) void {
@@ -476,7 +631,8 @@
 +            .arg, .alloc, .ret_ptr, .breakpoint, .dbg_stmt, .dbg_empty_stmt, .ret_addr, .frame_addr,
 +            .wasm_memory_size, .err_return_trace, .save_err_return_trace_index, .runtime_nav_ptr,
 +            .c_va_start, .work_item_id, .work_group_size, .work_group_id, .inferred_alloc,
-+            .inferred_alloc_comptime, .trap, .unreach, .block, .dbg_inline_block, .loop, .repeat => {},
++            .inferred_alloc_comptime, .trap, .unreach, .block, .dbg_inline_block, .loop => {},
++            .repeat => strip.target(&data.repeat.loop_inst),
 +            .not, .bit_cast, .bit_cast_safe, .ptr_cast, .ptr_from_int, .int_from_ptr, .error_cast,
 +            .error_from_int, .int_from_error, .union_from_enum, .load, .fpext, .fptrunc, .int_cast,
 +            .int_cast_safe, .trunc, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
@@ -527,7 +683,10 @@
 +                strip.fix(&data.pl_op.operand);
 +                strip.fixExtra(data.pl_op.payload + field(Air.AtomicRmw, "operand"));
 +            },
-+            .br, .switch_dispatch => strip.fix(&data.br.operand),
++            .br, .switch_dispatch => {
++                strip.fix(&data.br.operand);
++                strip.target(&data.br.block_inst);
++            },
 +            .assembly => {
 +                const assembly = strip.view().extraData(Air.Asm, data.ty_pl.payload);
 +                strip.fixExtraSlice(assembly.end, assembly.data.flags.outputs_len + assembly.data.inputs_len);
@@ -544,6 +703,7 @@
 +            const index: Air.Inst.Index = @fromBackingInt(strip.extra.items[position]);
 +            strip.operands(index);
 +            try strip.nested(index);
++            if (strip.moved) |moved| strip.extra.items[position] = @backingInt(moved[@backingInt(index)]);
 +        }
 +    }
 +
@@ -564,7 +724,7 @@
 +        const start = payload + @typeInfo(T).@"struct".field_names.len;
 +        const len_position = payload + field(T, len_field);
 +        try strip.walk(start, strip.extra.items[len_position]);
-+        strip.extra.items[len_position] = strip.compact(start, strip.extra.items[len_position]);
++        if (strip.moved == null) strip.extra.items[len_position] = strip.compact(start, strip.extra.items[len_position]);
 +    }
 +
 +    fn compact(strip: *const Strip, start: usize, len: u32) u32 {
@@ -583,6 +743,7 @@
 +                tags[body[kept - 1]] == .dbg_stmt)
 +            {
 +                datas[body[kept - 1]].dbg_stmt = datas[@backingInt(index)].dbg_stmt;
++                strip.removed.set(@backingInt(index));
 +                removed_since_kept = false;
 +                continue;
 +            }
@@ -600,6 +761,7 @@
 +        const else_start = then_start + header.data.then_body_len;
 +        try strip.walk(then_start, header.data.then_body_len);
 +        try strip.walk(else_start, header.data.else_body_len);
++        if (strip.moved != null) return;
 +        const then_len = strip.compact(then_start, header.data.then_body_len);
 +        const else_len = strip.compact(else_start, header.data.else_body_len);
 +        if (then_len == header.data.then_body_len and else_len == header.data.else_body_len) return;
@@ -629,12 +791,13 @@
 +            strip.fixExtraSlice(items_start, case.data.items_len + 2 * case.data.ranges_len);
 +            const body_start = items_start + case.data.items_len + 2 * case.data.ranges_len;
 +            try strip.walk(body_start, case.data.body_len);
-+            const kept = strip.compact(body_start, case.data.body_len);
++            const kept = if (strip.moved == null) strip.compact(body_start, case.data.body_len) else case.data.body_len;
 +            changed = changed or kept != case.data.body_len;
 +            try lengths.append(strip.gpa, kept);
 +            position = body_start + case.data.body_len;
 +        }
 +        try strip.walk(position, header.data.else_body_len);
++        if (strip.moved != null) return;
 +        const else_len = strip.compact(position, header.data.else_body_len);
 +        if (!changed and else_len == header.data.else_body_len) return;
 +        const rebuilt: u32 = @intCast(strip.extra.items.len);
@@ -655,17 +818,45 @@
 +};
 +
 +/// Removes the ownership placeholders from the bodies of `instructions` before code generation:
-+/// every operand that refers to a borrow refers to the borrowed pointer instead, and two
-+/// statement markers that a removed placeholder kept apart merge as Sema merges them.
++/// every operand that refers to a borrow refers to the borrowed pointer instead, two statement
++/// markers that a removed placeholder kept apart merge as Sema merges them, and the remaining
++/// instructions are renumbered without gaps, so that the backends see the indices of a build
++/// without placeholders.
 +pub fn removeMarkers(
 +    gpa: std.mem.Allocator,
 +    zcu: *const Zcu,
-+    instructions: std.MultiArrayList(Air.Inst).Slice,
++    instructions: *std.MultiArrayList(Air.Inst),
 +    extra: *std.ArrayList(u32),
 +    markers: *const Markers,
 +) error{OutOfMemory}!void {
-+    const s: Strip = .{ .gpa = gpa, .zcu = zcu, .instructions = instructions, .extra = extra, .markers = markers };
-+    try s.trailingBody(extra.items[@backingInt(Air.ExtraIndex.main_block)], Air.Block, "body_len");
++    const len = instructions.len;
++    var removed: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, len);
++    defer removed.deinit(gpa);
++    var iterator = markers.keyIterator();
++    while (iterator.next()) |index| removed.set(@backingInt(index.*));
++    var s: Strip = .{ .gpa = gpa, .zcu = zcu, .instructions = instructions.slice(), .extra = extra, .markers = markers, .removed = &removed };
++    const main_block = extra.items[@backingInt(Air.ExtraIndex.main_block)];
++    try s.trailingBody(main_block, Air.Block, "body_len");
++
++    const moved = try gpa.alloc(Air.Inst.Index, len);
++    defer gpa.free(moved);
++    var next: u32 = 0;
++    for (moved, 0..) |*slot, index| {
++        slot.* = @fromBackingInt(next);
++        if (!removed.isSet(index)) next += 1;
++    }
++    s.moved = moved;
++    try s.trailingBody(main_block, Air.Block, "body_len");
++
++    const tags = s.instructions.items(.tag);
++    const datas = s.instructions.items(.data);
++    for (0..len) |index| {
++        if (removed.isSet(index)) continue;
++        const to = @backingInt(moved[index]);
++        tags[to] = tags[index];
++        datas[to] = datas[index];
++    }
++    instructions.shrinkRetainingCapacity(next);
 +}
 --- a/src/Zcu/PerThread.zig
 +++ b/src/Zcu/PerThread.zig
@@ -686,7 +877,7 @@
              },
          };
 +        if (ownership_source.markers.count() != 0) {
-+            try @import("../OwnershipStrip.zig").removeMarkers(gpa, zcu, sema.air_instructions.slice(), &sema.air_extra, &ownership_source.markers);
++            try @import("../OwnershipStrip.zig").removeMarkers(gpa, zcu, &sema.air_instructions, &sema.air_extra, &ownership_source.markers);
 +        }
      }
  

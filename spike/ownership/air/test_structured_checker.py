@@ -1173,6 +1173,51 @@ class StructuredCheckerTests(unittest.TestCase):
         checker.instruction(full, node, 'caller', 1)
         self.assertIn('budget:regions', checker.unproven)
 
+    def check_scoped_local(self, variant: str) -> dict:
+        # var outer: *u8 = undefined; { var inner: u8 = 5; outer = &inner; <use in scope> } <use after scope>
+        ref = lambda number: Operand('ref', str(number))
+        void = Operand('constant', None, 'void')
+        def node(number, tag, line, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('scope.zig', line, 5))
+        def read(number, line):
+            return [node(number, 'load', line, (ref(0),), '*u8'), node(number + 1, 'load', line, (ref(number),), 'u8')]
+        inner = [node(3, 'alloc', 11, result_type='*u8'), node(4, 'store_safe', 11, (ref(3), Operand('constant', 5, 'u8'))),
+                 node(5, 'borrow', 12, (ref(3),), '*u8'), node(6, 'store_safe', 12, (ref(0), ref(5))),
+                 *(read(7, 13) if variant == 'valid' else []),
+                 node(9, 'lifetime_end', 14, (ref(3),)), node(10, 'br', 13, (ref(2), void), 'noreturn')]
+        body = [node(0, 'alloc', 9, result_type='**u8'), node(2, 'block', 10, arms=(inner,)),
+                *(read(11, 15) if variant == 'invalid' else []),
+                node(13, 'lifetime_end', 16, (ref(0),)), node(14, 'ret', 15, (void,), 'noreturn')]
+        root = Function(ROOT_ID, [], body, 'root:scope.zig::main', 'scope.zig')
+        return Checker({ROOT_ID: [root]}, [], lambda _: '').check(ROOT_ID)
+
+    def test_lifetime_end_kills_the_scope_local_for_later_uses(self):
+        valid = self.check_scoped_local('valid')
+        self.assertEqual((valid['verdict'], valid['unproven']), ('accepted', []))
+        invalid = self.check_scoped_local('invalid')
+        self.assertEqual(invalid['verdict'], 'rejected')
+        [(rule, borrow, invalidated, use)] = invalid['violations']
+        self.assertEqual((rule, borrow[:2], invalidated[:2], use[:2]), ('R1', (11, 5), (14, 5), (15, 5)))
+
+    def test_lifetime_end_of_a_loop_local_spares_the_next_iteration(self):
+        # while (flag.*) { var item: u8 = 1; const p = &item; _ = p.*; }
+        ref = lambda number: Operand('ref', str(number))
+        void = Operand('constant', None, 'void')
+        def node(number, tag, operands=(), result_type='void', arms=()):
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('loop.zig', number + 1, 5))
+        iteration = [node(4, 'alloc', result_type='*u8'), node(5, 'store_safe', (ref(4), Operand('constant', 1, 'u8'))),
+                     node(6, 'borrow', (ref(4),), '*u8'), node(7, 'load', (ref(6),), 'u8'),
+                     node(8, 'lifetime_end', (ref(4),)), node(9, 'repeat', (ref(2),), 'noreturn')]
+        loop = node(2, 'loop', arms=([node(10, 'load', (ref(0),), 'bool'),
+                                      node(11, 'cond_br', (ref(10),), 'noreturn', arms=(iteration, [node(12, 'br', (ref(1), void), 'noreturn')]))],),
+                    result_type='noreturn')
+        body = [node(0, 'arg', result_type='*bool'), node(1, 'block', arms=([loop],)), node(13, 'ret', (void,), 'noreturn')]
+        root = Function(ROOT_ID, [], body, 'root:loop.zig::run', 'loop.zig')
+        result = Checker({ROOT_ID: [root]}, [], lambda _: '').check(ROOT_ID)
+        self.assertEqual((result['verdict'], result['violations'], result['unproven']), ('accepted', [], []))
+
     def check_counted_split(self, effects: str) -> dict:
         # for (0..3) |_| { if (flag.*) A else B } over an allocation made before the loop and
         # released after it. A and B differ, so each iteration ends in two back-edge states.

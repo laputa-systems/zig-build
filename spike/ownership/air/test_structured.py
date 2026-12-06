@@ -566,7 +566,7 @@ class StructuredTests(unittest.TestCase):
             [dict(HEADER, version=1), FUNC, FOOTER],
             [dict(HEADER, version=2), FUNC, FOOTER],
             [dict(HEADER, version=3), FUNC, FOOTER],
-            [dict(HEADER, version=19), FUNC, FOOTER],
+            [dict(HEADER, version=20), FUNC, FOOTER],
             [{k: v for k, v in HEADER.items() if k != 'compiler_build_id'}, FUNC, FOOTER],
             [dict(HEADER, inputs_sha256='not a hash'), FUNC, FOOTER],
             [dict(HEADER, strip=0), FUNC, FOOTER],

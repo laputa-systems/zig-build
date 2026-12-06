@@ -186,12 +186,31 @@ test "each tag-specific field is required from its version and unexpected before
     }
 }
 
-test "header versions outside 4 to 18 are rejected" {
-    for ([_]u8{ 3, 19 }) |version| try expectRejected(.unsupported_header, try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
-    for ([_]u8{ 4, 18 }) |version| {
+test "header versions outside 4 to 19 are rejected" {
+    for ([_]u8{ 3, 20 }) |version| try expectRejected(.unsupported_header, try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
+    for ([_]u8{ 4, 19 }) |version| {
         var result = try expectAccepted(try readBody(version, "[" ++ comptime instruction("0", "ret", void_operand, "") ++ "]"));
         result.deinit();
     }
+}
+
+fn lifetimeBody(comptime borrow_operands: []const u8, comptime borrow_type: []const u8, comptime end_type: []const u8) []const u8 {
+    return "[{\"index\":0,\"tag\":\"alloc\",\"operands\":[],\"arms\":[],\"source\":null,\"result_type\":\"*u8\",\"origin\":null,\"alignment_bytes\":1}," ++
+        "{\"index\":1,\"tag\":\"borrow\",\"operands\":" ++ borrow_operands ++ ",\"arms\":[],\"source\":null,\"result_type\":" ++ borrow_type ++ ",\"origin\":null}," ++
+        "{\"index\":2,\"tag\":\"lifetime_end\",\"operands\":[{\"ref\":0}],\"arms\":[],\"source\":null,\"result_type\":" ++ end_type ++ ",\"origin\":null}," ++
+        comptime instruction("3", "ret", void_operand, "") ++ "]";
+}
+
+test "version 19 borrow and lifetime_end take one reference and fixed result types" {
+    var result = try expectAccepted(try readBody(19, comptime lifetimeBody("[{\"ref\":0}]", "\"*u8\"", "\"void\"")));
+    result.deinit();
+    try expectRejected(.lifetime_fact, try readBody(19, comptime lifetimeBody("[{\"constant\":0,\"type\":\"u8\"}]", "\"*u8\"", "\"void\"")));
+    try expectRejected(.lifetime_fact, try readBody(19, comptime lifetimeBody("[{\"ref\":0},{\"ref\":0}]", "\"*u8\"", "\"void\"")));
+    try expectRejected(.lifetime_fact, try readBody(19, comptime lifetimeBody("[{\"ref\":0}]", "\"u8\"", "\"void\"")));
+    try expectRejected(.lifetime_fact, try readBody(19, comptime lifetimeBody("[{\"ref\":0}]", "\"*u8\"", "\"*u8\"")));
+    try expectRejected(.operand_arity, try readBody(19, comptime lifetimeBody("[]", "\"*u8\"", "\"void\"")));
+    var older = try expectAccepted(try readBody(18, comptime lifetimeBody("[{\"ref\":0},{\"ref\":0}]", "\"u8\"", "\"*u8\"")));
+    older.deinit();
 }
 
 const v18_constants =

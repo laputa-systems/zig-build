@@ -3293,6 +3293,12 @@ class Checker:
                     and not integer.poison and not integer.tokens and not integer.fields
                     and node.integer_cast.contains(integer.constant)):
                 out = Value(constant=integer.constant)
+        elif tag == 'borrow':
+            out = get(0)
+        elif tag == 'lifetime_end':
+            for token in get(0).tokens:
+                if state.kind.get(token.region) == 'stack':
+                    state.status.setdefault(token.region, state.loc)
         elif tag in ('ptr_cast', 'addrspace_cast', 'bit_cast') and node.operands is not None:
             out = get(len(operands) - 1)
             if tag == 'bit_cast' and not pointer_type(operands[0]):

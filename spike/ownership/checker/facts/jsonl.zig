@@ -18,7 +18,7 @@ const Member = json.Member;
 const Range = facts.Range;
 
 pub const min_version = 4;
-pub const max_version = 18;
+pub const max_version = 19;
 
 /// The deepest arm nesting the reference reader accepts when called from a
 /// shallow Python stack: CPython's default recursion limit of 1000 frames
@@ -128,6 +128,7 @@ pub const Reason = enum {
     branch_reference,
     call_callee,
     operand_arity,
+    lifetime_fact,
     unterminated_record,
     record_after_complete,
     missing_binding,
@@ -653,6 +654,15 @@ const Reader = struct {
         }
         if (std.mem.startsWith(u8, tag, "call") and parsed.len == 0) return r.fail(.call_callee);
         if (!hasOperandArity(tag, parsed)) return r.fail(.operand_arity);
+        if (version >= 19 and (std.mem.eql(u8, tag, "borrow") or std.mem.eql(u8, tag, "lifetime_end")) and
+            (parsed.len != 1 or parsed[0].value != .ref or arm_values.len != 0 or
+                !(if (std.mem.eql(u8, tag, "lifetime_end"))
+                    isText(result_type_text, "void")
+                else
+                    result_type_text != null and std.mem.startsWith(u8, result_type_text.?, "*"))))
+        {
+            return r.fail(.lifetime_fact);
+        }
         try r.collectReferences(operands);
         if (field_pointer) {
             if (try r.fieldOrigin(get(raw, "field_origin").?, tag, parsed, result_type_text)) |field_origin| {

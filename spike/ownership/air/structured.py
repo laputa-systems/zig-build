@@ -37,12 +37,12 @@ def _arity(minimum: int, tags: str) -> dict[str, int]:
 # table in checker/facts/tags.zig, and test_operand_arity.py compares them.
 OPERAND_ARITY: dict[str, int] = {
     **_arity(1, '''abs addrspace_cast array_to_slice array_to_vector atomic_load bit_cast bit_cast_safe bit_reverse
-                bool_not byte_swap c_va_arg c_va_copy c_va_end ceil clz cmp_lte_errors_len cond_br cos ctz
+                bool_not borrow byte_swap c_va_arg c_va_copy c_va_end ceil clz cmp_lte_errors_len cond_br cos ctz
                 error_cast error_from_int error_name error_set_has_value errunion_payload_ptr_set exp exp2
                 float_from_int floor fpext fptrunc get_union_tag int_cast int_cast_safe int_from_bool int_from_error
                 int_from_float int_from_float_optimized int_from_float_optimized_safe int_from_float_safe
                 int_from_ptr intcast is_err is_err_ptr is_named_enum_value is_non_err is_non_err_ptr is_non_null
-                is_non_null_ptr is_null is_null_ptr load log log10 log2 loop_switch_br neg neg_optimized not
+                is_non_null_ptr is_null is_null_ptr lifetime_end load log log10 log2 loop_switch_br neg neg_optimized not
                 optional_payload optional_payload_ptr optional_payload_ptr_set popcount prefetch ptr_cast
                 ptr_from_int ptr_slice_len_ptr ptr_slice_ptr_ptr reduce reduce_optimized repeat ret ret_load
                 ret_safe round runtime_nav_ptr set_err_return_trace shuffle_one sin slice_len slice_ptr splat sqrt
@@ -138,7 +138,7 @@ def _binding(value: object) -> DefinitionBinding | None:
 
 def _header(record: dict[str, object]) -> None:
     if (record.get('kind') != 'header' or record.get('schema') != 'zig-ownership-export'
-            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)):
+            or type(record.get('version')) is not int or record['version'] not in (4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19)):
         raise ValueError('invalid or unsupported export header')
     if record.keys() != {'kind', 'schema', 'version', 'compiler_build_id', 'inputs_sha256',
                          'target', 'optimize', 'strip'}:
@@ -597,6 +597,11 @@ def _body(value: object, indices: set[str], references: set[str], functions: set
         if tag.startswith('call') and not operands:
             raise ValueError('call requires a callee operand')
         _check_arity(tag, operands)
+        if version >= 19 and tag in ('borrow', 'lifetime_end') and (
+                len(operands) != 1 or operands[0].kind != 'ref' or arms
+                or (raw['result_type'] != 'void' if tag == 'lifetime_end'
+                    else not isinstance(raw['result_type'], str) or not raw['result_type'].startswith('*'))):
+            raise ValueError(f'invalid {tag} fact')
         pending = list(operands)
         while pending:
             operand = pending.pop()

@@ -1,0 +1,693 @@
+--- a/lib/std/zig/Zir.zig
++++ b/lib/std/zig/Zir.zig
+@@ -2186,6 +2186,12 @@
+         /// For example: Provided with `error{Foo}!?f64`, returns `f64`.
+         /// `operand` is payload index to `UnNode`.
+         float_op_result_ty,
++        /// Emitted only by `generateOwnership`. The address of a local taken with `&`.
++        /// `operand` is payload index to `UnNode`: the address-of node and the local's pointer.
++        ownership_borrow,
++        /// Emitted only by `generateOwnership`. A scope exit that ends the storage of a local.
++        /// `operand` is payload index to `OwnershipLifetimeEnd`.
++        ownership_lifetime_end,
+ 
+         pub const InstData = struct {
+             opcode: Extended,
+@@ -3254,6 +3260,11 @@
+         operand: Ref,
+     };
+ 
++    pub const OwnershipLifetimeEnd = struct {
++        src_tok: Ast.TokenOffset,
++        operand: Ref,
++    };
++
+     pub const ElemPtrImm = struct {
+         ptr: Ref,
+         index: u32,
+@@ -4441,6 +4452,8 @@
+                 .astgen_error,
+                 .float_op_result_ty,
+                 .round_op_ty,
++                .ownership_borrow,
++                .ownership_lifetime_end,
+                 => return,
+ 
+                 // `@TypeOf` has a body.
+--- a/lib/std/zig/AstGen.zig
++++ b/lib/std/zig/AstGen.zig
+@@ -44,6 +44,7 @@
+ /// The topmost block of the current function.
+ fn_block: ?*GenZir = null,
+ fn_var_args: bool = false,
++ownership_markers: bool = false,
+ /// Whether we are somewhere within a function. If `true`, any container decls may be
+ /// generic and thus must be tunneled through closure.
+ within_fn: bool = false,
+@@ -141,6 +142,16 @@
+ }
+ 
+ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
++    return generateMarked(gpa, tree, false);
++}
++
++/// Like `generate`, and also emits `ownership_borrow` for each address of a local and
++/// `ownership_lifetime_end` for each local at each scope exit.
++pub fn generateOwnership(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
++    return generateMarked(gpa, tree, true);
++}
++
++fn generateMarked(gpa: Allocator, tree: Ast, ownership_markers: bool) Allocator.Error!Zir {
+     assert(tree.mode == .zig);
+ 
+     var arena = std.heap.ArenaAllocator.init(gpa);
+@@ -155,6 +166,7 @@
+         .tree = &tree,
+         .nodes_need_rl = &nodes_need_rl,
+         .src_hasher = undefined, // `structDeclInner` for the root struct will set this
++        .ownership_markers = ownership_markers,
+     };
+     defer astgen.deinit(gpa);
+ 
+@@ -955,7 +967,7 @@
+                     else => .none,
+                 },
+             }, operand_node);
+-            return rvalue(gz, ri, result, node);
++            return rvalue(gz, ri, try ownershipBorrow(gz, scope, node, operand_node, result), node);
+         },
+         .optional_type => {
+             const operand = try typeExpr(gz, scope, tree.nodeData(node).node);
+@@ -2212,7 +2224,7 @@
+                 // We have a `break` operand.
+                 const operand = try reachableExpr(parent_gz, parent_scope, gen_zir.break_result_info, rhs, node);
+ 
+-                try genDefers(parent_gz, scope, parent_scope, .normal_only);
++                try genDefers(parent_gz, scope, parent_scope, .normal_only, tree.nodeMainToken(node));
+ 
+                 // As our last action before the break, "pop" the error trace if needed
+                 if (!gen_zir.is_comptime) {
+@@ -2235,7 +2247,7 @@
+             } else {
+                 _ = try rvalue(parent_gz, gen_zir.break_result_info, .void_value, node);
+ 
+-                try genDefers(parent_gz, scope, parent_scope, .normal_only);
++                try genDefers(parent_gz, scope, parent_scope, .normal_only, tree.nodeMainToken(node));
+ 
+                 // As our last action before the break, "pop" the error trace if needed
+                 if (!gen_zir.is_comptime)
+@@ -2324,7 +2336,7 @@
+             switch (gen_zir.continue_target) {
+                 .none => unreachable, // should have failed or continued to parent scopes by now
+                 .@"break" => |block| {
+-                    try genDefers(parent_gz, scope, parent_scope, .normal_only);
++                    try genDefers(parent_gz, scope, parent_scope, .normal_only, tree.nodeMainToken(node));
+ 
+                     const break_tag: Zir.Inst.Tag = if (gen_zir.is_inline)
+                         .break_inline
+@@ -2345,7 +2357,7 @@
+                     const rhs = opt_rhs.unwrap().?; // checked above
+                     const operand = try reachableExpr(parent_gz, parent_scope, gen_zir.continue_result_info, rhs, node);
+ 
+-                    try genDefers(parent_gz, scope, parent_scope, .normal_only);
++                    try genDefers(parent_gz, scope, parent_scope, .normal_only, tree.nodeMainToken(node));
+ 
+                     // As our last action before the continue, "pop" the error trace if needed
+                     if (!gen_zir.is_comptime) {
+@@ -2646,7 +2658,8 @@
+     }
+ 
+     if (noreturn_src_node == .none) {
+-        try genDefers(gz, parent_scope, scope, .normal_only);
++        const exit_token = if (gz.astgen.ownership_markers) blockExitToken(tree, statements[statements.len - 1]) else 0;
++        try genDefers(gz, parent_scope, scope, .normal_only, exit_token);
+     }
+     try checkUsed(gz, parent_scope, scope);
+ }
+@@ -3001,13 +3014,17 @@
+     outer_scope: *Scope,
+     inner_scope: *Scope,
+     which_ones: enum { normal_only, normal_and_error },
++    exit_token: Ast.TokenIndex,
+ ) InnerError!void {
+     var scope = inner_scope;
+     while (scope != outer_scope) {
+         switch (scope.unwrap()) {
+             .gen_zir => |gen_zir| scope = gen_zir.parent,
+             .local_val => |local_val| scope = local_val.parent,
+-            .local_ptr => |local_ptr| scope = local_ptr.parent,
++            .local_ptr => |local_ptr| {
++                scope = local_ptr.parent;
++                try endLifetime(gz, local_ptr, exit_token);
++            },
+             .defer_normal => |defer_scope| {
+                 scope = defer_scope.parent;
+                 try gz.addDefer(defer_scope.index, defer_scope.len);
+@@ -3025,8 +3042,54 @@
+             .top => unreachable,
+         }
+     }
++}
++
++fn endLifetime(gz: *GenZir, local: *Scope.LocalPtr, exit_token: Ast.TokenIndex) InnerError!void {
++    if (!gz.astgen.ownership_markers or gz.is_comptime or gz.is_typeof) return;
++    _ = try gz.addExtendedPayload(.ownership_lifetime_end, Zir.Inst.OwnershipLifetimeEnd{
++        .src_tok = gz.tokenIndexToRelative(exit_token),
++        .operand = local.ptr,
++    });
+ }
+ 
++fn ownershipBorrow(
++    gz: *GenZir,
++    scope: *Scope,
++    node: Ast.Node.Index,
++    operand_node: Ast.Node.Index,
++    pointer: Zir.Inst.Ref,
++) InnerError!Zir.Inst.Ref {
++    const astgen = gz.astgen;
++    if (!astgen.ownership_markers or gz.is_comptime or gz.is_typeof) return pointer;
++    if (astgen.tree.nodeTag(operand_node) != .identifier) return pointer;
++    const name = try astgen.identAsString(astgen.tree.nodeMainToken(operand_node));
++    var current = scope;
++    const local = while (true) switch (current.unwrap()) {
++        .gen_zir => |gen_zir| current = gen_zir.parent,
++        .local_val => |local_val| {
++            if (local_val.name == name) return pointer;
++            current = local_val.parent;
++        },
++        .local_ptr => |local_ptr| {
++            if (local_ptr.name == name) break local_ptr;
++            current = local_ptr.parent;
++        },
++        .defer_normal, .defer_error => |defer_scope| current = defer_scope.parent,
++        .namespace, .top => return pointer,
++    };
++    if (local.ptr != pointer) return pointer;
++    return gz.addExtendedPayload(.ownership_borrow, Zir.Inst.UnNode{
++        .node = gz.nodeIndexToRelative(node),
++        .operand = pointer,
++    });
++}
++
++fn blockExitToken(tree: *const Ast, last_statement: Ast.Node.Index) Ast.TokenIndex {
++    var token = tree.lastToken(last_statement) + 1;
++    while (tree.tokenTag(token) != .r_brace) token += 1;
++    return token;
++}
++
+ fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!void {
+     const astgen = gz.astgen;
+ 
+@@ -5857,7 +5920,7 @@
+         else => Zir.Inst.Tag.err_union_code,
+     };
+     const err_code = try else_scope.addUnNode(err_tag, operand, node);
+-    try genDefers(&else_scope, &fn_block.base, scope, .normal_and_error);
++    try genDefers(&else_scope, &fn_block.base, scope, .normal_and_error, astgen.tree.nodeMainToken(node));
+     try emitDbgStmt(&else_scope, try_lc);
+     _ = try else_scope.addUnNode(.ret_node, err_code, node);
+ 
+@@ -8002,7 +8065,7 @@
+ 
+     const operand_node = tree.nodeData(node).opt_node.unwrap() orelse {
+         // Returning a void value; skip error defers.
+-        try genDefers(gz, defer_outer, scope, .normal_only);
++        try genDefers(gz, defer_outer, scope, .normal_only, tree.nodeMainToken(node));
+ 
+         // As our last action before the return, "pop" the error trace if needed
+         _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
+@@ -8016,7 +8079,7 @@
+         // for detecting whether to add something to the function's inferred error set.
+         const ident_token = tree.nodeMainToken(operand_node) + 2;
+         const err_name_str_index = try astgen.identAsString(ident_token);
+-        try genDefers(gz, defer_outer, scope, .normal_and_error);
++        try genDefers(gz, defer_outer, scope, .normal_and_error, tree.nodeMainToken(node));
+         try emitDbgStmt(gz, ret_lc);
+         _ = try gz.addStrTok(.ret_err_value, err_name_str_index, ident_token);
+         return .unreachable_value;
+@@ -8035,7 +8098,7 @@
+     switch (nodeMayEvalToError(tree, operand_node)) {
+         .never => {
+             // Returning a value that cannot be an error; skip error defers.
+-            try genDefers(gz, defer_outer, scope, .normal_only);
++            try genDefers(gz, defer_outer, scope, .normal_only, tree.nodeMainToken(node));
+ 
+             // As our last action before the return, "pop" the error trace if needed
+             _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
+@@ -8046,7 +8109,7 @@
+         },
+         .always => {
+             // Value is always an error. Emit both error defers and regular defers.
+-            try genDefers(gz, defer_outer, scope, .normal_and_error);
++            try genDefers(gz, defer_outer, scope, .normal_and_error, tree.nodeMainToken(node));
+             try emitDbgStmt(gz, ret_lc);
+             try gz.addRet(ri, operand, node);
+             return Zir.Inst.Ref.unreachable_value;
+@@ -8054,7 +8117,7 @@
+         .maybe => {
+             if (!anyErrdefers(defer_outer, scope)) {
+                 // Only regular defers; no branch needed.
+-                try genDefers(gz, defer_outer, scope, .normal_only);
++                try genDefers(gz, defer_outer, scope, .normal_only, tree.nodeMainToken(node));
+                 try emitDbgStmt(gz, ret_lc);
+ 
+                 // As our last action before the return, "pop" the error trace if needed
+@@ -8073,7 +8136,7 @@
+             var then_scope = gz.makeSubBlock(scope);
+             defer then_scope.unstack();
+ 
+-            try genDefers(&then_scope, defer_outer, scope, .normal_only);
++            try genDefers(&then_scope, defer_outer, scope, .normal_only, tree.nodeMainToken(node));
+ 
+             // As our last action before the return, "pop" the error trace if needed
+             _ = try then_scope.addRestoreErrRetIndex(.ret, .always, node);
+@@ -8084,7 +8147,7 @@
+             var else_scope = gz.makeSubBlock(scope);
+             defer else_scope.unstack();
+ 
+-            try genDefers(&else_scope, defer_outer, scope, .normal_and_error);
++            try genDefers(&else_scope, defer_outer, scope, .normal_and_error, tree.nodeMainToken(node));
+             try emitDbgStmt(&else_scope, ret_lc);
+             try else_scope.addRet(ri, operand, node);
+ 
+--- a/src/print_zir.zig
++++ b/src/print_zir.zig
+@@ -567,6 +567,7 @@
+             .work_group_id,
+             .branch_hint,
+             .float_op_result_ty,
++            .ownership_borrow,
+             .reify_tuple,
+             .reify_pointer_sentinel_ty,
+             .round_op_ty,
+@@ -714,6 +715,12 @@
+ 
+             .dbg_empty_stmt => try stream.writeAll("))"),
+             .astgen_error => try stream.writeAll("))"),
++            .ownership_lifetime_end => {
++                const inst_data = self.code.extraData(Zir.Inst.OwnershipLifetimeEnd, extended.operand).data;
++                try self.writeInstRef(stream, inst_data.operand);
++                try stream.writeAll(")) ");
++                try self.writeSrcTok(stream, inst_data.src_tok);
++            },
+         }
+     }
+ 
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -1481,6 +1481,12 @@
+                     },
+                     .astgen_error => return sema.failTransitive(.astgen_error),
+                     .float_op_result_ty => try sema.zirFloatOpResultType(block, extended),
++                    .ownership_borrow => try sema.zirOwnershipBorrow(block, extended),
++                    .ownership_lifetime_end => {
++                        try sema.zirOwnershipLifetimeEnd(block, extended);
++                        i += 1;
++                        continue;
++                    },
+                 };
+             },
+ 
+@@ -25643,6 +25649,29 @@
+     }
+ }
+ 
++fn zirOwnershipBorrow(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
++    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
++    const pointer = sema.resolveInst(extra.operand);
++    const source = sema.ownership_source orelse return pointer;
++    if (block.isComptime() or block.is_typeof or pointer.toIndex() == null) return pointer;
++    const borrow = try block.addTyOp(.ptr_cast, sema.typeOf(pointer), pointer);
++    try sema.checkKnownAllocPtr(block, pointer, borrow);
++    source.setLocation(borrow, block.nodeOffset(extra.node));
++    try source.markers.put(sema.gpa, borrow.toIndex().?, .borrow);
++    return borrow;
++}
++
++fn zirOwnershipLifetimeEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
++    const extra = sema.code.extraData(Zir.Inst.OwnershipLifetimeEnd, extended.operand).data;
++    const source = sema.ownership_source orelse return;
++    if (block.isComptime() or block.is_typeof) return;
++    const pointer = sema.resolveInst(extra.operand);
++    if (pointer.toIndex() == null) return;
++    const end = try block.addUnOp(.set_err_return_trace, pointer);
++    source.setLocation(end, block.tokenOffset(extra.src_tok));
++    try source.markers.put(sema.gpa, end.toIndex().?, .lifetime_end);
++}
++
+ fn zirFloatOpResultType(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+     const pt = sema.pt;
+     const zcu = pt.zcu;
+--- a/src/OwnershipSource.zig
++++ b/src/OwnershipSource.zig
+@@ -27,7 +27,10 @@
+     parent: ?usize,
+ };
+ 
++pub const Marker = enum { borrow, lifetime_end };
++
+ entries: std.ArrayList(?Fact) = .empty,
++markers: std.AutoHashMapUnmanaged(Air.Inst.Index, Marker) = .empty,
+ error_trace: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+ inline_frames: std.ArrayList(InlineFrame) = .empty,
+ current_zir: ?Zir.Inst.Index = null,
+@@ -40,6 +43,7 @@
+     source.entries.deinit(gpa);
+     source.error_trace.deinit(gpa);
+     source.inline_frames.deinit(gpa);
++    source.markers.deinit(gpa);
+ }
+ 
+ pub fn pushInline(source: *OwnershipSource, gpa: std.mem.Allocator, call: Zcu.LazySrcLoc) !void {
+--- a/src/OwnershipCapture.zig
++++ b/src/OwnershipCapture.zig
+@@ -37,6 +37,10 @@
+     while (trace_it.next()) |index| {
+         if (@backingInt(index.*) >= air.instructions.len) return error.InvalidCapture;
+     }
++    var marker_it = source.markers.keyIterator();
++    while (marker_it.next()) |index| {
++        if (@backingInt(index.*) >= air.instructions.len) return error.InvalidCapture;
++    }
+     var instructions = try air.instructions.toMultiArrayList().clone(allocator);
+     errdefer instructions.deinit(allocator);
+     var extra = try air.extra.clone(allocator);
+@@ -47,6 +51,8 @@
+     errdefer error_trace.deinit(allocator);
+     var inline_frames = try source.inline_frames.clone(allocator);
+     errdefer inline_frames.deinit(allocator);
++    var markers = try source.markers.clone(allocator);
++    errdefer markers.deinit(allocator);
+ 
+     capture.mutex.lockUncancelable(io);
+     defer capture.mutex.unlock(io);
+@@ -55,7 +61,7 @@
+     if (slot.found_existing) return error.DuplicateFunction;
+     slot.value_ptr.* = .{
+         .air = .{ .instructions = instructions.slice(), .extra = extra },
+-        .source = .{ .entries = entries, .inline_frames = inline_frames, .error_trace = error_trace },
++        .source = .{ .entries = entries, .inline_frames = inline_frames, .error_trace = error_trace, .markers = markers },
+     };
+ }
+ 
+--- a/src/Ownership.zig
++++ b/src/Ownership.zig
+@@ -768,7 +768,8 @@
+     }
+     const tag = air.instructions.items(.tag)[@backingInt(index)];
+     const data = air.instructions.items(.data)[@backingInt(index)];
+-    try out.print("{{\"index\":{d},\"tag\":\"{s}\",\"operands\":[", .{ @backingInt(index), @tagName(tag) });
++    const tag_name = if (source.markers.get(index)) |marker| @tagName(marker) else @tagName(tag);
++    try out.print("{{\"index\":{d},\"tag\":\"{s}\",\"operands\":[", .{ @backingInt(index), tag_name });
+     switch (tag) {
+         .arg, .alloc, .ret_ptr, .block, .dbg_inline_block, .loop,
+         .trap, .unreach, .dbg_stmt, .dbg_empty_stmt, .dbg_var_ptr, .dbg_var_val,
+--- a/src/OwnershipStream.zig
++++ b/src/OwnershipStream.zig
+@@ -64,7 +64,7 @@
+     const header_json = try std.json.Stringify.valueAlloc(allocator, .{
+         .kind = "header",
+         .schema = "zig-ownership-export",
+-        .version = @as(u8, 18),
++        .version = @as(u8, 19),
+         .compiler_build_id = header.compiler_build_id,
+         .inputs_sha256 = header.inputs_sha256,
+         .target = header.target,
+--- /dev/null
++++ b/src/OwnershipStrip.zig
+@@ -0,0 +1,251 @@
++const std = @import("std");
++const Air = @import("Air.zig");
++const InternPool = @import("InternPool.zig");
++const OwnershipSource = @import("OwnershipSource.zig");
++const Zcu = @import("Zcu.zig");
++
++const Markers = std.AutoHashMapUnmanaged(Air.Inst.Index, OwnershipSource.Marker);
++
++const Strip = struct {
++    gpa: std.mem.Allocator,
++    zcu: *const Zcu,
++    instructions: std.MultiArrayList(Air.Inst).Slice,
++    extra: *std.ArrayList(u32),
++    markers: *const Markers,
++
++    fn view(strip: *const Strip) Air {
++        return .{ .instructions = strip.instructions, .extra = strip.extra.* };
++    }
++
++    fn fix(strip: *const Strip, ref: *Air.Inst.Ref) void {
++        const index = ref.toIndexAllowNone() orelse return;
++        if (strip.markers.get(index) != .borrow) return;
++        ref.* = strip.instructions.items(.data)[@backingInt(index)].ty_op.operand;
++    }
++
++    fn fixExtra(strip: *const Strip, position: usize) void {
++        var ref: Air.Inst.Ref = @fromBackingInt(strip.extra.items[position]);
++        strip.fix(&ref);
++        strip.extra.items[position] = @backingInt(ref);
++    }
++
++    fn fixExtraSlice(strip: *const Strip, start: usize, len: usize) void {
++        for (start..start + len) |position| strip.fixExtra(position);
++    }
++
++    fn field(comptime T: type, comptime name: []const u8) usize {
++        return std.meta.fieldIndex(T, name).?;
++    }
++
++    fn operands(strip: *const Strip, index: Air.Inst.Index) void {
++        const datas = strip.instructions.items(.data);
++        const data = &datas[@backingInt(index)];
++        switch (strip.instructions.items(.tag)[@backingInt(index)]) {
++            .add, .add_safe, .add_optimized, .add_wrap, .add_sat, .sub, .sub_safe, .sub_optimized,
++            .sub_wrap, .sub_sat, .mul, .mul_safe, .mul_optimized, .mul_wrap, .mul_sat, .div_float,
++            .div_float_optimized, .div_trunc, .div_trunc_optimized, .div_floor, .div_floor_optimized,
++            .div_exact, .div_exact_optimized, .div_ceil, .div_ceil_optimized, .rem, .rem_optimized,
++            .mod, .mod_optimized, .bit_and, .bit_or, .xor, .cmp_lt, .cmp_lt_optimized, .cmp_lte,
++            .cmp_lte_optimized, .cmp_eq, .cmp_eq_optimized, .cmp_gte, .cmp_gte_optimized, .cmp_gt,
++            .cmp_gt_optimized, .cmp_neq, .cmp_neq_optimized, .store, .store_safe, .array_elem_val,
++            .slice_elem_val, .ptr_elem_val, .shl, .shl_exact, .shl_sat, .shr, .shr_exact,
++            .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release,
++            .atomic_store_seq_cst, .set_union_tag, .min, .max, .memset, .memset_safe, .memcpy,
++            .memmove, .legalize_vec_elem_val => {
++                strip.fix(&data.bin_op.lhs);
++                strip.fix(&data.bin_op.rhs);
++            },
++            .arg, .alloc, .ret_ptr, .breakpoint, .dbg_stmt, .dbg_empty_stmt, .ret_addr, .frame_addr,
++            .wasm_memory_size, .err_return_trace, .save_err_return_trace_index, .runtime_nav_ptr,
++            .c_va_start, .work_item_id, .work_group_size, .work_group_id, .inferred_alloc,
++            .inferred_alloc_comptime, .trap, .unreach, .block, .dbg_inline_block, .loop, .repeat => {},
++            .not, .bit_cast, .bit_cast_safe, .ptr_cast, .ptr_from_int, .int_from_ptr, .error_cast,
++            .error_from_int, .int_from_error, .union_from_enum, .load, .fpext, .fptrunc, .int_cast,
++            .int_cast_safe, .trunc, .optional_payload, .optional_payload_ptr, .optional_payload_ptr_set,
++            .errunion_payload_ptr_set, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err,
++            .unwrap_errunion_payload_ptr, .unwrap_errunion_err_ptr, .wrap_errunion_payload,
++            .wrap_errunion_err, .slice_ptr, .slice_len, .ptr_slice_len_ptr, .ptr_slice_ptr_ptr,
++            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2,
++            .struct_field_ptr_index_3, .array_to_slice, .array_to_vector, .int_from_float,
++            .int_from_float_optimized, .int_from_float_safe, .int_from_float_optimized_safe,
++            .float_from_int, .get_union_tag, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .splat,
++            .error_set_has_value, .addrspace_cast, .c_va_arg, .c_va_copy, .abs => strip.fix(&data.ty_op.operand),
++            .is_null, .is_non_null, .is_null_ptr, .is_non_null_ptr, .is_err, .is_non_err, .is_err_ptr,
++            .is_non_err_ptr, .is_named_enum_value, .tag_name, .error_name, .sqrt, .sin, .cos, .tan,
++            .exp, .exp2, .log, .log2, .log10, .floor, .ceil, .round, .trunc_float, .neg, .neg_optimized,
++            .cmp_lte_errors_len, .set_err_return_trace, .c_va_end, .ret, .ret_safe, .ret_load => strip.fix(&data.un_op),
++            .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow, .ptr_add,
++            .ptr_sub, .ptr_elem_ptr, .slice_elem_ptr, .slice => strip.fixExtraSlice(data.ty_pl.payload, 2),
++            .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .wasm_memory_grow, .cond_br, .switch_br,
++            .loop_switch_br, .@"try", .try_cold => strip.fix(&data.pl_op.operand),
++            .try_ptr, .try_ptr_cold => strip.fixExtra(data.ty_pl.payload + field(Air.TryPtr, "ptr")),
++            .prefetch => strip.fix(&data.prefetch.ptr),
++            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
++                strip.fix(&data.pl_op.operand);
++                const call = strip.view().extraData(Air.Call, data.pl_op.payload);
++                strip.fixExtraSlice(call.end, call.data.args_len);
++            },
++            .select, .mul_add, .legalize_vec_store_elem => {
++                strip.fix(&data.pl_op.operand);
++                strip.fixExtraSlice(data.pl_op.payload, 2);
++            },
++            .shuffle_one => {
++                const mask_len = strip.view().unwrapShuffleOne(strip.zcu, index).mask.len;
++                strip.fixExtra(data.ty_pl.payload + mask_len);
++            },
++            .shuffle_two => {
++                const mask_len = strip.view().unwrapShuffleTwo(strip.zcu, index).mask.len;
++                strip.fixExtraSlice(data.ty_pl.payload + mask_len, 2);
++            },
++            .reduce, .reduce_optimized => strip.fix(&data.reduce.operand),
++            .cmp_vector, .cmp_vector_optimized => strip.fixExtraSlice(data.ty_pl.payload, 2),
++            .aggregate_init => strip.fixExtraSlice(data.ty_pl.payload, @intCast(data.ty_pl.ty.arrayLenIp(&strip.zcu.intern_pool))),
++            .union_init => strip.fixExtra(data.ty_pl.payload + field(Air.UnionInit, "init")),
++            .struct_field_ptr, .agg_field_val, .spirv_runtime_array_len => strip.fixExtra(data.ty_pl.payload + field(Air.StructField, "struct_operand")),
++            .field_parent_ptr => strip.fixExtra(data.ty_pl.payload + field(Air.FieldParentPtr, "field_ptr")),
++            .cmpxchg_strong, .cmpxchg_weak => strip.fixExtraSlice(data.ty_pl.payload, 3),
++            .atomic_load => strip.fix(&data.atomic_load.ptr),
++            .atomic_rmw => {
++                strip.fix(&data.pl_op.operand);
++                strip.fixExtra(data.pl_op.payload + field(Air.AtomicRmw, "operand"));
++            },
++            .br, .switch_dispatch => strip.fix(&data.br.operand),
++            .assembly => {
++                const assembly = strip.view().extraData(Air.Asm, data.ty_pl.payload);
++                strip.fixExtraSlice(assembly.end, assembly.data.flags.outputs_len + assembly.data.inputs_len);
++            },
++            .legalize_compiler_rt_call => {
++                const call = strip.view().extraData(Air.Call, data.legalize_compiler_rt_call.payload);
++                strip.fixExtraSlice(call.end, call.data.args_len);
++            },
++        }
++    }
++
++    fn walk(strip: *const Strip, body_start: usize, body_len: usize) error{OutOfMemory}!void {
++        for (body_start..body_start + body_len) |position| {
++            const index: Air.Inst.Index = @fromBackingInt(strip.extra.items[position]);
++            strip.operands(index);
++            try strip.nested(index);
++        }
++    }
++
++    fn nested(strip: *const Strip, index: Air.Inst.Index) error{OutOfMemory}!void {
++        const data = strip.instructions.items(.data)[@backingInt(index)];
++        switch (strip.instructions.items(.tag)[@backingInt(index)]) {
++            .block, .loop => try strip.trailingBody(data.ty_pl.payload, Air.Block, "body_len"),
++            .dbg_inline_block => try strip.trailingBody(data.ty_pl.payload, Air.DbgInlineBlock, "body_len"),
++            .@"try", .try_cold => try strip.trailingBody(data.pl_op.payload, Air.Try, "body_len"),
++            .try_ptr, .try_ptr_cold => try strip.trailingBody(data.ty_pl.payload, Air.TryPtr, "body_len"),
++            .cond_br => try strip.condBr(index),
++            .switch_br, .loop_switch_br => try strip.switchBr(index),
++            else => {},
++        }
++    }
++
++    fn trailingBody(strip: *const Strip, payload: u32, comptime T: type, comptime len_field: []const u8) error{OutOfMemory}!void {
++        const start = payload + @typeInfo(T).@"struct".field_names.len;
++        const len_position = payload + field(T, len_field);
++        try strip.walk(start, strip.extra.items[len_position]);
++        strip.extra.items[len_position] = strip.compact(start, strip.extra.items[len_position]);
++    }
++
++    fn compact(strip: *const Strip, start: usize, len: u32) u32 {
++        const tags = strip.instructions.items(.tag);
++        const datas = strip.instructions.items(.data);
++        const body = strip.extra.items[start..][0..len];
++        var kept: u32 = 0;
++        var removed_since_kept = false;
++        for (body) |raw| {
++            const index: Air.Inst.Index = @fromBackingInt(raw);
++            if (strip.markers.contains(index)) {
++                removed_since_kept = true;
++                continue;
++            }
++            if (removed_since_kept and kept != 0 and tags[@backingInt(index)] == .dbg_stmt and
++                tags[body[kept - 1]] == .dbg_stmt)
++            {
++                datas[body[kept - 1]].dbg_stmt = datas[@backingInt(index)].dbg_stmt;
++                removed_since_kept = false;
++                continue;
++            }
++            body[kept] = raw;
++            kept += 1;
++            removed_since_kept = false;
++        }
++        return kept;
++    }
++
++    fn condBr(strip: *const Strip, index: Air.Inst.Index) error{OutOfMemory}!void {
++        const payload = strip.instructions.items(.data)[@backingInt(index)].pl_op.payload;
++        const header = strip.view().extraData(Air.CondBr, payload);
++        const then_start = header.end;
++        const else_start = then_start + header.data.then_body_len;
++        try strip.walk(then_start, header.data.then_body_len);
++        try strip.walk(else_start, header.data.else_body_len);
++        const then_len = strip.compact(then_start, header.data.then_body_len);
++        const else_len = strip.compact(else_start, header.data.else_body_len);
++        if (then_len == header.data.then_body_len and else_len == header.data.else_body_len) return;
++        const rebuilt: u32 = @intCast(strip.extra.items.len);
++        try strip.extra.ensureUnusedCapacity(strip.gpa, @typeInfo(Air.CondBr).@"struct".field_names.len + then_len + else_len);
++        strip.extra.appendAssumeCapacity(then_len);
++        strip.extra.appendAssumeCapacity(else_len);
++        strip.extra.appendAssumeCapacity(strip.extra.items[payload + field(Air.CondBr, "branch_hints")]);
++        strip.extra.appendSliceAssumeCapacity(strip.extra.items[then_start..][0..then_len]);
++        strip.extra.appendSliceAssumeCapacity(strip.extra.items[else_start..][0..else_len]);
++        strip.instructions.items(.data)[@backingInt(index)].pl_op.payload = rebuilt;
++    }
++
++    fn switchBr(strip: *const Strip, index: Air.Inst.Index) error{OutOfMemory}!void {
++        const payload = strip.instructions.items(.data)[@backingInt(index)].pl_op.payload;
++        const header = strip.view().extraData(Air.SwitchBr, payload);
++        const cases_len = header.data.cases_len;
++        const hints_start = header.end;
++        const hints_len = @divCeil(cases_len + 1, 10);
++        var lengths: std.ArrayList(u32) = .empty;
++        defer lengths.deinit(strip.gpa);
++        var changed = false;
++        var position: usize = hints_start + hints_len;
++        for (0..cases_len) |_| {
++            const case = strip.view().extraData(Air.SwitchBr.Case, position);
++            const items_start = case.end;
++            strip.fixExtraSlice(items_start, case.data.items_len + 2 * case.data.ranges_len);
++            const body_start = items_start + case.data.items_len + 2 * case.data.ranges_len;
++            try strip.walk(body_start, case.data.body_len);
++            const kept = strip.compact(body_start, case.data.body_len);
++            changed = changed or kept != case.data.body_len;
++            try lengths.append(strip.gpa, kept);
++            position = body_start + case.data.body_len;
++        }
++        try strip.walk(position, header.data.else_body_len);
++        const else_len = strip.compact(position, header.data.else_body_len);
++        if (!changed and else_len == header.data.else_body_len) return;
++        const rebuilt: u32 = @intCast(strip.extra.items.len);
++        try strip.extra.ensureUnusedCapacity(strip.gpa, position + else_len - payload);
++        strip.extra.appendSliceAssumeCapacity(&.{ cases_len, else_len });
++        strip.extra.appendSliceAssumeCapacity(strip.extra.items[hints_start..][0..hints_len]);
++        position = hints_start + hints_len;
++        for (lengths.items) |kept| {
++            const case = strip.view().extraData(Air.SwitchBr.Case, position);
++            const labels_len = case.data.items_len + 2 * case.data.ranges_len;
++            strip.extra.appendSliceAssumeCapacity(&.{ case.data.items_len, case.data.ranges_len, kept });
++            strip.extra.appendSliceAssumeCapacity(strip.extra.items[case.end..][0 .. labels_len + kept]);
++            position = case.end + labels_len + case.data.body_len;
++        }
++        strip.extra.appendSliceAssumeCapacity(strip.extra.items[position..][0..else_len]);
++        strip.instructions.items(.data)[@backingInt(index)].pl_op.payload = rebuilt;
++    }
++};
++
++/// Removes the ownership placeholders from the bodies of `instructions` before code generation:
++/// every operand that refers to a borrow refers to the borrowed pointer instead, and two
++/// statement markers that a removed placeholder kept apart merge as Sema merges them.
++pub fn removeMarkers(
++    gpa: std.mem.Allocator,
++    zcu: *const Zcu,
++    instructions: std.MultiArrayList(Air.Inst).Slice,
++    extra: *std.ArrayList(u32),
++    markers: *const Markers,
++) error{OutOfMemory}!void {
++    const s: Strip = .{ .gpa = gpa, .zcu = zcu, .instructions = instructions, .extra = extra, .markers = markers };
++    try s.trailingBody(extra.items[@backingInt(Air.ExtraIndex.main_block)], Air.Block, "body_len");
++}
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -659,7 +659,10 @@
+         timer = comp.startTimer();
+         switch (file.getMode()) {
+             .zig => {
+-                file.zir = try AstGen.generate(gpa, file.tree.?);
++                file.zir = if (comp.capturesOwnership())
++                    try AstGen.generateOwnership(gpa, file.tree.?)
++                else
++                    try AstGen.generate(gpa, file.tree.?);
+                 if (cache_file_writer) |*writer| Zcu.saveZirCache(gpa, writer, stat, &file.zir.?) catch |err| switch (err) {
+                     error.OutOfMemory => |e| return e,
+                     else => log.warn("unable to write cached ZIR code for {f} to {f}{s}: {t}", .{
+@@ -3562,6 +3565,9 @@
+                 return error.AlreadyReported;
+             },
+         };
++        if (ownership_source.markers.count() != 0) {
++            try @import("../OwnershipStrip.zig").removeMarkers(gpa, zcu, sema.air_instructions.slice(), &sema.air_extra, &ownership_source.markers);
++        }
+     }
+ 
+     if (comp.ownership_probe) {

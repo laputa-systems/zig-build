@@ -129,6 +129,25 @@ class ProfileAggregateTests(unittest.TestCase):
         self.assertEqual(data['top_calls'][0]['reuse'], 1 - 6 / 8)
         self.assertEqual(data['budget_roots'], [{'export': 'e', 'root': 'main', 'visits': 100,
                                                  'top_callee_inclusive': ['copy', 60], 'top_instance_exclusive': ['copy', 60]}])
+        self.assertNotIn('engine', data)
+
+    def test_engine_visits_split_by_frame_and_fallback_reason(self):
+        import visit_profile
+
+        def line(root, engine):
+            return {'export': 'e', 'root': root, 'name': root, 'visits': 10, 'unproven': [], 'instances': {}, 'engine': engine}
+        lines = [
+            line('r1', {'applied': 3, 'frames': [['main', 'root', 4], ['eql', 'fallback:shape', 5], ['panic', 'replay', 1]],
+                        'fallbacks': [['eql', 'shape', 2]]}),
+            line('r2', {'applied': 1, 'frames': [['other', 'root', 2], ['eql', 'fallback:shape', 7], ['assert', 'fallback:opaque:x', 1]],
+                        'fallbacks': [['eql', 'shape', 1], ['assert', 'opaque:x', 1]]}),
+        ]
+        engine = visit_profile.aggregate(lines)['engine']
+        self.assertEqual(engine['applied'], 4)
+        self.assertEqual(engine['visits_by_frame'], {'fallback:shape': 12, 'root': 6, 'fallback:opaque:x': 1, 'replay': 1})
+        self.assertEqual(engine['fallbacks'], {'shape': 3, 'opaque:x': 1})
+        self.assertEqual(engine['top_fallback_visits'][0], {'instance': 'eql', 'frame': 'fallback:shape', 'visits': 12})
+        self.assertEqual(engine['top_fallback_calls'][0], {'instance': 'eql', 'reason': 'shape', 'calls': 3})
 
 
 class SummaryFlagTests(unittest.TestCase):

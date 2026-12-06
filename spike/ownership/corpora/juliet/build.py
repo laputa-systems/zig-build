@@ -74,6 +74,16 @@ def compiler_lib(compiler: Path) -> Path:
     return lib
 
 
+def path_roots(compiler: Path, archive: Path, work: Path) -> list[tuple[str, str]]:
+    cwd = Path.cwd()
+    roots = []
+    for root, label in ((compiler_lib(compiler), '<zig-lib>'), (archive, '<juliet>'), (work, '<work>')):
+        roots.append((str(root) + '/', label + '/'))
+        if root.is_relative_to(cwd) and root != cwd:
+            roots.append((str(root.relative_to(cwd)) + '/', label + '/'))
+    return sorted(roots, key=lambda pair: -len(pair[0]))
+
+
 def normalize(text: str, roots: list[tuple[str, str]]) -> str:
     for root, label in roots:
         text = text.replace(root, label)
@@ -154,8 +164,7 @@ def build(archive: Path, compiler: Path, out: Path, work: Path, jobs: int, write
     (work / 'global').mkdir(exist_ok=True)
     env = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'ZIG_LOCAL_CACHE_DIR': str(work / 'cache'),
            'ZIG_GLOBAL_CACHE_DIR': str(work / 'global')}
-    roots = sorted([(str(compiler_lib(compiler)), '<zig-lib>'), (str(archive), '<juliet>'), (str(work.resolve()), '<work>')],
-                   key=lambda pair: -len(pair[0]))
+    roots = path_roots(compiler, archive, work)
     selected, excluded = select(archive)
     flags = lock['translator']['flags']
     results = [translate(selected[0], archive, compiler, flags, work, out, env, roots)]

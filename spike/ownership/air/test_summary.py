@@ -282,7 +282,7 @@ def random_summary(rng, *, parameters=None, provenance=None, max_events=8):
         if kind == 'error':
             errors = ANY_ERROR if rng.random() < 0.2 else frozenset(rng.sample(['A', 'B', 'OutOfMemory'], rng.randrange(1, 3)))
         out.append(Exit(kind, random_guard(rng, parameters), random_value(rng, parameters), effects, errors))
-    sensitivity = frozenset(Sensitivity(rng.choice(['constant', 'length', 'provider', 'table']),
+    sensitivity = frozenset(Sensitivity(rng.choice(['constant', 'length', 'provider', 'container', 'liveness']),
                                         random_path(rng, parameters, roots=('param', 'global'), family=False))
                             for _ in range(rng.randrange(3)))
     dependencies = frozenset(Dependency(rng.choice(['f', 'g']), rng.choice(['ab', 'cd']) * 32) for _ in range(rng.randrange(3)))

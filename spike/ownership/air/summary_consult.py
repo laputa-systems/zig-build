@@ -489,4 +489,3 @@ def recording_union(original):
                 owner.recording = recording
         return original(values)
     return union
-

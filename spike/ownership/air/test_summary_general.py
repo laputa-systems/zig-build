@@ -1,7 +1,9 @@
 import dataclasses
 import unittest
 
+import checker as C
 import summary as S
+import summary_apply
 import summary_infer as I
 from checker import Checker
 from parser import Function, Instruction, Operand, SourceLocation
@@ -241,6 +243,112 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual(len(entry.exits), 2)
         exit, = entry.summary.exits
         self.assertEqual([event.certainty for event in exit.effects.events if isinstance(event, S.Free)], ['may'])
+
+    def test_a_poison_argument_is_a_shape_and_its_unknown_replays(self):
+        reader = function('reader', arg(0, '*u8'), inst(1, 'load', (ref(0),), 'u8'), ret(2, ref(1)))
+        root = function('root', inst(0, 'call', call('reader', Operand('undefined', None, '*u8')), 'u8'), ret(1))
+        report, checker = self.compare({'reader': [reader], 'root': [root]})
+        self.assertEqual(report['unproven'], ['unknown-provenance'])
+        self.assertEqual(dict(checker.engine.applied), {'reader': 1})
+        key, = [key for key in checker.engine.memo.entries if key.startswith('reader|')]
+        entry = checker.engine.memo.entries[key]
+        self.assertEqual((entry.unproven, {item.shape for item in entry.inputs}), (('unknown-provenance',), {'poison-partial'}))
+        exit, = entry.summary.exits
+        self.assertIn(S.Unproven('unknown-provenance', None), exit.effects.events)
+
+    def test_an_unknown_raised_outside_a_read_makes_the_instance_opaque(self):
+        caller = function('caller', inst(0, 'call', call('missing'), 'void'), ret(1))
+        root = function('root', inst(0, 'call', call('caller'), 'void'), ret(1))
+        report, checker = self.compare({'caller': [caller], 'root': [root]})
+        self.assertIn('unresolved-callee', report['unproven'])
+        entry = checker.engine.memo.entries['caller']
+        self.assertEqual((type(entry), entry.reason, dict(checker.engine.applied)), (I.Opaque, 'unknown:unresolved-callee', {}))
+
+    def test_an_unknown_on_an_exit_the_caller_prunes_falls_back(self):
+        flag = function('flag', arg(0, 'bool'), arg(1, '*u8'),
+                        inst(2, 'cond_br', (ref(0),), 'noreturn', ([inst(3, 'load', (ref(1),), 'u8'), ret(4)], [ret(5)])))
+        root = function('root', inst(0, 'call', call('flag', Operand('constant', False, 'bool'), Operand('undefined', None, '*u8')),
+                                     'void'), ret(1))
+        report, checker = self.compare({'flag': [flag], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        self.assertEqual((dict(checker.engine.applied), checker.engine.counts['fallback:guard']), ({}, 1))
+
+    def test_shape_variants_per_instance_are_bounded(self):
+        sink = function('sink', *(arg(index, '*u8') for index in range(4)), ret(4))
+        patterns = [pattern for pattern in range(1, 16)][:summary_apply.SHAPE_VARIANTS + 1]
+        calls = [inst(10 + index, 'call', call('sink', *(Operand('undefined', None, '*u8') if pattern >> bit & 1 else ref(0)
+                                                          for bit in range(4))), 'void')
+                 for index, pattern in enumerate(patterns)]
+        root = function('root', inst(0, 'alloc', (), '*u8'), *calls, ret(40))
+        report, checker = self.compare({'sink': [sink], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        self.assertEqual((checker.engine.applied['sink'], checker.engine.counts['fallback:shape-variants']),
+                         (summary_apply.SHAPE_VARIANTS, 1))
+
+    def test_inference_keeps_every_return_for_the_caller_to_select(self):
+        def chain(value: int) -> list[Instruction]:
+            if value == 6:
+                return [ret(100, Operand('constant', value, 'u8'))]
+            return [inst(10 * value + 1, 'cmp_eq', (ref(0), Operand('constant', value, 'u8')), 'bool'),
+                    inst(10 * value + 2, 'cond_br', (ref(10 * value + 1),), 'noreturn',
+                         ([ret(10 * value + 3, Operand('constant', value, 'u8'))], chain(value + 1)))]
+        pick = function('pick', arg(0, 'u8'), *chain(1))
+        root = function('root', arg(0, 'u8'), inst(1, 'call', call('pick', ref(0)), 'u8'), ret(2))
+        report, checker = self.compare({'pick': [pick], 'root': [root]})
+        entry = checker.engine.memo.entries['pick']
+        self.assertIsInstance(entry, I.Inferred)
+        self.assertEqual((len(entry.exits), dict(checker.engine.applied)), (6, {'pick': 1}))
+        self.assertEqual(report['merges'], ['return:pick'])
+
+    def test_stack_slots_renamed_by_a_loop_replay_as_fresh_regions(self):
+        loop = inst(16, 'loop', (), 'void', ([inst(17, 'alloc', (), '*u8'), inst(19, 'load', (ref(1),), 'u8'),
+            inst(18, 'block', (), 'void', ([inst(21, 'cmp_eq', (ref(19), Operand('constant', 3, 'u8')), 'bool'),
+                inst(34, 'cond_br', (ref(21),), 'noreturn', ([inst(32, 'br', (ref(18),))], [inst(33, 'br', (ref(15),))]))],)),
+            inst(37, 'repeat', (ref(16),), 'noreturn')],))
+        scan = function('scan', arg(1, '*u8'), inst(15, 'block', (), 'void', ([loop],)), ret(40))
+        root = function('root', inst(0, 'alloc', (), '*u8'), inst(1, 'call', call('scan', ref(0)), 'void'),
+                        inst(2, 'call', call('scan', ref(0)), 'void'), ret(3))
+        report, checker = self.compare({'scan': [scan], 'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+        entry = checker.engine.memo.entries['scan']
+        self.assertIsInstance(entry, I.Inferred)
+        self.assertTrue(any(isinstance(step, I.LoopSlotStep) for replay in entry.exits for step in replay.steps))
+        self.assertEqual(set(checker.engine.applied), {'scan'})
+        self.assertEqual(checker.engine.counts['applied'], checker.engine.applied['scan'])
+
+    def test_a_callee_loop_renames_the_caller_slots_as_interpretation_does(self):
+        loop = inst(16, 'loop', (), 'void', ([inst(19, 'load', (ref(1),), 'u8'),
+            inst(18, 'block', (), 'void', ([inst(21, 'cmp_eq', (ref(19), Operand('constant', 3, 'u8')), 'bool'),
+                inst(34, 'cond_br', (ref(21),), 'noreturn', ([inst(32, 'br', (ref(18),))], [inst(33, 'br', (ref(15),))]))],)),
+            inst(37, 'repeat', (ref(16),), 'noreturn')],))
+        scan = function('scan', arg(1, '*u8'), inst(15, 'block', (), 'void', ([loop],)), ret(40))
+        root = function('root', inst(0, 'alloc', (), '*u8'), inst(1, 'call', call('scan', ref(0)), 'void'), ret(3))
+
+        class Exits(Checker):
+            def function(self, fn, state, args, frame):
+                normal, errors = super().function(fn, state, args, frame)
+                if frame == 'root':
+                    self.generations = sorted({tuple(sorted(exit.generation.items())) for exit, _ in normal})
+                return normal, errors
+        found = {}
+        for mode in ('off', 'general'):
+            checker = Exits({**allocator_functions(), 'scan': [scan], 'root': [root]}, [], lambda _: '', summaries=mode)
+            checker.check('root')
+            found[mode] = checker.generations
+        self.assertEqual(found['general'], found['off'])
+        self.assertEqual(found['off'], [(('stack:root:0', 2),)])
+        self.assertEqual(dict(checker.engine.applied), {'scan': 1})
+        entry = checker.engine.memo.entries['scan']
+        self.assertTrue(all(replay.looped for replay in entry.exits))
+        self.assertEqual(entry.cleared, ('word_contents',))
+        node = root.body[1]
+        for words, fallbacks in (({}, 0), ({'stack:other#1': ((), (None,))}, 1)):
+            state = C.State()
+            state.kind['stack:root:0#1'] = 'stack'
+            state.generation['stack:root:0'] = 1
+            state.word_contents.update(words)
+            outcome = checker.engine.apply(state, node, [C.Value(frozenset({C.Token('stack:root:0#1', (), None)}))], 'scan', 'root')
+            self.assertEqual((outcome is None, checker.engine.counts['fallback:cleared']), (bool(fallbacks), fallbacks))
 
     def test_opaque_and_recursive_callees_fall_back(self):
         loop = function('loop', arg(0, '*u8'), inst(1, 'call', call('loop', ref(0)), 'void'), ret(2))

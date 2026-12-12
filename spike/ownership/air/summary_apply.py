@@ -16,6 +16,7 @@ else:
 DEBUG_ALLOCATOR_DECLARATION = 'std:heap/debug_allocator.zig::@14227'
 CONTEXT_DEPTH = 2
 INFERENCE_DEPTH = 8
+SHAPE_VARIANTS = 8
 
 
 class InProgress:
@@ -30,9 +31,15 @@ type Entry = I.Inferred | I.Opaque | InProgress
 @dataclass
 class Memo:
     entries: dict[str, Entry] = field(default_factory=dict)
+    variants: dict[str, set[str]] = field(default_factory=dict)
 
 
 def shaped(value: C.Value, shape: str) -> bool:
+    if shape in I.POISON_SHAPES:
+        return (K.peek(value, 'poison') and K.peek(value, 'initialization') == I.POISON_SHAPES[shape]
+                and not K.peek(value, 'tokens') and not K.peek(value, 'fields') and K.peek(value, 'exit_kind') == 'normal'
+                and K.peek(value, 'array') is None and K.peek(value, 'constant') is None and K.peek(value, 'length') == 'unknown'
+                and K.peek(value, 'origin') is None)
     if (K.peek(value, 'poison') or K.peek(value, 'initialization') != 'definite' or K.peek(value, 'exit_kind') != 'normal'
             or K.peek(value, 'array') is not None or isinstance(K.peek(value, 'constant'), K.DISPATCHED)):
         return False
@@ -207,12 +214,14 @@ class Actuals:
         seen = self.seen_kinds.get(item.path, None if isinstance(item.path.root, S.Global) else 'param')
         return any(table_concrete(self.state, name, region, seen, self.byte_regions) for name in names for region in regions)
 
-    def shaped(self, inputs: tuple[I.Input, ...]) -> bool:
+    def mismatch(self, inputs: tuple[I.Input, ...]) -> tuple[S.Path, str | None] | None:
         for item in inputs:
             value = self.value_at(item.path)
-            if value is None or not shaped(value, item.shape):
-                return False
-        return True
+            if value is None:
+                return item.path, None
+            if not shaped(value, item.shape):
+                return item.path, poison_shape(value)
+        return None
 
     def specialization(self) -> 'I.Context':
         kinds, constants = dict(self.context.kinds), dict(self.context.constants)
@@ -228,7 +237,11 @@ class Actuals:
                 constant = self.args[index].constant
                 if isinstance(constant, C.AddressAlignment):
                     constants[index] = constant
-        return I.Context(tuple(sorted(kinds.items())), tuple(sorted(constants.items())))
+        return I.Context(tuple(sorted(kinds.items())), tuple(sorted(constants.items())), self.context.shapes)
+
+
+def poison_shape(value: C.Value) -> str | None:
+    return next((shape for shape in I.POISON_SHAPES if shaped(value, shape)), None)
 
 
 def interface_memory(args: list[C.Value]) -> C.Value:
@@ -282,12 +295,53 @@ class Engine:
         consults = recorder.consults
         external = recorder.external
         unknown = context.unknown
-        context.unknown = lambda reason: None if consults.replaying() else unknown(reason)
+
+        def note_unknown(reason: str):
+            if consults.replaying():
+                return
+            if not recorder.pure:
+                recorder.havoc.add(reason)
+            unknown(reason)
+        context.unknown = note_unknown
         if name in context.anchors:
             context.anchored_location = lambda node: I.ANCHOR
         interface_effect = context.interface_effect
         context.interface_effect = lambda *args: recorder.observe_call(lambda: interface_effect(*args))
-        context.use = K.Primitive(consults, context.use, external, 'use', lambda args: args[1], lambda args: [])
+        select = context.select
+        exits = ('return:' + name, 'error-return:' + name)
+
+        def select_exits(states: list[C.State], site: str) -> list[C.State]:
+            if site in exits and context.active == [name] and len(states) > 1:
+                return list(context.distinct(states).values())
+            return select(states, site)
+        context.select = select_exits
+        use = K.Primitive(consults, context.use, external, 'use', lambda args: args[1], lambda args: [])
+
+        def pure_use(state: C.State, value: C.Value, write: bool = False):
+            if write:
+                return use(state, value, write)
+            recorder.pure += 1
+            try:
+                return use(state, value, write)
+            finally:
+                recorder.pure -= 1
+        context.use = pure_use
+        memory_load = context.memory_load
+
+        def pure_load(*args, **kwargs):
+            recorder.pure += 1
+            try:
+                return memory_load(*args, **kwargs)
+            finally:
+                recorder.pure -= 1
+        context.memory_load = pure_load
+        normalize = context.normalize
+
+        def mark_loop(state: C.State):
+            if state.trace is not None:
+                state.trace = dataclasses.replace(state.trace, looped=True)
+            normalize(state)
+        context.normalize = mark_loop
         context.free = K.Primitive(consults, context.free, external, 'free', lambda args: args[1], lambda args: [args[1], args[2]])
         context.memory_store = K.Primitive(consults, context.memory_store, external, 'store', lambda args: args[1], lambda args: [args[2]])
         union, replace, forget = C.union, dataclasses.replace, C.forget_written_bytes
@@ -321,14 +375,27 @@ class Engine:
         return self.anchor if self.anchor is not None and loc is not None and loc != I.INPUT_BORROW else loc
 
     def entry_for(self, name: str, context: I.Context) -> I.Inferred | str:
-        if name + context.key() not in self.memo.entries and self.depth >= INFERENCE_DEPTH:
-            return 'inference-depth'
+        key = name + context.key()
+        if key not in self.memo.entries:
+            if self.depth >= INFERENCE_DEPTH:
+                return 'inference-depth'
+            if context.shapes:
+                variants = self.memo.variants.setdefault(name, set())
+                if len(variants) >= SHAPE_VARIANTS:
+                    return 'shape-variants'
+                variants.add(key)
         entry = self.entry(name, context)
         if isinstance(entry, InProgress):
             return 'recursive'
         if isinstance(entry, I.Opaque):
             return 'opaque:' + entry.reason
         return entry
+
+    def normalize_sites(self, state: C.State, sites: set[str]):
+        local = {site: count for site, count in state.generation.items() if site not in sites}
+        state.generation = {site: count for site, count in state.generation.items() if site in sites}
+        self.checker.normalize(state)
+        state.generation.update(local)
 
     def fall(self, state: C.State, reason: str) -> list[tuple[C.State, C.Value]] | None:
         self.counts['fallback:' + reason] += 1
@@ -343,24 +410,37 @@ class Engine:
         callee = checker.functions[name][0]
         if node.operands is not None and node.result_type == 'mem.Allocator' and callee.declaration == DEBUG_ALLOCATOR_DECLARATION:
             return self.fall(state, 'allocator-handle')
-        for parameter, argument in zip((node for node in callee.body if node.tag == 'arg'), args):
+        context = I.Context()
+        for index, (parameter, argument) in enumerate(zip((node for node in callee.body if node.tag == 'arg'), args)):
             text = parameter.text if parameter.operands is None else parameter.result_type or ''
-            if not shaped(argument, 'token' if C.pointer_type(text) or 'mem.Allocator' in text else 'scalar'):
+            if shaped(argument, 'token' if C.pointer_type(text) or 'mem.Allocator' in text else 'scalar'):
+                continue
+            poison = poison_shape(argument)
+            if poison is None:
                 return self.fall(state, 'shape')
-        entry = self.entry_for(name, I.Context())
-        if isinstance(entry, str):
-            return self.fall(state, entry)
-        if len(args) != entry.summary.parameters:
-            return self.fall(state, 'shape')
-        actuals = Actuals(state, args, entry, checker.inference)
-        if not actuals.shaped(entry.inputs):
-            return self.fall(state, 'shape')
-        context = actuals.specialization()
-        if context != entry.context:
+            context = context.with_shape(S.Path(S.Param(index)), poison)
+        while True:
             entry = self.entry_for(name, context)
             if isinstance(entry, str):
                 return self.fall(state, entry)
+            if len(args) != entry.summary.parameters:
+                return self.fall(state, 'shape')
             actuals = Actuals(state, args, entry, checker.inference)
+            found = actuals.mismatch(entry.inputs)
+            if found is None:
+                break
+            path, poison = found
+            if poison is None or context.shape(path) is not None:
+                return self.fall(state, 'shape')
+            context = context.with_shape(path, poison)
+        specialized = actuals.specialization()
+        if specialized != entry.context:
+            entry = self.entry_for(name, specialized)
+            if isinstance(entry, str):
+                return self.fall(state, entry)
+            actuals = Actuals(state, args, entry, checker.inference)
+            if actuals.mismatch(entry.inputs) is not None:
+                return self.fall(state, 'shape')
         if entry.growth is not None:
             facts = object.__getattribute__(state, 'kind')
             if isinstance(facts, K.FactDict):
@@ -375,6 +455,10 @@ class Engine:
         reason = self.exactness(entry, actuals)
         if reason is not None:
             return self.fall(state, reason)
+        if entry.unproven and any(S.evaluate_guard(replay.exit.guard, actuals) is False for replay in entry.exits + entry.dead_ends):
+            return self.fall(state, 'guard')
+        if any(getattr(state, table) for table in entry.cleared):
+            return self.fall(state, 'cleared')
         self.counts['applied'] += 1
         self.applied[name] += 1
         if checker.inference is not None:
@@ -510,6 +594,11 @@ class Engine:
                 region = C.fresh(state, I.local_site(relative, frame_id))
                 regions[relative] = region
                 state.kind[region] = 'stack'
+            case I.LoopSlotStep(relatives):
+                for relative in relatives:
+                    region = C.fresh(state, I.local_site(relative, frame_id))
+                    regions[relative] = region
+                    state.kind[region] = 'stack'
             case I.AllocStep(event, relative, handle, byte, length, provided):
                 provider = self.handle(handle, actuals)
                 state.loc = self.at(event.at)
@@ -566,11 +655,20 @@ class Engine:
         checker.reached_instances |= observed.reached
         checker.discharged |= observed.discharged | {name}
         checker.interpreted_instances |= observed.interpreted
+        if checker.inference is not None:
+            checker.inference.pure += 1
+        try:
+            for reason in entry.unproven:
+                checker.unknown(reason)
+        finally:
+            if checker.inference is not None:
+                checker.inference.pure -= 1
         for requirement in entry.requirements:
             provider = C.interface_provider(self.handle(requirement.place, actuals))
             if provider is not None and provider.constructor == C.ALLOCATOR_INTERFACE:
                 checker.requirements.add((requirement.kind, provider.region, (), ()))
         exits: list[C.State] = []
+        sites = set(state.generation)
         for replay in replays:
             target = C.clone_state(state)
             result = self.run(target, replay, entry, node, args, name, frame_id, actuals)
@@ -587,6 +685,8 @@ class Engine:
                 target.result = C.Value(exit_kind='error', constant=None if constant is None else C.ErrorName(constant))
             else:
                 target.result = dataclasses.replace(result, exit_kind=replay.exit.kind)
+            if replay.looped:
+                self.normalize_sites(target, sites)
             exits.append(target)
         errors = checker.select([C.clone_state(exit) if exit.result.exit_kind == 'unknown' else exit
                                  for exit in exits if exit.result.exit_kind in ('error', 'unknown')], 'error-return:' + name)

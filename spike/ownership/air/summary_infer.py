@@ -78,16 +78,18 @@ class Shape:
     array: tuple[int, str, str] | None = None
     source: S.Path | None = None
     copied: frozenset[str] = frozenset()
+    poison: bool = False
 
 
 def shape(value: C.Value) -> Shape:
     constant = value.constant
-    plain = (not value.fields and not value.poison and value.initialization == 'definite'
+    plain = (not value.fields and value.initialization == 'definite'
              and (value.array is None or type(value.array) is tuple)
              and value.exit_kind in ('normal', 'success') and (constant is None or type(constant) in (int, bool, C.AddressAlignment))
              and (value.length in ('unknown', 'zero') or type(value.length) is int))
     source, copied = K.copied(value)
-    return Shape(frozenset(value.tokens), constant if plain else None, value.length, value.origin, plain, value.array, source, copied)
+    return Shape(frozenset(value.tokens), constant if plain else None, value.length, value.origin, plain, value.array, source, copied,
+                 value.poison)
 
 
 def barrier(item: Item) -> bool:
@@ -99,6 +101,7 @@ class Trace:
     items: tuple[Item, ...] | frozenset[Item] = ()
     guard: frozenset[S.Predicate] = frozenset()
     merged: bool = False
+    looped: bool = False
 
     @property
     def collapsed(self) -> bool:
@@ -127,7 +130,7 @@ class Trace:
     def join(self, other: 'Trace | None') -> 'Trace':
         items = frozenset(self.items) | (frozenset(other.items) if other is not None else frozenset())
         guard = self.guard & other.guard if other is not None else frozenset()
-        return Trace(items, guard, True)
+        return Trace(items, guard, True, self.looped or (other is not None and other.looped))
 
 
 def type_text(result_type: C.InputOperand | None) -> str:
@@ -183,14 +186,32 @@ class Input:
     text: str
 
 
+POISON_SHAPES = {'poison': 'definite', 'poison-partial': 'partial'}
+
+
 @dataclass(frozen=True)
 class Context:
     kinds: tuple[tuple[int, str], ...] = ()
     constants: tuple[tuple[int, C.AddressAlignment], ...] = ()
+    shapes: tuple[tuple[str, str], ...] = ()
 
     def key(self) -> str:
-        return ''.join(f'|{index}={kind}' for index, kind in self.kinds) + ''.join(f'|{index}@{constant.bytes}'
-                                                                                  for index, constant in self.constants)
+        return (''.join(f'|{index}={kind}' for index, kind in self.kinds)
+                + ''.join(f'|{index}@{constant.bytes}' for index, constant in self.constants)
+                + ''.join(f'|{path}~{shape}' for path, shape in self.shapes))
+
+    def with_shape(self, path: S.Path, shape: str) -> 'Context':
+        shapes = dict(self.shapes)
+        shapes[S.path_key(path)] = shape
+        return dataclasses.replace(self, shapes=tuple(sorted(shapes.items())))
+
+    def shape(self, path: S.Path) -> str | None:
+        key = S.path_key(path)
+        return next((shape for candidate, shape in self.shapes if candidate == key), None)
+
+
+def poison_value(shape: str) -> C.Value:
+    return C.Value(poison=True, initialization=POISON_SHAPES[shape])
 
 
 class Recorder:
@@ -206,6 +227,8 @@ class Recorder:
         self.parameter_refs: dict[str, int] = {}
         self.dead_ends: list[C.State] = []
         self.opaque: str | None = None
+        self.pure = 0
+        self.havoc: set[str] = set()
         self.muted = False
         self.dependencies: set[S.Dependency] = set()
         self.consults = K.Consults(self.input_region_name)
@@ -228,7 +251,11 @@ class Recorder:
             root = S.Path(S.Param(index))
             if C.byte_type(text):
                 self.byte_params.append(index)
-            if C.pointer_type(text) or 'mem.Allocator' in text:
+            poison = self.context.shape(root)
+            if poison is not None:
+                args.append(K.tainted(poison_value(poison), root, self.consults))
+                self.inputs[root] = Input(root, poison, text)
+            elif C.pointer_type(text) or 'mem.Allocator' in text:
                 region = 'param:' + self.name + ':' + node.number
                 state.kind[region] = dict(self.context.kinds).get(index, 'param')
                 if handle_type(text):
@@ -356,6 +383,10 @@ class Recorder:
         place = self.place(token)
         if place is None:
             return C.Value(poison=True)
+        poison = self.context.shape(place)
+        if poison is not None:
+            self.note_input(place, poison, text)
+            return K.tainted(poison_value(poison), place, self.consults)
         if C.pointer_type(text) or 'mem.Allocator' in text:
             self.note_input(place, 'token', text)
             token = C.Token(self.input_region(state, place, text), (), INPUT_BORROW)
@@ -456,6 +487,11 @@ class SlotStep:
 
 
 @dataclass(frozen=True)
+class LoopSlotStep:
+    regions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AllocStep:
     event: S.Alloc
     region: str
@@ -499,7 +535,7 @@ class TrustStep:
     instances: frozenset[str]
 
 
-type Step = SlotStep | AllocStep | UseStep | FreeStep | StoreStep | EventStep | TrustStep
+type Step = SlotStep | LoopSlotStep | AllocStep | UseStep | FreeStep | StoreStep | EventStep | TrustStep
 
 
 @dataclass(frozen=True)
@@ -515,6 +551,7 @@ class ExitReplay:
     steps: tuple[Step, ...]
     result: Rebuild
     internal: tuple[tuple[str, C.Location | None, bool], ...]
+    looped: bool = False
 
 
 @dataclass(frozen=True)
@@ -543,6 +580,18 @@ class Inferred:
     byte_regions: tuple[str, ...]
     requirements: tuple[Requirement, ...]
     observations: Observations
+    unproven: tuple[str, ...] = ()
+    cleared: tuple[str, ...] = ()
+
+
+OPAQUE_UNKNOWNS = ('summary-context:', 'recursive-summary')
+
+
+def with_unproven(effects: S.Effects, reasons: tuple[str, ...]) -> S.Effects:
+    events = tuple(S.Unproven(reason, None) for reason in reasons)
+    if isinstance(effects, S.Footprint):
+        return S.Footprint(effects.events | frozenset(events))
+    return S.Ordered(events + effects.events)
 
 
 @dataclass(frozen=True)
@@ -620,7 +669,7 @@ class Reader:
                 origin = self.recorder.place(C.Token(region, path, INPUT_BORROW))
                 if origin is None:
                     raise Inexpressible('origin')
-        return Rebuild(tuple(atoms), value.constant, value.length, origin, array=value.array, source=value.source, copied=value.copied)
+        return Rebuild(tuple(atoms), value.constant, value.length, origin, value.poison, value.array, value.source, value.copied)
 
     def expression(self, rebuild: Rebuild) -> S.ValueExpr:
         atoms: set[S.Atom] = {S.Address(atom.path) if atom.path is not None else S.Fresh(atom.fresh) for atom in rebuild.atoms}
@@ -643,10 +692,23 @@ class Reader:
             raise Inexpressible('provider')
         return self.recorder.regions[token.region]
 
-    def steps(self, state: C.State, items: Iterable[Item]) -> tuple[Step, ...]:
+    def steps(self, state: C.State, items: Iterable[Item], collapsed: bool = False) -> tuple[Step, ...]:
         out: list[Step] = []
         fresh: dict[str, int] = {}
+        looped: set[str] = set()
+        items = tuple(items)
+        slots: dict[str, int] = {}
         for item in items:
+            if isinstance(item, Fresh) and item.site.startswith('stack:') and self.local(item.site + '#') is not None:
+                slots[item.site] = slots.get(item.site, 0) + 1
+        renamed = {site for site, count in slots.items()
+                   if collapsed or C.generations(state, site) != list(range(1, count + 1)) or state.generation.get(site) != count}
+        for item in items:
+            if isinstance(item, Fresh) and item.site in renamed:
+                if item.site not in looped:
+                    looped.add(item.site)
+                    out.append(LoopSlotStep(tuple(self.local(f'{item.site}#{number}') for number in C.generations(state, item.site))))
+                continue
             match item:
                 case Use(token, write, at):
                     if write:
@@ -698,12 +760,17 @@ class Reader:
         if collapsed and any(not region.startswith('stack:') for region in internal - set(self.entry.kind)):
             raise Inexpressible('loop-allocation')
         made: dict[str, int] = {}
+        looped: set[str] = set()
         for step in steps:
             if isinstance(step, (SlotStep, AllocStep)):
                 site = local_site(step.region, self.name)
                 made[site] = made.get(site, 0) + 1
+            elif isinstance(step, LoopSlotStep):
+                looped.update(step.regions)
         for region in internal:
             site, _, number = region.rpartition('#')
+            if self.local(region) in looped:
+                continue
             if not number.isdecimal() or not 1 <= int(number) <= made.get(site, 0):
                 raise Inexpressible('generations')
         for site, count in made.items():
@@ -764,7 +831,7 @@ class Reader:
         if trace.merged:
             raise Inexpressible('merged-alternatives')
         items = sorted(trace.items, key=repr) if trace.collapsed else trace.items
-        steps = self.steps(state, items)
+        steps = self.steps(state, items, trace.collapsed)
         self.check_state(state, steps)
         self.check_generations(state, steps, trace.collapsed)
         errors: frozenset[str] | str = frozenset()
@@ -780,10 +847,10 @@ class Reader:
             rebuild = Rebuild((), None, 'unknown', None)
         else:
             rebuild = self.rebuild(shape(K.retaint(dataclasses.replace(result, exit_kind='normal'), result)))
-        events = [step.event for step in steps if not isinstance(step, SlotStep)]
+        events = [step.event for step in steps if not isinstance(step, (SlotStep, LoopSlotStep))]
         effects = S.normalize_effects(S.Ordered(tuple(events)) if not trace.collapsed else S.Footprint(frozenset(events)))
         exit = S.Exit(kind, trace.guard, self.expression(rebuild), effects, errors)
-        return ExitReplay(exit, steps, rebuild, self.internal_status(state))
+        return ExitReplay(exit, steps, rebuild, self.internal_status(state), state.trace.looped)
 
 
 def kind_of(result: C.Value) -> S.ExitKind:
@@ -795,8 +862,10 @@ def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.V
     if 'budget:visits' in checker.unproven:
         regions = [path for path in recorder.regions.values() if not path.family]
         return top(len(recorder.parameters), tuple(sorted(recorder.inputs.values(), key=lambda item: S.path_key(item.path))), regions)
-    if checker.unproven:
-        return Opaque('unknown:' + sorted(checker.unproven)[0])
+    blocking = sorted(reason for reason in checker.unproven if reason.startswith(OPAQUE_UNKNOWNS) or reason in recorder.havoc)
+    if blocking:
+        return Opaque('unknown:' + blocking[0])
+    unproven = tuple(sorted(checker.unproven))
     if recorder.opaque is not None:
         return Opaque(recorder.opaque)
     reader = Reader(recorder, entry)
@@ -815,7 +884,7 @@ def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.V
                 continue
             seen.add(state.trace)
             replay = reader.exit('noreturn', state, C.Value())
-            if any(not isinstance(step, (SlotStep, AllocStep)) for step in replay.steps):
+            if any(not isinstance(step, (SlotStep, LoopSlotStep, AllocStep)) for step in replay.steps):
                 dead_ends.append(replay)
         inputs = tuple(sorted(recorder.inputs.values(), key=lambda item: S.path_key(item.path)))
         byte_places, byte_regions, kinds = [], [], []
@@ -853,7 +922,7 @@ def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.V
             joined = alternatives[0]
             for other in alternatives[1:]:
                 joined = S.join_exit(joined, other)
-            record_exits.append(joined)
+            record_exits.append(dataclasses.replace(joined, effects=with_unproven(joined.effects, unproven)) if unproven else joined)
     summary = S.normalize(S.Summary(len(recorder.parameters), frozenset(record_exits), found.sensitivity,
                                     frozenset(recorder.dependencies)))
     observations = Observations(frozenset(checker.reached_instances), frozenset(checker.discharged),
@@ -863,7 +932,7 @@ def read_off(recorder: Recorder, entry: C.State, normal: list[tuple[C.State, C.V
                     tuple(recorder.byte_params), tuple(sorted(recorder.pointees.items())), recorder.context,
                     tuple(sorted(set(kinds))),
                     tuple(sorted(set(byte_places), key=S.path_key)), tuple(sorted(set(byte_regions))),
-                    tuple(sorted(set(requirements), key=repr)), observations)
+                    tuple(sorted(set(requirements), key=repr)), observations, unproven, tuple(sorted(recorder.consults.cleared)))
 
 
 def region_path(recorder: Recorder, region: str) -> S.Path:

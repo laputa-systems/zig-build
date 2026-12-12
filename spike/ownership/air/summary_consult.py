@@ -66,6 +66,7 @@ class Consults:
         self.scopes: list[tuple[bool, frozenset[str], frozenset[int], str]] = []
         self.branch: tuple[object, Counter[S.Path], set[S.Path]] | None = None
         self.sites: dict[tuple[str, object], str] = {}
+        self.cleared: set[str] = set()
 
     def replaying(self) -> bool:
         return any(scope[0] for scope in self.scopes)
@@ -271,6 +272,11 @@ class FactDict(dict):
         self.consults.read_all(self.name)
         return dict(dict.items(self))
 
+    def clear(self):
+        if not self.consults.replaying():
+            self.consults.cleared.add(self.name)
+        dict.clear(self)
+
     def popitem(self):
         self.consults.read_all(self.name)
         return dict.popitem(self)
@@ -348,6 +354,8 @@ class FactSet:
         return self.whole().pop()
 
     def clear(self):
+        if not self.consults.replaying():
+            self.consults.cleared.add(self.name)
         self.items.clear()
 
     def update(self, *others: Iterable):

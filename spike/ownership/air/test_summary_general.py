@@ -157,6 +157,8 @@ class GeneralSummaryTests(unittest.TestCase):
         reference, _ = run({'many': [many], 'root': [root]}, 'root', 'off')
         report, checker = self.compare({'many': [many], 'root': [root]})
         self.assertEqual(dict(checker.engine.applied), {'many': 2})
+        assert checker.engine is not None
+        self.assertEqual(len(checker.engine.applied_contexts), 1)
         self.assertLess(report['visits'], 10)
         self.assertGreater(reference['visits'], 60)
 

@@ -257,6 +257,7 @@ class Engine:
         self.depth = depth
         self.counts: Counter[str] = Counter()
         self.applied: Counter[str] = Counter()
+        self.applied_contexts: set[tuple[str, str]] = set()
         self.anchor: C.Location | None = None
 
     def entry(self, name: str, context: 'I.Context | None' = None) -> Entry:
@@ -377,6 +378,7 @@ class Engine:
             return self.fall(state, reason)
         self.counts['applied'] += 1
         self.applied[name] += 1
+        self.applied_contexts.add((name, entry.context.key()))
         if checker.inference is not None:
             checker.inference.dependencies.add(S.Dependency(name, entry.digest))
         return self.replay(state, node, args, name, frame, entry, actuals)

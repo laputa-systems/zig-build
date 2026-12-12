@@ -168,13 +168,19 @@ class BundleTests(unittest.TestCase):
             self.assertFalse(summary['failed'])
             self.assertTrue(result.stdout.rstrip().endswith('PASS'))
             profile_output = Path(directory) / 'profile.json'
-            result = subprocess.run([sys.executable, '-B', str(AIR / 'visit_profile.py'), str(bundle), '--configuration', 'off',
-                                     '--json', str(profile_output)], capture_output=True, text=True)
+            result = subprocess.run([sys.executable, '-B', str(AIR / 'visit_profile.py'), str(bundle), '--configuration', 'off', '--without-capabilities',
+                                     '--json', str(profile_output)], capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             profile = json.loads(profile_output.read_text())
+            self.assertTrue(profile['without_capabilities'])
             for mode in ('default', 'strict'):
                 data = profile['modes'][mode]
                 self.assertEqual(data['visits_per_root']['roots'], 2)
+                self.assertEqual(len(data['roots']), 2)
+                for root in data['roots']:
+                    self.assertGreater(root['cost']['worker_peak_rss_bytes'], 0)
+                    self.assertGreaterEqual(root['cost']['check_seconds'], 0)
+                    self.assertIsNone(root['cost']['general'])
                 self.assertAlmostEqual(sum(row['share'] for row in data['top_exclusive']), 1.0)
                 calls = {row['instance']: row['calls'] for row in data['top_calls']}
                 self.assertEqual(calls, {'root:main.zig::@40': 2, 'root:main.zig::@0': 1})

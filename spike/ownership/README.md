@@ -347,6 +347,14 @@ The command prints a table and, with `--json`, writes the same result as JSON, o
 
 `air/visit_profile.py` takes the same inputs and attributes each visit to the function instance that is executing, exclusively, and to every instance on the call stack, inclusively. It also counts the calls of each instance and its distinct entry states, which bounds the reuse a per-instance summary cache could get. Entry states are compared exactly, and region names include the call path, so the distinct counts are upper bounds. It reports the distribution of visits per root, the share of all visits taken by the top 20 instances, calls against distinct entry states, and for each root that ended on `budget:visits` the callee that consumed the most. Its default budget is the scoreboard budget of 200,000 visits.
 
+Use `--without-capabilities` to replay every captured root in both modes with corpus permissions withheld. The JSON
+`modes.<mode>.roots` entries include the verdict, visits, unproven reasons and cost. Wall seconds include visit
+attribution during checking and exclude export parsing. Peak RSS in bytes covers the whole worker so far, including
+parsing and earlier roots of the same export. With `--configuration general`, cost includes successful summary
+applications, repeat applications of the same function and specialization within that root, and fallback counts by
+reason. These counters exclude calls inside summary inference. Other configurations report `general` as null.
+
+
 ```sh
 python3.15 spike/ownership/air/visit_profile.py .work/capture/clients --jobs 8 --json .work/tmp/profile-clients.json
 ```

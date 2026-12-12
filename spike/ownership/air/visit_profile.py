@@ -1,6 +1,8 @@
 import argparse
 import json
+import resource
 import statistics
+import time
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -59,11 +61,24 @@ def profile_worker(export: Path, request: dict) -> None:
     functions, roots, build = summary_diff.worker_setup(export, request)
     for root in roots:
         checker = build(Profiler)
+        start = time.monotonic()
         report = checker.check(root)
+        seconds = time.monotonic() - start
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == 'darwin' else 1024)
+        engine = checker.engine
         checker.attribute()
         instances = sorted(set(checker.inclusive) | set(checker.calls))
         print(json.dumps({
             'root': root, 'name': summary_diff.instance_name(functions, root), 'visits': report['visits'],
+            'cost': {
+                'check_seconds': seconds, 'worker_peak_rss_bytes': peak,
+                'general': None if engine is None else {
+                    'applications': engine.counts['applied'],
+                    'repeat_applications': engine.counts['applied'] - len(engine.applied_contexts),
+                    'fallbacks': {key.removeprefix('fallback:'): count for key, count in engine.counts.items()
+                                  if key.startswith('fallback:')},
+                },
+            },
             'verdict': report['verdict'], 'unproven': report['unproven'],
             'instances': {instance: {'name': summary_diff.instance_name(functions, instance),
                                      'inclusive': checker.inclusive.get(instance, 0), 'exclusive': checker.exclusive.get(instance, 0),
@@ -115,6 +130,7 @@ def aggregate(lines: Sequence[Mapping]) -> dict:
         return 1 - entry[key] / entry['calls'] if entry['calls'] else 0.0
     every = {key: sum(entry[key] for entry in totals.values()) for key in ('calls', 'contexts', 'argument_contexts')}
     return {
+        'roots': [{key: value for key, value in line.items() if key != 'instances'} for line in lines],
         'visits_per_root': distribution([line['visits'] for line in lines]),
         'top_exclusive': [{'instance': name, 'exclusive': entry['exclusive'], 'share': entry['exclusive'] / total if total else 0.0,
                            'inclusive': entry['inclusive'], 'instances': len(entry['instances']), 'roots': entry['roots']}
@@ -130,9 +146,12 @@ def aggregate(lines: Sequence[Mapping]) -> dict:
     }
 
 
-def profile(bundle: Bundle, budget: int, alternatives: int, configuration: str, jobs: int, scratch: Path) -> dict:
+def profile(bundle: Bundle, budget: int, alternatives: int, configuration: str, jobs: int, scratch: Path, *, without_capabilities: bool) -> dict:
     work = [(export, summary_diff.worker_request(export, strict, budget, alternatives, configuration))
             for export in bundle.exports for strict, _ in MODES]
+    if without_capabilities:
+        for _, request in work:
+            request['corpus'] = None
     results = summary_diff.run_requests(Path(__file__).resolve(), bundle.exports, [request for _, request in work], scratch / 'runs', jobs)
     modes = {}
     incomplete = []
@@ -147,7 +166,7 @@ def profile(bundle: Bundle, budget: int, alternatives: int, configuration: str, 
             lines.extend(dict(line, export=export.label) for line in result)
         modes[mode] = aggregate(sorted(lines, key=lambda line: (line['export'], line['root'])))
     return bundle.identity | {'visit_budget': budget, 'alternative_bound': alternatives, 'configuration': configuration,
-                              'exports': len(bundle.exports), 'incomplete': incomplete, 'modes': modes}
+                              'without_capabilities': without_capabilities, 'exports': len(bundle.exports), 'incomplete': incomplete, 'modes': modes}
 
 
 def table(summary: Mapping) -> str:
@@ -193,6 +212,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument('--export', type=Path, help='a raw export instead of a bundle; needs --root or --source')
     result.add_argument('--root', action='append', default=[], help='with --export: an instance identity to check (repeatable)')
     result.add_argument('--source', type=Path, help='with --export: select the roots this source file defines')
+    result.add_argument('--without-capabilities', action='store_true', help='withhold all corpus permissions from the checker')
     result.add_argument('--configuration', choices=sorted(summary_diff.CONFIGURATIONS), default='patterns')
     result.add_argument('--budget', type=score.positive, default=score.VISIT_BUDGET,
                         help=f'visit budget per root (default: the scoreboard budget {score.VISIT_BUDGET})')
@@ -207,7 +227,8 @@ def main() -> int:
     args = command.parse_args()
     bundle = summary_diff.open_bundle(args, command)
     with tempfile.TemporaryDirectory(prefix='visit-profile-', dir=score.scratch_directory()) as scratch:
-        summary = profile(bundle, args.budget, args.alternatives, args.configuration, args.jobs, Path(scratch))
+        summary = profile(bundle, args.budget, args.alternatives, args.configuration, args.jobs, Path(scratch),
+                          without_capabilities=args.without_capabilities)
     if args.json is not None:
         score.write_atomically(args.json, [json.dumps(summary, indent=1, sort_keys=True)])
     print(table(summary))

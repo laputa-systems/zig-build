@@ -113,6 +113,9 @@ sh bootstrap/buildlib-run -- -B spike/ownership/air/structured_corpus.py clients
 
 ### Capture and replay the matrices
 
+For the frozen version 18 inputs, checker revisions and diagnostic comparison,
+use the [R1–R3 pilot replay](pilot/README.md).
+
 The exports depend only on the compiler and the sources, so a checker change can be qualified without the compiler. Capture each matrix once on the host that has the compiler. `--capture` runs the normal gate and also keeps every export zstd-compressed in a new directory, with a `manifest.json` written only when the run completes. A failed or interrupted capture removes the directory. The fixture capture is about 7 GB of raw exports before compression.
 
 ```sh

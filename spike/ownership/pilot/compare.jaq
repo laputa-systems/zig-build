@@ -1,0 +1,62 @@
+def inputs:
+  {case, strip, export_sha256, export_bytes, exported_instance_count, roots,
+   compiler_sha256, bpoz_revision, target, optimize, alternative_bound, visit_budget};
+
+def diagnostics:
+  {verdict, records: [.records[] | {function, verdict, violations, unproven}]};
+
+def checker:
+  {checker_sha256, contracts_sha256};
+
+def trust:
+  [.records[].contracts[]] | unique;
+
+def correction($c):
+  $c.root_by_strip[.strip | tostring] as $root
+  | .case == $c.case and .original.verdict == "rejected"
+    and any(.original.records[]; . == ($c.original + {function: $root}))
+    and .replay == (.original | .records |= map(
+      if .function == $root then $c.replay + {function: $root} else . end));
+
+def summary:
+  . as $rows |
+  {exports: length, roots_per_mode: (map(.roots | length) | add),
+   seconds: (map(.checker_seconds) | add), peak_bytes: (map(.checker_peak_rss_bytes) | max),
+   stripped: $profile[0].matrix.modes | map(. as $mode | $rows
+     | map(select(.strip) | .modes[$mode])
+     | {mode: $mode, trusted: ([.[].records[].contracts[]] | unique | length),
+        visits: ([.[].records[].visits] | add),
+        verdicts: (group_by(.verdict) | map({key: .[0].verdict, value: length}) | from_entries)})};
+
+$profile[0] as $p | $p.matrix[$kind] as $m | . as $rows
+| if length != $m.exports or ($original | length) != $m.exports
+     or (unique_by([.case,.strip]) | length) != $m.exports then error("incomplete matrix")
+  elif any(.[]; .capture_manifest_sha256 != $m.manifest_sha256 or
+       .compiler_sha256 != $p.compiler.bin_zig_sha256 or
+       .target != $p.profile.target or .optimize != $p.profile.optimize or
+       .visit_budget != $p.matrix.visit_budget or .alternative_bound != $p.profile.alternative_bound or
+       .bpoz_revision != (if $kind == "clients" then $p.bpoz_revision else null end) or
+       checker != ($p.checkers[$revision] | checker) or (.modes | keys) != $p.matrix.modes)
+    or any($original[]; checker != ($p.checkers.recorded | checker) or
+       (.modes | keys) != $p.matrix.modes)
+    then error("receipt identity mismatch")
+  elif map(inputs) != ($original | map(inputs)) then error("changed input or root selection")
+  else
+    [range(length) as $i | $p.matrix.modes[] as $mode
+     | $original[$i].modes[$mode] as $before | $rows[$i].modes[$mode] as $after
+     | select(($before | diagnostics) != ($after | diagnostics))
+     | {case: $rows[$i].case, strip: $rows[$i].strip, mode: $mode,
+        original: ($before | diagnostics), replay: ($after | diagnostics)}] as $changes
+    | [range(length) as $i | $p.matrix.modes[] as $mode
+       | $original[$i].modes[$mode] as $before | $rows[$i].modes[$mode] as $after
+       | {removed: (($before | trust) - ($after | trust)),
+          added: (($after | trust) - ($before | trust))}] as $trust
+    | (if $kind == "fixtures" and $revision == "candidate" then 4 else 0 end) as $expected
+    | ($changes | map(select(correction($p.candidate_correction)))) as $corrections
+    | (summary + {kind: $kind, revision: $revision,
+        corrections: ($corrections | map({case, strip, mode})),
+        unexpected: ($changes - $corrections),
+        trust_removed: ([$trust[].removed[]] | unique),
+        trust_added: ([$trust[].added[]] | unique)}),
+      (($corrections | length) == $expected and $changes == $corrections)
+  end

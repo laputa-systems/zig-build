@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "profile": {
+    "name": "internal-r1-r3",
+    "rules": ["R1", "R2", "R3"],
+    "blocking": ["rejected", "unproven"],
+    "unknown_pointer_provenance_blocks": true,
+    "single_threaded_consumer": true,
+    "host": "native x86_64 Linux",
+    "target_argument": "x86_64-linux",
+    "target": "x86_64-linux.5.10...7.2-musl",
+    "optimize": "debug",
+    "export_flags": ["-fno-llvm", "-fno-emit-bin", "-fno-incremental", "--ownership-export"],
+    "process_bytes": 4294967296,
+    "alternative_bound": 4,
+    "client_trust_ceiling": 16,
+    "full_scoreboard_seconds_exclusive": 1800
+  },
+  "compiler": {
+    "zig": "0.17.1",
+    "release": "9572e4f3f4438a9abb2a97fb33c78e8488ad1e25",
+    "llvm_producer": "79a87118ebaa6b68726504cd2e65522c18da149d",
+    "export_version": 18,
+    "patches": "spike/ownership/patches",
+    "patches_git_tree": "bec35854667402334af1839b75496273e2e898e4",
+    "last_patch": "o4/draft/0070-version-18-operands.patch",
+    "overlay_sha256": "643e74ac75083e31f54279aa51c288073d5735dbbf09d9ce6c886d31f7b0cb7f",
+    "stage": "Lisa:~/.local/share/campaign-archives/zig-build/2026-12-05/stage1-v18-bca0c499/stage",
+    "identity_sha256": "9562646ac06b20f318e60203cad4139dacf62efdc769648b03934f1923f9786e",
+    "bin_zig_sha256": "bca0c499389740775287e3c7e07cbb6ed4279721b27be62155fb0aa4f0168b8f"
+  },
+  "checkers": {
+    "recorded": {
+      "revision": "7107467875433bde0861a57b0b7bb97ae56083e1",
+      "air_git_tree": "59e1a4519d1d534b6c5dbcf60c84068ca746fa88",
+      "checker_sha256": "6f95b866cc6a6faf56fddd91b22e1717139cbed7072e69ed5d4ff3145867aabf",
+      "contracts_git_tree": "f680f94d82ce4593b84ccae6227d0e5f8618892f",
+      "contracts_sha256": "4425c134c77d8cadc866a630387256f9b1d26385e4deb7e7772d0849355a4fcc"
+    },
+    "candidate": {
+      "revision": "6e9eea385697d3c50e9efd29db14d245cbe779b1",
+      "air_git_tree": "3c44fb3f201bac2459d845907c927fd315c1ecf7",
+      "checker_sha256": "230fda7c4429cbf4af958fe7dd9a1b5436bc9633837117a4bdbdfd2b204f6c05",
+      "contracts_git_tree": "38b0ea812cb9f0392a8222207baaeb33227ba121",
+      "contracts_sha256": "a5b44699a6d38ca587c9d43dc4cf71f667cbc563f72a289a4ebb484d4febf6a9"
+    }
+  },
+  "bpoz_revision": "391776fbe460fc7d252ddd8ed22fec0d6f8a3aaa",
+  "candidate_correction": {
+    "commit": "766ff8b9a39ad18c1ebabc6a57641583b48fe1d7",
+    "case": "escape/callback_context_invalid",
+    "function": "callback_context_invalid.main",
+    "root_by_strip": {
+      "false": "43e47ce9eeb3cae8bfe2f0aadafebe7fecd7a2b87303c28cf9687a6514c85681",
+      "true": "e62461ae50e48c0a58308ee802a457524aded26d3fb3494f5331466caf612b88"
+    },
+    "original": {"verdict": "accepted", "violations": [], "unproven": []},
+    "replay": {
+      "verdict": "rejected",
+      "violations": [["R3", [8, 39, "root:callback_context_invalid.zig"], [8, 61, "root:callback_context_invalid.zig"], [8, 61, "root:callback_context_invalid.zig"]]],
+      "unproven": []
+    }
+  },
+  "imports": {
+    "std": {"root": "stage/lib/zig/std/std.zig", "provider": "compiler"},
+    "stdx": {"root": "libs/stdx/src/root.zig", "src_git_tree": "21cdd73d6ed0dd112e29678ae9cccf6b9da2c1b7"},
+    "sqlite": {"root": "libs/sqlite/src/root.zig", "src_git_tree": "ed7582ecec23eccd0fcdf616d0bfc0e24f80e6f6", "foreign": true}
+  },
+  "pairs": [
+    {
+      "instance": "std.ArrayList(u8)",
+      "imports": ["std"],
+      "valid": "fixtures/container/element_valid.zig",
+      "invalid_R1": "fixtures/container/element_invalid.zig"
+    },
+    {
+      "instance": "std.ArrayList(u8)",
+      "imports": ["std"],
+      "valid": "fixtures/container/slice_valid.zig",
+      "invalid_R1": "fixtures/container/slice_invalid.zig"
+    },
+    {
+      "instance": "stdx.intern.Pool",
+      "storage": ["std.ArrayList(Chunk)", "std.ArrayList([]const u8)", "swiss.String(u32)"],
+      "imports": ["std", "stdx"],
+      "valid": "bpoz/intern_growth_valid.zig",
+      "invalid_R1": "bpoz/intern_destroy_invalid.zig"
+    },
+    {
+      "instance": "stdx.btree.Auto(u32, u32)",
+      "imports": ["std", "stdx"],
+      "valid": "bpoz/btree_mutable_valid.zig",
+      "invalid_R1": "bpoz/btree_free_invalid.zig"
+    },
+    {
+      "instance": "sqlite.Connection",
+      "imports": ["std", "sqlite"],
+      "valid": "bpoz/sqlite_dupe_valid.zig",
+      "invalid_R1": "bpoz/sqlite_step_invalid.zig"
+    },
+    {
+      "instance": "sqlite.Connection",
+      "imports": ["std", "sqlite"],
+      "valid": "bpoz/sqlite_parameter_name_valid.zig",
+      "invalid_R1": "bpoz/sqlite_parameter_name_invalid.zig"
+    }
+  ],
+  "score": {
+    "visit_budget": 200000,
+    "strip": true,
+    "corpus_capability": false,
+    "lock": "corpora/corpora.lock.json",
+    "variants": "corpora/variants/cases.jsonl",
+    "variants_sha256": "426711b335ce48f8c2f0f9504fe0d76828188fcd1dc1f58ff00ac5ad832c27d0",
+    "all_valid_variants": 57,
+    "multi_leaf": ["btree_mutable_valid__keys_40", "btree_mutable_valid__keys_1000"],
+    "btree_instances": ["Auto(u32,u32)", "Auto(u16,u32)", "Auto(u64,u32)", "Auto(i64,u32)", "Auto(u32,u64)", "Auto(u32,Pair)"],
+    "entry": "pub fn main(",
+    "build": "build-exe"
+  },
+  "matrix": {
+    "client_dependency_declarations": [
+      "dep/sqlite:root.zig",
+      "dep/stdx:btree/map.zig",
+      "dep/stdx:intern.zig",
+      "dep/stdx:stability.zig",
+      "dep/stdx:swiss.zig",
+      "dep/stdx:swiss/map.zig",
+      "dep/ubsan_rt:ubsan_rt.zig"
+    ],
+    "origin": "threadripper:~/repos/laputa-systems/zig-build/.work/wt/o7-export-v18/.work/tmp/capture-v18",
+    "archive": "~/.local/share/campaign-archives/zig-build/2026-12-05/capture-v18.tar",
+    "hosts": ["Lisa", "coordinator Mac"],
+    "sha256": "efb52b41f2b0454782592d491edff5bf78216cf2d756cd1e83193887905c07a0",
+    "visit_budget": 2000000,
+    "strip": [false, true],
+    "modes": ["default", "strict"],
+    "fixtures": {
+      "directory": "fixtures",
+      "build": "build-obj",
+      "entry": "all root-file instances",
+      "exports": 96,
+      "manifest_sha256": "4fbb97ebb8cd537ec802ad0a5ed75b334f3eafd85ed0c9317a2c6877d8512aa6",
+      "receipt_sha256": "ba31ac21cb627ac1d49d068e7924939944e5b39639335a812588061b51efc484"
+    },
+    "clients": {
+      "directory": "bpoz",
+      "build": "build-exe",
+      "entry": "pub fn main(",
+      "exports": 16,
+      "manifest_sha256": "96a33bbe37d046d67dbccb717610644435b5c3297c53e78ef79ac200727d4840",
+      "receipt_sha256": "1010c8878f7081e9ed75285da3a37a447d05d2b49529f69003a26a9b66fffdbf"
+    }
+  }
+}

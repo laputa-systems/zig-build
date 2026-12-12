@@ -1,0 +1,132 @@
+diff --git a/lib/compiler/Maker.zig b/lib/compiler/Maker.zig
+--- a/lib/compiler/Maker.zig
++++ b/lib/compiler/Maker.zig
+@@ -2574,6 +2574,37 @@
+     }
+ 
+     assert(maker.memory_blocked_steps.items.len == 0);
++
++    if (fuzz) |mode| blk: {
++        switch (native_os) {
++            // Current implementation depends on two things that need to be ported to Windows:
++            // * Memory-mapping to share data between the fuzzer and build runner.
++            // * COFF/PE support added to `std.debug.Info` (it needs a batching API for resolving
++            //   many addresses to source locations).
++            .windows => fatal("--fuzz not yet implemented for {t}", .{native_os}),
++            else => {},
++        }
++        if (@bitSizeOf(usize) != 64) {
++            // Current implementation depends on posix.mmap()'s second parameter, `length: usize`,
++            // being compatible with file system's u64 return value. This is not the case
++            // on 32-bit platforms.
++            // Affects or affected by issues #5185, #22523, and #22464.
++            fatal("--fuzz not yet implemented on {d}-bit platforms", .{@bitSizeOf(usize)});
++        }
++
++        switch (mode) {
++            .forever => break :blk,
++            .limit => {},
++        }
++
++        assert(mode == .limit);
++        var f = Fuzz.init(maker, step_stack.keys(), parent_progress_node, mode) catch |err|
++            fatal("failed to start fuzzer: {t}", .{err});
++        defer f.deinit();
++
++        f.start();
++        try f.waitAndPrintReport();
++    }
+ 
+     var test_pass_count: usize = 0;
+     var test_skip_count: usize = 0;
+@@ -2619,37 +2650,6 @@
+         }
+     }
+ 
+-    if (fuzz) |mode| blk: {
+-        switch (native_os) {
+-            // Current implementation depends on two things that need to be ported to Windows:
+-            // * Memory-mapping to share data between the fuzzer and build runner.
+-            // * COFF/PE support added to `std.debug.Info` (it needs a batching API for resolving
+-            //   many addresses to source locations).
+-            .windows => fatal("--fuzz not yet implemented for {t}", .{native_os}),
+-            else => {},
+-        }
+-        if (@bitSizeOf(usize) != 64) {
+-            // Current implementation depends on posix.mmap()'s second parameter, `length: usize`,
+-            // being compatible with file system's u64 return value. This is not the case
+-            // on 32-bit platforms.
+-            // Affects or affected by issues #5185, #22523, and #22464.
+-            fatal("--fuzz not yet implemented on {d}-bit platforms", .{@bitSizeOf(usize)});
+-        }
+-
+-        switch (mode) {
+-            .forever => break :blk,
+-            .limit => {},
+-        }
+-
+-        assert(mode == .limit);
+-        var f = Fuzz.init(maker, step_stack.keys(), parent_progress_node, mode) catch |err|
+-            fatal("failed to start fuzzer: {t}", .{err});
+-        defer f.deinit();
+-
+-        f.start();
+-        try f.waitAndPrintReport();
+-    }
+-
+     // Every test has a state
+     assert(test_pass_count + test_skip_count + test_fail_count + test_crash_count + test_timeout_count == test_count);
+ 
+diff --git a/lib/compiler/Maker/Fuzz.zig b/lib/compiler/Maker/Fuzz.zig
+--- a/lib/compiler/Maker/Fuzz.zig
++++ b/lib/compiler/Maker/Fuzz.zig
+@@ -13,6 +13,7 @@
+ const log = std.log;
+ 
+ const Maker = @import("../Maker.zig");
++const Step = @import("Step.zig");
+ const WebServer = @import("WebServer.zig");
+ 
+ maker: *Maker,
+@@ -249,23 +250,25 @@
+     const graph = maker.graph;
+     const io = graph.io;
+     const conf = &maker.scanned_config.configuration;
+-    const run = &maker.stepByIndex(run_index).extended.run;
++    const run_step = maker.stepByIndex(run_index);
++    const run = &run_step.extended.run;
+ 
+-    run.rerunInFuzzMode(run_index, fuzz, fuzz.prog_node) catch |err| switch (err) {
+-        error.MakeFailed => {
+-            var buf: [256]u8 = undefined;
+-            const stderr = io.lockStderr(&buf, graph.stderr_mode) catch |e| switch (e) {
+-                error.Canceled => return,
+-            };
+-            defer io.unlockStderr();
+-            maker.printErrorMessages(run_index, .{}, stderr.terminal(), .verbose, .indent) catch {};
+-            return;
+-        },
+-        else => {
+-            const step_name = run_index.ptr(conf).name.slice(conf);
+-            log.err("step {s}: failed to rerun in fuzz mode: {t}", .{ step_name, err });
+-            return;
+-        },
++    run.rerunInFuzzMode(run_index, fuzz, fuzz.prog_node) catch |err| {
++        switch (err) {
++            error.MakeFailed => {
++                var buf: [256]u8 = undefined;
++                const stderr = io.lockStderr(&buf, graph.stderr_mode) catch |e| switch (e) {
++                    error.Canceled => return,
++                };
++                defer io.unlockStderr();
++                maker.printErrorMessages(run_index, .{}, stderr.terminal(), .verbose, .indent) catch {};
++            },
++            else => {
++                const step_name = run_index.ptr(conf).name.slice(conf);
++                log.err("step {s}: failed to rerun in fuzz mode: {t}", .{ step_name, err });
++            },
++        }
++        if (fuzz.mode == .limit) @atomicStore(Step.State, &run_step.state, .failure, .monotonic);
+     };
+ }
+ 

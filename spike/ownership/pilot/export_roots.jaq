@@ -1,0 +1,11 @@
+input as $h
+| if $h.kind != "header" or $h.schema != "zig-ownership-export" then error("export header mismatch")
+  else
+    [inputs | select(.kind == "func" and (.decl | startswith("root:")))] as $functions
+    | {export: $export, strip: $h.strip, version: $h.version, target: $h.target,
+       optimize: $h.optimize, compiler: $h.compiler_build_id,
+       functions: ($functions | map({key: .id, value: {decl, binding, source_digest}}) | from_entries),
+       markers: ([$functions[].body[] | recurse(.arms[][]?) | .tag
+                  | select(. == "borrow" or . == "lifetime_end")]
+                 | group_by(.) | map({key: .[0], value: length}) | from_entries)}
+  end

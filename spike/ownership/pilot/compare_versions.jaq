@@ -1,0 +1,63 @@
+def index_by_export:
+  map({key: (.export // .export_sha256), value: .}) | from_entries;
+
+def checked($rows; $manifest; $streams; $pin; $checker):
+  $pin.matrix[$kind] as $m
+  | ($rows | index_by_export) as $receipts
+  | ($streams | index_by_export) as $facts
+  | if ([$rows, $streams, $manifest.exports, $receipts, $facts] | any(length != $m.exports))
+       or any([$rows, $manifest.exports][]; (unique_by([.case, .strip]) | length) != $m.exports)
+       or $manifest.corpus != $kind or $manifest.case != null
+       or $manifest.compiler_sha256 != $pin.compiler.bin_zig_sha256
+    then error("incomplete matrix or wrong compiler") else . end
+  | [$manifest.exports[] as $e
+     | $receipts[$e.export_sha256] as $r | $facts[$e.export_sha256] as $f
+     | if $r.case != $e.case or $r.strip != $e.strip or $f.strip != $e.strip
+          or $f.version != $pin.compiler.export_version or $f.compiler != $manifest.compiler_sha256
+          or $r.compiler_sha256 != $f.compiler or $r.export_bytes != $e.export_bytes
+          or $r.bpoz_revision != $manifest.bpoz_revision or $r.target != $f.target
+          or $r.optimize != $f.optimize or $f.target != $manifest.target or $f.optimize != $manifest.optimize
+          or $r.checker_sha256 != $checker.checker_sha256 or $r.contracts_sha256 != $checker.contracts_sha256
+          or ($r.modes | keys) != $base[0].matrix.modes or ($r.roots | length) == 0
+       then error("receipt mismatch: " + $e.case) else . end
+     | {case: $e.case, strip: $e.strip, source: $e.source_sha256, modules: $e.modules,
+        bpoz: $r.bpoz_revision, target: $r.target, optimize: $r.optimize,
+       budget: $r.visit_budget, alternatives: $r.alternative_bound, instances: $r.exported_instance_count,
+        modes: ($r.modes | map_values(
+          if [.records[].function] != $r.roots then error("missing root: " + $e.case) else . end
+          | {verdict, records: [.records[] | $f.functions[.function] as $root
+             | if $root.source_digest != $e.source_sha256 or $root.decl == null or $root.binding == null
+               then error("unbound root: " + $e.case) else . end
+             | {root: $root, verdict, violations, unproven, contracts: (.contracts | sort)}]
+             | sort_by(.root)}
+          | if (.records | unique_by(.root) | length) != ($r.roots | length)
+            then error("ambiguous root: " + $e.case) else . end))}]
+  | sort_by(.case, .strip);
+
+def identities:
+  map(.modes |= map_values([.records[].root]));
+
+def corrected($expected):
+  .case == $expected.case and .before.verdict == "rejected"
+  and any(.before.records[]; .root.binding.qualified_name == $expected.root
+          and .verdict == "rejected" and [.violations[][0]] == ["R3"])
+  and .after == (.before | .records |= map(
+    if .root.binding.qualified_name == $expected.root
+    then .violations = ([$expected.added_violation] + .violations) else . end));
+
+checked($previous; $old_manifest[0]; $old_roots; $base[0]; $base[0].checkers.candidate) as $a
+| checked(.; $new_manifest[0]; $new_roots; $next[0]; $next[0].checker) as $b
+| if ($a | identities) != ($b | identities) then error("source, budget or root selection changed") else . end
+| [range($a | length) as $i | $base[0].matrix.modes[] as $mode
+   | $a[$i].modes[$mode] as $before | $b[$i].modes[$mode] as $after
+   | select($before != $after)
+   | {case: $a[$i].case, strip: $a[$i].strip, mode: $mode, before: $before, after: $after}] as $changes
+| (if $kind == "fixtures" then $next[0].corrections else [] end) as $expected
+| [$changes[] | select(. as $d | any($expected[]; . as $c | $d | corrected($c)))] as $classified
+| {kind: $kind, exports: length, corrections: ($classified | map({case, strip, mode})),
+   unexpected: ($changes - $classified),
+   markers: {borrow: ([$new_roots[].markers.borrow // 0] | add),
+             lifetime_end: ([$new_roots[].markers.lifetime_end // 0] | add)}},
+  ($changes == $classified and
+   ([$classified[] | [.case, .strip, .mode]] | sort) ==
+   ([$expected[] as $c | $base[0].matrix.strip[] as $s | $base[0].matrix.modes[] | [$c.case, $s, .]] | sort))

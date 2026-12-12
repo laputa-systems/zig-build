@@ -1,5 +1,9 @@
 # R1–R3 pilot, inventory 1
 
+The [version 19 comparison](v2.md) reuses this inventory and the verified
+version 18 candidate replay. The build instructions below describe the
+original baseline.
+
 [v1.json](v1.json) freezes an experimental opt-in check for a selected,
 single-threaded consumer build. Only `accepted` permits the build. A rejection
 must identify the rule and source spans. Unknown provenance or any other

@@ -1,0 +1,76 @@
+{
+  "version": 2,
+  "inherits": {
+    "manifest": "v1.json",
+    "sha256": "4fa0bf75aca190c7147e474c52b3d9054710ec73bd7860eae427d0e50457d2e3",
+    "revision": "f78be0d35ca9c183f823174bc8b8f3cc5a6651f6",
+    "fields": ["profile", "bpoz_revision", "imports", "pairs", "score", "matrix.modes", "matrix.strip", "matrix.visit_budget"]
+  },
+  "revision": "0c1b5d7cbab6c29ebc8f0479bf811552bcb79774",
+  "compiler": {
+    "zig": "0.17.1",
+    "release": "9572e4f3f4438a9abb2a97fb33c78e8488ad1e25",
+    "llvm_producer": "79a87118ebaa6b68726504cd2e65522c18da149d",
+    "export_version": 19,
+    "patches_git_tree": "353e103fd21cc93375f8a8c790ab7d7dc805cf68",
+    "integrated_checker_git_tree": "b76e08a37468c64427794cedc604d25484cec4c9",
+    "added_patches": ["o4/draft/0071-ownership-flag.patch", "o4/draft/0072-version-19-lifetime-borrow.patch"],
+    "overlay_sha256": "44cfdf38889d92abafc23cd69f87a110d91e2b93c4c40a355dcd067713ae8500",
+    "stage": "Lisa:~/.local/share/campaign-archives/zig-build/2026-12-05/stage1-v19-b9c5866b/stage",
+    "identity_sha256": "076b79b0116b521d9f7cbe1fc5839f06a5bf7bf5b4c2f295630c0d4f0dfd3386",
+    "build_id": "b9b361a21fe87dd68f3db962f28f04f2dd763804c1ceba71c8b44c7e5be9fcc9",
+    "bin_zig_sha256": "b9c5866bc6e89af37996552b494213496520d8e2a24d20a00176a042a3ef4e06"
+  },
+  "build": {
+    "host": "Lisa",
+    "image": "zig-build-linux@sha256:099a796cdb48e1bdf55106cfe540181054f42a9454b0382241cbc401505a4fa4",
+    "image_id": "sha256:977090f1872fc4276e9902cd13dbcb2de55a03a625949e7b49376be46fff7c9c",
+    "network": "none",
+    "memory_bytes": 10737418240,
+    "swap_bytes": 0,
+    "maxrss": 9663676416
+  },
+  "checker": {
+    "air_git_tree": "8761e4a986632148a6eb7bb0d1ea79314f24c780",
+    "checker_sha256": "4124e5d08464ba8d42f9043d5b6946c3600babe3af73a5c761794b7e82d710fb",
+    "contracts_git_tree": "38b0ea812cb9f0392a8222207baaeb33227ba121",
+    "contracts_sha256": "a5b44699a6d38ca587c9d43dc4cf71f667cbc563f72a289a4ebb484d4febf6a9"
+  },
+  "corrections": [
+    {
+      "case": "escape/callback_context_invalid",
+      "root": "callback_context_invalid.main",
+      "added_violation": [
+        "R1",
+        [8, 39, "root:callback_context_invalid.zig"],
+        [8, 74, "root:callback_context_invalid.zig", "", 8, 75],
+        [6, 61, "root:callback_context_invalid.zig", "", 6, 63]
+      ]
+    },
+    {
+      "case": "escape/stack_invalid",
+      "root": "stack_invalid.main",
+      "added_violation": [
+        "R1",
+        [8, 27, "root:stack_invalid.zig"],
+        [8, 42, "root:stack_invalid.zig", "", 8, 48],
+        [6, 61, "root:stack_invalid.zig", "", 6, 63]
+      ]
+    }
+  ],
+  "matrix": {
+    "archive": "~/.local/share/campaign-archives/zig-build/2026-12-05/capture-v19.tar",
+    "hosts": ["Lisa", "coordinator Mac"],
+    "sha256": "5551ffd685e7561258b763f296fff3f4a5a8c3145e7b2b2719df654a0f76fa4f",
+    "fixtures": {
+      "exports": 96,
+      "manifest_sha256": "176f286a3841d51a6218618e7803d8573798a5d36a63af962bd9b15503f7e456",
+      "receipt_sha256": "f265d101ddaae15a7a354df7c4463ae2f6884e79c7eeed3ae9f76254230d7f0e"
+    },
+    "clients": {
+      "exports": 16,
+      "manifest_sha256": "fc235d5f5ed20adfcc62fe15c49bd8e59c93af1bf29aef7d083dc70efe282946",
+      "receipt_sha256": "835b93a947bb271d944355c9c1b9424eee8577d16a0e6b60af17c91404dbc273"
+    }
+  }
+}

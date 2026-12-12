@@ -115,6 +115,10 @@ pub const Checker = struct {
     reached: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
     interpreted: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
     discharged: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
+    /// The declarations of the callees whose contract applied, and the
+    /// callees themselves.
+    contract_identities: std.AutoArrayHashMapUnmanaged(facts.StringId, void) = .empty,
+    contract_instances: std.AutoArrayHashMapUnmanaged(value_.FunctionIndex, void) = .empty,
     unresolved: std.ArrayList(result_.Unresolved) = .empty,
     exits: std.ArrayList(Exit) = .empty,
     current: std.ArrayList(Inst) = .empty,
@@ -176,6 +180,8 @@ pub const Checker = struct {
         c.reached = .empty;
         c.interpreted = .empty;
         c.discharged = .empty;
+        c.contract_identities = .empty;
+        c.contract_instances = .empty;
         c.unresolved = .empty;
         try c.active.append(c.arena, root);
         try c.reached.put(c.arena, root, {});
@@ -385,8 +391,21 @@ pub const Checker = struct {
             .reached = try c.sortedFunctions(c.reached.keys()),
             .interpreted = try c.sortedFunctions(c.interpreted.keys()),
             .discharged = try c.sortedFunctions(c.discharged.keys()),
+            .contracts = try c.sortedIdentities(),
+            .contract_instances = try c.sortedFunctions(c.contract_instances.keys()),
             .unresolved = unresolved,
         };
+    }
+
+    fn sortedIdentities(c: *Checker) Allocator.Error![]const []const u8 {
+        const names = try c.arena.alloc([]const u8, c.contract_identities.count());
+        for (names, c.contract_identities.keys()) |*slot, id| slot.* = c.tables.f.string(id);
+        std.mem.sort([]const u8, names, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        return names;
     }
 
     fn sortedFunctions(c: *Checker, functions: []const value_.FunctionIndex) Allocator.Error![]const value_.FunctionIndex {
@@ -1015,21 +1034,29 @@ pub const Checker = struct {
             try c.unknown(if (external) "undeclared-external" else "unresolved-callee");
             return c.oneOutcome(state, &Value.poisoned);
         };
-        if (c.contract_candidates[index]) return c.portMissing(.contracts);
         if (result_type != null and std.mem.eql(u8, result_type.?, "mem.Allocator")) return c.portMissing(.allocators);
-        const recursive = std.mem.indexOfScalar(value_.FunctionIndex, c.active.items, index) != null;
-        if (!recursive and c.active.items.len >= call_depth) return c.portMissing(.@"call-depth");
-        try c.reached.put(c.arena, index, {});
-        if (result_type == null) try c.unknown("missing-call-type");
-        if (recursive) {
-            try c.unknown("recursive-summary");
-            return c.oneOutcome(state, &Value.poisoned);
-        }
         const entry = try c.callee(index);
         var parameters: std.ArrayList(u32) = .empty;
         for (entry.body.top.start..entry.body.top.end()) |p| {
             const at = entry.body.at(@intCast(p));
             if (at.tag == .air and at.tag.air == .arg) try parameters.append(c.arena, @intCast(p));
+        }
+        const caller: ?value_.FunctionIndex = if (parameters.items.len == given.len) c.function else null;
+        const site: ?contracts_.CallSite = if (node.origin) |origin| .{ .tag = f.tagName(node.tag), .origin = @tagName(origin) } else null;
+        const contract = try c.bindContract(index, result_type, caller, site);
+        if (contract) |bound| if (contract_effects.family(bound.effect)) |needed| return c.portMissing(needed);
+        const recursive = std.mem.indexOfScalar(value_.FunctionIndex, c.active.items, index) != null;
+        if (contract == null and !recursive and c.active.items.len >= call_depth) return c.portMissing(.@"call-depth");
+        try c.reached.put(c.arena, index, {});
+        if (result_type == null) try c.unknown("missing-call-type");
+        if (contract) |bound| {
+            try c.contract_identities.put(c.arena, f.functions[index].declaration, {});
+            try c.contract_instances.put(c.arena, index, {});
+            return c.oneOutcome(state, try contract_effects.apply(c, state, bound.effect, given));
+        }
+        if (recursive) {
+            try c.unknown("recursive-summary");
+            return c.oneOutcome(state, &Value.poisoned);
         }
         var args = given;
         if (parameters.items.len != 0 and entry.body.at(parameters.items[0]).detail == .parameter_index) {
@@ -1086,6 +1113,123 @@ pub const Checker = struct {
             try outcomes.append(c.arena, .{ .state = resume_(error_state, before_loc), .result = result });
         }
         return outcomes.items;
+    }
+
+    /// The reference's ContractSet.bind for a structured call: the first
+    /// contract for the callee's binding whose declaration, target,
+    /// signature, callers, call site and shape all hold. No capability is
+    /// enabled, as for a checker without a corpus.
+    pub fn bindContract(c: *Checker, index: value_.FunctionIndex, result_type: ?[]const u8, caller: ?value_.FunctionIndex, site: ?contracts_.CallSite) Error!?*const contracts_.Contract {
+        if (!c.contract_candidates[index]) return null;
+        const f = c.tables.f;
+        const binding = f.functions[index].identity.defined.binding.?;
+        const wanted = result_type orelse return null;
+        const signature = f.string(binding.signature);
+        const result = contracts_.signatureResult(signature) orelse return null;
+        if (!std.mem.eql(u8, result, wanted)) return null;
+        const declared = (try contracts_.signatureParameters(c.arena, signature)) orelse return null;
+        const entry = try c.callee(index);
+        var runtime: std.ArrayList(?[]const u8) = .empty;
+        for (entry.body.top.start..entry.body.top.end()) |p| {
+            const at = entry.body.at(@intCast(p));
+            if (at.tag == .air and at.tag.air == .arg) try runtime.append(c.arena, entry.body.resultType(@intCast(p)));
+        }
+        var position: usize = 0;
+        for (declared) |parameter| {
+            if (std.mem.eql(u8, parameter, "@TypeOf(.{})")) continue;
+            if (position >= runtime.items.len) return null;
+            const actual = runtime.items[position] orelse return null;
+            if (!std.mem.eql(u8, actual, parameter)) return null;
+            position += 1;
+        }
+        if (position != runtime.items.len) return null;
+        for (c.contracts.contracts) |*contract| {
+            if (!c.declarationBinds(contract.declaration, index)) continue;
+            if (!std.mem.eql(u8, contract.target, f.string(f.target))) continue;
+            if (contract.signatures) |signatures| {
+                const listed = for (signatures) |text| {
+                    if (std.mem.eql(u8, text, signature)) break true;
+                } else false;
+                if (!listed) continue;
+            }
+            if (contract.capability != null) continue;
+            if (contract.callers.len != 0) {
+                const who = caller orelse continue;
+                const named = for (contract.callers) |declaration| {
+                    if (c.declarationBinds(declaration, who)) break true;
+                } else false;
+                if (!named) continue;
+            }
+            if (contract.call) |expected| {
+                const actual = site orelse continue;
+                if (!std.mem.eql(u8, expected.tag, actual.tag) or !std.mem.eql(u8, expected.origin, actual.origin)) continue;
+            }
+            if (contract.shape) |shape| switch (shape) {
+                .@"pointer-barrier" => if (!c.pointerBarrier(index, wanted, runtime.items)) continue,
+            };
+            return contract;
+        }
+        return null;
+    }
+
+    /// The reference's Declaration.binds.
+    fn declarationBinds(c: *const Checker, declaration: contracts_.Declaration, index: value_.FunctionIndex) bool {
+        const f = c.tables.f;
+        const function = f.functions[index];
+        const defined = switch (function.identity) {
+            .defined => |defined| defined,
+            .unsupported_identity => return false,
+        };
+        const binding = defined.binding orelse return false;
+        if (!std.mem.eql(u8, declarationSource(f.string(function.declaration)), declaration.source)) return false;
+        if (declaration.source_sha256) |pinned| {
+            const digest = function.source_digest orelse return false;
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(f.digest(digest).*, .lower), pinned)) return false;
+        }
+        return std.mem.eql(u8, f.string(binding.qualified_name), declaration.qualified_name) and
+            std.mem.eql(u8, &std.fmt.bytesToHex(f.digest(binding.declaration_sha256).*, .lower), declaration.declaration_sha256);
+    }
+
+    /// The reference's pointer_barrier shape: fn (P) R whose body stores its
+    /// argument into a slot and passes the slot's address to assembly.
+    fn pointerBarrier(c: *Checker, index: value_.FunctionIndex, result_type: []const u8, runtime: []const ?[]const u8) bool {
+        const f = c.tables.f;
+        if (runtime.len != 1) return false;
+        const parameter = runtime[0] orelse return false;
+        const signature = f.string(f.functions[index].identity.defined.binding.?.signature);
+        if (!std.mem.startsWith(u8, signature, "fn (") or !std.mem.endsWith(u8, signature, result_type)) return false;
+        const middle = signature["fn (".len .. signature.len - result_type.len];
+        if (!std.mem.endsWith(u8, middle, ") ") or !std.mem.eql(u8, middle[0 .. middle.len - 2], parameter)) return false;
+        const body = &(c.bodies.get(index).?.body);
+        var kept: [6]u32 = undefined;
+        var count: usize = 0;
+        for (body.top.start..body.top.end()) |p| {
+            const at = body.at(@intCast(p));
+            if (at.arms.len != 0) return false;
+            if (at.tag == .air and (at.tag.air == .dbg_stmt or at.tag.air == .save_err_return_trace_index)) continue;
+            if (count == kept.len) return false;
+            kept[count] = @intCast(p);
+            count += 1;
+        }
+        const expected = [_]facts.AirTag{ .arg, .alloc, .store_safe, .ptr_cast, .assembly, .ret_safe };
+        if (count != expected.len) return false;
+        for (kept, expected) |p, tag| {
+            const at = body.at(p);
+            if (at.tag != .air or at.tag.air != tag) return false;
+        }
+        const argument = body.at(kept[0]);
+        const slot = body.at(kept[1]);
+        const slot_type = body.resultType(kept[1]) orelse return false;
+        const argument_type = body.resultType(kept[0]) orelse return false;
+        if (slot_type.len != argument_type.len + 1 or slot_type[0] != '*' or !std.mem.eql(u8, slot_type[1..], argument_type)) return false;
+        const store = body.operands(kept[2]);
+        if (store.len != 2 or !plainRef(store[0], slot.number) or !plainRef(store[1], argument.number)) return false;
+        const cast = body.operands(kept[3]);
+        if (cast.len != 1 or !plainRef(cast[0], slot.number)) return false;
+        const ret = body.operands(kept[5]);
+        if (ret.len != 1 or ret[0].value != .constant or ret[0].value.constant != .null) return false;
+        const ret_type = ret[0].type_name orelse return false;
+        return std.mem.eql(u8, f.string(ret_type), "void");
     }
 
     fn oneOutcome(c: *Checker, state: *State, result: *const Value) Allocator.Error![]Outcome {
@@ -1151,7 +1295,12 @@ fn overlaps(c: *Checker, a: value_.PathId, b: value_.PathId) bool {
     return true;
 }
 
+fn plainRef(operand: facts.Operand, number: Inst) bool {
+    return operand.type_name == null and (Body.ref(operand) orelse return false) == number;
+}
+
 const summaries = @import("summaries.zig");
+const contract_effects = @import("contract_effects.zig");
 const branches = @import("branches.zig");
 const loops = @import("loops.zig");
 const memops = @import("memops.zig");

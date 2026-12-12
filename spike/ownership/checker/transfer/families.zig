@@ -42,11 +42,16 @@ pub const Family = enum {
     @"library-state",
     /// Integers the reference holds that do not fit the facts integer form.
     integers,
-    /// Calls to a function whose binding a declared contract may match, and
-    /// loops whose teardown analysis reads such a call.
-    contracts,
-    /// Calls that return a mem.Allocator.
+    /// Calls that return a mem.Allocator, calls a contract binds with an
+    /// allocator or arena effect, and loops whose teardown analysis reads a
+    /// call a free contract binds.
     allocators,
+    /// Calls a key-table contract binds.
+    @"key-tables",
+    /// Calls an sqlite contract binds.
+    sqlite,
+    /// Calls a list or intern-pool contract binds.
+    lists,
     /// Calls that would enter a body below Checker.call_depth active
     /// functions.
     @"call-depth",

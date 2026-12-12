@@ -3,11 +3,12 @@ the Zig port's --trace output records: an event line for every unknown reason,
 budget overrun, violation and select, and with --trace 2 the state digest after
 every instruction. A root stops at the first feature whose family the port has
 not ported yet; its record names that family and carries no result. A call
-to a function whose binding a declared contract names needs the contracts
-family, and so does a loop whose teardown analysis reads such a call; a call
-through a function pointer needs the dispatch family, a call that returns a
-mem.Allocator the allocators family, and a call that would enter a body below
-CALL_DEPTH active functions the call-depth family. A slice_ptr of an empty slice that
+a declared contract binds needs the family of its effect unless the effect is
+in PORTED_EFFECTS, and a loop whose teardown analysis reads a call a free
+contract binds needs the allocators family; a call through a function pointer
+needs the dispatch family, a call that returns a mem.Allocator the allocators
+family, and a call no contract binds that would enter a body below CALL_DEPTH
+active functions the call-depth family. A slice_ptr of an empty slice that
 yields an EmptySlicePointer needs the empty-slices family. A vector sum outside the
 signed 64-bit range is recorded with the family integers, which the facts
 integer form cannot hold."""
@@ -21,8 +22,8 @@ from typing import TextIO, override
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'air'))
 
-from checker import REGION_LIMIT, Checker, EmptySlicePointer, State, Value
-from declared_contracts import DECLARED
+from checker import REGION_LIMIT, Checker, EmptySlicePointer, State, Value, structured_contract
+from declared_contracts import CallSite
 from ordered_effects import OrderedEffects, infer_ordered_effects
 from checker import infer_parameter_return
 from parser import Function, FunctionTable, Instruction
@@ -39,9 +40,20 @@ def text(item: object) -> str:
     return json.dumps(item, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
 
 
-def contract_candidate(function: Function) -> bool:
-    binding = function.binding
-    return binding is not None and (binding.qualified_name, binding.declaration_sha256) in DECLARED.index
+PORTED_EFFECTS = frozenset(('observe', 'reads', 'print', 'panic', 'alignment-units'))
+FREE_EFFECTS = frozenset(('free-one', 'free-many', 'free-slice'))
+
+
+def effect_family(effect: str) -> str | None:
+    if effect in PORTED_EFFECTS:
+        return None
+    if effect.startswith('key-table-'):
+        return 'key-tables'
+    if effect.startswith('sqlite-'):
+        return 'sqlite'
+    if effect.startswith(('list-', 'intern-')):
+        return 'lists'
+    return 'allocators'
 
 
 class Missing(Exception):
@@ -141,12 +153,19 @@ class Observer(Checker):
     @override
     def call(self, state: State, node: Instruction, args: list[Value], name: str | None, frame: str) -> list:
         entries = self.functions.get(name, []) if name else []
-        if len(entries) == 1:
-            if contract_candidate(entries[0]):
-                self.feature('contracts')
+        if len(entries) == 1 and node.operands is not None:
+            callee = entries[0]
             if node.result_type == 'mem.Allocator':
                 self.feature('allocators')
-            if name not in self.active and len(self.active) >= CALL_DEPTH:
+            parameters = [arg for arg in callee.body if arg.tag == 'arg']
+            callers = self.functions.get(self.active[-1], []) if self.active and len(parameters) == len(args) else []
+            contract = structured_contract(callee, node.result_type, self.functions, caller=callers[0] if callers else None,
+                                           call_site=CallSite(node.tag, node.origin) if node.origin is not None else None)
+            if contract:
+                family = effect_family(contract[1])
+                if family is not None:
+                    self.feature(family)
+            elif name not in self.active and len(self.active) >= CALL_DEPTH:
                 self.feature('call-depth')
         return super().call(state, node, args, name, frame)
 
@@ -190,8 +209,9 @@ class Observer(Checker):
             node = pending.pop()
             if node.tag in CALL_TAGS and node.operands:
                 callee = self.callee(node.operands[0])
-                if callee is not None and contract_candidate(callee):
-                    self.feature('contracts')
+                contract = structured_contract(callee, node.result_type, self.functions) if callee is not None else None
+                if contract and contract[1] in FREE_EFFECTS:
+                    self.feature('allocators')
             for arm in node.arms:
                 pending.extend(arm)
         return super().teardown(state, body)

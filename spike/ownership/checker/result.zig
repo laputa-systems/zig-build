@@ -1,10 +1,8 @@
 //! The result of checking one root, with the keys and canonical JSON of the
 //! reference's CheckResult. The reference writes it as
 //! json.dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=True);
-//! write produces the same bytes. Keys that only contract calls populate
-//! (contracts, contract_instances, trusted_only_instances) are present and
-//! empty, and so is missing, which only a function without a declaration
-//! fills.
+//! write produces the same bytes. The missing key, which only a function
+//! without a declaration fills, is present and empty.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -123,6 +121,10 @@ pub const Result = struct {
     /// The functions whose bodies visited an instruction or entered a block.
     interpreted: []const value_.FunctionIndex,
     discharged: []const value_.FunctionIndex,
+    /// The declarations of the callees whose contract applied, sorted by bytes.
+    contracts: []const []const u8,
+    /// Sorted by name.
+    contract_instances: []const value_.FunctionIndex,
     /// Sorted by Unresolved.order.
     unresolved: []const Unresolved,
 
@@ -139,7 +141,14 @@ pub const Result = struct {
     pub fn writeJson(r: Result, tables: *const Tables, w: *Writer) Writer.Error!void {
         var buffer: facts.FunctionNameBuffer = undefined;
         const name = tables.functionName(r.function, &buffer);
-        try w.print("{{\"alternatives\":{d},\"contract_instances\":[],\"contracts\":[],\"discharged\":", .{r.alternatives});
+        try w.print("{{\"alternatives\":{d},\"contract_instances\":", .{r.alternatives});
+        try writeNames(tables, w, r.contract_instances);
+        try w.writeAll(",\"contracts\":[");
+        for (r.contracts, 0..) |identity, index| {
+            if (index != 0) try w.writeByte(',');
+            try pyjson.writeString(w, identity);
+        }
+        try w.writeAll("],\"discharged\":");
         try writeNames(tables, w, r.discharged);
         try w.writeAll(",\"function\":");
         try pyjson.writeString(w, name);
@@ -157,7 +166,19 @@ pub const Result = struct {
             if (index != 0) try w.writeByte(',');
             try requirement.writeJson(tables, w);
         }
-        try w.writeAll("],\"trusted_instance_count\":0,\"trusted_only_instance_count\":0,\"trusted_only_instances\":[],\"unproven\":[");
+        var trusted_only: usize = 0;
+        for (r.contract_instances) |function| {
+            if (std.mem.indexOfScalar(value_.FunctionIndex, r.interpreted, function) == null) trusted_only += 1;
+        }
+        try w.print("],\"trusted_instance_count\":{d},\"trusted_only_instance_count\":{d},\"trusted_only_instances\":[", .{ r.contract_instances.len, trusted_only });
+        var first = true;
+        for (r.contract_instances) |function| {
+            if (std.mem.indexOfScalar(value_.FunctionIndex, r.interpreted, function) != null) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try pyjson.writeString(w, tables.functionName(function, &buffer));
+        }
+        try w.writeAll("],\"unproven\":[");
         for (r.unproven, 0..) |reason, index| {
             if (index != 0) try w.writeByte(',');
             try pyjson.writeString(w, reason);

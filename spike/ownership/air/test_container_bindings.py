@@ -182,9 +182,13 @@ class ContainerBindingsTests(unittest.TestCase):
                     self.assertTrue(state.env['2'].poison)
         checker.memory_store(state, slot, Value(payload, length=4))
         checker.memory_store(state, state.env['1'], Value(constant=2))
+        self.assertEqual(checker.memory_load(state, slot).length, 2)
+        checker.instruction(state, load, 'root', 1)
+        self.assertEqual(state.env['2'].constant, 2)
+        checker.memory_store(state, state.env['1'], Value())
         self.assertEqual(checker.memory_load(state, slot).length, 'unknown')
         checker.instruction(state, load, 'root', 1)
-        self.assertTrue(state.env['2'].poison)
+        self.assertIsNone(state.env['2'].constant)
 
     def test_empty_mutable_slice_has_length_but_no_address(self):
         checker = Checker({}, [], lambda _: '')

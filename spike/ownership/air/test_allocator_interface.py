@@ -125,6 +125,71 @@ SHRUNK = [node(13, 'slice', '[]u8', ref(5), usize(8)), free(14, 1, 13), ret(15)]
 KEPT = [free(16, 1, 6), ret(17)]
 
 
+TRUE = Operand('constant', True, 'bool')
+FALSE = Operand('constant', False, 'bool')
+
+
+def grow_function(free_on_failure: bool = False) -> Function:
+    """Grows the byte slice its second argument points to by one byte: the first growth allocates, a later one remaps
+    and, when the allocator cannot remap, allocates new storage and frees the old. A failed allocation keeps the old
+    storage and returns false, or with `free_on_failure` frees it although the slice still points to it."""
+    def stored(number: int, memory: int) -> list[Instruction]:
+        return [node(number, 'optional_payload', '[*]u8', ref(memory)), node(number + 1, 'slice', '[]u8', ref(number), ref(4)),
+                node(number + 2, 'store_safe', 'void', ref(1), ref(number + 1))]
+    allocated = [free(25, 0, 2), *stored(26, 22), node(29, 'ret_safe', 'noreturn', TRUE)]
+    moved = [raw('alloc', 22, 0, ref(4), alignment(0), usize(0)), node(23, 'is_non_null', 'bool', ref(22)),
+             node(24, 'cond_br', 'noreturn', ref(23), arms=[allocated, [*([free(31, 0, 2)] if free_on_failure else []),
+                                                                         node(30, 'ret_safe', 'noreturn', FALSE)]])]
+    remapped = [raw('remap', 15, 0, ref(2), alignment(0), ref(4), usize(0)), node(16, 'is_non_null', 'bool', ref(15)),
+                node(17, 'cond_br', 'noreturn', ref(16), arms=[[*stored(18, 15), node(21, 'ret_safe', 'noreturn', TRUE)], moved])]
+    first = [raw('alloc', 7, 0, ref(4), alignment(0), usize(0)), node(8, 'is_non_null', 'bool', ref(7)),
+             node(9, 'cond_br', 'noreturn', ref(8), arms=[[*stored(10, 7), node(13, 'ret_safe', 'noreturn', TRUE)],
+                                                          [node(14, 'ret_safe', 'noreturn', FALSE)]])]
+    body = [node(0, 'arg', 'mem.Allocator'), node(1, 'arg', '*[]u8'), node(2, 'load', '[]u8', ref(1)),
+            node(3, 'slice_len', 'usize', ref(2)), node(4, 'add', 'usize', ref(3), usize(1)),
+            node(5, 'cmp_eq', 'bool', ref(3), usize(0)), node(6, 'cond_br', 'noreturn', ref(5), arms=[first, remapped])]
+    return Function('grow', [], body, 'root:root.zig::grow', 'root.zig', 'c' * 64, target=TARGET)
+
+
+def growth_loop(table: FunctionTable, limit: int | None, *, kept_pointer: bool = False, double_free: bool = False,
+                header_in_heap: bool = False) -> list[Instruction]:
+    """A list of bytes that one growth fills before a loop and every loop iteration grows again, then frees. A failed
+    growth ends the loop, or the function before the loop.
+    `limit` is the loop's trip count, or None for a bound the checker does not know. With `header_in_heap` the slice
+    that describes the list lives in an allocation of its own, as the inner lists of a list of lists do."""
+    bound = Operand('constant', limit, 'u64') if limit is not None else ref(72)
+    grow = lambda number: node(number, 'call', 'bool', Operand('function', 'grow'), ref(1), ref(40))
+    loop = node(48, 'loop', 'noreturn', arms=[[
+        node(49, 'load', 'usize', ref(45)),
+        node(50, 'block', 'void', arms=[[
+            node(51, 'bit_cast', 'u64', ref(49)), node(52, 'cmp_lt', 'bool', ref(51), bound),
+            node(53, 'cond_br', 'noreturn', ref(52), arms=[
+                [grow(54), node(55, 'cond_br', 'noreturn', ref(54), arms=[[node(56, 'br', 'noreturn', ref(50), VOID)],
+                                                                          [node(57, 'br', 'noreturn', ref(47), VOID)]])],
+                [node(58, 'br', 'noreturn', ref(47), VOID)]])]]),
+        node(59, 'add', 'usize', ref(49), usize(1)), node(60, 'store_safe', 'void', ref(45), ref(59)),
+        node(61, 'repeat', 'noreturn', ref(48))]])
+    grown = [node(43, 'load', '[]u8', ref(40)), node(44, 'slice_ptr', '[*]u8', ref(43)),
+             node(45, 'alloc', '*usize'), node(46, 'store_safe', 'void', ref(45), usize(0)),
+             node(47, 'block', 'void', arms=[[loop]])]
+    if kept_pointer:
+        grown.append(node(62, 'store_safe', 'void', ref(44), Operand('constant', 0, 'u8')))
+    grown += [node(63, 'load', '[]u8', ref(40)), free(64, 1, 63)]
+    if double_free:
+        grown.append(free(65, 1, 63))
+    filled = [node(41, 'store_safe', 'void', ref(40), Operand('empty_mutable_slice', None, '[]u8')),
+              grow(42), node(67, 'cond_br', 'noreturn', ref(42), arms=[[*grown, ret(66)], [ret(68)]])]
+    prefix = [*handles(table), node(70, 'ret_addr', 'usize'), node(72, 'bit_cast', 'u64', ref(70))]
+    if not header_in_heap:
+        return [*prefix, node(40, 'alloc', '*[]u8'), *filled]
+    outer = lambda number: [node(number, 'slice', '[]u8', ref(81), usize(16)), free(number + 1, 1, number)]
+    filled = [*filled[:-1], node(67, 'cond_br', 'noreturn', ref(42), arms=[[*grown, *outer(87), ret(66)], [*outer(89), ret(68)]])]
+    return [*prefix, raw('alloc', 80, 1, usize(16), alignment(3), usize(0)), node(84, 'is_non_null', 'bool', ref(80)),
+            node(85, 'cond_br', 'noreturn', ref(84), arms=[
+                [node(81, 'optional_payload', '[*]u8', ref(80)), node(40, 'ptr_cast', '*[]u8', ref(81)), *filled],
+                [ret(86)]])]
+
+
 class AllocatorInterfaceTests(unittest.TestCase):
     def setUp(self):
         declared = mock.patch.object(DECLARED, 'interfaces',
@@ -380,3 +445,60 @@ class SliceWrapperTests(unittest.TestCase):
         checker, state, region = self.run_pair('u8', '[:0]u8')
         self.assertEqual(checker.unproven, {'free-extent'})
         self.assertNotIn(region, state.status)
+
+
+class GrowthLoopTests(unittest.TestCase):
+    """A loop that grows interpreted storage through the allocator interface on every iteration."""
+
+    def setUp(self):
+        declared = mock.patch.object(DECLARED, 'interfaces',
+                                     (dataclasses.replace(INTERFACE, implementations=(ROOT_IMPLEMENTATION,)),))
+        declared.start()
+        self.addCleanup(declared.stop)
+        self.functions, self.table = implementation('impl')
+        self.functions['grow'] = [grow_function()]
+
+    def run_loop(self, limit: int | None, *, free_on_failure: bool = False, **changes) -> dict:
+        self.functions['grow'] = [grow_function(free_on_failure)]
+        root = root_function(growth_loop(self.table, limit, **changes))
+        every = {'root': [root], **{'raw' + field.name: [vtable_call(field)] for field in INTERFACE.fields}, **self.functions}
+        return Checker(every, [], lambda _: '', False, 50_000).check('root')
+
+    def test_growth_loops_with_constant_counted_and_unknown_trip_counts_are_accepted(self):
+        for limit in (3, 10_000, None):
+            with self.subTest(limit=limit):
+                result = self.run_loop(limit)
+                self.assertEqual((result['verdict'], result['violations'], result['unproven']), ('accepted', [], []))
+                self.assertLess(result['visits'], 20_000)
+
+    def test_pointer_kept_across_growth_is_never_accepted(self):
+        for limit in (3, 10_000, None):
+            with self.subTest(limit=limit):
+                result = self.run_loop(limit, kept_pointer=True)
+                self.assertNotEqual(result['verdict'], 'accepted')
+                if result['verdict'] == 'rejected':
+                    self.assertEqual({violation[0] for violation in result['violations']}, {'R1'})
+
+    def test_double_free_of_grown_storage_is_never_accepted(self):
+        for limit in (3, 10_000, None):
+            with self.subTest(limit=limit):
+                result = self.run_loop(limit, double_free=True)
+                self.assertNotEqual(result['verdict'], 'accepted')
+                if result['verdict'] == 'rejected':
+                    self.assertEqual({violation[0] for violation in result['violations']}, {'R2'})
+
+    def test_failed_growth_keeps_the_old_storage(self):
+        for limit in (3, 10_000, None):
+            with self.subTest(limit=limit):
+                result = self.run_loop(limit, free_on_failure=True)
+                self.assertNotEqual(result['verdict'], 'accepted')
+                if result['verdict'] == 'rejected':
+                    self.assertEqual({violation[0] for violation in result['violations']}, {'R2'})
+
+    def test_growth_of_a_list_whose_header_lives_in_another_allocation_is_never_wrong(self):
+        for limit in (3, 10_000, None):
+            with self.subTest(limit=limit):
+                valid = self.run_loop(limit, header_in_heap=True)
+                self.assertIn(valid['verdict'], ('accepted', 'unproven'))
+                self.assertEqual(valid['violations'], [])
+                self.assertNotEqual(self.run_loop(limit, header_in_heap=True, kept_pointer=True)['verdict'], 'accepted')

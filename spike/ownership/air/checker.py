@@ -1,4 +1,5 @@
 import dataclasses
+import hashlib
 import operator
 import re
 from collections.abc import Callable, Iterable, Iterator
@@ -166,6 +167,14 @@ class CountTest:
 
 
 @dataclasses.dataclass(frozen=True, order=True)
+class CountOrder:
+    """An unsigned comparison that puts a symbolic count above another unsigned integer in the arm where the
+    comparison is `above_when`; that integer is at least zero, so the count is at least one there."""
+    count: ObservedByteCount
+    above_when: bool
+
+
+@dataclasses.dataclass(frozen=True, order=True)
 class IntegerAddress:
     """A constant pointer made from a nonzero integer, such as the aligned address a zero-byte allocation returns.
     It names no object: a load or store through it is unknown-provenance, and a slice of it can only be empty."""
@@ -212,7 +221,7 @@ class PointerOrder:
     right: str
 
 
-type Constant = IntegerAddress | EmptySlicePointer | CountTest | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
+type Constant = IntegerAddress | EmptySlicePointer | CountTest | CountOrder | NamedUnionTag | ObservedByteCount | ActiveUnionField | AddressAlignment | WordRange | bool | int | str | NullPointer | AllocatorHandle | ProjectedField | ErrorName | FunctionPointer | FunctionTable | NamedCallbackSlot | InterfaceSlot | UnionPayload | PointerOrder | None
 
 
 @dataclasses.dataclass
@@ -326,6 +335,7 @@ def interface_provider(handle: Value) -> AllocationProvider | None:
 
 
 KEY_TABLE_STORAGE = 'key-table-storage'
+COUNT_KINDS = frozenset(('byte-count', 'positive-count'))
 
 
 def key_table_receiver(token: Token) -> bool:
@@ -828,6 +838,9 @@ class Checker:
         self.merges: set[str] = set()
         self.iterations = 0
         self.teardown_depth = 0
+        self.accelerating: list[str] = []
+        self.exact_loops: set[str] = set()
+        self.accelerated: set[str] = set()
         self.result_types: dict[str, dict[str, str | None]] = {}
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
         self.interface_releases: dict[str, bool] = {}
@@ -1064,7 +1077,7 @@ class Checker:
             return Value(constant=comparisons[tag](constants[0], constants[1]))
         if (tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and isinstance(constants[0], ObservedByteCount)
                 and all(self.source_type(operand) == 'usize' for operand in operands)
-                and constants[0] == constants[1] and state.kind.get(constants[0].region) == 'byte-count'
+                and constants[0] == constants[1] and state.kind.get(constants[0].region) in COUNT_KINDS
                 and not constants[0].region.endswith(SUMMARY)):
             return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and result_type == 'bool':
@@ -1072,7 +1085,21 @@ class Checker:
                 count = self.symbolic_count(state, values[subject])
                 if (count is not None and type(constants[zero]) is int and constants[zero] == 0 and not values[zero].tokens
                         and self.source_type(operands[zero]) in ('usize', 'u64') and self.source_type(operands[subject]) in ('usize', 'u64')):
+                    if state.kind[count.region] == 'positive-count':
+                        return Value(constant=tag == 'cmp_neq')
                     return Value(constant=CountTest(count, tag == 'cmp_eq'))
+        if tag in ('cmp_lt', 'cmp_lte', 'cmp_gt', 'cmp_gte') and len(values) == 2 and result_type == 'bool':
+            for subject, other in ((1, 0), (0, 1)):
+                count = self.symbolic_count(state, values[subject])
+                bound = values[other]
+                if (count is None or bound.tokens or bound.fields or bound.poison or bound.initialization != 'definite'
+                        or not (bound.constant is None or type(bound.constant) is int and bound.constant >= 0
+                                or self.symbolic_count(state, bound) is not None)
+                        or any(self.source_type(operand) not in ('usize', 'u64') for operand in operands)):
+                    continue
+                above = {('cmp_lt', 1): True, ('cmp_gte', 1): False, ('cmp_gt', 0): True, ('cmp_lte', 0): False}.get((tag, subject))
+                if above is not None:
+                    return Value(constant=CountOrder(count, above))
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, NullPointer) for c in constants):
             return Value(constant=tag == 'cmp_eq')
         if tag in ('cmp_eq', 'cmp_neq') and len(constants) == 2 and all(isinstance(c, ErrorName) for c in constants):
@@ -1133,7 +1160,7 @@ class Checker:
     def symbolic_count(self, state: State, value: Value) -> ObservedByteCount | None:
         count = value.constant
         if (isinstance(count, ObservedByteCount) and not value.poison and value.initialization == 'definite'
-                and not value.tokens and not value.fields and state.kind.get(count.region) == 'byte-count'
+                and not value.tokens and not value.fields and state.kind.get(count.region) in COUNT_KINDS
                 and not count.region.endswith(SUMMARY)):
             return count
         return None
@@ -2230,7 +2257,7 @@ class Checker:
         if type(size) is int and size == 0:
             call.failure = None
             return call.done(Value(length='zero'))
-        observed = (element.child == 'u8' and isinstance(size, ObservedByteCount) and state.kind.get(size.region) == 'byte-count'
+        observed = (element.child == 'u8' and isinstance(size, ObservedByteCount) and state.kind.get(size.region) in COUNT_KINDS
                     and not size.region.endswith(SUMMARY) and node.operands and len(node.operands) == 3
                     and self.source_type(node.operands[2]) == 'usize' and not args[1].tokens and not args[1].fields)
         if not observed and (type(size) is not int or size < 0):
@@ -2703,7 +2730,7 @@ class Checker:
         length = value.constant if not value.poison and value.initialization == 'definite' and not value.tokens and not value.fields else None
         if type(length) is int and length > 0:
             return length
-        if isinstance(length, ObservedByteCount) and state.kind.get(length.region) == 'byte-count' and not length.region.endswith(SUMMARY):
+        if isinstance(length, ObservedByteCount) and state.kind.get(length.region) in COUNT_KINDS and not length.region.endswith(SUMMARY):
             return length
         return None
 
@@ -2748,7 +2775,7 @@ class Checker:
         length = memory.length
         recorded = state.allocation_lengths.get(token.region)
         if (recorded is None or length != recorded
-                or isinstance(length, ObservedByteCount) and (state.kind.get(length.region) != 'byte-count' or length.region.endswith(SUMMARY))):
+                or isinstance(length, ObservedByteCount) and (state.kind.get(length.region) not in COUNT_KINDS or length.region.endswith(SUMMARY))):
             self.unknown('free-extent')
             return ''
         return token.region
@@ -2994,6 +3021,9 @@ class Checker:
         zero_count = None
         if conditional and truth is None and isinstance(known.constant, CountTest) and not known.poison:
             zero_count = known.constant.count, 0 if known.constant.zero_when else 1
+        positive = None
+        if conditional and truth is None and isinstance(known.constant, CountOrder) and not known.poison:
+            positive = known.constant.count, 0 if known.constant.above_when else 1
         for index in indices:
             if conditional and truth is not None and (index == 0) != truth:
                 continue
@@ -3002,6 +3032,8 @@ class Checker:
             seed.result = Value()
             if zero_count is not None and index == zero_count[1]:
                 substitute_count(seed, zero_count[0], 0)
+            if positive is not None and index == positive[1] and seed.kind.get(positive[0].region) in COUNT_KINDS:
+                seed.kind[positive[0].region] = 'positive-count'
             if self.inference is not None and seed.trace is not None:
                 self.inference.on_branch(seed, ref if conditional and truth is None else None, index == 0)
             if conditional and ref and truth is None:
@@ -3548,6 +3580,8 @@ class Checker:
                             and target.initialization == 'definite' and self.source_type(callee) == target.constant.pointer_type):
                         name = target.constant.target
                 args = [self.value(state, operand) for operand in node.operands[1:]]
+                if self.accelerating:
+                    self.name_counts(state, node, args, frame)
             else:
                 name = None
                 end = text.rfind("')>, [")
@@ -3628,11 +3662,15 @@ class Checker:
                         exits.append(output)
                 widen_loop(head + backedges)
                 return self.join(head + exits + backedges, 'loop:' + frame + ':' + node.number)
+            site = 'loop:' + frame + ':' + node.number
+            if self.accelerates(node, site):
+                accelerated = self.accelerated_loop(state, node, frame, baseline, site)
+                if accelerated is not None:
+                    return accelerated
             head = [clone_state(state)]
             previous = None
             exits = []
-            site = 'loop:' + frame + ':' + node.number
-            for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
+            for iteration in range(LOOP_ITERATIONS if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
                 for head_state in head:
@@ -4089,6 +4127,97 @@ class Checker:
             return Value(poison=True)
         return value
 
+    def name_counts(self, state: State, node: Instruction, args: list[Value], frame: str):
+        """Names each unknown `usize` argument with a fresh symbolic count and binds the caller's SSA value to it.
+        An SSA value is defined once, so every later use of that reference sees the same integer as the callee."""
+        for index, operand in enumerate(node.operands[1:]):
+            ref = operand_ref(operand)
+            if ref is None or not empty(args[index]) or self.source_type(operand) != 'usize':
+                continue
+            region = fresh(state, 'byte-count:' + frame + ':' + node.number + ':' + str(index))
+            state.kind[region] = 'byte-count'
+            args[index] = Value(constant=ObservedByteCount(region))
+            state.env[ref] = args[index]
+
+    def accelerates(self, node: Instruction, site: str) -> bool:
+        """Whether a loop runs the relational fixed point first: its body calls a function, so each exact iteration
+        interprets the callee again and multiplies the alternatives its exits produce."""
+        return (self.engine is None and self.inference is None and site not in self.exact_loops
+                and calls_function(node.arms[0]))
+
+    def findings(self) -> Findings:
+        return Findings(set(self.unproven), set(self.violations), set(self.contracts), set(self.contract_instances),
+                        set(self.reached_instances), set(self.interpreted_instances), set(self.missing), set(self.unresolved),
+                        set(self.requirements), set(self.discharged), set(self.merges),
+                        [(clone_state(exit_state), value) for exit_state, value in self.exit_stack[-1]])
+
+    def restore(self, saved: Findings):
+        (self.unproven, self.violations, self.contracts, self.contract_instances, self.reached_instances,
+         self.interpreted_instances, self.missing, self.unresolved, self.requirements, self.discharged, self.merges,
+         self.exit_stack[-1]) = (
+            getattr(saved, field.name) for field in dataclasses.fields(saved))
+
+    def accelerated_loop(self, state: State, node: Instruction, frame: str, baseline: int, site: str) -> list[State] | None:
+        saved = self.findings()
+        self.accelerating.append(site)
+        try:
+            exits = self.relational_fixed_point(state, node, frame, baseline, site)
+        finally:
+            self.accelerating.pop()
+        if (exits is not None and self.unproven == saved.unproven and self.violations == saved.violations
+                and self.missing == saved.missing and self.unresolved == saved.unresolved):
+            self.accelerated.add(site)
+            return exits
+        self.restore(saved)
+        return None
+
+    def relational_fixed_point(self, state: State, node: Instruction, frame: str, baseline: int, site: str) -> list[State] | None:
+        head = [clone_state(state)]
+        previous = None
+        exits: list[State] = []
+        for iteration in range(LOOP_ITERATIONS):
+            produced = []
+            self.iterations += 1
+            for head_state in head:
+                body_state = clone_state(head_state)
+                body_state.flow = ''
+                produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+            backedges = []
+            for output in produced:
+                if output.flow == 'repeat':
+                    output.flow = ''
+                    backedges.append(output)
+                    continue
+                if output.flow == 'br:' + node.number:
+                    output.flow = ''
+                self.normalize(output)
+                collect_loop_garbage(output)
+                exits.append(output)
+            exits = self.join(exits, site + ':exit')
+            if not backedges:
+                return exits
+            if iteration == 0 and len(produced) == len(backedges) == 1:
+                head = backedges
+                continue
+            candidates = head + backedges
+            for candidate in candidates:
+                collect_loop_garbage(candidate)
+                canonicalize_storage(candidate)
+            widen_relational(candidates, site)
+            self.normalize_alternatives(backedges)
+            for candidate in backedges:
+                collect_loop_garbage(candidate)
+            share_generations(backedges)
+            for candidate in backedges:
+                candidate.merges = candidate.merges | {WIDENED + site}
+            head = self.select(backedges, site)
+            signature = (frozenset(state_signature(candidate) for candidate in head),
+                         frozenset(state_signature(candidate) for candidate in exits))
+            if signature == previous:
+                return exits
+            previous = signature
+        return None
+
     def bound_returns(self, frame: str):
         by_exit = {}
         for state, value in self.exit_stack[-1]:
@@ -4103,11 +4232,23 @@ class Checker:
         if len(states) <= 1:
             self.peak_alternatives = max(self.peak_alternatives, len(states))
             return states
+        if self.accelerating:
+            for state in states:
+                collect_loop_garbage(state)
+            share_generations(states)
         unique = self.distinct(states)
         if len(unique) > self.alternatives:
             discard_unreferenced_rows(states)
             unique = self.distinct(states)
         ordered = subsume_zero_instances(list(unique.values()))
+        if self.accelerating and len(ordered) > self.alternatives:
+            for state in ordered:
+                canonicalize_storage(state)
+            widen_relational(ordered, site)
+            for state in ordered:
+                collect_loop_garbage(state)
+                state.merges = state.merges | {WIDENED + self.accelerating[-1]}
+            ordered = subsume_zero_instances(list(self.distinct(ordered).values()))
         self.peak_alternatives = max(self.peak_alternatives, len(ordered))
         if len(ordered) <= self.alternatives:
             return ordered
@@ -4129,6 +4270,22 @@ class Checker:
         return unique
 
     def check(self, name: str) -> CheckResult:
+        """Checks a root. Only an accepted root keeps the result of its accelerated loops: widening forgets trip counts,
+        so a finding after or inside a widened loop may be one that exact iteration never reaches. Any other verdict
+        checks the root again with those loops iterated exactly, and the visits of every attempt count against one
+        budget."""
+        self.exact_loops = set()
+        spent = 0
+        while True:
+            self.accelerated = set()
+            result = self.check_root(name, spent)
+            retry = self.accelerated - self.exact_loops
+            if result['verdict'] == 'accepted' or not retry:
+                return result
+            self.exact_loops |= retry
+            spent = self.visits
+
+    def check_root(self, name: str, spent: int) -> CheckResult:
         self.unproven.clear()
         self.violations.clear()
         self.contracts.clear()
@@ -4139,7 +4296,7 @@ class Checker:
         self.unresolved.clear()
         self.requirements.clear()
         self.discharged.clear()
-        self.visits = 0
+        self.visits = spent
         self.peak_alternatives = 0
         self.merges = set()
         self.iterations = 0
@@ -4250,6 +4407,24 @@ ALLOCATOR_INTERFACE = 'allocator-interface'
 MANY: Literal['many'] = 'many'
 CURRENT = 2
 POINTER_BYTES = 8
+LOOP_ITERATIONS = 32
+WIDENED = 'widened:'
+
+
+@dataclasses.dataclass
+class Findings:
+    unproven: set[str]
+    violations: set[tuple[str, Location, Location, Location]]
+    contracts: set[str]
+    contract_instances: set[str]
+    reached_instances: set[str]
+    interpreted_instances: set[str]
+    missing: set[str]
+    unresolved: set[tuple[str, Location, str]]
+    requirements: set[Requirement]
+    discharged: set[str]
+    merges: set[str]
+    exits: list[tuple[State, Value]]
 
 
 def widen_max(left: Count, right: Count) -> Count:
@@ -4290,6 +4465,365 @@ def widen_loop(states: list[State]):
             for state in states:
                 if place in state.memory:
                     state.memory[place] = Value()
+
+
+type ScalarSlot = tuple[object, ...]
+ABSENT = object()
+
+
+def scalar_slots(state: State) -> tuple[dict[ScalarSlot, Value | int | ObservedByteCount | str], dict[ScalarSlot, str]]:
+    """The scalar facts of a state's memory, each under a key that names it in every state: an integer, boolean or
+    tag held by a cell or by a field of a cell, a slice length, and the recorded byte length of each heap allocation.
+    An allocation's length is recorded under each memory cell that holds a pointer to its base, so the storage a list
+    owns has one key whichever object the storage is, and otherwise under its region name. When the groups of a
+    widening give one allocation several symbols, the last one stands and the equalities of the others are dropped.
+    Returns the facts and the allocation each allocation-length key stands for."""
+    facts: dict[ScalarSlot, Value | int | ObservedByteCount | str] = {}
+    pointers: dict[str, list[ScalarSlot]] = {}
+
+    def visit(value: Value, key: ScalarSlot):
+        if (not value.tokens and not value.fields and not value.poison and value.length == 'unknown'
+                and value.initialization == 'definite' and value.exit_kind == 'normal' and value.array is None):
+            facts[('value', *key)] = value
+            return
+        if value.length != 'unknown' and not value.poison and value.initialization == 'definite':
+            facts[('length', *key)] = value.length
+        if len({(token.region, token.path) for token in value.tokens}) == 1 and not value.poison and value.initialization == 'definite' and not value.fields:
+            token = min(value.tokens, key=token_key)
+            if not token.path and state.kind.get(token.region) == 'heap' and not token.region.endswith(SUMMARY):
+                pointers.setdefault(token.region, []).append(('allocation', *key))
+        for index, field in enumerate(value.fields):
+            visit(field, (*key, index))
+    for place in sorted(state.memory, key=anchor_order):
+        visit(state.memory[place], place_key(place))
+    owners: dict[ScalarSlot, str] = {}
+    for region, length in state.allocation_lengths.items():
+        for key in pointers.get(region, [('allocation', region)]):
+            facts[key] = length
+            owners[key] = region
+    return facts, owners
+
+
+def widening_symbol(site: str, members: list[ScalarSlot]) -> str:
+    digest = hashlib.sha256(repr(sorted(members, key=repr)).encode()).hexdigest()[:16]
+    return 'byte-count:widened:' + site + ':' + digest
+
+
+def widen_relational(states: list[State], site: str):
+    """Widens the scalar facts that change between the joined states, keeping the equalities that hold in each.
+
+    Facts are matched across states by key (see `scalar_slots`). Keys whose facts are equal in every state that
+    has them form a group. A group whose facts differ between states, whose facts are all integers or symbolic
+    counts, and which has at least two keys takes one fresh symbolic count in every state, so a capacity field and
+    the recorded length of the storage it describes stay equal. Any other group that changes becomes unknown."""
+    for state in states:
+        state.word_contents.clear()
+        if state.trace is not None:
+            state.trace = state.trace.collapse()
+    widen_lists(states)
+    widen_borrows(states)
+    widen_elements(states)
+    slots = [scalar_slots(state) for state in states]
+    keys = sorted({key for facts, _ in slots for key in facts}, key=repr)
+    cache: CanonicalCache = {}
+
+    def fact_key(fact):
+        if isinstance(fact, Value):
+            if type(fact.constant) is int or isinstance(fact.constant, ObservedByteCount):
+                return ('fact', type(fact.constant).__name__, fact.constant)
+            return ('value', canonical(fact, cache))
+        if fact == 'zero':
+            return ('fact', 'int', 0)
+        return ('fact', type(fact).__name__, fact)
+    groups: dict[tuple, list[ScalarSlot]] = {}
+    for key in keys:
+        row = tuple(fact_key(facts[key]) if key in facts else ABSENT for facts, _ in slots)
+        groups.setdefault(row, []).append(key)
+    for row, members in groups.items():
+        present = {fact for fact in row if fact is not ABSENT}
+        if len(present) < 2 or sum(fact is not ABSENT for fact in row) < 2:
+            continue
+        symbolic = len(members) >= 2 and all(counted(fact) for fact in present)
+        replacement = ObservedByteCount(widening_symbol(site, members)) if symbolic else None
+        positive = symbolic and all(positive_fact(state, facts[members[0]]) for (facts, _), state in zip(slots, states, strict=True)
+                                    if members[0] in facts)
+        for (facts, owners), state in zip(slots, states, strict=True):
+            if replacement is not None and any(key in facts for key in members):
+                state.kind[replacement.region] = 'positive-count' if positive else 'byte-count'
+            for key in members:
+                if key in facts:
+                    replace_fact(state, key, owners.get(key), replacement)
+    widen_heap_contents(states)
+    contents = {key for state in states for key in state.byte_contents}
+    for key in contents:
+        if len({state.byte_contents.get(key) for state in states if key in state.byte_contents}) > 1:
+            for state in states:
+                state.byte_contents.pop(key, None)
+
+
+def widen_heap_contents(states: list[State]):
+    """Joins each heap cell that holds no pointer and that the joined states disagree on: every state that has the
+    cell takes the union of their values, which includes its own."""
+    cache: CanonicalCache = {}
+    places = {place for state in states for place in state.memory if state.kind.get(place[0]) == 'heap'}
+    for place in places:
+        present = [state.memory[place] for state in states if place in state.memory]
+        if (len(present) < 2 or any(nested.tokens for value in present for nested in nested_values(value))
+                or len({canonical(value, cache) for value in present}) == 1):
+            continue
+        joined = union(present)
+        for state in states:
+            if place in state.memory:
+                state.memory[place] = joined
+
+
+def widen_borrows(states: list[State]):
+    """Gives each pointer a cell holds, in every joined state, the first borrow site the joined states record for it
+    there, so states that differ only in which call borrowed a pointer agree. A borrow site only names the location
+    a report cites; the set of objects a pointer reaches, and so every finding, does not change."""
+    def borrows(values: list[Value]) -> dict[tuple, set]:
+        found: dict[tuple, set] = {}
+        for value in values:
+            for token in value.tokens:
+                found.setdefault((token.region, token.path, token.identity), set()).add(token.borrow)
+        return found
+
+    def rewrite(value: Value, peers: list[Value]) -> Value:
+        found = borrows(peers)
+        tokens = frozenset(Token(token.region, token.path, min(found[(token.region, token.path, token.identity)], key=repr), token.identity)
+                           for token in value.tokens)
+        fields = value.fields
+        if fields and all(len(peer.fields) == len(fields) for peer in peers):
+            fields = tuple(rewrite(field, [peer.fields[index] for peer in peers]) for index, field in enumerate(fields))
+        if tokens == value.tokens and fields == value.fields:
+            return value
+        return dataclasses.replace(value, tokens=tokens, fields=fields)
+    places = {place for state in states for place in state.memory}
+    for place in places:
+        peers = [state.memory[place] for state in states if place in state.memory]
+        if len(peers) < 2:
+            continue
+        for state in states:
+            if place in state.memory:
+                state.memory[place] = rewrite(state.memory[place], peers)
+
+
+def widen_elements(states: list[State]):
+    """Folds the cells of individual elements of a heap object into the cell for any element of it when the joined
+    states disagree on them. A load of an element then reads the union of what any of them held, which includes
+    what that element held."""
+    regions = {region for state in states for region, _ in state.memory if state.kind.get(region) == 'heap'}
+    for region in regions:
+        def elements(state: State) -> dict[Path, Value]:
+            return {path: value for (cell, path), value in state.memory.items()
+                    if cell == region and path and path[0][0] == 'elem' and path[0][1] != '?'}
+        cache: CanonicalCache = {}
+        views = [{path: canonical(value, cache) for path, value in elements(state).items()} for state in states
+                 if region in state.kind]
+        if len(views) < 2 or all(view == views[0] for view in views):
+            continue
+        for state in states:
+            cells = elements(state)
+            for path, value in cells.items():
+                del state.memory[(region, path)]
+                summary = (region, (('elem', '?'),) + path[1:])
+                state.memory[summary] = union([state.memory[summary], value]) if summary in state.memory else value
+
+
+def positive_fact(state: State, fact: Value | int | ObservedByteCount | str) -> bool:
+    number = fact.constant if isinstance(fact, Value) else fact
+    if type(number) is int:
+        return number >= 1
+    return isinstance(number, ObservedByteCount) and state.kind.get(number.region) == 'positive-count'
+
+
+def counted(fact: tuple) -> bool:
+    return fact[0] == 'fact' and fact[1] in ('int', 'ObservedByteCount')
+
+
+def replace_fact(state: State, key: ScalarSlot, allocation: str | None, replacement: ObservedByteCount | None):
+    kind = key[0]
+    if kind == 'allocation':
+        if allocation is None:
+            return
+        if replacement is None:
+            state.allocation_lengths.pop(allocation, None)
+        else:
+            state.allocation_lengths[allocation] = replacement
+        return
+    region, path = key[1], key[2]
+    place = next((candidate for candidate in state.memory if place_key(candidate) == (region, path)), None)
+    if place is None:
+        return
+
+    def rewrite(value: Value, fields: tuple) -> Value:
+        if fields:
+            index, rest = fields[0], fields[1:]
+            return dataclasses.replace(value, fields=tuple(rewrite(field, rest) if position == index else field
+                                                           for position, field in enumerate(value.fields)))
+        if kind == 'value':
+            return Value() if replacement is None else Value(constant=replacement)
+        return dataclasses.replace(value, length='unknown' if replacement is None else replacement)
+    state.memory[place] = rewrite(state.memory[place], key[3:])
+
+
+def widen_lists(states: list[State]):
+    keys = {key for state in states for key in state.lists}
+    for key in keys:
+        values = {state.lists.get(key) for state in states}
+        if len(values) > 1:
+            for state in states:
+                if key in state.lists:
+                    state.lists[key] = (MANY, MANY)
+
+
+ANCHORED_STORAGE = 'heap:anchored:'
+
+
+def collect_loop_garbage(state: State):
+    """Removes each heap object that is dead, or holds zero bytes, and that nothing outside such objects points to,
+    and each symbolic count that nothing names. No load, store, free or report can reach such an object, so no later
+    transfer changes."""
+    dead = {region for region in state.status if region not in state.uncertain and state.kind.get(region) == 'heap'}
+    dead.update(region for region, length in state.allocation_lengths.items()
+                if type(length) is int and length == 0 and state.kind.get(region) == 'heap' and not region.endswith(SUMMARY))
+    if dead:
+        cells: dict[str, list[Value]] = {}
+        pending = [state.result, *state.env.values(), *(value for frame in state.callers for value in frame.env.values())]
+        for (region, _), value in state.memory.items():
+            if region in dead:
+                cells.setdefault(region, []).append(value)
+            else:
+                pending.append(value)
+        reached = set()
+        protected = set().union(*state.owner.values()) if state.owner else set()
+        protected.update(token.region for token in state.suspended)
+        for key in (*state.lists, *state.maps, *state.list_storage):
+            protected.update(region for region, _ in key)
+        protected.update(state.list_storage.values())
+        for summary in state.maps.values():
+            protected.update(token.region for token in summary.keys)
+            protected.update(summary.tables)
+        protected.update(slot[0] for slot in state.arena_slots.values() if slot is not None)
+        for region in protected & dead:
+            reached.add(region)
+            pending.extend(cells.get(region, ()))
+        while pending:
+            value = pending.pop()
+            for token in value.tokens:
+                if token.region in dead and token.region not in reached:
+                    reached.add(token.region)
+                    pending.extend(cells.get(token.region, ()))
+            if value.origin is not None and value.origin[0] in dead and value.origin[0] not in reached:
+                reached.add(value.origin[0])
+                pending.extend(cells.get(value.origin[0], ()))
+            pending.extend(value.fields)
+        garbage = dead - reached
+        if garbage:
+            for table in (state.kind, state.status, state.owner, state.extent, state.allocation_providers,
+                          state.allocation_lengths, state.word_contents):
+                for region in garbage:
+                    table.pop(region, None)
+            state.uncertain -= garbage
+            state.byte_regions -= garbage
+            state.reviewed_backings -= garbage
+            state.memory = {key: value for key, value in state.memory.items() if key[0] not in garbage}
+            state.byte_contents = {key: value for key, value in state.byte_contents.items() if key[0] not in garbage}
+    collect_exited_stack(state)
+    named = set(named_counts(state))
+    for value in [*state.env.values(), *state.memory.values()]:
+        for nested in nested_values(value):
+            if isinstance(nested.constant, CountTest):
+                named.add(nested.constant.count)
+    for region in [region for region, kind in state.kind.items() if kind in COUNT_KINDS]:
+        if ObservedByteCount(region) not in named:
+            del state.kind[region]
+
+
+def collect_exited_stack(state: State):
+    """Removes the stack slots that hold no memory and that no pointer reaches: slots of frames that have returned.
+    A value loaded from such a slot keeps no origin, because no later instruction can address the slot again."""
+    referenced = {region for region, _ in state.memory}
+    values = [state.result, *state.env.values(), *state.memory.values(),
+              *(value for frame in state.callers for value in frame.env.values())]
+    while values:
+        value = values.pop()
+        referenced.update(token.region for token in value.tokens)
+        values.extend(value.fields)
+    referenced.update(token.region for token in state.suspended)
+    referenced.update(slot[0] for slot in state.arena_slots.values() if slot is not None)
+    for owners in state.owner.values():
+        referenced.update(owners)
+    exited = {region for region, kind in state.kind.items() if kind == 'stack' and region not in referenced}
+    if not exited:
+        return
+    for table in (state.kind, state.status, state.owner, state.extent, state.allocation_lengths,
+                  state.allocation_providers, state.word_contents):
+        for region in exited:
+            table.pop(region, None)
+    state.reviewed_backings -= exited
+    state.byte_regions -= exited
+    state.uncertain -= exited
+    state.memory = {key: strip_regions(value, exited) for key, value in state.memory.items()}
+    state.env = {key: strip_regions(value, exited) for key, value in state.env.items()}
+    state.callers = [Frame({key: strip_regions(value, exited) for key, value in frame.env.items()}, dict(frame.assumptions))
+                     for frame in state.callers]
+    state.result = strip_regions(state.result, exited)
+
+
+CALL_TAGS = frozenset(('call', 'call_never_tail', 'call_always_tail', 'call_never_inline'))
+
+
+def calls_function(body: list[Instruction]) -> bool:
+    return any(node.tag in CALL_TAGS or any(calls_function(arm) for arm in node.arms) for node in body)
+
+
+def anchor_order(place: tuple[str, Path]) -> tuple[int, PlaceKey]:
+    """Orders cells outermost frame first: a stack slot of a callee names its frame below its caller's."""
+    return place[0].count('/'), place_key(place)
+
+
+def canonicalize_storage(state: State):
+    """Renames each heap object that memory outside the heap points to only at its base, after the outermost cell
+    that points to it: the storage a list owns then has one name whichever call allocated it. The renaming is consistent within the
+    state and the new name is one no allocation site produces, so the state describes the same executions."""
+    anchors: dict[str, list[PlaceKey]] = {}
+    for place, value in state.memory.items():
+        if state.kind.get(place[0]) == 'heap':
+            continue
+        for nested in nested_values(value):
+            for token in nested.tokens:
+                if state.kind.get(token.region) == 'heap':
+                    anchors.setdefault(token.region, []).append(anchor_order(place) if not token.path else None)
+    chosen: dict[str, str] = {}
+    for region, places in anchors.items():
+        if None in places or region.endswith(SUMMARY):
+            continue
+        depth, (cell, path) = min(places)
+        anchor = (re.sub(r'#\d+$', '', cell), path)
+        chosen[region] = ANCHORED_STORAGE + hashlib.sha256(repr(anchor).encode()).hexdigest()[:16] + '#1'
+    names = list(chosen.values())
+    chosen = {region: name for region, name in chosen.items() if region != name and names.count(name) == 1}
+    lengths = {region: state.allocation_lengths.get(region) for region in chosen}
+    for region in chosen:
+        rename_state(state, region, region + ':moving')
+    for region, name in chosen.items():
+        target = region if name in state.kind else name
+        rename_state(state, region + ':moving', target)
+        if lengths[region] is not None:
+            state.allocation_lengths[target] = lengths[region]
+
+
+def share_generations(states: list[State]):
+    """Gives each alternative that holds no object of an allocation site the latest counter of that site. Such a
+    counter only names the objects the site allocates later, so alternatives that differ only there describe the
+    same executions."""
+    sites = {site for state in states for site in state.generation}
+    for site in sites:
+        latest = max(state.generation.get(site, 0) for state in states)
+        for state in states:
+            if not generations(state, site):
+                state.generation[site] = latest
 
 
 def heap_site(kind: str, key: frozenset[tuple[str, tuple[tuple[str, int | str], ...]]]) -> str:
@@ -4689,6 +5223,9 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
             exact = memory.get((region, path))
             concrete = all(index != '?' for _, index in path)
             if concrete and exact is not None and exact.initialization == 'definite':
+                known = [value for value in cells if not empty(value)]
+                if len(known) < len(cells) and not exact.poison and all(not value.poison for value in known):
+                    found = dataclasses.replace(union(known), constant=None)
                 return dataclasses.replace(found, initialization='definite')
             if any(value.initialization == 'partial' for value in cells):
                 found.poison = True
@@ -4727,9 +5264,37 @@ def covering_content(memory: Memory, region: str, path: Path) -> Value:
     return Value()
 
 
+def slice_descriptor(value: Value | None) -> bool:
+    """A stored slice: a pointer and a length with no field breakdown, which a store to its `ptr` or `len`
+    component replaces exactly."""
+    return (value is not None and not value.fields and value.exit_kind == 'normal' and value.array is None
+            and (value.length != 'unknown' or bool(value.tokens))
+            and not isinstance(value.constant, (ActiveUnionField, UnionPayload)))
+
+
+def stored_length(value: Value) -> SliceLength:
+    number = value.constant
+    if value.poison or value.initialization != 'definite' or value.tokens or value.fields:
+        return 'unknown'
+    if type(number) is int and number >= 0:
+        return 'zero' if number == 0 else number
+    if isinstance(number, ObservedByteCount):
+        return number
+    return 'unknown'
+
+
 def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_type: str | None = None):
     for key in [key for key in memory if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path]:
         del memory[key]
+    if path and path[-1] in (('slice', 'ptr'), ('slice', 'len')) and slice_descriptor(memory.get((region, path[:-1]))):
+        old = memory[(region, path[:-1])]
+        if path[-1] == ('slice', 'ptr'):
+            descriptor = Value(value.tokens, poison=value.poison, length=old.length,
+                               initialization='partial' if 'partial' in (value.initialization, old.initialization) else 'definite')
+        else:
+            descriptor = dataclasses.replace(old, length=stored_length(value))
+        write_cell(memory, region, path[:-1], descriptor, store_type=None)
+        return
     store_tree(memory, region, path, value)
     for depth in range(len(path) - 1, -1, -1):
         ancestor = path[:depth]
@@ -5020,7 +5585,11 @@ def merge_into(target: State, other: State):
         elif region in other.kind and (region not in target.allocation_providers or region not in other.allocation_providers
                                        or target.allocation_providers[region] != other.allocation_providers[region]):
             target.allocation_providers[region] = None
+    weaker = {region for region, kind in target.kind.items()
+              if {kind, other.kind.get(region)} == {'positive-count', 'byte-count'}}
     target.kind.update(other.kind)
+    for region in weaker:
+        target.kind[region] = 'byte-count'
     target.owner.update(other.owner)
     target.extent.update(other.extent)
     intersect_facts(target.allocation_lengths, other.allocation_lengths)

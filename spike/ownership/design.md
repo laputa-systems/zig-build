@@ -172,6 +172,10 @@ Values behind pointers expand under the existing node and nesting budgets. Some 
 
 The reference checker treats the new constant forms as unsupported operands until it has transfer rules for them. The operands of a tag that has a transfer rule reach that rule. A structured `loop_switch_br` remains `unsupported:loop_switch_br` because the loop rule walks only its first arm.
 
+#### Version 19 lifetime and borrow facts
+
+The [native version 19 producer](pilot/v2.md) exports two additional instructions. Both readers require version 19, one storage reference and no arms. The reference checker preserves pointer identity through `borrow`, whose result is a pointer. This alone does not enforce strict exclusivity. A `lifetime_end` has result type `void`. It marks stack storage dead at the scope exit and preserves an earlier invalidation. A later use through a surviving pointer reports R1. A fresh allocation in the next loop iteration starts live.
+
 ### 3.2 Stable identities
 
 An instance ID is the lowercase SHA-256 digest of a versioned encoding of the module, source declaration and complete function specialization, including function type and coercion. An unnamed constant pointer carries its original pointer type, the pointed-to value, its current pointer type and byte offset. Literal enum names are length-prefixed. Byte arrays and repeated aggregate elements use the canonical forms from the pinned InternPool. A declaration key uses a root, std or dependency import-alias path, a module-relative file, and a lexical declaration path or a byte offset within the source snapshot. Examples are `std:mem/Allocator.zig::create` and `dep/outer/inner:lib.zig::@377`. Module identity and declaration paths must not depend on raw InternPool indices, thread IDs, scheduling, generated counters or unstable printed names. An anonymous declaration may use its source location within the pinned source snapshot.

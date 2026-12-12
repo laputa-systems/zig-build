@@ -346,6 +346,20 @@ class StructuredTests(unittest.TestCase):
         self.assertEqual(call.arms[0][0].number, '0')
         self.assertEqual(result.lines, [])
 
+    def test_lifetime_markers_require_version_19_and_one_storage_reference(self):
+        storage = dict(NODE, tag='alloc', result_type='*u8', alignment_bytes=1)
+        def read(version: int, instruction: dict):
+            function = dict(FUNC, binding=None, body=[storage, instruction, dict(RET, index=2)])
+            return self.parse([dict(HEADER, version=version), function, FOOTER])
+
+        for tag, result in [('borrow', '*u8'), ('lifetime_end', 'void')]:
+            marker = dict(NODE, index=1, tag=tag, result_type=result, operands=[{'ref': 0}])
+            self.assertEqual(read(19, marker)[FUNCTION_ID][0].body[1].tag, tag)
+            for version, invalid in [(18, marker), (19, dict(marker, result_type='usize')),
+                                     (19, dict(marker, operands=[{'constant': 0, 'type': 'u8'}]))]:
+                with self.subTest(version=version, tag=tag), self.assertRaisesRegex(ValueError, f'invalid {tag} fact'):
+                    read(version, invalid)
+
     def test_version_18_constant_values_are_typed_and_strict(self):
         integer = {'pointer': {'base': {'integer': True}, 'offset': 4096}, 'type': '[*]const u8'}
         bytes_ = {'bytes': 4, 'type': '[3:0]u8'}
@@ -566,7 +580,7 @@ class StructuredTests(unittest.TestCase):
             [dict(HEADER, version=1), FUNC, FOOTER],
             [dict(HEADER, version=2), FUNC, FOOTER],
             [dict(HEADER, version=3), FUNC, FOOTER],
-            [dict(HEADER, version=19), FUNC, FOOTER],
+            [dict(HEADER, version=20), FUNC, FOOTER],
             [{k: v for k, v in HEADER.items() if k != 'compiler_build_id'}, FUNC, FOOTER],
             [dict(HEADER, inputs_sha256='not a hash'), FUNC, FOOTER],
             [dict(HEADER, strip=0), FUNC, FOOTER],

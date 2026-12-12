@@ -8,7 +8,7 @@ from structured import FIELD_TAGS, OPERAND_ARITY, TYPE_PREFIX_TAGS
 type Json = None | bool | int | float | str | list['Json'] | dict[str, 'Json']
 type Path = tuple[str | int, ...]
 
-VERSIONS = range(4, 19)
+VERSIONS = range(4, 20)
 FUNCTION_A = hashlib.sha256(b'function a').hexdigest()
 FUNCTION_B = hashlib.sha256(b'function b').hexdigest()
 FUNCTION_C = hashlib.sha256(b'function c').hexdigest()
@@ -17,7 +17,7 @@ DECLARATION = hashlib.sha256(b'declaration').hexdigest()
 SOURCE = hashlib.sha256(b'source').hexdigest()
 
 RETYPES: list[Json] = [None, True, 0, -1, 1.5, 2 ** 64, '', 'x', [None], {'x': 1}]
-NODE_MUTANT_VERSIONS = (4, 8, 11, 14, 16, 17, 18)
+NODE_MUTANT_VERSIONS = (4, 8, 11, 14, 16, 17, 18, 19)
 TEXT_MUTANT_VERSIONS = (17,)
 STRINGS = [
     '0' * 64, 'A' * 64, 'g' * 64, '0' * 63, 'root:main.zig::main', 'root:main.zig::@12', 'root:main.zig::@0',
@@ -202,6 +202,9 @@ def function_a(version: int) -> dict[str, Json]:
             inst(version, 35, 'set_union_tag', [{'ref': 2}, {'integer': '18446744073709551616', 'type': 'u128'}],
                  result_type='void', gated=(17, 'union_field', {'index': 1, 'type': 'u8'})),
         ]
+    if version >= 19:
+        body += [inst(version, 36, 'borrow', [{'ref': 2}], result_type='*u32', source=span(5, 3)),
+                 inst(version, 37, 'lifetime_end', [{'ref': 2}], result_type='void', source=span(6, 1))]
     body.append(inst(version, 28, 'ret', [{'ref': 0}], result_type='noreturn', source=span(4, 2)))
     record: dict[str, Json] = {'kind': 'func', 'id': FUNCTION_A, 'decl': 'root:main.zig::main', 'file': 'main.zig',
                                'body': body, 'source_digest': SOURCE}
@@ -336,7 +339,7 @@ def nodes_at(record: Json, path: Path) -> list[tuple[str, Json]]:
 def version_mutants() -> Iterator[tuple[str, bytes]]:
     for base_version in VERSIONS:
         lines = [record_line(record) for record in records(base_version)]
-        for version in (3, *VERSIONS, 19):
+        for version in (3, *VERSIONS, 20):
             if version != base_version:
                 relabeled = [record_line({**header(base_version), 'version': version}), *lines[1:]]
                 yield f'v{base_version}/relabel-version:{version}', finish(relabeled)
@@ -433,7 +436,7 @@ def structural_mutants() -> Iterator[tuple[str, bytes]]:
         yield f'v17/aggregate-depth:{depth}', finish([*lines[:3], record_line(record), *lines[4:]])
 
 
-ARITY_VERSIONS = (4, 17, 18)
+ARITY_VERSIONS = (4, 17, 18, 19)
 TAG_FIELDS: dict[str, tuple[int, str, Json]] = {
     'switch_br': (8, 'switch_cases', None), 'bit_cast': (8, 'integer_cast', None), 'bit_cast_safe': (8, 'integer_cast', None),
     **{tag: (10, 'field_origin', None) for tag in FIELD_TAGS},

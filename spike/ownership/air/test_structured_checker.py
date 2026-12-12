@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from checker import UnionPayload, EmptySlicePointer, ObservedByteCount, ActiveUnionField, AllocatorHandle, Checker, CorpusCapability, State, Token, Value, WordRange, aggregate, clone_state, fresh, infer_parameter_return, merge_states, rename_state, structured_contract, union
+from checker import CheckResult
 from contracts import DEBUG_ALLOCATOR_RECEIVER, DEBUG_ALLOCATOR_SOURCE, PAGE_ALLOCATOR_SOURCE, PAGE_TABLE
 from declared_contracts import DECLARED, CallSite, TablePolicy, runtime_signature_parameters, signature_result
 from ordered_effects import infer_ordered_effects
@@ -1172,6 +1173,55 @@ class StructuredCheckerTests(unittest.TestCase):
         full.memory.update({(region, ()): Value(constant=1) for region in full.kind})
         checker.instruction(full, node, 'caller', 1)
         self.assertIn('budget:regions', checker.unproven)
+
+    def check_scoped_local(self, *, after_scope: bool) -> CheckResult:
+        def ref(number: int) -> Operand:
+            return Operand('ref', str(number))
+
+        void = Operand('constant', None, 'void')
+        def node(number: int, tag: str, line: int, operands: tuple[Operand, ...] = (),
+                 result_type: str = 'void', arms: tuple[list[Instruction], ...] = ()) -> Instruction:
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('scope.zig', line, 5))
+        def read(number: int, line: int) -> list[Instruction]:
+            return [node(number, 'load', line, (ref(0),), '*u8'), node(number + 1, 'load', line, (ref(number),), 'u8')]
+        inner = [node(3, 'alloc', 11, result_type='*u8'), node(4, 'store_safe', 11, (ref(3), Operand('constant', 5, 'u8'))),
+                 node(5, 'borrow', 12, (ref(3),), '*u8'), node(6, 'store_safe', 12, (ref(0), ref(5))),
+                 *([] if after_scope else read(7, 13)),
+                 node(9, 'lifetime_end', 14, (ref(3),)), node(10, 'br', 13, (ref(2), void), 'noreturn')]
+        body = [node(0, 'alloc', 9, result_type='**u8'), node(2, 'block', 10, arms=(inner,)),
+                *(read(11, 15) if after_scope else []),
+                node(13, 'lifetime_end', 16, (ref(0),)), node(14, 'ret', 15, (void,), 'noreturn')]
+        root = Function(ROOT_ID, [], body, 'root:scope.zig::main', 'scope.zig')
+        return Checker({ROOT_ID: [root]}, [], lambda _: '').check(ROOT_ID)
+
+    def test_lifetime_end_kills_the_scope_local_for_later_uses(self):
+        valid = self.check_scoped_local(after_scope=False)
+        self.assertEqual((valid['verdict'], valid['unproven']), ('accepted', []))
+        invalid = self.check_scoped_local(after_scope=True)
+        self.assertEqual(invalid['verdict'], 'rejected')
+        [(rule, borrow, invalidated, use)] = invalid['violations']
+        self.assertEqual((rule, borrow[:2], invalidated[:2], use[:2]), ('R1', (11, 5), (14, 5), (15, 5)))
+
+    def test_lifetime_end_of_a_loop_local_spares_the_next_iteration(self):
+        def ref(number: int) -> Operand:
+            return Operand('ref', str(number))
+
+        void = Operand('constant', None, 'void')
+        def node(number: int, tag: str, operands: tuple[Operand, ...] = (),
+                 result_type: str = 'void', arms: tuple[list[Instruction], ...] = ()) -> Instruction:
+            return Instruction(str(number), tag, '', list(arms), operands=tuple(operands), result_type=result_type,
+                               source=SourceLocation('loop.zig', number + 1, 5))
+        iteration = [node(4, 'alloc', result_type='*u8'), node(5, 'store_safe', (ref(4), Operand('constant', 1, 'u8'))),
+                     node(6, 'borrow', (ref(4),), '*u8'), node(7, 'load', (ref(6),), 'u8'),
+                     node(8, 'lifetime_end', (ref(4),)), node(9, 'repeat', (ref(2),), 'noreturn')]
+        loop = node(2, 'loop', arms=([node(10, 'load', (ref(0),), 'bool'),
+                                      node(11, 'cond_br', (ref(10),), 'noreturn', arms=(iteration, [node(12, 'br', (ref(1), void), 'noreturn')]))],),
+                    result_type='noreturn')
+        body = [node(0, 'arg', result_type='*bool'), node(1, 'block', arms=([loop],)), node(13, 'ret', (void,), 'noreturn')]
+        root = Function(ROOT_ID, [], body, 'root:loop.zig::run', 'loop.zig')
+        result = Checker({ROOT_ID: [root]}, [], lambda _: '').check(ROOT_ID)
+        self.assertEqual((result['verdict'], result['violations'], result['unproven']), ('accepted', [], []))
 
     def check_counted_split(self, effects: str) -> dict:
         # for (0..3) |_| { if (flag.*) A else B } over an allocation made before the loop and

@@ -2,7 +2,7 @@ import dataclasses
 import unittest
 from unittest import mock
 
-from checker import Checker, State, Token, Value, integer_bytes, slice_element
+from checker import Checker, State, Token, Value, integer_bytes, rename_state, slice_element
 from declared_contracts import DECLARED, Declaration, Implementation
 from parser import DefinitionBinding, Function, FunctionPointer, FunctionTable, Instruction, IntegerCast, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound, debug_allocator_handle, debug_provider_functions, free_functions, omitted_operand
@@ -221,6 +221,35 @@ class AllocatorInterfaceTests(unittest.TestCase):
             node(7, 'ptr_cast', '*[1]u8', ref(5)), node(8, 'array_to_slice', '[]u8', ref(7)), free(10, 1, 8), ret(11)], length=1)
         self.assert_clean(self.run_root(body))
 
+
+    def test_allocation_forgets_words_reachable_from_the_context(self):
+        root = root_function(handles(self.table))
+        checker = Checker({'root': [root], **self.functions}, [], lambda _: '')
+        field, = [item for item in INTERFACE.fields if item.name == 'alloc']
+        context = Value(frozenset({Token('stack:ctx', (), (1, 1))}))
+        child = Value(frozenset({Token('heap:child', (), (2, 1))}))
+        words = ((('field', 2),), (1, 2, 3, 4))
+        for mode in ('any', 'reviewed-backing'):
+            interface = dataclasses.replace(INTERFACE, implementations=(dataclasses.replace(ROOT_IMPLEMENTATION, context=mode),))
+            state = State(kind={'stack:ctx': 'stack', 'heap:child': 'heap', 'heap:other': 'heap'},
+                          memory={('stack:ctx', ()): child}, reviewed_backings={'stack:ctx'},
+                          word_contents={'heap:child': words, 'heap:other': words})
+            exits = checker.interface_effect(state, node(4, 'call', RESULTS['alloc']), interface, field, self.table,
+                                             [context, Value(constant=8), Value(constant=0), Value()], 'root')
+            self.assertEqual(len(exits), 2)
+            for after, _ in exits:
+                self.assertEqual(after.word_contents, {'heap:other': words} if mode == 'reviewed-backing' else {})
+
+    def test_only_an_injective_region_rename_preserves_words(self):
+        words = ((('field', 2),), (1, 2, 3, 4))
+        state = State(kind={'heap:a#1': 'heap'}, word_contents={'heap:a#1': words})
+        rename_state(state, 'heap:a#1', 'heap:a#2')
+        self.assertEqual(state.word_contents, {'heap:a#2': words})
+        rename_state(state, 'heap:a#2', 'heap:a#0')
+        self.assertFalse(state.word_contents)
+        state = State(kind={'heap:a#1': 'heap', 'heap:a#2': 'heap'}, word_contents={'heap:a#1': words})
+        rename_state(state, 'heap:a#1', 'heap:a#2')
+        self.assertFalse(state.word_contents)
 
     def test_an_implementation_may_change_scalars_reachable_from_its_context(self):
         def returned(call: bool) -> set:

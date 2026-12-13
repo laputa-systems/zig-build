@@ -3,7 +3,7 @@ import unittest
 
 import summary as S
 import summary_infer as I
-from checker import Checker
+from checker import Checker, NullPointer, State, Token, Value
 from parser import Function, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
 from test_structured_checker import create_body, destroy_body
@@ -359,6 +359,68 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual({event[0] for event in report['violations']}, {'R1'})
         assert checker.engine is not None
         self.assertGreaterEqual(checker.engine.applied['read'], 2)
+
+    def test_copy_of_disjoint_array_slices_preserves_scalar_fields(self):
+        def copy(offset: int, *, stale: bool = False, overlap: bool = False, wildcard: bool = False) -> bool:
+            source = 'heap:old'
+            destination = source if overlap else 'heap:new'
+            prefix = (('field', 1),)
+            state = State(kind={source: 'heap', destination: 'heap'})
+            if stale:
+                state.status[source] = (4, 1)
+            for index in range(4):
+                state.memory[source, prefix + (('elem', index), ('field', 0))] = Value(constant=index)
+            if wildcard:
+                state.memory[source, prefix + (('elem', '?'), ('field', 0))] = Value()
+            transfer = inst(12, 'memcpy', (ref(6), ref(11)))
+            root = function('root', arg(0, '*Container'), arg(1, '*Container'), arg(2, 'usize'),
+                            inst(3, 'struct_field_ptr_index_1', (ref(0),), '*[4]Entry'),
+                            inst(4, 'ptr_cast', (ref(3),), '[*]Entry'),
+                            inst(5, 'ptr_add', (ref(4), Operand('constant', 0, 'usize')), '[*]Entry'),
+                            inst(6, 'slice', (ref(5), Operand('constant', 2, 'usize')), '[]Entry'),
+                            inst(7, 'struct_field_ptr_index_1', (ref(1),), '*[4]Entry'),
+                            inst(8, 'ptr_cast', (ref(7),), '[*]Entry'),
+                            inst(9, 'ptr_add', (ref(8), ref(2)), '[*]Entry'),
+                            inst(10, 'slice', (ref(9), Operand('constant', 2, 'usize')), '[]Entry'),
+                            inst(11, 'slice_ptr', (ref(10),), '[*]Entry'), transfer, ret(13))
+            checker = Checker({'root': [root]}, [], lambda _: '')
+            checker.active = ['root']
+            state.env['2'] = Value(constant=offset)
+            dst = Value(frozenset({Token(destination, prefix, (1, 1))}), length=2)
+            src = Value(frozenset({Token(source, prefix + (('elem', '?'),), (2, 1))}), length=2)
+            copied = checker.copy_array_fields(state, transfer, dst, src)
+            if copied:
+                self.assertEqual([state.memory[destination, prefix + (('elem', i), ('field', 0))].constant
+                                  for i in range(2)], [2, 3])
+            return copied
+
+        self.assertTrue(copy(2))
+        self.assertFalse(copy(3))
+        self.assertFalse(copy(2, stale=True))
+        self.assertFalse(copy(2, overlap=True))
+        self.assertFalse(copy(2, wildcard=True))
+
+    def test_recursive_heap_walk_follows_children_and_stops_on_cycles(self):
+        visit = function('visit', arg(0, '*Node'), inst(1, 'load', (ref(0),), '?*Node'),
+                         inst(2, 'is_non_null', (ref(1),), 'bool'),
+                         inst(3, 'cond_br', (ref(2),), 'noreturn', ([
+                             inst(4, 'optional_payload', (ref(1),), '*Node'),
+                             inst(5, 'call', call('visit', ref(4))), ret(6)], [ret(7)])))
+        root = function('root', arg(0, '*Node'), inst(1, 'call', call('visit', ref(0))), ret(2))
+
+        def walk(cycle: bool) -> Checker:
+            checker = Checker({'root': [root], 'visit': [visit]}, [], lambda _: '')
+            checker.active = ['root']
+            first = Value(frozenset({Token('heap:a', (), (1, 1))}))
+            second = Value(frozenset({Token('heap:b', (), (2, 1))}))
+            state = State(kind={'heap:a': 'heap', 'heap:b': 'heap'})
+            state.memory['heap:a', ()] = second
+            state.memory['heap:b', ()] = first if cycle else Value(constant=NullPointer('?*Node'))
+            checker.function(root, state, [first], 'root')
+            return checker
+
+        self.assertFalse(walk(False).unproven)
+        self.assertIn('recursive-summary', walk(True).unproven)
 
     def test_a_known_slice_length_falls_back(self):
         size = function('size', arg(0, '[]u8'), inst(1, 'slice_len', (ref(0),), 'usize'), ret(2, ref(1)))

@@ -822,6 +822,7 @@ class Checker:
         self.discharged: set[str] = set()
         self.visits = 0
         self.active: list[str] = []
+        self.heap_arguments: list[frozenset[str]] = []
         self.call_sites: list[Instruction] = []
         self.exit_stack: list[list[tuple[State, Value]]] = []
         self.peak_alternatives = 0
@@ -1763,6 +1764,84 @@ class Checker:
             region, field, words = update
             state.word_contents[region] = field, words
 
+    def array_copy_range(self, state: State, node: Instruction, index: int, value: Value) -> tuple[Token, int, str] | None:
+        if (not self.active or len(value.tokens) != 1 or value.poison or value.initialization != 'definite'
+                or type(value.length) is not int or not 0 < value.length <= REGION_LIMIT):
+            return None
+        token, = value.tokens
+        if (token.region.endswith(SUMMARY) or state.kind.get(token.region) != 'heap'
+                or token.region in state.status or token.region in state.uncertain):
+            return None
+        body = self.dispatch.body(self.active[-1])
+        span = body.source(node, index)
+        if span and span.tag == 'slice_ptr':
+            span = body.source(span)
+        if not span or span.tag != 'slice':
+            return None
+        offset = body.source(span)
+        if not offset or offset.tag != 'ptr_add' or not offset.operands or len(offset.operands) != 2:
+            return None
+        cast = body.source(offset)
+        if not cast or cast.tag != 'ptr_cast':
+            return None
+        field = body.source(cast)
+        if not field or (slot := field_index(field)) is None:
+            return None
+        array = array_pointer_type(field.result_type)
+        if (not array or span.result_type != '[]' + array[1] or cast.result_type != '[*]' + array[1]
+                or offset.result_type != cast.result_type or self.source_type(offset.operands[1]) != 'usize'):
+            return None
+        argument = offset.operands[1]
+        if argument.kind == 'constant':
+            start = argument.value
+        elif argument.kind == 'ref' and isinstance(argument.value, str):
+            number = state.env.get(argument.value)
+            if (number is None or number.poison or number.initialization != 'definite' or number.tokens or number.fields):
+                return None
+            start = number.constant
+        else:
+            return None
+        if type(start) is not int or start < 0 or start + value.length > array[0]:
+            return None
+        path: Path = (('field', slot),)
+        if token.path != (path + (('elem', '?'),) if start else path):
+            return None
+        return dataclasses.replace(token, path=path), start, array[1]
+
+    def copy_array_fields(self, state: State, node: Instruction, destination: Value, source: Value) -> bool:
+        if (node.tag != 'memcpy' or not node.operands or len(node.operands) != 2 or state.trace is not None
+                or destination.length != source.length or type(source.length) is not int):
+            return False
+        target = self.array_copy_range(state, node, 0, destination)
+        origin = self.array_copy_range(state, node, 1, source)
+        if target is None or origin is None:
+            return False
+        dst, first, child = target
+        src, start, source_child = origin
+        if child != source_child or dst.region == src.region:
+            return False
+        cells: dict[Path, Value] = {}
+        for (region, path), value in state.memory.items():
+            if region == dst.region and path[:1] == dst.path:
+                return False
+            if region != src.region or path[:1] != src.path:
+                continue
+            if len(path) != 3 or path[1][0] != 'elem' or path[2][0] != 'field':
+                return False
+            index = path[1][1]
+            if not isinstance(index, int):
+                return False
+            if start <= index < start + source.length:
+                if (value.poison or value.tokens or value.fields or value.initialization != 'definite'
+                        or type(value.constant) is not int):
+                    return False
+                cells[dst.path + (('elem', first + index - start), path[2])] = value
+        if len({path[1] for path in cells}) != source.length:
+            return False
+        for path, value in cells.items():
+            write_cell(state.memory, dst.region, path, dataclasses.replace(value, origin=None))
+        return True
+
     def invalidate_raw_storage(self, state: State, destination: Value):
         regions = {token.region for token in destination.tokens}
         slots = []
@@ -2492,9 +2571,6 @@ class Checker:
             self.missing.add(name)
             self.unknown('missing-effect')
             return done(Value(poison=True))
-        if name in self.active:
-            self.unknown('recursive-summary')
-            return done(Value(poison=True))
         if node.operands is not None:
             parameters = [arg for arg in callee.body if arg.tag == 'arg']
             if parameters and parameters[0].parameter_index is not None:
@@ -2506,6 +2582,17 @@ class Checker:
             elif parameters and len(parameters) != len(args):
                 self.unknown('call-argument-position')
                 return done(Value(poison=True))
+        heap_arguments = frozenset(token.region for arg in args if len(arg.tokens) == 1 and not arg.poison
+                                   and arg.initialization == 'definite' for token in arg.tokens
+                                   if state.kind.get(token.region) == 'heap' and not token.region.endswith(SUMMARY)
+                                   and token.region not in state.status and token.region not in state.uncertain)
+        if name in self.active:
+            depth = self.active.count(name)
+            if (self.inference is not None or node.operands is None or depth >= 8 or self.active[-1] != name
+                    or len(self.heap_arguments) < depth or not all(self.heap_arguments[-depth:])
+                    or not heap_arguments.difference(*self.heap_arguments[-depth:])):
+                self.unknown('recursive-summary')
+                return done(Value(poison=True))
         if self.engine is not None:
             applied = self.engine.apply(state, node, args, name, frame)
             if applied is not None:
@@ -2516,10 +2603,12 @@ class Checker:
         state.env = {}
         state.assumptions = {}
         self.active.append(name)
+        self.heap_arguments.append(heap_arguments)
         self.call_sites.append(node)
         self.discharged.add(name)
         normal, errors = self.function(self.functions[name][0], state, args, frame_id)
         self.call_sites.pop()
+        self.heap_arguments.pop()
         self.active.pop()
         is_fallible = error_union_call(node)
         outcomes = [(self.resume(exit_state, before_loc),
@@ -2675,14 +2764,16 @@ class Checker:
     def interface_effect(self, state: State, node: Instruction, interface: Interface, field: InterfaceField,
                          table: FunctionTable | None, args: list[Value], frame: str) -> list[tuple[State, Value]]:
         self.contracts.add(interface.identity)
-        state.word_contents.clear()
+        declared = self.declared_implementation(interface, table) if table is not None else None
+        if (field.effect != 'allocator-alloc' or declared is None or declared[1].context != 'reviewed-backing'
+                or not args or not self.reviewed_context(state, args[0])):
+            state.word_contents.clear()
         if args:
             forget_context_scalars(state, args[0])
         if table is not None:
             target = table.fields[field.index].target
             self.reached_instances.add(target)
             self.contract_instances.add(target)
-            declared = self.declared_implementation(interface, table)
             if declared is None:
                 self.unknown('unproven-allocation-provider')
                 return [(state, Value(poison=True))]
@@ -3777,8 +3868,9 @@ class Checker:
                         and not all(token.region in state.byte_regions for token in destination.tokens)):
                     self.unknown('memory-copy')
                 covered = (destination.length + POINTER_BYTES - 1) // POINTER_BYTES if isinstance(destination.length, int) else None
-                for token in destination.tokens:
-                    copy_into(state.memory, token, content, covered)
+                if not self.copy_array_fields(state, node, destination, source):
+                    for token in destination.tokens:
+                        copy_into(state.memory, token, content, covered)
                 if destination_span is not None and source_bytes is not None:
                     region, start, _ = destination_span
                     if state.kind[region] == 'heap':
@@ -4553,8 +4645,10 @@ def rename_region(state: State, old: str, new: str):
         state.reviewed_backings.discard(new)
     elif reviewed:
         state.reviewed_backings.add(new)
-    state.word_contents.pop(old, None)
+    words = state.word_contents.pop(old, None)
     state.word_contents.pop(new, None)
+    if words is not None and not existed and not new.endswith(SUMMARY):
+        state.word_contents[new] = words
     if old in state.kind:
         state.kind[new] = state.kind.pop(old)
     state.owner = {(new if region == old else region): frozenset(new if handle == old else handle for handle in handles)
@@ -4820,6 +4914,7 @@ def forget_context_scalars(state: State, context: Value):
         if key[0] in regions:
             state.memory[key] = forget_scalars(stored)
     for region in regions:
+        state.word_contents.pop(region, None)
         forget_written_bytes(state, Value(frozenset({Token(region, (), state.loc)})))
 
 

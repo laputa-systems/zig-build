@@ -18,7 +18,7 @@ jobs:
     outputs:
       producer: ${{ steps.pin.outputs.producer }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
@@ -34,16 +34,16 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
           path: source
-      - uses: ./.github/actions/build
+      - uses: $/.github/actions/build
         with:
           target: aarch64-apple-darwin
           producer_revision: ${{ needs.pin.outputs.producer }}

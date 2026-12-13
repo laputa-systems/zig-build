@@ -187,10 +187,13 @@ class Input:
 class Context:
     kinds: tuple[tuple[int, str], ...] = ()
     constants: tuple[tuple[int, C.AddressAlignment], ...] = ()
+    integers: tuple[tuple[int, int], ...] = ()
 
     def key(self) -> str:
-        return ''.join(f'|{index}={kind}' for index, kind in self.kinds) + ''.join(f'|{index}@{constant.bytes}'
-                                                                                  for index, constant in self.constants)
+        kinds = ''.join(f'|{index}={kind}' for index, kind in self.kinds)
+        alignment = ''.join(f'|{index}@{constant.bytes}' for index, constant in self.constants)
+        integers = ''.join(f'|{index}:{number:x}' for index, number in self.integers)
+        return kinds + alignment + integers
 
 
 class Recorder:
@@ -248,7 +251,8 @@ class Recorder:
                 args.append(K.tainted(value, root, self.consults))
                 self.inputs[root] = Input(root, 'token', text)
             else:
-                args.append(K.tainted(C.Value(), root, self.consults))
+                number = dict(self.context.integers).get(index)
+                args.append(K.tainted(C.Value(constant=number), root, self.consults))
                 self.inputs[root] = Input(root, 'scalar', text)
         return state, args
 

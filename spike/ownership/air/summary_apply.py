@@ -16,6 +16,7 @@ else:
 DEBUG_ALLOCATOR_DECLARATION = 'std:heap/debug_allocator.zig::@14227'
 CONTEXT_DEPTH = 2
 INFERENCE_DEPTH = 8
+INTEGER_CONTEXT_LIMIT = 256
 
 
 class InProgress:
@@ -94,7 +95,10 @@ class Actuals:
         self.pointees = dict(entry.pointees)
         self.context = entry.context
         self.seen_kinds = {self.pointees[index]: kind for index, kind in entry.context.kinds}
-        self.seen_constants = {S.Path(S.Param(index)): constant for index, constant in entry.context.constants}
+        self.seen_constants: dict[S.Path, C.AddressAlignment | int] = {
+            S.Path(S.Param(index)): constant for index, constant in entry.context.constants
+        }
+        self.seen_constants.update({S.Path(S.Param(index)): number for index, number in entry.context.integers})
         self.lazy: dict[tuple[str, C.Path], C.Value] = {}
         if recorder is not None:
             for item in sorted(entry.inputs, key=lambda item: (item.path.depth(), S.path_key(item.path))):
@@ -258,6 +262,7 @@ class Engine:
         self.counts: Counter[str] = Counter()
         self.applied: Counter[str] = Counter()
         self.applied_contexts: set[tuple[str, str]] = set()
+        self.integer_calls: set[tuple[str, I.Context]] = set()
         self.anchor: C.Location | None = None
 
     def entry(self, name: str, context: 'I.Context | None' = None) -> Entry:
@@ -357,11 +362,23 @@ class Engine:
         if not actuals.shaped(entry.inputs):
             return self.fall(state, 'shape')
         context = actuals.specialization()
+        if checker.inference is None:
+            integers = tuple((index, number) for index, argument in enumerate(args)
+                             if 'constant' in actuals.values.get(S.Path(S.Param(index)), ())
+                             and not argument.tokens and type(number := argument.constant) is int)
+            if integers:
+                exact = dataclasses.replace(context, integers=integers)
+                if (name, exact) in self.integer_calls:
+                    context = exact
+                elif len(self.integer_calls) < INTEGER_CONTEXT_LIMIT:
+                    self.integer_calls.add((name, exact))
         if context != entry.context:
             entry = self.entry_for(name, context)
             if isinstance(entry, str):
                 return self.fall(state, entry)
             actuals = Actuals(state, args, entry, checker.inference)
+            if not actuals.shaped(entry.inputs):
+                return self.fall(state, 'shape')
         if entry.growth is not None:
             facts = object.__getattribute__(state, 'kind')
             if isinstance(facts, K.FactDict):

@@ -332,6 +332,34 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual(checker.engine.counts['fallback:sensitivity'], 1)
         self.assertIn(S.Sensitivity('constant', S.Path(S.Param(0))), checker.engine.memo.entries['inc'].summary.sensitivity)
 
+    def test_repeated_integer_calls_keep_specialized_results_separate(self):
+        inc = function('inc', arg(0, 'u8'), inst(1, 'add', (ref(0), Operand('constant', 1, 'u8')), 'u8'), ret(2, ref(1)))
+        calls = [inst(index, 'call', call('inc', Operand('constant', value, 'u8')), 'u8')
+                 for index, value in enumerate((0, 7, 0, 7, 0, 7), 1)]
+        root = function('root', inst(0, 'alloc', (), '*u8'), *calls,
+                        inst(7, 'cmp_eq', (ref(6), Operand('constant', 8, 'u8')), 'bool'),
+                        inst(8, 'cond_br', (ref(7),), 'noreturn', ([ret(9)], [ret(10, ref(0))])))
+        report, checker = self.compare({'root': [root], 'inc': [inc]})
+        self.assertEqual(report['verdict'], 'accepted')
+        assert checker.engine is not None
+        self.assertEqual(checker.engine.applied['inc'], 4)
+        self.assertEqual(len(checker.engine.applied_contexts), 2)
+        self.assertEqual(checker.engine.counts['fallback:sensitivity'], 2)
+
+    def test_specialization_does_not_reuse_a_guard_for_another_integer(self):
+        read = function('read', arg(0, 'u8'), arg(1, '*u8'),
+                        inst(2, 'cmp_eq', (ref(0), Operand('constant', 0, 'u8')), 'bool'),
+                        inst(3, 'cond_br', (ref(2),), 'noreturn',
+                             ([ret(4)], [inst(5, 'load', (ref(1),), 'u8'), ret(6)])))
+        uses = [inst(i, 'call', call('read', Operand('constant', flag, 'u8'), ref(2)))
+                for i, flag in enumerate((0, 0, 0, 1, 1), 5)]
+        root = function('root', arg(0, ALLOCATOR_TYPE), *create(1, 0), destroy(4, 0, 2), *uses, ret(10))
+        report, checker = self.compare({'root': [root], 'read': [read]})
+        self.assertEqual(report['verdict'], 'rejected')
+        self.assertEqual({event[0] for event in report['violations']}, {'R1'})
+        assert checker.engine is not None
+        self.assertGreaterEqual(checker.engine.applied['read'], 2)
+
     def test_a_known_slice_length_falls_back(self):
         size = function('size', arg(0, '[]u8'), inst(1, 'slice_len', (ref(0),), 'usize'), ret(2, ref(1)))
         root = function('root', arg(0, ALLOCATOR_TYPE), arg(1, '[]u8'), *create(2, 0), destroy(5, 0, 3),

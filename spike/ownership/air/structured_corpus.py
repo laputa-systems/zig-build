@@ -70,7 +70,7 @@ def corpus_capability(export_digest: str, kind: str, label: str, modules, review
 
 def implementation_digests() -> tuple[str, str]:
     implementation = hashlib.sha256()
-    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'ordered_effects.py', 'table_dispatch.py', 'parser.py', 'runner.py', 'structured.py', 'structured_corpus.py'):
+    for filename in ('checker.py', 'contracts.py', 'container_bindings.py', 'liveness.py', 'ordered_effects.py', 'parametric_summary.py', 'table_dispatch.py', 'parser.py', 'runner.py', 'structured.py', 'structured_corpus.py'):
         data = Path(__file__).with_name(filename).read_bytes()
         implementation.update(filename.encode() + b'\0' + hashlib.sha256(data).digest())
     return implementation.hexdigest(), contract_set_digest()

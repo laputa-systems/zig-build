@@ -11,6 +11,10 @@ if __package__:
     from .table_dispatch import TableDispatch, field_index
     from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, IndexedUpdate, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_indexed_update, infer_ordered_effects)
+    from .parametric_summary import (PARAM_BUCKET_LIMIT, PARAM_CACHE_LIMIT, ParametricRecorder, ParametricSummary, ReturnSpec,
+                                     SymAgg, SymAggVal, SymArgVal, SymCall, SymConst, SymIter, SymPtr, SymPtrArg, SymRangeLoop,
+                                     _is_expr, record_instruction as param_record_instruction,
+                                     replay_summary as param_replay_summary)
     from .parser import ConstantPointer, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from .structured import TYPE_PREFIX_TAGS
 else:
@@ -20,6 +24,10 @@ else:
     from table_dispatch import TableDispatch, field_index
     from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, IndexedUpdate, LocalSlot, OrderedEffects,
                                   ReadEffect, WriteEffect, array_pointer_type, infer_indexed_update, infer_ordered_effects)
+    from parametric_summary import (PARAM_BUCKET_LIMIT, PARAM_CACHE_LIMIT, ParametricRecorder, ParametricSummary, ReturnSpec,
+                                    SymAgg, SymAggVal, SymArgVal, SymCall, SymConst, SymIter, SymPtr, SymPtrArg, SymRangeLoop,
+                                    _is_expr, record_instruction as param_record_instruction,
+                                    replay_summary as param_replay_summary)
     from parser import ConstantPointer, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from structured import TYPE_PREFIX_TAGS
 
@@ -1031,6 +1039,11 @@ class Checker:
         self.range_recorder: RangeRecorder | None = None
         self.range_applications = 0
         self.range_replayed_steps = 0
+        self.param_caches: dict[tuple[str, tuple], list[ParametricSummary]] = {}
+        self.param_seen: set[tuple[str, tuple]] = set()
+        self.param_recorder: ParametricRecorder | None = None
+        self.param_applications = 0
+        self.param_has_indexed_loop: dict[str, bool] = {}
         self.engine = summary_apply.Engine(self) if summaries == 'general' else None
         self.inference: summary_infer.Recorder | None = None
 
@@ -1051,6 +1064,8 @@ class Checker:
     def use(self, state: State, value: Value, write: bool = False):
         if self.range_recorder is not None:
             self.range_recorder.record_use(state, value, write)
+        if self.param_recorder is not None:
+            self.param_recorder.record_use(state, value, write)
         if self.inference is not None and state.trace is not None:
             self.inference.on_use(state, value, write)
         if value.poison or value.initialization == 'partial':
@@ -2793,6 +2808,7 @@ class Checker:
             self.missing.add(name)
             self.unknown('missing-effect')
             return done(Value(poison=True))
+        arg_positions: list[int] | None = None
         if node.operands is not None:
             parameters = [arg for arg in callee.body if arg.tag == 'arg']
             if parameters and parameters[0].parameter_index is not None:
@@ -2800,6 +2816,7 @@ class Checker:
                 if any(index is None or index >= len(args) for index in positions):
                     self.unknown('call-argument-position')
                     return done(Value(poison=True))
+                arg_positions = positions
                 args = [args[index] for index in positions]
             elif parameters and len(parameters) != len(args):
                 self.unknown('call-argument-position')
@@ -2815,12 +2832,90 @@ class Checker:
                     or not heap_arguments.difference(*self.heap_arguments[-depth:])):
                 self.unknown('recursive-summary')
                 return done(Value(poison=True))
-        if self.engine is not None:
+        if self.engine is not None and self.param_recorder is None:
             applied = self.engine.apply(state, node, args, name, frame)
             if applied is not None:
                 return applied
+        if self.param_recorder is not None:
+            if self.has_indexed_loop(name):
+                recorder = self.param_recorder
+                arg_specs = []
+                for idx, arg in enumerate(args):
+                    op_idx = arg_positions[idx] if arg_positions is not None else idx
+                    op = node.operands[op_idx + 1] if node.operands and op_idx + 1 < len(node.operands) else None
+                    sym = recorder.sym_env.get((frame, op.value)) if op is not None and op.kind == 'ref' else None
+                    if _is_expr(sym):
+                        arg_specs.append(SymArgVal(sym))
+                    elif isinstance(sym, SymPtr) and len(arg.tokens) == 1:
+                        tok, = arg.tokens
+                        arg_specs.append(SymPtrArg(sym.region, sym.path_parts, tok.borrow, tok.identity, arg.constant))
+                    elif len(arg.tokens) == 1 and next(iter(arg.tokens)).region in recorder.region_map:
+                        tok, = arg.tokens
+                        arg_specs.append(SymPtrArg(recorder.region_map[tok.region], tok.path, tok.borrow, tok.identity, arg.constant))
+                    elif isinstance(sym, SymAgg) and len(sym.fields) == len(arg.fields):
+                        arg_specs.append(SymAggVal(tuple(SymArgVal(fs) if _is_expr(fs) else f for fs, f in zip(sym.fields, arg.fields))))
+                    else:
+                        arg_specs.append(arg)
+                recorder.flush_checks()
+                recorder.steps.append(SymCall(name, tuple(arg_specs), node.result_type))
+                before_v, before_u, before_r = len(self.violations), len(self.unproven), len(self.requirements)
+                self.param_recorder = None
+                try:
+                    outcomes = self.call(state, node, args, name, frame)
+                finally:
+                    self.param_recorder = recorder
+                if (len(outcomes) != 1 or outcomes[0][1].exit_kind not in ('normal', 'success')
+                        or len(self.violations) != before_v or len(self.unproven) != before_u
+                        or len(self.requirements) != before_r):
+                    recorder.disqualified = True
+                else:
+                    recorder.invalidate_entry_mem()
+                    recorder.return_sym = None
+                return outcomes
+            arg_syms = []
+            for idx in range(len(args)):
+                op_idx = arg_positions[idx] if arg_positions is not None else idx
+                op = node.operands[op_idx + 1] if node.operands and op_idx + 1 < len(node.operands) else None
+                sym = self.param_recorder.sym_env.get((frame, op.value)) if op is not None and op.kind == 'ref' else None
+                arg_syms.append(sym)
+            self.param_recorder.pending_arg_syms.append(arg_syms)
+        pkey = self.param_call_key(name, args) if self.param_recorder is None else None
+        if pkey is not None:
+            for summary in self.param_caches.get(pkey, ()):
+                replayed = param_replay_summary(self, state, node, args, frame, summary)
+                if replayed is not None:
+                    return replayed
+        record_this = pkey is not None and pkey in self.param_seen
+        if pkey is not None and not record_this and len(self.param_seen) < PARAM_BUCKET_LIMIT:
+            self.param_seen.add(pkey)
         before_loc = state.loc
         frame_id = frame + '/' + node.number
+        recording: ParametricRecorder | None = None
+        if record_this:
+            before_v, before_u, before_r = len(self.violations), len(self.unproven), len(self.requirements)
+            before_reached = frozenset(self.reached_instances)
+            before_interpreted = frozenset(self.interpreted_instances)
+            before_contracts = frozenset(self.contracts)
+            before_contract_instances = frozenset(self.contract_instances)
+            before_kind = dict(state.kind)
+            before_status = dict(state.status)
+            before_uncertain = set(state.uncertain)
+            before_merges = set(state.merges)
+            before_maps = dict(state.maps)
+            before_lists = dict(state.lists)
+            before_list_storage = dict(state.list_storage)
+            before_arena_slots = dict(state.arena_slots)
+            before_ambiguous = set(state.ambiguous_arenas)
+            before_bytes = dict(state.byte_contents)
+            before_reviewed = set(state.reviewed_backings)
+            entry_regions = frozenset(
+                r for r in state.kind
+                if r not in state.status and r not in state.uncertain
+                and not r.startswith('stack:' + frame_id + ':')
+                and not r.startswith('stack:' + frame_id + '/')
+            )
+            recording = ParametricRecorder(frame_id, entry_regions, args)
+            self.param_recorder = recording
         state.callers.append(Frame(state.env, state.assumptions))
         state.env = {}
         state.assumptions = {}
@@ -2828,10 +2923,16 @@ class Checker:
         self.heap_arguments.append(heap_arguments)
         self.call_sites.append(node)
         self.discharged.add(name)
-        normal, errors = self.function(self.functions[name][0], state, args, frame_id)
-        self.call_sites.pop()
-        self.heap_arguments.pop()
-        self.active.pop()
+        try:
+            normal, errors = self.function(self.functions[name][0], state, args, frame_id)
+        finally:
+            self.call_sites.pop()
+            self.heap_arguments.pop()
+            self.active.pop()
+            if recording is not None:
+                self.param_recorder = None
+            elif self.param_recorder is not None and self.param_recorder.pending_arg_syms:
+                self.param_recorder.pending_arg_syms.pop()
         is_fallible = error_union_call(node)
         outcomes = [(self.resume(exit_state, before_loc),
                      dataclasses.replace(result, exit_kind='success') if is_fallible else result)
@@ -2844,6 +2945,52 @@ class Checker:
         for error in errors:
             result = error.result if error.result.exit_kind == 'error' else Value(exit_kind='error')
             outcomes.append((self.resume(error, before_loc), result))
+        if (recording is not None and not recording.disqualified and len(outcomes) == 1 and not errors
+                and len(self.violations) == before_v and len(self.unproven) == before_u
+                and len(self.requirements) == before_r):
+            out_state, out_val = outcomes[0]
+            callee_prefix = 'stack:' + frame_id + ':'
+            sub_prefix = 'stack:' + frame_id + '/'
+            new_regions = set(out_state.kind) - set(before_kind)
+            clean_regions = (all((r.startswith(callee_prefix) or r.startswith(sub_prefix))
+                                 and out_state.kind.get(r) == 'stack' and r not in out_state.uncertain
+                                 for r in new_regions)
+                             and all(out_state.kind.get(r) == before_kind.get(r)
+                                     and out_state.status.get(r) == before_status.get(r)
+                                     and (r in out_state.uncertain) == (r in before_uncertain)
+                                     for r in recording.entry_regions))
+            if (clean_regions and out_state.merges == before_merges and out_state.maps == before_maps
+                    and out_state.lists == before_lists and out_state.list_storage == before_list_storage
+                    and out_state.arena_slots == before_arena_slots and out_state.ambiguous_arenas == before_ambiguous
+                    and out_state.byte_contents == before_bytes and out_state.reviewed_backings == before_reviewed
+                    and not any(t.region not in recording.entry_regions for t in out_val.tokens)):
+                recording.flush_checks()
+                rsym = recording.return_sym if _is_expr(recording.return_sym) else None
+                rptr = None
+                if rsym is None and isinstance(recording.return_sym, SymPtr) and len(out_val.tokens) == 1 and not out_val.fields:
+                    rtok, = out_val.tokens
+                    rptr = SymPtrArg(recording.return_sym.region, recording.return_sym.path_parts, rtok.borrow, rtok.identity, out_val.constant)
+                leaks_region = (rsym is None and rptr is None and (
+                    any(t.region in recording.region_map for t in out_val.tokens)
+                    or any(t.region in recording.region_map for f in out_val.fields for t in f.tokens)
+                ))
+                if leaks_region:
+                    return outcomes
+                rspec = ReturnSpec(rsym, rptr, None if (rsym is not None or rptr is not None) else out_val, out_val.exit_kind)
+                summary = ParametricSummary(
+                    steps=tuple(recording.steps),
+                    result=rspec,
+                    reached=frozenset(self.reached_instances - before_reached),
+                    interpreted=frozenset(self.interpreted_instances - before_interpreted),
+                    contracts=frozenset(self.contracts - before_contracts),
+                    contract_instances=frozenset(self.contract_instances - before_contract_instances),
+                    distinct_regions=tuple(recording.region_map.values()),
+                )
+                assert pkey is not None
+                bucket = self.param_caches.setdefault(pkey, [])
+                if len(bucket) >= PARAM_CACHE_LIMIT:
+                    bucket.pop(0)
+                bucket.append(summary)
         return outcomes
 
     def allocator_handle_result(self, callee: Function, receiver_type: str | None, receiver: Value, state: State, result: Value) -> Value:
@@ -3187,12 +3334,16 @@ class Checker:
             argument_type = node.text if node.operands is None else node.result_type or ''
             bound = args[arg_index] if arg_index < len(args) else Value(poison=pointer_type(argument_type))
             state.env[node.number] = bound
+            if self.param_recorder is not None and self.param_recorder.pending_arg_syms:
+                syms = self.param_recorder.pending_arg_syms[-1]
+                if arg_index < len(syms) and syms[arg_index] is not None:
+                    self.param_recorder.sym_env[(frame, node.number)] = syms[arg_index]
             if byte_type(argument_type):
                 for token in bound.tokens:
                     state.byte_regions.add(token.region)
             arg_index += 1
         self.exit_stack.append([])
-        if summary is None or self.visits + len(fn.body) > self.visit_budget:
+        if summary is None or self.param_recorder is not None or self.visits + len(fn.body) > self.visit_budget:
             leftover = self.walk([state], fn.body, frame, baseline)
         elif isinstance(summary, OrderedEffects):
             leftover = self.apply_effects(state, summary, frame, baseline)
@@ -3444,6 +3595,58 @@ class Checker:
         for flow in sorted(groups):
             joined.extend(self.select(groups[flow], site + ('' if not flow else ':' + flow)))
         return joined
+
+    def has_indexed_loop(self, name: str) -> bool:
+        if name not in self.param_has_indexed_loop:
+            fn = self.functions[name][0]
+            if fn.declaration is not None and fn.name not in self.live_after_cache:
+                try:
+                    self.live_after_cache[fn.name] = live_after(fn.body, structured_uses, branch_target)
+                except ValueError:
+                    self.live_after_cache[fn.name] = None
+            live = self.live_after_cache.get(fn.name)
+            found = False
+            if live is not None:
+                pending = list(fn.body)
+                while pending:
+                    ins = pending.pop()
+                    if ins.tag == 'loop' and len(ins.arms) == 1 and len(ins.arms[0]) == 5:
+                        try:
+                            if infer_indexed_update(ins, live) is not None:
+                                found = True
+                                break
+                        except ValueError:
+                            pass
+                    for arm in ins.arms:
+                        pending.extend(arm)
+            self.param_has_indexed_loop[name] = found
+        return self.param_has_indexed_loop[name]
+
+    def param_call_key(self, name: str, args: list[Value]) -> tuple[str, tuple] | None:
+        if self.summary_mode == 'off' or self.inference is not None or self.range_recorder is not None:
+            return None
+        cache: CanonicalCache = {}
+        parts = []
+        has_param = False
+        for arg in args:
+            if (not arg.poison and arg.initialization == 'definite' and not arg.tokens and not arg.fields
+                    and type(arg.constant) in (int, bool)):
+                parts.append(('scalar',))
+                has_param = True
+            elif (not arg.poison and arg.initialization == 'definite' and not arg.tokens and arg.fields
+                  and all(not f.poison and f.initialization == 'definite' and not f.tokens and not f.fields
+                          for f in arg.fields)):
+                parts.append(('agg', len(arg.fields), tuple(type(f.constant) in (int, bool) for f in arg.fields)))
+                has_param = True
+            elif (not arg.poison and arg.initialization == 'definite' and len(arg.tokens) == 1 and not arg.fields
+                  and next(iter(arg.tokens)).region.startswith('heap:')
+                  and not any(i == '?' for _, i in next(iter(arg.tokens)).path)):
+                tok, = arg.tokens
+                parts.append(('heap_ptr', tok.path, tok.borrow, arg.constant))
+                has_param = True
+            else:
+                parts.append(canonical(arg, cache))
+        return (name, tuple(parts)) if has_param else None
 
     def indexed_update(self, loop: Instruction) -> IndexedUpdate | None:
         if self.summary_mode == 'off' or self.inference is not None or not self.active:
@@ -4146,6 +4349,13 @@ class Checker:
             if value.exit_kind != 'error':
                 state.env[node.number] = dataclasses.replace(value, exit_kind='normal')
                 outputs.append(state)
+            if self.param_recorder is not None:
+                if len(outputs) != 1 or value.exit_kind != 'success':
+                    self.param_recorder.disqualified = True
+                elif node.operands and node.operands[0].kind == 'ref':
+                    tsym = self.param_recorder.sym_env.get((frame, node.operands[0].value))
+                    if tsym is not None:
+                        self.param_recorder.sym_env[(frame, node.number)] = tsym
             return outputs
         elif tag in ('block', 'dbg_inline_block'):
             return [state]
@@ -4153,8 +4363,20 @@ class Checker:
             if not node.arms:
                 self.unknown('unsupported:' + tag)
                 return [state]
+            targets = list(self.branch_states(state, node, operands[0] if operands else None, frame))
+            if self.param_recorder is not None:
+                if len(targets) != 1:
+                    self.param_recorder.disqualified = True
+                elif operands and operands[0].kind == 'ref':
+                    sym = self.param_recorder.sym_env.get((frame, operands[0].value))
+                    if _is_expr(sym):
+                        cval = self.value(state, operands[0])
+                        if type(cval.constant) in (int, bool):
+                            self.param_recorder.record_guard(sym, cval.constant)
+                        else:
+                            self.param_recorder.disqualified = True
             branches = []
-            for index, seed in self.branch_states(state, node, operands[0] if operands else None, frame):
+            for index, seed in targets:
                 for output in self.walk([seed], node.arms[index], frame, baseline):
                     if not output.flow:
                         output.env[node.number] = Value()
@@ -4200,64 +4422,138 @@ class Checker:
             exits = []
             site = 'loop:' + frame + ':' + node.number
             update = self.indexed_update(node) if limit is not None else None
+            saved_param_recorder = None
             if update is not None and len(head) == 1:
+                if self.param_recorder is not None:
+                    rec = self.param_recorder
+                    bounds = self.range_loop_bounds(head[0], node, update)
+                    if bounds is not None and not rec.disqualified:
+                        counter_cell, start_val, bound_val, _ = bounds
+                        load_node = node.arms[0][0]
+                        start_expr = rec.sym_mem.get(counter_cell)
+                        if not _is_expr(start_expr):
+                            start_expr = SymConst(start_val)
+                        bound_expr = (rec.sym_env.get((frame, update.bound.value))
+                                      if update.bound.kind == 'ref' and isinstance(update.bound.value, str) else None)
+                        if not _is_expr(bound_expr):
+                            bound_expr = SymConst(bound_val)
+                        body_rec = ParametricRecorder(rec.root_frame, rec.entry_regions, [], region_map=rec.region_map)
+                        body_rec.sym_env = dict(rec.sym_env)
+                        body_rec.sym_mem = dict(rec.sym_mem)
+                        body_rec.sym_mem[counter_cell] = SymIter()
+                        body_rec.sym_env[(frame, load_node.number)] = SymIter()
+                        probe = clone_state(head[0])
+                        probe.env[load_node.number] = Value(constant=start_val)
+                        bv, bu, br = len(self.violations), len(self.unproven), len(self.requirements)
+                        self.param_recorder = body_rec
+                        try:
+                            iter_out = self.walk([probe], list(update.effects), frame, baseline)
+                        finally:
+                            self.param_recorder = None
+                        if (not body_rec.disqualified and len(iter_out) == 1
+                                and len(self.violations) == bv and len(self.unproven) == bu
+                                and len(self.requirements) == br):
+                            body_rec.flush_checks()
+                            if body_rec.steps:
+                                rec.flush_checks()
+                                rec.steps.append(SymRangeLoop(start_expr, bound_expr, tuple(body_rec.steps)))
+                                rec.invalidate_entry_mem()
+                                rec.sym_mem[counter_cell] = bound_expr
+                            else:
+                                rec.disqualified = True
+                        else:
+                            rec.disqualified = True
+                        saved_param_recorder = rec
                 if not self.try_apply_range_summary(head[0], node, update, frame):
+                    if saved_param_recorder is not None:
+                        self.param_recorder = saved_param_recorder
                     return []
-            for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
-                produced = []
-                self.iterations += 1
-                for head_state in head:
-                    body_state = clone_state(head_state)
-                    body_state.flow = ''
-                    if update is None:
-                        produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
-                    elif len(head) == 1:
-                        produced.extend(self.record_indexed_step(head_state, body_state, node, update, frame, baseline))
-                    else:
-                        produced.extend(self.apply_indexed_update(body_state, node, update, frame, baseline))
-                backedges = []
-                for output in produced:
-                    if output.flow == 'repeat':
-                        output.flow = ''
-                        backedges.append(output)
-                    else:
-                        if output.flow == 'br:' + node.number:
+            try:
+                for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
+                    produced = []
+                    self.iterations += 1
+                    for head_state in head:
+                        body_state = clone_state(head_state)
+                        body_state.flow = ''
+                        if update is None:
+                            produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+                        elif len(head) == 1:
+                            produced.extend(self.record_indexed_step(head_state, body_state, node, update, frame, baseline))
+                        else:
+                            produced.extend(self.apply_indexed_update(body_state, node, update, frame, baseline))
+                    backedges = []
+                    for output in produced:
+                        if output.flow == 'repeat':
                             output.flow = ''
-                        if limit is None:
-                            self.normalize(output, keep_heap=iteration <= 1 and len(produced) == 1 and not exits)
-                        exits.append(output)
-                exits = self.join(exits, site + ':exit')
-                if not backedges:
-                    break
-                if limit is not None:
-                    if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
-                        self.bound_returns(frame)
+                            backedges.append(output)
+                        else:
+                            if output.flow == 'br:' + node.number:
+                                output.flow = ''
+                            if limit is None:
+                                self.normalize(output, keep_heap=iteration <= 1 and len(produced) == 1 and not exits)
+                            exits.append(output)
+                    exits = self.join(exits, site + ':exit')
+                    if not backedges:
+                        break
+                    if limit is not None:
+                        if self.exit_stack and len(self.exit_stack[-1]) > max(32, 4 * self.alternatives):
+                            self.bound_returns(frame)
+                        head = self.select(backedges, site)
+                        continue
+                    if iteration == 0 and len(produced) == len(backedges) == 1:
+                        head = backedges
+                        continue
+                    widen_loop(head + backedges)
+                    self.normalize_alternatives(backedges)
                     head = self.select(backedges, site)
-                    continue
-                if iteration == 0 and len(produced) == len(backedges) == 1:
-                    head = backedges
-                    continue
-                widen_loop(head + backedges)
-                self.normalize_alternatives(backedges)
-                head = self.select(backedges, site)
-                signature = (frozenset(state_signature(candidate) for candidate in head),
-                             frozenset(state_signature(candidate) for candidate in exits))
-                if signature == previous:
-                    break
-                previous = signature
-            else:
-                self.unknown('budget:loop')
+                    signature = (frozenset(state_signature(candidate) for candidate in head),
+                                 frozenset(state_signature(candidate) for candidate in exits))
+                    if signature == previous:
+                        break
+                    previous = signature
+                else:
+                    self.unknown('budget:loop')
+            finally:
+                if saved_param_recorder is not None:
+                    self.param_recorder = saved_param_recorder
             return exits
         elif tag == 'br':
             target = branch_target(node)
             state.flow = 'br:' + target if target else 'br:?'
             state.result = get(1)
+            if self.param_recorder is not None and target:
+                op = node.operands[1] if node.operands and len(node.operands) >= 2 else None
+                bsym = self.param_recorder.sym_env.get((frame, op.value)) if op is not None and op.kind == 'ref' else None
+                if bsym is not None:
+                    self.param_recorder.sym_env[(frame, target)] = bsym
+                else:
+                    self.param_recorder.sym_env.pop((frame, target), None)
             return [state]
         elif tag == 'repeat':
             state.flow = 'repeat'
             return [state]
         elif tag in ('ret', 'ret_safe', 'ret_load'):
             state.result = self.memory_load(state, get(0)) if tag == 'ret_load' else get(0)
+            if self.param_recorder is not None:
+                if tag == 'ret_load' and operands:
+                    raddr = get(0)
+                    if len(raddr.tokens) == 1:
+                        rtok, = raddr.tokens
+                        rsym = self.param_recorder.sym_mem.get((rtok.region, rtok.path))
+                        if rsym is None and state.result.fields:
+                            for prefix in (rtok.path, rtok.path + (('payload', 0),)):
+                                rfields = tuple(self.param_recorder.sym_mem.get((rtok.region, prefix + (('field', i),)))
+                                                for i in range(len(state.result.fields)))
+                                if any(f is not None for f in rfields):
+                                    rsym = SymAgg(rfields)
+                                    break
+                        self.param_recorder.return_sym = rsym
+                    else:
+                        self.param_recorder.return_sym = None
+                elif operands and operands[0].kind == 'ref':
+                    self.param_recorder.return_sym = self.param_recorder.sym_env.get((frame, operands[0].value))
+                else:
+                    self.param_recorder.return_sym = None
             for marker, slot in state.arena_slots.items():
                 if slot is not None and (any(token.region == slot[0] for token in state.result.tokens)
                                          or contains_arena(state.result, marker)):
@@ -4528,6 +4824,8 @@ class Checker:
                         and token not in state.suspended):
                     if self.range_recorder is not None:
                         self.range_recorder.record_field_parent(token)
+                    if self.param_recorder is not None:
+                        self.param_recorder.record_field_parent(token)
                     out = Value(frozenset({Token(token.region, token.path[:-1], witness.parent_borrow, witness.parent_identity)}))
             if not out.tokens:
                 self.unknown('field-parent-provenance')
@@ -4616,6 +4914,8 @@ class Checker:
                 and tag not in ('load', 'ptr_cast', 'wrap_optional', 'optional_payload', 'wrap_errunion_payload',
                                 'unwrap_errunion_payload', 'struct_field_val', 'agg_field_val')):
             out = dataclasses.replace(out, constant=None)
+        if self.param_recorder is not None and node.operands is not None:
+            param_record_instruction(self.param_recorder, self, state, node, node.operands, out, frame, WordRange)
         self.bind_result(state, node.number, out)
         return [state]
 
@@ -4630,6 +4930,10 @@ class Checker:
                     if outcome.trace is not None:
                         self.inference.dead_end(outcome)
             return []
+        if self.param_recorder is not None:
+            if len(outcomes) == 1 and self.param_recorder.return_sym is not None:
+                self.param_recorder.sym_env[(frame, node.number)] = self.param_recorder.return_sym
+            self.param_recorder.return_sym = None
         for outcome, result in outcomes:
             outcome.env[node.number] = result
         return [outcome for outcome, _ in outcomes]
@@ -4730,6 +5034,10 @@ class Checker:
         self.range_recorder = None
         self.range_applications = 0
         self.range_replayed_steps = 0
+        self.param_caches.clear()
+        self.param_seen.clear()
+        self.param_recorder = None
+        self.param_applications = 0
         self.peak_alternatives = 0
         self.merges = set()
         self.iterations = 0

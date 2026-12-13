@@ -100,9 +100,11 @@ def table_concrete(state: C.State, name: str, region: str, seen_kind: str, byte_
 
 
 class Actuals:
-    def __init__(self, state: C.State, args: list[C.Value], entry: I.Inferred, recorder: I.Recorder | None):
+    def __init__(self, state: C.State, args: list[C.Value], entry: I.Inferred, recorder: I.Recorder | None,
+                 on_read=None):
         self.state = state
         self.args = args
+        self.on_read = on_read
         self.cache: dict[S.Path, S.Resolution] = {}
         self.byte_regions = frozenset(token.region for index in entry.byte_params if index < len(args)
                                       for token in K.peek(args[index], 'tokens'))
@@ -149,7 +151,10 @@ class Actuals:
         path = base + I.checker_steps(place.steps)
         if (region, path) in self.lazy:
             return self.lazy[region, path]
-        return C.load_cell(self.state.memory, region, path)
+        value = C.load_cell(self.state.memory, region, path)
+        if self.on_read is not None:
+            self.on_read(region, path, value, True)
+        return value
 
     def deref(self, place: S.Place) -> frozenset | S.Unknown:
         value = self.held(place)
@@ -391,7 +396,8 @@ class Engine:
             return self.fall(state, entry)
         if len(args) != entry.summary.parameters:
             return self.fall(state, 'shape')
-        actuals = Actuals(state, args, entry, checker.inference)
+        on_read = checker.range_recorder.record_cell_read if checker.range_recorder is not None else None
+        actuals = Actuals(state, args, entry, checker.inference, on_read=on_read)
         if not actuals.shaped(entry.inputs):
             return self.fall(state, 'shape')
         context = actuals.specialization()
@@ -409,7 +415,7 @@ class Engine:
             entry = self.entry_for(name, context)
             if isinstance(entry, str):
                 return self.fall(state, entry)
-            actuals = Actuals(state, args, entry, checker.inference)
+            actuals = Actuals(state, args, entry, checker.inference, on_read=on_read)
             if not actuals.shaped(entry.inputs):
                 return self.fall(state, 'shape')
         if entry.growth is not None:

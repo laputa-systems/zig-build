@@ -243,6 +243,197 @@ def contains_arena(value: Value, marker: str) -> bool:
     return value.constant == marker or any(contains_arena(field, marker) for field in value.fields)
 
 
+FRAME_STACK_MARKER = '__frame_stack__:'
+ENV_SLOT_MARKER = '__env_slot__:'
+FRAME_ID_MARKER = '__frame_id__:'
+RANGE_CACHE_LIMIT = 256
+
+
+def frame_slot_maps(state: 'State', frame: str) -> tuple[dict[str, str], dict[str, str]]:
+    prefix = 'stack:' + frame + ':'
+    to_slot: dict[str, str] = {}
+    from_slot: dict[str, str] = {}
+    for ref, value in sorted(state.env.items()):
+        if len(value.tokens) == 1 and not value.poison and value.initialization == 'definite':
+            token, = value.tokens
+            if token.region.startswith(prefix) and not token.path and token.region not in to_slot:
+                marker = ENV_SLOT_MARKER + ref
+                to_slot[token.region] = marker
+                from_slot[marker] = token.region
+    return to_slot, from_slot
+
+
+def norm_region(region: str, frame: str, to_slot: dict[str, str] | None = None) -> str:
+    if to_slot is not None and region in to_slot:
+        return to_slot[region]
+    prefix = 'stack:' + frame + ':'
+    return FRAME_STACK_MARKER + region[len(prefix):] if region.startswith(prefix) else region
+
+
+def inst_region(region: str, frame: str, from_slot: dict[str, str] | None = None) -> str:
+    if from_slot is not None and region in from_slot:
+        return from_slot[region]
+    return 'stack:' + frame + ':' + region[len(FRAME_STACK_MARKER):] if region.startswith(FRAME_STACK_MARKER) else region
+
+
+def norm_identity(identity: str, frame: str) -> str:
+    prefix = frame + ':'
+    return FRAME_ID_MARKER + identity[len(prefix):] if identity.startswith(prefix) else identity
+
+
+def inst_identity(identity: str, frame: str) -> str:
+    return frame + ':' + identity[len(FRAME_ID_MARKER):] if identity.startswith(FRAME_ID_MARKER) else identity
+
+
+def norm_token(token: Token, frame: str, to_slot: dict[str, str] | None = None) -> Token:
+    region = norm_region(token.region, frame, to_slot)
+    identity = norm_identity(token.identity, frame)
+    if region == token.region and identity == token.identity:
+        return token
+    return Token(region, token.path, token.borrow, identity)
+
+
+def inst_token(token: Token, frame: str, from_slot: dict[str, str] | None = None) -> Token:
+    region = inst_region(token.region, frame, from_slot)
+    identity = inst_identity(token.identity, frame)
+    if region == token.region and identity == token.identity:
+        return token
+    return Token(region, token.path, token.borrow, identity)
+
+
+def norm_value(value: Value, frame: str, to_slot: dict[str, str] | None = None, *, strip_origin: bool = False) -> Value:
+    tokens = frozenset(norm_token(token, frame, to_slot) for token in value.tokens) if value.tokens else value.tokens
+    fields = tuple(norm_value(field, frame, to_slot, strip_origin=strip_origin) for field in value.fields) if value.fields else value.fields
+    origin = None if strip_origin or value.origin is None else (norm_region(value.origin[0], frame, to_slot), value.origin[1])
+    constant = value.constant
+    if isinstance(constant, ProjectedField):
+        parent_identity = norm_identity(constant.parent_identity, frame)
+        if parent_identity != constant.parent_identity:
+            constant = ProjectedField(constant.origin, constant.parent_borrow, parent_identity)
+    return dataclasses.replace(value, tokens=tokens, fields=fields, origin=origin, constant=constant)
+
+
+def inst_value(value: Value, frame: str, from_slot: dict[str, str] | None = None) -> Value:
+    tokens = frozenset(inst_token(token, frame, from_slot) for token in value.tokens) if value.tokens else value.tokens
+    fields = tuple(inst_value(field, frame, from_slot) for field in value.fields) if value.fields else value.fields
+    origin = (inst_region(value.origin[0], frame, from_slot), value.origin[1]) if value.origin is not None else None
+    constant = value.constant
+    if isinstance(constant, ProjectedField):
+        parent_identity = inst_identity(constant.parent_identity, frame)
+        if parent_identity != constant.parent_identity:
+            constant = ProjectedField(constant.origin, constant.parent_borrow, parent_identity)
+    return dataclasses.replace(value, tokens=tokens, fields=fields, origin=origin, constant=constant)
+
+
+def has_frame_token(value: Value, frame: str) -> bool:
+    prefix = 'stack:' + frame + ':'
+    return any(token.region.startswith(prefix) for item in nested_values(value) for token in item.tokens)
+
+
+@dataclasses.dataclass(frozen=True)
+class RangeStep:
+    index: int
+    mem_reads: tuple[tuple[str, Path, Value, bool], ...]
+    read_kinds: tuple[tuple[str, str | None], ...]
+    used_tokens: tuple[Token, ...]
+    field_parent_tokens: tuple[Token, ...]
+    writes: tuple[tuple[Value, Value, str | None, bool], ...]
+    reached: frozenset[str]
+    interpreted: frozenset[str]
+    contracts: frozenset[str]
+    contract_instances: frozenset[str]
+
+
+@dataclasses.dataclass
+class RangeEntry:
+    counter_slot: tuple[str, Path]
+    counter_type: str | None
+    steps: dict[int, RangeStep] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class RangeLoopCache:
+    probe_cells: tuple[tuple[str, Path], ...] = ()
+    entries: dict[tuple, RangeEntry] = dataclasses.field(default_factory=dict)
+
+
+class RangeRecorder:
+    def __init__(self, frame: str, counter_slot: tuple[str, Path], entry_regions: frozenset[str], to_slot: dict[str, str]):
+        self.frame = frame
+        self.counter_slot = counter_slot
+        self.entry_regions = entry_regions
+        self.to_slot = to_slot
+        self.disqualified = False
+        self.mem_reads: dict[tuple[str, Path], tuple[Value, bool]] = {}
+        self.written_cells: set[tuple[str, Path]] = set()
+        self.read_kinds: dict[str, str | None] = {}
+        self.used_tokens: set[Token] = set()
+        self.field_parent_tokens: set[Token] = set()
+        self.writes: list[tuple[Value, Value, str | None, bool]] = []
+        self.in_store = False
+
+    def record_cell_read(self, region: str, path: Path, value: Value, keep_origin: bool = False) -> None:
+        if self.disqualified or region not in self.entry_regions:
+            return
+        cell = (region, path)
+        if cell == self.counter_slot or cell in self.written_cells:
+            return
+        if region.endswith(SUMMARY) or any(index == '?' for _, index in path):
+            self.disqualified = True
+            return
+        key = (norm_region(region, self.frame, self.to_slot), path)
+        if key not in self.mem_reads:
+            self.mem_reads[key] = (norm_value(value, self.frame, self.to_slot, strip_origin=not keep_origin), keep_origin)
+        elif keep_origin and not self.mem_reads[key][1]:
+            self.mem_reads[key] = (norm_value(value, self.frame, self.to_slot, strip_origin=False), True)
+
+    def record_use(self, state: 'State', value: Value, write: bool) -> None:
+        if self.disqualified:
+            return
+        if value.poison or value.initialization != 'definite' or not value.tokens:
+            self.disqualified = True
+            return
+        for token in value.tokens:
+            if token.region not in self.entry_regions:
+                continue
+            kind = state.kind.get(token.region)
+            if kind == 'param' or (write and kind == 'const') or token.region in state.status or token.region in state.uncertain:
+                self.disqualified = True
+                return
+            self.read_kinds[norm_region(token.region, self.frame, self.to_slot)] = kind
+            self.used_tokens.add(norm_token(token, self.frame, self.to_slot))
+
+    def record_field_parent(self, token: Token) -> None:
+        if self.disqualified or token.region not in self.entry_regions:
+            return
+        self.field_parent_tokens.add(norm_token(token, self.frame, self.to_slot))
+
+    def record_store(self, address: Value, value: Value, store_type: str | None, has_word_write: bool) -> None:
+        if self.disqualified:
+            return
+        if address.poison or address.initialization != 'definite' or len(address.tokens) != 1:
+            self.disqualified = True
+            return
+        token, = address.tokens
+        if token.region not in self.entry_regions:
+            return
+        if token.region.endswith(SUMMARY) or any(index == '?' for _, index in token.path):
+            self.disqualified = True
+            return
+        cell = (token.region, token.path)
+        if cell == self.counter_slot:
+            return
+        if not token.region.startswith('stack:' + self.frame + ':') and has_frame_token(value, self.frame):
+            self.disqualified = True
+            return
+        if any(tok.region not in self.entry_regions for item in nested_values(value) for tok in item.tokens):
+            self.disqualified = True
+            return
+        self.written_cells.add(cell)
+        self.writes.append((norm_value(address, self.frame, self.to_slot), norm_value(value, self.frame, self.to_slot),
+                            store_type, has_word_write))
+
+
 def empty(value: Value) -> bool:
     return (not value.tokens and not value.fields and not value.poison and value.origin is None
             and value.exit_kind == 'normal' and value.length == 'unknown' and value.constant is None
@@ -836,6 +1027,10 @@ class Checker:
         self.indexed_updates: dict[tuple[str, str], IndexedUpdate | None] = {}
         self.indexed_applications = 0
         self.indexed_fallbacks = 0
+        self.range_caches: dict[tuple[str, str], RangeLoopCache] = {}
+        self.range_recorder: RangeRecorder | None = None
+        self.range_applications = 0
+        self.range_replayed_steps = 0
         self.engine = summary_apply.Engine(self) if summaries == 'general' else None
         self.inference: summary_infer.Recorder | None = None
 
@@ -854,6 +1049,8 @@ class Checker:
             self.reject(state, (rule, borrow, invalidated, use))
 
     def use(self, state: State, value: Value, write: bool = False):
+        if self.range_recorder is not None:
+            self.range_recorder.record_use(state, value, write)
         if self.inference is not None and state.trace is not None:
             self.inference.on_use(state, value, write)
         if value.poison or value.initialization == 'partial':
@@ -1625,6 +1822,12 @@ class Checker:
         if not pointer.tokens:
             self.unknown('unknown-provenance')
         self.use(state, pointer)
+        if self.range_recorder is not None:
+            if pointer.poison or pointer.initialization != 'definite' or len(pointer.tokens) != 1:
+                self.range_recorder.disqualified = True
+            else:
+                token, = pointer.tokens
+                self.range_recorder.record_cell_read(token.region, token.path, load_cell(state.memory, token.region, token.path))
         value = union(load_cell(state.memory, token.region, token.path) for token in pointer.tokens)
         if self.inference is not None and state.trace is not None:
             value = self.inference.lazy_load(state, pointer, value, result_type)
@@ -1667,6 +1870,8 @@ class Checker:
                 return Value(constant=view.callback)
         if (isinstance(view, WordRange) and operand_type(result_type) == f'[{view.length}]u16'
                 and not address.poison and address.initialization == 'definite' and len(address.tokens) == 1):
+            if self.range_recorder is not None:
+                self.range_recorder.disqualified = True
             token, = address.tokens
             saved = state.word_contents.get(token.region)
             if (saved and saved[0] == view.field and len(saved[1]) == view.capacity
@@ -1754,7 +1959,15 @@ class Checker:
         store_type = self.source_type(node.operands[1]) if node.operands and len(node.operands) == 2 else None
         if store_type and self.source_type(node.operands[0]) != '*' + store_type:
             store_type = None
-        self.memory_store(state, address, value, store_type=store_type)
+        recorder = self.range_recorder
+        if recorder is not None:
+            recorder.record_store(address, value, store_type, update is not None)
+            recorder.in_store = True
+        try:
+            self.memory_store(state, address, value, store_type=store_type)
+        finally:
+            if recorder is not None:
+                recorder.in_store = False
         if (node.operands is not None and len(node.operands) == 2 and self.active and self.page_source_reviewed
                 and node.operands[1].kind == 'aggregate'
                 and len(address.tokens) == 1 and not address.poison and address.initialization == 'definite'):
@@ -1893,6 +2106,11 @@ class Checker:
                     state.ambiguous_arenas.add(arena_marker)
         if self.inference is not None and state.trace is not None:
             self.inference.on_store(state, pointer, value, store_type, definite)
+        if self.range_recorder is not None and not self.range_recorder.in_store:
+            if definite:
+                self.range_recorder.disqualified = True
+            else:
+                self.range_recorder.record_store(pointer, value, store_type, False)
         if not pointer.tokens:
             self.unknown('unknown-provenance')
         self.use(state, pointer, write=True)
@@ -3242,6 +3460,207 @@ class Checker:
         current.result = Value()
         return self.walk(states, list(update.effects), frame, baseline)
 
+    def range_loop_bounds(self, state: State, loop: Instruction, update: IndexedUpdate) -> tuple[tuple[str, Path], int, int, str | None] | None:
+        load, _, _, store_node, _ = loop.arms[0]
+        if not load.operands:
+            return None
+        counter_ptr = self.value(state, load.operands[0])
+        if counter_ptr.poison or counter_ptr.initialization != 'definite' or len(counter_ptr.tokens) != 1:
+            return None
+        ctok, = counter_ptr.tokens
+        if (ctok.region.endswith(SUMMARY) or ctok.region in state.status or ctok.region in state.uncertain
+                or any(index == '?' for _, index in ctok.path) or (self.strict and ctok in state.suspended)):
+            return None
+        counter = load_cell(state.memory, ctok.region, ctok.path)
+        bound = self.value(state, update.bound)
+        if (type(counter.constant) is not int or type(bound.constant) is not int
+                or any(value.poison or value.initialization != 'definite' or value.tokens or value.fields
+                       for value in (counter, bound))
+                or not 0 <= counter.constant < bound.constant <= min(update.capacity, 2**64 - 1)):
+            return None
+        store_type = self.source_type(store_node.operands[1]) if store_node.operands and len(store_node.operands) == 2 else None
+        if store_type and store_node.operands and self.source_type(store_node.operands[0]) != '*' + store_type:
+            store_type = None
+        return (ctok.region, ctok.path), counter.constant, bound.constant, store_type
+
+    def range_env_key(self, state: State, frame: str, loop: Instruction, update: IndexedUpdate,
+                      to_slot: dict[str, str]) -> tuple:
+        cache: CanonicalCache = {}
+        bound_ref = update.bound.value if update.bound.kind == 'ref' and isinstance(update.bound.value, str) else None
+        live = self.live_after_cache.get(self.active[-1]) if self.active else None
+        keep = live.get(loop.arms[0][-1].number) if live is not None else None
+        return tuple((ref, canonical(norm_value(value, frame, to_slot), cache))
+                     for ref, value in sorted(state.env.items())
+                     if ref != bound_ref and (keep is None or ref in keep))
+
+    def range_probe_key(self, state: State, frame: str, env_key: tuple, probe_cells: tuple[tuple[str, Path], ...],
+                        to_slot: dict[str, str], from_slot: dict[str, str]) -> tuple:
+        cache: CanonicalCache = {}
+        values = tuple(canonical(norm_value(load_cell(state.memory, inst_region(region, frame, from_slot), path),
+                                            frame, to_slot, strip_origin=True), cache)
+                       for region, path in probe_cells)
+        return env_key, values
+
+    def range_step_valid(self, state: State, step: RangeStep, frame: str, from_slot: dict[str, str]) -> bool:
+        for region, expected_kind in step.read_kinds:
+            actual_region = inst_region(region, frame, from_slot)
+            if state.kind.get(actual_region) != expected_kind or actual_region in state.status or actual_region in state.uncertain:
+                return False
+        for token in step.field_parent_tokens:
+            actual = inst_token(token, frame, from_slot)
+            if actual.region in state.status or actual.region in state.uncertain or actual in state.suspended:
+                return False
+        for token in step.used_tokens:
+            actual = inst_token(token, frame, from_slot)
+            if actual.region in state.status or actual.region in state.uncertain:
+                return False
+            if self.strict and actual in state.suspended:
+                return False
+        for region, path, expected, keep_origin in step.mem_reads:
+            actual_region = inst_region(region, frame, from_slot)
+            actual_val = load_cell(state.memory, actual_region, path)
+            expected_val = inst_value(expected, frame, from_slot)
+            if not keep_origin:
+                actual_val = norm_value(actual_val, frame, strip_origin=True)
+                actual_val = inst_value(actual_val, frame)
+            if actual_val != expected_val:
+                return False
+        for address, _, _, _ in step.writes:
+            actual_addr = inst_value(address, frame, from_slot)
+            if len(actual_addr.tokens) != 1 or actual_addr.poison or actual_addr.initialization != 'definite':
+                return False
+            wtok, = actual_addr.tokens
+            if (wtok.region in state.status or wtok.region in state.uncertain
+                    or state.kind.get(wtok.region) in ('const', 'param')
+                    or (self.strict and wtok in state.suspended)):
+                return False
+        return True
+
+    def try_apply_range_summary(self, state: State, loop: Instruction, update: IndexedUpdate, frame: str) -> bool:
+        if self.range_recorder is not None or not self.active:
+            return True
+        bounds = self.range_loop_bounds(state, loop, update)
+        if bounds is None:
+            return True
+        counter_slot, start, bound, _ = bounds
+        loop_key = (self.active[-1], loop.number)
+        loop_cache = self.range_caches.get(loop_key)
+        if loop_cache is None:
+            return True
+        to_slot, from_slot = frame_slot_maps(state, frame)
+        env_key = self.range_env_key(state, frame, loop, update, to_slot)
+        probe_key = self.range_probe_key(state, frame, env_key, loop_cache.probe_cells, to_slot, from_slot)
+        entry = loop_cache.entries.get(probe_key)
+        if entry is None or (inst_region(entry.counter_slot[0], frame, from_slot), entry.counter_slot[1]) != counter_slot:
+            return True
+        replayed = 0
+        for index in range(start, bound):
+            step = entry.steps.get(index)
+            if step is None or not self.range_step_valid(state, step, frame, from_slot):
+                break
+            for address, value, store_type, has_word_write in step.writes:
+                actual_addr = inst_value(address, frame, from_slot)
+                actual_val = inst_value(value, frame, from_slot)
+                word_upd = self.word_write(state, actual_addr, actual_val) if has_word_write else None
+                self.memory_store(state, actual_addr, actual_val, store_type=store_type)
+                if word_upd:
+                    region, field, words = word_upd
+                    state.word_contents[region] = field, words
+            self.reached_instances.update(step.reached)
+            self.interpreted_instances.update(step.interpreted)
+            self.contracts.update(step.contracts)
+            self.contract_instances.update(step.contract_instances)
+            replayed += 1
+        if replayed > 0:
+            if not self.visit():
+                return False
+            write_cell(state.memory, counter_slot[0], counter_slot[1], Value(constant=start + replayed), store_type=entry.counter_type)
+            self.range_applications += 1
+            self.range_replayed_steps += replayed
+            self.indexed_applications += 1
+        return True
+
+    def record_indexed_step(self, head_state: State, body_state: State, loop: Instruction, update: IndexedUpdate,
+                            frame: str, baseline: int) -> list[State]:
+        bounds = self.range_loop_bounds(head_state, loop, update)
+        if bounds is None or self.range_recorder is not None or not self.active:
+            return self.apply_indexed_update(body_state, loop, update, frame, baseline)
+        counter_slot, index, _, store_type = bounds
+        to_slot, from_slot = frame_slot_maps(head_state, frame)
+        env_key = self.range_env_key(head_state, frame, loop, update, to_slot)
+        live = self.live_after_cache.get(self.active[-1])
+        keep = live.get(loop.arms[0][-1].number) if live is not None else None
+        entry_env = {ref: value for ref, value in head_state.env.items() if keep is None or ref in keep}
+        entry_assumptions = {ref: value for ref, value in head_state.assumptions.items() if keep is None or ref in keep}
+        entry_regions = frozenset(head_state.kind)
+        before_violations = len(self.violations)
+        before_unproven = len(self.unproven)
+        before_requirements = len(self.requirements)
+        before_reached = frozenset(self.reached_instances)
+        before_interpreted = frozenset(self.interpreted_instances)
+        before_contracts = frozenset(self.contracts)
+        before_contract_instances = frozenset(self.contract_instances)
+        before_status = dict(head_state.status)
+        before_uncertain = set(head_state.uncertain)
+        before_merges = set(head_state.merges)
+        before_maps = dict(head_state.maps)
+        before_lists = dict(head_state.lists)
+        before_list_storage = dict(head_state.list_storage)
+        before_arena_slots = dict(head_state.arena_slots)
+        before_ambiguous = set(head_state.ambiguous_arenas)
+        before_bytes = dict(head_state.byte_contents)
+        before_reviewed = set(head_state.reviewed_backings)
+        recorder = RangeRecorder(frame, counter_slot, entry_regions, to_slot)
+        self.range_recorder = recorder
+        try:
+            produced = self.apply_indexed_update(body_state, loop, update, frame, baseline)
+        finally:
+            self.range_recorder = None
+        if (not recorder.disqualified and len(produced) == 1 and produced[0].flow == 'repeat'
+                and len(self.violations) == before_violations and len(self.unproven) == before_unproven
+                and len(self.requirements) == before_requirements):
+            out = produced[0]
+            callee_prefix = 'stack:' + frame + '/'
+            new_regions = set(out.kind) - entry_regions
+            clean_regions = (all(r.startswith(callee_prefix) and out.kind.get(r) == 'stack' and r not in out.uncertain for r in new_regions)
+                             and all(out.kind.get(r) == head_state.kind.get(r)
+                                     and out.status.get(r) == before_status.get(r)
+                                     and (r in out.uncertain) == (r in before_uncertain)
+                                     for r in entry_regions))
+            if (clean_regions and out.merges == before_merges and out.env == entry_env and out.assumptions == entry_assumptions
+                    and out.maps == before_maps and out.lists == before_lists and out.list_storage == before_list_storage
+                    and out.arena_slots == before_arena_slots and out.ambiguous_arenas == before_ambiguous
+                    and out.byte_contents == before_bytes and out.reviewed_backings == before_reviewed
+                    and load_cell(out.memory, counter_slot[0], counter_slot[1]).constant == index + 1):
+                step = RangeStep(
+                    index=index,
+                    mem_reads=tuple((r, p, v, ko) for (r, p), (v, ko) in sorted(recorder.mem_reads.items())),
+                    read_kinds=tuple(sorted(recorder.read_kinds.items())),
+                    used_tokens=tuple(sorted(recorder.used_tokens, key=lambda t: (t.region, str(t.path), t.borrow, t.identity))),
+                    field_parent_tokens=tuple(sorted(recorder.field_parent_tokens, key=lambda t: (t.region, str(t.path), t.borrow, t.identity))),
+                    writes=tuple(recorder.writes),
+                    reached=frozenset(self.reached_instances - before_reached),
+                    interpreted=frozenset(self.interpreted_instances - before_interpreted),
+                    contracts=frozenset(self.contracts - before_contracts),
+                    contract_instances=frozenset(self.contract_instances - before_contract_instances),
+                )
+                loop_key = (self.active[-1], loop.number)
+                loop_cache = self.range_caches.get(loop_key)
+                if loop_cache is None:
+                    probes = tuple(cell for cell in sorted(recorder.mem_reads) if cell[0].startswith(ENV_SLOT_MARKER))
+                    loop_cache = RangeLoopCache(probe_cells=probes)
+                    self.range_caches[loop_key] = loop_cache
+                probe_key = self.range_probe_key(head_state, frame, env_key, loop_cache.probe_cells, to_slot, from_slot)
+                entry = loop_cache.entries.get(probe_key)
+                if entry is None:
+                    if len(loop_cache.entries) >= RANGE_CACHE_LIMIT:
+                        del loop_cache.entries[next(iter(loop_cache.entries))]
+                    entry = RangeEntry((norm_region(counter_slot[0], frame, to_slot), counter_slot[1]), store_type)
+                    loop_cache.entries[probe_key] = entry
+                if entry.counter_slot == (norm_region(counter_slot[0], frame, to_slot), counter_slot[1]):
+                    entry.steps[index] = step
+        return produced
+
     def teardown(self, state: State, body: list[Instruction]) -> tuple[str, str] | None:
         nodes: list[Instruction] = []
 
@@ -3765,6 +4184,9 @@ class Checker:
             exits = []
             site = 'loop:' + frame + ':' + node.number
             update = self.indexed_update(node) if limit is not None else None
+            if update is not None and len(head) == 1:
+                if not self.try_apply_range_summary(head[0], node, update, frame):
+                    return []
             for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
@@ -3773,6 +4195,8 @@ class Checker:
                     body_state.flow = ''
                     if update is None:
                         produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+                    elif len(head) == 1:
+                        produced.extend(self.record_indexed_step(head_state, body_state, node, update, frame, baseline))
                     else:
                         produced.extend(self.apply_indexed_update(body_state, node, update, frame, baseline))
                 backedges = []
@@ -4082,6 +4506,8 @@ class Checker:
                 token, = field.tokens
                 if (token.path[-1:] == (('field', witness.origin.index),) and not token.region.endswith(SUMMARY)
                         and token not in state.suspended):
+                    if self.range_recorder is not None:
+                        self.range_recorder.record_field_parent(token)
                     out = Value(frozenset({Token(token.region, token.path[:-1], witness.parent_borrow, witness.parent_identity)}))
             if not out.tokens:
                 self.unknown('field-parent-provenance')
@@ -4280,6 +4706,10 @@ class Checker:
         self.visits = 0
         self.indexed_applications = 0
         self.indexed_fallbacks = 0
+        self.range_caches.clear()
+        self.range_recorder = None
+        self.range_applications = 0
+        self.range_replayed_steps = 0
         self.peak_alternatives = 0
         self.merges = set()
         self.iterations = 0

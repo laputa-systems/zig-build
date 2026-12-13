@@ -5,7 +5,7 @@ import summary as S
 import summary_infer as I
 from summary_apply import integer_fields
 from checker import Checker, NullPointer, State, Token, Value
-from parser import Function, Instruction, Operand, SourceLocation
+from parser import FieldOrigin, Function, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
 from test_structured_checker import create_body, destroy_body
 
@@ -483,6 +483,154 @@ class GeneralSummaryTests(unittest.TestCase):
         report, checker = self.compare(self.indexed_loop(stale=True, guard_extra=True))
         self.assertEqual(checker.indexed_applications, 0)
         self.assertEqual({event[0] for event in report['violations']}, {'R1'})
+
+    def range_copy_helper(self, *, use_field_parent: bool = False):
+        def integer(value):
+            return Operand('constant', value, 'usize')
+
+        def leave(number, target):
+            return inst(number, 'br', (ref(target), Operand('constant', None, 'void')), 'noreturn')
+
+        origin = FieldOrigin('Node', 0)
+        guard_dst = inst(14, 'block', (), 'void', ([
+            inst(15, 'cond_br', (ref(13),), 'noreturn', ([leave(16, 14)], [inst(25, 'ret_safe', (), 'noreturn')]))],))
+        guard_src = inst(34, 'block', (), 'void', ([
+            inst(35, 'cond_br', (ref(33),), 'noreturn', ([leave(36, 34)], [inst(37, 'ret_safe', (), 'noreturn')]))],))
+        if use_field_parent:
+            load_steps = [
+                inst(38, 'ptr_elem_ptr', (ref(1), ref(7)), '**Header'),
+                inst(39, 'load', (ref(38),), '*Header'),
+                inst(42, 'call', call('parent_val', ref(39)), 'u8'),
+                inst(18, 'store_safe', (ref(17), ref(42))),
+            ]
+        else:
+            load_steps = [
+                inst(38, 'ptr_elem_ptr', (ref(1), ref(7)), '**u8'),
+                inst(39, 'load', (ref(38),), '*u8'),
+                inst(42, 'load', (ref(39),), 'u8'),
+                inst(18, 'store_safe', (ref(17), ref(42))),
+            ]
+        body = [
+            inst(13, 'cmp_lt', (ref(7), integer(4)), 'bool'), guard_dst,
+            inst(17, 'ptr_elem_ptr', (ref(0), ref(7)), '*u8'),
+            inst(33, 'cmp_lt', (ref(7), integer(4)), 'bool'), guard_src,
+            *load_steps,
+            leave(19, 8),
+        ]
+        loop = inst(6, 'loop', (), 'noreturn', ([
+            inst(7, 'load', (ref(4),), 'usize'),
+            inst(8, 'block', (), 'void', ([
+                inst(9, 'bit_cast', (ref(7),), 'u64'),
+                inst(30, 'bit_cast', (ref(2),), 'u64'),
+                inst(10, 'cmp_lt', (ref(9), ref(30)), 'bool'),
+                inst(11, 'cond_br', (ref(10),), 'noreturn', (body, [leave(20, 5)]))],)),
+            inst(21, 'add', (ref(7), integer(1)), 'usize'),
+            inst(22, 'store_safe', (ref(4), ref(21))),
+            inst(23, 'repeat', (ref(6),), 'noreturn')],))
+        src_type = '*[4]*Header' if use_field_parent else '*[4]*u8'
+        return function('fill', arg(0, '*[4]u8'), arg(1, src_type), arg(2, 'usize'),
+                        inst(4, 'alloc', (), '*usize'),
+                        inst(27, 'store_safe', (ref(4), integer(0))),
+                        inst(5, 'block', (), 'void', ([loop],)),
+                        ret(29))
+
+    def test_range_write_summary_reuses_prefix_and_invalidates_on_change_or_free(self):
+        def integer(value):
+            return Operand('constant', value, 'usize')
+
+        def build_program(*, free_child: bool = False, mutate_child: bool = False):
+            fill = self.range_copy_helper()
+            nodes = [
+                arg(0, ALLOCATOR_TYPE),
+                inst(1, 'alloc', (), '*[4]u8'),
+                inst(2, 'alloc', (), '*[4]*u8'),
+                *create(3, 0),
+                inst(6, 'store_safe', (ref(4), Operand('constant', 11, 'u8'))),
+                *create(7, 0),
+                inst(10, 'store_safe', (ref(8), Operand('constant', 22, 'u8'))),
+                *create(11, 0),
+                inst(14, 'store_safe', (ref(12), Operand('constant', 33, 'u8'))),
+                inst(15, 'ptr_elem_ptr', (ref(2), integer(0)), '**u8'),
+                inst(16, 'store_safe', (ref(15), ref(4))),
+                inst(17, 'ptr_elem_ptr', (ref(2), integer(1)), '**u8'),
+                inst(18, 'store_safe', (ref(17), ref(8))),
+                inst(19, 'ptr_elem_ptr', (ref(2), integer(2)), '**u8'),
+                inst(20, 'store_safe', (ref(19), ref(12))),
+                inst(21, 'call', call('fill', ref(1), ref(2), integer(2))),
+                inst(22, 'call', call('fill', ref(1), ref(2), integer(3))),
+            ]
+            if mutate_child:
+                nodes.append(inst(23, 'store_safe', (ref(8), Operand('constant', 99, 'u8'))))
+            if free_child:
+                nodes.append(destroy(24, 0, 8))
+            nodes.append(inst(25, 'call', call('fill', ref(1), ref(2), integer(3))))
+            if mutate_child:
+                nodes.extend([
+                    inst(26, 'ptr_elem_ptr', (ref(1), integer(1)), '*u8'),
+                    inst(27, 'load', (ref(26),), 'u8'),
+                    inst(28, 'cmp_eq', (ref(27), Operand('constant', 99, 'u8')), 'bool'),
+                    inst(29, 'cond_br', (ref(28),), 'noreturn', ([ret(30)], [ret(31, ref(1))])),
+                ])
+            else:
+                nodes.append(ret(30))
+            return {'fill': [fill], 'root': [function('root', *nodes)]}
+
+        for strict in (False, True):
+            clean = build_program()
+            report, checker = self.compare(clean, strict=strict)
+            self.assertEqual(report['verdict'], 'accepted')
+            self.assertEqual(checker.range_applications, 2)
+            self.assertEqual(checker.range_replayed_steps, 5)
+            reference, _ = run(clean, 'root', 'off', strict=strict)
+            self.assertLess(report['visits'], reference['visits'])
+
+            changed, checker = self.compare(build_program(mutate_child=True), strict=strict)
+            self.assertEqual(changed['verdict'], 'accepted')
+            self.assertEqual(checker.range_applications, 2)
+            self.assertEqual(checker.range_replayed_steps, 3)
+
+            freed, checker = self.compare(build_program(free_child=True), strict=strict)
+            self.assertEqual(freed['verdict'], 'rejected')
+            self.assertEqual({event[0] for event in freed['violations']}, {'R1'})
+            self.assertEqual(checker.range_replayed_steps, 3)
+
+    def test_range_write_summary_checks_field_parent_provenance(self):
+        def integer(value):
+            return Operand('constant', value, 'usize')
+
+        origin = FieldOrigin('Node', 0)
+        parent_val = function(
+            'parent_val',
+            arg(0, '*Header'),
+            dataclasses.replace(inst(1, 'field_parent_ptr', (ref(0),), '*Node'), field_origin=origin),
+            inst(2, 'struct_field_ptr_index_1', (ref(1),), '*u8'),
+            inst(3, 'load', (ref(2),), 'u8'),
+            ret(4, ref(3)),
+        )
+        fill = self.range_copy_helper(use_field_parent=True)
+        root = function(
+            'root',
+            arg(0, ALLOCATOR_TYPE),
+            arg(1, '*Header'),
+            inst(2, 'alloc', (), '*[4]u8'),
+            inst(3, 'alloc', (), '*[4]*Header'),
+            inst(4, 'alloc', (), '*Node'),
+            dataclasses.replace(inst(5, 'struct_field_ptr_index_0', (ref(4),), '*Header'), field_origin=origin),
+            inst(6, 'struct_field_ptr_index_1', (ref(4),), '*u8'),
+            inst(7, 'store_safe', (ref(6), Operand('constant', 7, 'u8'))),
+            inst(8, 'ptr_elem_ptr', (ref(3), integer(0)), '**Header'),
+            inst(9, 'store_safe', (ref(8), ref(5))),
+            inst(10, 'call', call('fill', ref(2), ref(3), integer(1))),
+            inst(11, 'call', call('fill', ref(2), ref(3), integer(1))),
+            inst(12, 'store_safe', (ref(8), ref(1))),
+            inst(13, 'call', call('fill', ref(2), ref(3), integer(1))),
+            ret(14),
+        )
+        report, checker = self.compare({'parent_val': [parent_val], 'fill': [fill], 'root': [root]})
+        self.assertEqual(report['verdict'], 'unproven')
+        self.assertIn('field-parent-provenance', report['unproven'])
+        self.assertEqual(checker.range_applications, 1)
+        self.assertEqual(checker.range_replayed_steps, 1)
 
     def test_copy_of_disjoint_array_slices_preserves_scalar_fields(self):
         def copy(offset: int, *, stale: bool = False, overlap: bool = False, wildcard: bool = False) -> bool:

@@ -72,6 +72,26 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual(outcome(report), outcome(reference))
         return report, checker
 
+    def test_nested_break_carries_pointer_to_the_target_block(self):
+        escape = inst(3, 'br', (ref(1), ref(0)), 'noreturn')
+        inner = inst(2, 'block', (), 'noreturn', ([escape],))
+        root = function('root', inst(0, 'alloc', (), '*u8'),
+                        inst(1, 'block', (), '*u8', ([inner],)), ret(4, ref(1)))
+        report, _ = self.compare({'root': [root]})
+        self.assertEqual(report['verdict'], 'rejected')
+        self.assertEqual([event[0] for event in report['violations']], ['R3'])
+
+    def test_nested_break_preserves_integer_zero_in_an_optional(self):
+        jump = inst(4, 'br', (ref(2), ref(1)), 'noreturn')
+        inner = inst(3, 'block', (), 'noreturn', ([jump],))
+        root = function('root', inst(0, 'alloc', (), '*u8'),
+                        inst(1, 'wrap_optional', (Operand('constant', 0, 'u32'),), '?u32'),
+                        inst(2, 'block', (), '?u32', ([inner],)),
+                        inst(5, 'is_non_null', (ref(2),), 'bool'),
+                        inst(6, 'cond_br', (ref(5),), 'noreturn', ([ret(7)], [ret(8, ref(0))])))
+        report, _ = self.compare({'root': [root]})
+        self.assertEqual(report['verdict'], 'accepted')
+
     def test_lazy_input_regions_name_paths_and_collapse_past_the_depth_limit(self):
         reader = function('reader', arg(0, '****u8'), inst(1, 'load', (ref(0),), '***u8'), inst(2, 'load', (ref(1),), '**u8'),
                           inst(3, 'load', (ref(2),), '*u8'), inst(4, 'load', (ref(3),), 'u8'), ret(5, ref(4)))

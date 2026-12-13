@@ -3102,8 +3102,9 @@ class Checker:
             for output in self.walk([state], node.arms[0], frame, baseline):
                 if output.flow == 'br:' + node.number:
                     output.flow = ''
-                output.env[node.number] = output.result
-                output.result = Value()
+                if not output.flow:
+                    output.env[node.number] = output.result
+                    output.result = Value()
                 outputs.append(output)
         return self.join(outputs, 'block:' + frame + ':' + node.number)
 

@@ -184,16 +184,26 @@ class Input:
 
 
 @dataclass(frozen=True)
+class IntegerFields:
+    origin: tuple[str, C.Path] | None
+    fields: tuple[tuple[int, tuple[str, C.Path] | None], ...]
+
+    def value(self) -> C.Value:
+        return C.Value(origin=self.origin, fields=tuple(C.Value(constant=n, origin=at) for n, at in self.fields))
+
+
+@dataclass(frozen=True)
 class Context:
     kinds: tuple[tuple[int, str], ...] = ()
     constants: tuple[tuple[int, C.AddressAlignment], ...] = ()
     integers: tuple[tuple[int, int], ...] = ()
+    aggregates: tuple[tuple[int, IntegerFields], ...] = ()
 
     def key(self) -> str:
         kinds = ''.join(f'|{index}={kind}' for index, kind in self.kinds)
         alignment = ''.join(f'|{index}@{constant.bytes}' for index, constant in self.constants)
         integers = ''.join(f'|{index}:{number:x}' for index, number in self.integers)
-        return kinds + alignment + integers
+        return kinds + alignment + integers + (repr(self.aggregates) if self.aggregates else '')
 
 
 class Recorder:
@@ -250,6 +260,9 @@ class Recorder:
                     value = dataclasses.replace(value, constant=constant)
                 args.append(K.tainted(value, root, self.consults))
                 self.inputs[root] = Input(root, 'token', text)
+            elif (fields := dict(self.context.aggregates).get(index)) is not None:
+                args.append(fields.value())
+                self.inputs[root] = Input(root, 'aggregate', text)
             else:
                 number = dict(self.context.integers).get(index)
                 args.append(K.tainted(C.Value(constant=number), root, self.consults))

@@ -353,6 +353,9 @@ attribution during checking and exclude export parsing. Peak RSS in bytes covers
 parsing and earlier roots of the same export. With `--configuration general`, cost includes successful summary
 applications, repeat applications of the same function and specialization within that root, and fallback counts by
 reason. These counters exclude calls inside summary inference. Other configurations report `general` as null.
+The separate `cost.indexed_updates` counts applications of an indexed loop summary and full paths taken
+after its counter load. The latter includes the final test that exits the loop. Loops without such a summary
+contribute to neither counter.
 
 
 ```sh

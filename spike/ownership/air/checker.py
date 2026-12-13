@@ -9,8 +9,8 @@ if __package__:
     from .declared_contracts import DECLARED, BoundContract, CallSite, Implementation, Interface, InterfaceField, TablePolicy
     from .liveness import live_after
     from .table_dispatch import TableDispatch, field_index
-    from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
-                                  ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
+    from .ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, IndexedUpdate, LocalSlot, OrderedEffects,
+                                  ReadEffect, WriteEffect, array_pointer_type, infer_indexed_update, infer_ordered_effects)
     from .parser import ConstantPointer, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from .structured import TYPE_PREFIX_TAGS
 else:
@@ -18,8 +18,8 @@ else:
     from declared_contracts import DECLARED, BoundContract, CallSite, Implementation, Interface, InterfaceField, TablePolicy
     from liveness import live_after
     from table_dispatch import TableDispatch, field_index
-    from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, LocalSlot, OrderedEffects,
-                                  ReadEffect, WriteEffect, array_pointer_type, infer_ordered_effects)
+    from ordered_effects import (ArrayPointer, CallEffect, FieldPointer, GuardedExit, IndexedUpdate, LocalSlot, OrderedEffects,
+                                  ReadEffect, WriteEffect, array_pointer_type, infer_indexed_update, infer_ordered_effects)
     from parser import ConstantPointer, ExternalFunction, FieldOrigin, Function, FunctionPointer, FunctionTable, Instruction, Operand, SwitchCases, UNINTERPRETED_OPERAND_KINDS, UnionField
     from structured import TYPE_PREFIX_TAGS
 
@@ -833,6 +833,9 @@ class Checker:
         self.live_after_cache: dict[str, dict[str, frozenset[str]] | None] = {}
         self.interface_releases: dict[str, bool] = {}
         self.summaries: dict[str, ParameterReturn | OrderedEffects | None] = {}
+        self.indexed_updates: dict[tuple[str, str], IndexedUpdate | None] = {}
+        self.indexed_applications = 0
+        self.indexed_fallbacks = 0
         self.engine = summary_apply.Engine(self) if summaries == 'general' else None
         self.inference: summary_infer.Recorder | None = None
 
@@ -3208,6 +3211,37 @@ class Checker:
             joined.extend(self.select(groups[flow], site + ('' if not flow else ':' + flow)))
         return joined
 
+    def indexed_update(self, loop: Instruction) -> IndexedUpdate | None:
+        if self.summary_mode == 'off' or self.inference is not None or not self.active:
+            return None
+        key = self.active[-1], loop.number
+        if key not in self.indexed_updates:
+            live = self.live_after_cache.get(key[0])
+            record = infer_indexed_update(loop, live) if live is not None else None
+            if record is not None and self.source_type(record.bound) not in ('usize', 'u64'):
+                record = None
+            self.indexed_updates[key] = record
+        return self.indexed_updates[key]
+
+    def apply_indexed_update(self, state: State, loop: Instruction, update: IndexedUpdate,
+                             frame: str, baseline: int) -> list[State]:
+        load, *tail = loop.arms[0]
+        states = self.walk([state], [load], frame, baseline)
+        if not states:
+            return []
+        current, = states
+        index = current.env.get(load.number)
+        bound = self.value(current, update.bound)
+        if (index is None or type(index.constant) is not int or type(bound.constant) is not int
+                or any(value.poison or value.initialization != 'definite' or value.tokens or value.fields
+                       for value in (index, bound))
+                or not 0 <= index.constant < bound.constant <= min(update.capacity, 2**64 - 1)):
+            self.indexed_fallbacks += 1
+            return self.walk(states, tail, frame, baseline)
+        self.indexed_applications += 1
+        current.result = Value()
+        return self.walk(states, list(update.effects), frame, baseline)
+
     def teardown(self, state: State, body: list[Instruction]) -> tuple[str, str] | None:
         nodes: list[Instruction] = []
 
@@ -3730,13 +3764,17 @@ class Checker:
             previous = None
             exits = []
             site = 'loop:' + frame + ':' + node.number
+            update = self.indexed_update(node) if limit is not None else None
             for iteration in range(32 if limit is None else min(limit, self.visit_budget + 1)):
                 produced = []
                 self.iterations += 1
                 for head_state in head:
                     body_state = clone_state(head_state)
                     body_state.flow = ''
-                    produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+                    if update is None:
+                        produced.extend(self.walk([body_state], node.arms[0], frame, baseline))
+                    else:
+                        produced.extend(self.apply_indexed_update(body_state, node, update, frame, baseline))
                 backedges = []
                 for output in produced:
                     if output.flow == 'repeat':
@@ -4240,6 +4278,8 @@ class Checker:
         self.requirements.clear()
         self.discharged.clear()
         self.visits = 0
+        self.indexed_applications = 0
+        self.indexed_fallbacks = 0
         self.peak_alternatives = 0
         self.merges = set()
         self.iterations = 0

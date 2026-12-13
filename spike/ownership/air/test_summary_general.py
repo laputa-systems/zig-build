@@ -3,6 +3,7 @@ import unittest
 
 import summary as S
 import summary_infer as I
+from summary_apply import integer_fields
 from checker import Checker, NullPointer, State, Token, Value
 from parser import Function, Instruction, Operand, SourceLocation
 from test_container_bindings import ALLOCATOR, bound
@@ -360,6 +361,62 @@ class GeneralSummaryTests(unittest.TestCase):
         assert checker.engine is not None
         self.assertGreaterEqual(checker.engine.applied['read'], 2)
 
+    def test_aggregate_fields_select_distinct_ordered_stores(self):
+        def bounds(low, high):
+            return Operand('aggregate', (Operand('constant', low, 'u32'), Operand('constant', high, 'u32')), 'Bounds')
+
+        assign = function('assign', arg(0, 'Bounds'), arg(1, '*u32'), inst(2, 'alloc', (), '*Bounds'),
+                          inst(3, 'store_safe', (ref(2), ref(0))),
+                          inst(4, 'struct_field_ptr_index_1', (ref(2),), '*u32'), inst(5, 'load', (ref(4),), 'u32'),
+                          inst(6, 'store_safe', (ref(1), ref(5))), ret(7))
+        stores = [inst(i, 'call', call('assign', bounds(3, high), ref(0))) for i, high in enumerate((7, 9, 7, 9, 7), 1)]
+        root = function('root', inst(0, 'alloc', (), '*u32'), *stores, inst(6, 'load', (ref(0),), 'u32'),
+                        inst(7, 'cmp_eq', (ref(6), Operand('constant', 7, 'u32')), 'bool'),
+                        inst(8, 'cond_br', (ref(7),), 'noreturn', ([ret(9)], [ret(10, ref(0))])))
+        report, checker = self.compare({'root': [root], 'assign': [assign]})
+        self.assertEqual(report['verdict'], 'accepted')
+        assert checker.engine is not None
+        self.assertEqual(checker.engine.applied['assign'], 3)
+        self.assertEqual(len(checker.engine.applied_contexts), 2)
+
+    def test_one_use_aggregates_do_not_displace_repeated_scalar_contexts(self):
+        noop = function('noop', arg(0, 'Pair'), ret(1))
+        calls = [inst(i, 'call', call('noop', Operand('aggregate', (
+            Operand('constant', i, 'u32'), Operand('constant', 0, 'u32')), 'Pair'))) for i in range(1, 21)]
+        root = function('root', *calls, ret(21))
+        _, checker = self.compare({'root': [root], 'noop': [noop]})
+        assert checker.engine is not None
+        self.assertFalse(checker.engine.integer_calls)
+        self.assertEqual(checker.engine.counts['fallback:shape'], 20)
+
+    def test_aggregate_guard_preserves_the_read_of_a_freed_pointer(self):
+        read = function('read', arg(0, 'Bounds'), arg(1, '*u8'), inst(2, 'alloc', (), '*Bounds'),
+                        inst(3, 'store_safe', (ref(2), ref(0))),
+                        inst(4, 'struct_field_ptr_index_0', (ref(2),), '*u32'), inst(5, 'load', (ref(4),), 'u32'),
+                        inst(6, 'cmp_eq', (ref(5), Operand('constant', 0, 'u32')), 'bool'),
+                        inst(7, 'cond_br', (ref(6),), 'noreturn',
+                             ([ret(8)], [inst(9, 'load', (ref(1),), 'u8'), ret(10)])))
+        def invoke(index, low):
+            bounds = Operand('aggregate', (Operand('constant', low, 'u32'), Operand('constant', 5, 'u32')), 'Bounds')
+            return inst(index, 'call', call('read', bounds, ref(2)))
+
+        root = function('root', arg(0, ALLOCATOR_TYPE), *create(1, 0), invoke(4, 1), invoke(5, 0),
+                        destroy(6, 0, 2), invoke(7, 0), invoke(8, 1), ret(9))
+        report, checker = self.compare({'root': [root], 'read': [read]})
+        self.assertEqual(report['verdict'], 'rejected')
+        self.assertEqual({event[0] for event in report['violations']}, {'R1'})
+        assert checker.engine is not None
+        self.assertEqual(checker.engine.applied['read'], 2)
+
+    def test_aggregate_context_excludes_pointers_and_incomplete_fields(self):
+        pointer = Value(frozenset({Token('heap:a', (), (1, 1))}))
+        for field in (pointer, Value(constant=True), Value(poison=True, constant=3),
+                      Value(constant=1, initialization='partial'), Value(fields=(Value(constant=0),))):
+            self.assertIsNone(integer_fields(Value(fields=(field,))))
+        origin = ('heap:a', (('field', 0),))
+        self.assertNotEqual(integer_fields(Value(fields=(Value(constant=3),))),
+                            integer_fields(Value(fields=(Value(constant=3, origin=origin),))))
+
     def test_single_exit_keeps_distinct_siblings_and_their_lifetimes(self):
         root = function('root', arg(0, '*u32'), arg(1, '*u32'),
                         inst(2, 'block', (), 'void', ([
@@ -375,6 +432,57 @@ class GeneralSummaryTests(unittest.TestCase):
         self.assertEqual([(rule, at) for rule, at, _, _ in checker.violations], [('R1', (1, 1))])
         self.assertFalse(checker.unproven)
         self.assertIn(regions[1], normal[0][0].word_contents)
+
+    def indexed_loop(self, capacity=4, *, stale=False, offset=0, guard_extra=False):
+        def integer(value):
+            return Operand('constant', value, 'usize')
+
+        def leave(number, target):
+            return inst(number, 'br', (ref(target), Operand('constant', None, 'void')), 'noreturn')
+
+        failure = [inst(25, 'ret_safe', (ref(4),), 'noreturn')]
+        guard = inst(14, 'block', (), 'void', ([
+            inst(15, 'cond_br', (ref(13),), 'noreturn',
+                 (([inst(26, 'load', (ref(2),), 'u8')] if guard_extra else []) + [leave(16, 14)], failure))],))
+        body = [inst(12, 'add_safe', (ref(7), integer(offset)), 'usize'),
+                inst(13, 'cmp_lt', (ref(12), integer(capacity)), 'bool'), guard,
+                inst(17, 'ptr_elem_ptr', (ref(2), ref(12)), '*u8'),
+                inst(18, 'store_safe', (ref(17), Operand('constant', 8, 'u8'))), leave(19, 8)]
+        loop = inst(6, 'loop', (), 'noreturn', ([
+            inst(7, 'load', (ref(4),), 'usize'),
+            inst(8, 'block', (), 'void', ([
+                inst(9, 'bit_cast', (ref(7),), 'u64'),
+                inst(10, 'cmp_lt', (ref(9), Operand('constant', 4, 'u64')), 'bool'),
+                inst(11, 'cond_br', (ref(10),), 'noreturn', (body, [leave(20, 5)]))],)),
+            inst(21, 'add', (ref(7), integer(1)), 'usize'),
+            inst(22, 'store_safe', (ref(4), ref(21))), inst(23, 'repeat', (ref(6),), 'noreturn')],))
+        root = function('root', arg(0, ALLOCATOR_TYPE), *create(1, 0), inst(4, 'alloc', (), '*usize'),
+                        inst(27, 'store_safe', (ref(4), integer(0))), *([destroy(28, 0, 2)] if stale else []),
+                        inst(5, 'block', (), 'void', ([loop],)), inst(29, 'load', (ref(4),), 'usize'),
+                        inst(30, 'cmp_eq', (ref(29), integer(4)), 'bool'),
+                        inst(31, 'cond_br', (ref(30),), 'noreturn', ([ret(32)], [ret(33, ref(4))])))
+        return {'root': [root]}
+
+    def test_indexed_updates_keep_writes_and_counter(self):
+        for strict in (False, True):
+            functions = self.indexed_loop()
+            report, checker = self.compare(functions, strict=strict)
+            self.assertEqual(report['verdict'], 'accepted')
+            self.assertEqual(checker.indexed_applications, 4)
+            self.assertEqual(checker.indexed_fallbacks, 1)
+            reference, _ = run(functions, 'root', 'off', strict=strict)
+            self.assertLess(report['visits'], reference['visits'])
+            stale, checker = self.compare(self.indexed_loop(stale=True), strict=strict)
+            self.assertEqual(checker.indexed_applications, 4)
+            self.assertEqual({event[0] for event in stale['violations']}, {'R1'})
+
+    def test_indexed_updates_require_proven_guards(self):
+        report, checker = self.compare(self.indexed_loop(offset=1))
+        self.assertEqual(checker.indexed_applications, 0)
+        self.assertEqual({event[0] for event in report['violations']}, {'R3'})
+        report, checker = self.compare(self.indexed_loop(stale=True, guard_extra=True))
+        self.assertEqual(checker.indexed_applications, 0)
+        self.assertEqual({event[0] for event in report['violations']}, {'R1'})
 
     def test_copy_of_disjoint_array_slices_preserves_scalar_fields(self):
         def copy(offset: int, *, stale: bool = False, overlap: bool = False, wildcard: bool = False) -> bool:

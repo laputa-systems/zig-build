@@ -72,6 +72,10 @@ def profile_worker(export: Path, request: dict) -> None:
             'root': root, 'name': summary_diff.instance_name(functions, root), 'visits': report['visits'],
             'cost': {
                 'check_seconds': seconds, 'worker_peak_rss_bytes': peak,
+                'indexed_updates': {
+                    'applications': checker.indexed_applications,
+                    'full_paths': checker.indexed_fallbacks,
+                },
                 'general': None if engine is None else {
                     'applications': engine.counts['applied'],
                     'repeat_applications': engine.counts['applied'] - len(engine.applied_contexts),

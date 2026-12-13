@@ -180,6 +180,7 @@ class BundleTests(unittest.TestCase):
                 for root in data['roots']:
                     self.assertGreater(root['cost']['worker_peak_rss_bytes'], 0)
                     self.assertGreaterEqual(root['cost']['check_seconds'], 0)
+                    self.assertEqual(root['cost']['indexed_updates'], {'applications': 0, 'full_paths': 0})
                     self.assertIsNone(root['cost']['general'])
                 self.assertAlmostEqual(sum(row['share'] for row in data['top_exclusive']), 1.0)
                 calls = {row['instance']: row['calls'] for row in data['top_calls']}

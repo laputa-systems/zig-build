@@ -1,5 +1,5 @@
 import dataclasses
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 if __package__:
@@ -17,6 +17,7 @@ DEBUG_ALLOCATOR_DECLARATION = 'std:heap/debug_allocator.zig::@14227'
 CONTEXT_DEPTH = 2
 INFERENCE_DEPTH = 8
 INTEGER_CONTEXT_LIMIT = 256
+AGGREGATE_WINDOW = 16
 
 
 class InProgress:
@@ -31,6 +32,21 @@ type Entry = I.Inferred | I.Opaque | InProgress
 @dataclass
 class Memo:
     entries: dict[str, Entry] = field(default_factory=dict)
+
+
+def integer_fields(value: C.Value) -> I.IntegerFields | None:
+    if not value.fields or len(value.fields) > 16 or value.constant is not None:
+        return None
+    fields: list[tuple[int, tuple[str, C.Path] | None]] = []
+    for item in (value, *value.fields):
+        if (item.tokens or item.array or item.poison or item.initialization != 'definite'
+                or item.length != 'unknown' or item.exit_kind != 'normal'):
+            return None
+        if item is not value:
+            if item.fields or type(item.constant) is not int:
+                return None
+            fields.append((item.constant, item.origin))
+    return I.IntegerFields(value.origin, tuple(fields))
 
 
 def shaped(value: C.Value, shape: str) -> bool:
@@ -214,7 +230,11 @@ class Actuals:
     def shaped(self, inputs: tuple[I.Input, ...]) -> bool:
         for item in inputs:
             value = self.value_at(item.path)
-            if value is None or not shaped(value, item.shape):
+            if item.shape == 'aggregate' and isinstance(item.path.root, S.Param):
+                expected = dict(self.context.aggregates).get(item.path.root.index)
+                if expected is None or value is None or integer_fields(value) != expected:
+                    return False
+            elif value is None or not shaped(value, item.shape):
                 return False
         return True
 
@@ -232,7 +252,7 @@ class Actuals:
                 constant = self.args[index].constant
                 if isinstance(constant, C.AddressAlignment):
                     constants[index] = constant
-        return I.Context(tuple(sorted(kinds.items())), tuple(sorted(constants.items())))
+        return dataclasses.replace(self.context, kinds=tuple(sorted(kinds.items())), constants=tuple(sorted(constants.items())))
 
 
 def interface_memory(args: list[C.Value]) -> C.Value:
@@ -263,6 +283,7 @@ class Engine:
         self.applied: Counter[str] = Counter()
         self.applied_contexts: set[tuple[str, str]] = set()
         self.integer_calls: set[tuple[str, I.Context]] = set()
+        self.recent_aggregates: deque[tuple[str, I.Context]] = deque(maxlen=AGGREGATE_WINDOW)
         self.anchor: C.Location | None = None
 
     def entry(self, name: str, context: 'I.Context | None' = None) -> Entry:
@@ -349,11 +370,23 @@ class Engine:
         callee = checker.functions[name][0]
         if node.operands is not None and node.result_type == 'mem.Allocator' and callee.declaration == DEBUG_ALLOCATOR_DECLARATION:
             return self.fall(state, 'allocator-handle')
-        for parameter, argument in zip((node for node in callee.body if node.tag == 'arg'), args):
+        aggregates = []
+        parameters = (node for node in callee.body if node.tag == 'arg')
+        for index, (parameter, argument) in enumerate(zip(parameters, args)):
             text = parameter.text if parameter.operands is None else parameter.result_type or ''
-            if not shaped(argument, 'token' if C.pointer_type(text) or 'mem.Allocator' in text else 'scalar'):
+            pointer = C.pointer_type(text) or 'mem.Allocator' in text
+            if not shaped(argument, 'token' if pointer else 'scalar'):
+                fields = integer_fields(argument) if not pointer and checker.inference is None else None
+                if fields is None:
+                    return self.fall(state, 'shape')
+                aggregates.append((index, fields))
+        initial = I.Context(aggregates=tuple(aggregates))
+        if aggregates and (name, initial) not in self.integer_calls:
+            if (name, initial) not in self.recent_aggregates or len(self.integer_calls) >= INTEGER_CONTEXT_LIMIT:
+                self.recent_aggregates.append((name, initial))
                 return self.fall(state, 'shape')
-        entry = self.entry_for(name, I.Context())
+            self.integer_calls.add((name, initial))
+        entry = self.entry_for(name, initial)
         if isinstance(entry, str):
             return self.fall(state, entry)
         if len(args) != entry.summary.parameters:

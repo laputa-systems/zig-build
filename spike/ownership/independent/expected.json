@@ -1,0 +1,50 @@
+[
+  {
+    "file": "arraylist_valid.zig",
+    "api": "std.ArrayList",
+    "expected": "accepted",
+    "violation": null
+  },
+  {
+    "file": "arraylist_invalid.zig",
+    "api": "std.ArrayList",
+    "expected": "rejected",
+    "violation": {
+      "kind": "use-after-invalidation",
+      "line": 40,
+      "description": "`first` is a pointer into readings.items taken at line 32; the append loop at line 35 reallocates the backing buffer and frees the old one, then line 40 reads first.value through the stale pointer."
+    }
+  },
+  {
+    "file": "intern_valid.zig",
+    "api": "stdx.intern.Pool",
+    "expected": "accepted",
+    "violation": null
+  },
+  {
+    "file": "intern_invalid.zig",
+    "api": "stdx.intern.Pool",
+    "expected": "rejected",
+    "violation": {
+      "kind": "use-after-free",
+      "line": 42,
+      "description": "`return_name` is a slice returned by pool.get(); pool.deinit(gpa) at line 40 frees the chunk it points into, then line 42 reads return_name."
+    }
+  },
+  {
+    "file": "btree_valid.zig",
+    "api": "stdx.btree.Auto",
+    "expected": "accepted",
+    "violation": null
+  },
+  {
+    "file": "btree_invalid.zig",
+    "api": "stdx.btree.Auto",
+    "expected": "rejected",
+    "violation": {
+      "kind": "use-after-invalidation",
+      "line": 35,
+      "description": "`hot` is a value pointer from index.getPtr(14) taken at line 25; the second insert loop (150 puts that shift entries and split leaves) invalidates it, then line 35 writes through hot."
+    }
+  }
+]

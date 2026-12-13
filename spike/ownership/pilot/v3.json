@@ -1,0 +1,29 @@
+{
+  "version": 3,
+  "inherits": {
+    "manifest": "v2.json",
+    "sha256": "c1dd28a6e5273ec7a5ddec905fa0c091e87771d47adac4e3b2071ac82d976223",
+    "fields": ["inherits", "compiler", "matrix"]
+  },
+  "checker": {
+    "revision": "366a90790918cffce45025b18bd98e9f66e4a811",
+    "air_git_tree": "51493a5ed9d2d1b27cfdd61fd47a800839cae5aa",
+    "contracts_git_tree": "d4adeb0a6e3bb901220cf7387d6db2065877ba77",
+    "score_git_tree": "be4c56be59a3e123ca9c19efbc2264e14753eb8f"
+  },
+  "variants": {
+    "archive": "~/.local/share/campaign-archives/zig-build/2026-12-05/variants-v19.tar",
+    "sha256": "7610f93cf160bb6f1bcd31005ae4c7d864c916fabbca514c697f527e70432a6e",
+    "hosts": ["Lisa", "coordinator Mac"],
+    "producer_revision": "0c1b5d7cbab6c29ebc8f0479bf811552bcb79774",
+    "fast": {
+      "manifest_sha256": "d29df7bcfc54c823b58b814bd41a3930fa55800e00633ad77f8a0e694cb0308a",
+      "cases": 57
+    },
+    "trees": {
+      "manifest_sha256": "218ef21c554be3567f94b037bdb10ee7383e267c98faabc23d5278498a940b5e",
+      "profile_only": true,
+      "keys": [2, 40, 1000]
+    }
+  }
+}

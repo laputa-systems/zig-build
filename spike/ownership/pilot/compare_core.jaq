@@ -1,0 +1,26 @@
+def evidence:
+  map({
+    case, strip, export_sha256, roots, visit_budget, alternative_bound,
+    modes: (.modes | map_values({
+      verdict, records: ([.records[] | {function, verdict, violations, unproven}] | sort_by(.function))
+    }))
+  }) | sort_by(.case, .strip);
+
+def trust($mode):
+  [.[] | select(.strip) | .modes[$mode].records[].contracts[]] | unique;
+
+. as $candidate
+| if length != $expected or ($old | length) != $expected
+     or (unique_by([.case, .strip]) | length) != $expected
+     or evidence != ($old | evidence)
+  then error("matrix inventory, roots, budget or diagnostics changed")
+  else {
+    exports: length,
+    trust: [
+      ("default", "strict") as $mode
+      | ($old | trust($mode)) as $before
+      | ($candidate | trust($mode)) as $after
+      | {mode: $mode, before: ($before | length), after: ($after | length),
+         removed: ($before - $after), added: ($after - $before)}
+    ]
+  } end

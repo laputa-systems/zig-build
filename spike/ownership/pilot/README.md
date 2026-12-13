@@ -1,7 +1,8 @@
 # R1–R3 pilot, inventory 1
 
 The [version 19 comparison](v2.md) reuses this inventory and the verified
-version 18 candidate replay. The build instructions below describe the
+version 18 candidate replay. The [core replay](v3.md) adds private exports
+for all 57 variants and a summary cost profile. The build instructions below describe the
 original baseline.
 
 [v1.json](v1.json) freezes an experimental opt-in check for a selected,

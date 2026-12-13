@@ -4428,11 +4428,14 @@ class Checker:
             out = Value(frozenset(Token(t.region, t.path + (step,), t.borrow, t.identity) for t in base.tokens), poison=base.poison)
         elif tag in ('ptr_elem_val', 'slice_elem_val', 'atomic_load'):
             base = get(0)
-            if tag == 'slice_elem_val' and node.operands is not None and node.result_type == 'intern.Pool.Chunk':
+            tracked_elements = (tag == 'slice_elem_val' and node.operands is not None and base.tokens
+                                and any(r == t.region and p and p[0][0] == 'elem' and p[0][1] != '?'
+                                        and (v.fields or v.tokens)
+                                        for t in base.tokens for (r, p), v in state.memory.items()))
+            if tracked_elements:
                 index = get(1) if len(operands) > 1 else Value(poison=True)
                 token = next(iter(base.tokens)) if len(base.tokens) == 1 else None
-                valid = (self.corpus is not None and self.corpus.intern_pool
-                         and token is not None and not token.path and not token.region.endswith(SUMMARY)
+                valid = (token is not None and not token.path and not token.region.endswith(SUMMARY)
                          and state.kind.get(token.region) == 'heap' and state.extent.get(token.region) == 'many'
                          and type(state.allocation_lengths.get(token.region)) is int
                          and token.region not in state.status and token.region not in state.uncertain
@@ -4440,10 +4443,11 @@ class Checker:
                          and type(base.length) is int and type(index.constant) is int
                          and not index.poison and index.initialization == 'definite'
                          and 0 <= index.constant < base.length
-                         and base.length * 24 <= state.allocation_lengths[token.region]
+                         and base.length <= state.allocation_lengths[token.region]
                          and (token.region, (('elem', index.constant),)) in state.memory
                          and not any(region == token.region and any(step == ('elem', '?') for step in path)
-                                     for region, path in state.memory))
+                                     and not empty(val)
+                                     for (region, path), val in state.memory.items()))
                 if not valid:
                     self.unknown('slice-element-bounds')
                     out = Value(poison=True)

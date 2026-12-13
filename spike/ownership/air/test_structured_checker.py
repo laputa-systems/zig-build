@@ -1543,6 +1543,24 @@ class StructuredCheckerTests(unittest.TestCase):
                 self.assertIn('slice-element-bounds', checker.unproven)
                 self.assertTrue(state.env['2'].poison)
 
+    def test_tracked_slice_element_value_loads_without_corpus_permission(self):
+        checker = Checker({}, [], lambda _: '', corpus=None)
+        loc = SourceLocation('pool.zig', 1, 1)
+        node = Instruction('2', 'slice_elem_val', '', [], operands=(Operand('ref', '0'), Operand('ref', '1')),
+                           result_type='CustomEntry', source=loc)
+        payload = Value(frozenset({Token('heap:payload', (), (3, 1))}), length=16)
+        state = State(env={'0': Value(frozenset({Token('heap:entries', (), (1, 1))}), length=1),
+                           '1': Value(constant=0)},
+                      kind={'heap:entries': 'heap', 'heap:payload': 'heap'},
+                      extent={'heap:entries': 'many'}, allocation_lengths={'heap:entries': 64})
+        state.memory[('heap:entries', (('elem', '?'),))] = Value()
+        checker.memory_store(state, Value(frozenset({Token('heap:entries', (('elem', 0),), (1, 1))})),
+                             aggregate((payload, Value(constant=0))))
+        checker.instruction(state, node, 'root', 1)
+        self.assertFalse(checker.unproven)
+        self.assertFalse(state.env['2'].poison)
+        self.assertEqual(state.env['2'].fields[0].tokens, payload.tokens)
+
     def test_pointer_field_getter_requires_contents_and_checks_callers(self):
         source = SourceLocation('getter.zig', 1, 1)
         ref = lambda index: Operand('ref', str(index))

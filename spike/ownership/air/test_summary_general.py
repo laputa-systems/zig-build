@@ -360,6 +360,22 @@ class GeneralSummaryTests(unittest.TestCase):
         assert checker.engine is not None
         self.assertGreaterEqual(checker.engine.applied['read'], 2)
 
+    def test_single_exit_keeps_distinct_siblings_and_their_lifetimes(self):
+        root = function('root', arg(0, '*u32'), arg(1, '*u32'),
+                        inst(2, 'block', (), 'void', ([
+                            inst(3, 'loop', (), 'noreturn', ([inst(4, 'br', (ref(2),), 'noreturn')],))],)),
+                        inst(5, 'load', (ref(1),), 'u32'), inst(6, 'load', (ref(0),), 'u32'), ret(7))
+        checker = Checker({'root': [root]}, [], lambda _: '')
+        checker.active = ['root']
+        regions = [f'heap:a#{n}' for n in range(1, 5)]
+        state = State(kind={name: 'heap' for name in regions}, generation={'heap:a': 4},
+                      status={regions[0]: (12, 1)}, word_contents={regions[1]: ((('field', 2),), (1, 2))})
+        args = [Value(frozenset({Token(region, (), (index + 1, 1))})) for index, region in enumerate(regions[:2])]
+        normal, _ = checker.function(root, state, args, 'root')
+        self.assertEqual([(rule, at) for rule, at, _, _ in checker.violations], [('R1', (1, 1))])
+        self.assertFalse(checker.unproven)
+        self.assertIn(regions[1], normal[0][0].word_contents)
+
     def test_copy_of_disjoint_array_slices_preserves_scalar_fields(self):
         def copy(offset: int, *, stale: bool = False, overlap: bool = False, wildcard: bool = False) -> bool:
             source = 'heap:old'

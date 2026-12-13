@@ -1600,9 +1600,9 @@ class Checker:
             state.lists.pop(list_key, None)
         return Value()
 
-    def normalize(self, state: State):
+    def normalize(self, state: State, *, keep_heap: bool = False):
         for site, count in sorted(state.generation.items()):
-            if count == CURRENT:
+            if count == CURRENT or (keep_heap and site.startswith('heap:')):
                 continue
             ordered = generations(state, site)
             for generation in (ordered if count > CURRENT else reversed(ordered)):
@@ -3746,7 +3746,7 @@ class Checker:
                         if output.flow == 'br:' + node.number:
                             output.flow = ''
                         if limit is None:
-                            self.normalize(output)
+                            self.normalize(output, keep_heap=iteration <= 1 and len(produced) == 1 and not exits)
                         exits.append(output)
                 exits = self.join(exits, site + ':exit')
                 if not backedges:

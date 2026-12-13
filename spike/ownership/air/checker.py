@@ -2126,7 +2126,8 @@ class Checker:
             if (unknown_index and not definite) or len(pointer.tokens) != 1 or token.region.endswith(SUMMARY):
                 stored = dataclasses.replace(value, initialization='partial')
             if strong:
-                write_cell(state.memory, token.region, token.path, stored, store_type=store_type)
+                write_cell(state.memory, token.region, token.path, stored, store_type=store_type,
+                           allocation_lengths=state.allocation_lengths)
             else:
                 write_cell(state.memory, token.region, token.path, union([read_cell(state.memory, token.region, token.path), stored]))
         if pointer.poison or not pointer.tokens:
@@ -2991,6 +2992,7 @@ class Checker:
             state.word_contents.clear()
         if args:
             forget_context_scalars(state, args[0])
+        reviewed_backing = False
         if table is not None:
             target = table.fields[field.index].target
             self.reached_instances.add(target)
@@ -3001,15 +3003,19 @@ class Checker:
             definer, implementation = declared
             if definer.declaration is not None:
                 self.contracts.add(definer.declaration)
-            if implementation.context == 'reviewed-backing' and not self.reviewed_context(state, args[0] if args else Value(poison=True)):
-                self.unknown('allocator-backing')
-                return [(state, Value(poison=True))]
+            if implementation.context == 'reviewed-backing':
+                if not self.reviewed_context(state, args[0] if args else Value(poison=True)):
+                    self.unknown('allocator-backing')
+                    return [(state, Value(poison=True))]
+                reviewed_backing = True
         handle = self.interface_handle(state, args[0], table) if args else None
         provider = interface_provider(handle) if handle is not None else None
         if handle is None or provider is None:
             self.unknown('unproven-allocation-provider')
             result = Value(poison=True)
             return [(state, result)]
+        if field.effect == 'allocator-remap':
+            return self.interface_remap(state, node, handle, provider, args, frame, reviewed_backing=reviewed_backing)
         return INTERFACE_EFFECTS[field.effect](self, state, node, handle, provider, args, frame)
 
     def interface_length(self, state: State, value: Value) -> int | ObservedByteCount | None:
@@ -3120,14 +3126,24 @@ class Checker:
         return [(state, Value(constant=True)), (unchanged, Value(constant=False))]
 
     def interface_remap(self, state: State, node: Instruction, handle: Value, provider: AllocationProvider,
-                        args: list[Value], frame: str) -> list[tuple[State, Value]]:
+                        args: list[Value], frame: str, *, reviewed_backing: bool = False) -> list[tuple[State, Value]]:
         if len(args) != 5:
             self.unknown('missing-effect')
             return [(state, Value(poison=True))]
         region = self.interface_retained(state, args[1], handle)
         if region is None:
             return [(state, Value(poison=True))]
+        old_len = state.allocation_lengths.get(region)
         length = self.interface_length(state, args[3])
+        if (reviewed_backing and type(old_len) is int and type(length) is int
+                and 0 < old_len <= 32768 and 0 < length <= 32768
+                and not args[2].poison and args[2].initialization == 'definite'
+                and type(args[2].constant) is int and 0 <= args[2].constant < 64):
+            align = 1 << args[2].constant
+            if (max(old_len, align) - 1).bit_length() == (max(length, align) - 1).bit_length():
+                self.resized(state, region, length)
+                return [(state, self.interface_address(region, args[2], state.loc))]
+            return [(state, Value(constant=NullPointer(node.result_type or '')))]
         unchanged = clone_state(state)
         moved = clone_state(state)
         self.resized(state, region, length)
@@ -5261,7 +5277,9 @@ def load_cell(memory: Memory, region: str, path: Path) -> Value:
             exact = memory.get((region, path))
             concrete = all(index != '?' for _, index in path)
             if concrete and exact is not None and exact.initialization == 'definite':
-                return dataclasses.replace(found, initialization='definite')
+                others = [v for v in cells if v is not exact]
+                poison = exact.poison if all(empty(v) for v in others) else found.poison
+                return dataclasses.replace(found, initialization='definite', poison=poison)
             if any(value.initialization == 'partial' for value in cells):
                 found.poison = True
             return found
@@ -5299,7 +5317,29 @@ def covering_content(memory: Memory, region: str, path: Path) -> Value:
     return Value()
 
 
-def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_type: str | None = None):
+def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_type: str | None = None,
+               allocation_lengths: Mapping[str, int | ObservedByteCount] | None = None):
+    if path and path[-1] == ('slice', 'len') and allocation_lengths is not None:
+        ancestor = path[:-1]
+        old = memory.get((region, ancestor))
+        if (old is not None and not old.poison and old.initialization == 'definite' and len(old.tokens) == 1
+                and not value.poison and value.initialization == 'definite' and not value.tokens and not value.fields
+                and type(value.constant) is int and value.constant >= 0):
+            target = next(iter(old.tokens))
+            allocated = allocation_lengths.get(target.region)
+            if not target.path and type(allocated) is int and value.constant <= allocated:
+                memory.pop((region, path), None)
+                memory[(region, ancestor)] = dataclasses.replace(old, length=value.constant)
+                for depth in range(len(ancestor) - 1, -1, -1):
+                    parent = ancestor[:depth]
+                    parent_old = memory.get((region, parent))
+                    if parent_old is None:
+                        continue
+                    step = ancestor[depth]
+                    if step[0] == 'field' and isinstance(step[1], int) and step[1] < len(parent_old.fields):
+                        fields = tuple(read_cell(memory, region, parent + (('field', i),)) for i in range(len(parent_old.fields)))
+                        memory[(region, parent)] = dataclasses.replace(aggregate(fields), initialization=parent_old.initialization)
+                return
     for key in [key for key in memory if key[0] == region and len(key[1]) > len(path) and key[1][:len(path)] == path]:
         del memory[key]
     store_tree(memory, region, path, value)
@@ -5320,6 +5360,14 @@ def write_cell(memory: Memory, region: str, path: Path, value: Value, *, store_t
                 for key in [key for key in memory if key[0] == region and key[1][:depth] == ancestor and len(key[1]) > depth]:
                     del memory[key]
                 store_tree(memory, region, ancestor, Value(old.tokens | value.tokens, fields, poison=True))
+        elif step == ('slice', 'ptr') and depth == len(path) - 1:
+            memory.pop((region, path), None)
+            memory[(region, ancestor)] = dataclasses.replace(
+                old,
+                tokens=value.tokens,
+                poison=old.poison or value.poison,
+                initialization='partial' if 'partial' in (old.initialization, value.initialization) else 'definite',
+            )
         elif step == ('slice', 'len'):
             memory[(region, ancestor)] = dataclasses.replace(old, length='unknown')
         elif step == ('payload', 0) and old.exit_kind == 'success':

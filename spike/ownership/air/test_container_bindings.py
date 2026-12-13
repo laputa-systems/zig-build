@@ -728,6 +728,83 @@ class ContainerBindingsTests(unittest.TestCase):
         self.assertIn('unknown-provenance', checker.unproven)
         self.assertFalse(any(after.status for after in outcomes))
 
+    def test_slice_ptr_write_replaces_backing_and_preserves_tracked_length(self):
+        checker = Checker({}, [], lambda _: '')
+        state = State(kind={'stack:slice': 'stack', 'heap:old': 'heap', 'heap:new': 'heap'},
+                      allocation_lengths={'heap:old': 16, 'heap:new': 32})
+        slot = Value(frozenset({Token('stack:slice', (), (1, 1))}))
+        old_tok = Token('heap:old', (), (2, 1))
+        new_tok = Token('heap:new', (), (3, 1))
+        state.env['0'] = slot
+        source = SourceLocation('slice.zig', 1, 1)
+        ptr_proj = Instruction('1', 'ptr_slice_ptr_ptr', '', [], operands=(Operand('ref', '0'),),
+                               result_type='*[*]u8', source=source)
+        len_proj = Instruction('2', 'ptr_slice_len_ptr', '', [], operands=(Operand('ref', '0'),),
+                               result_type='*usize', source=source)
+        len_load = Instruction('3', 'load', '', [], operands=(Operand('ref', '2'),),
+                               result_type='usize', source=source)
+        checker.instruction(state, ptr_proj, 'root', 1)
+        checker.instruction(state, len_proj, 'root', 1)
+        checker.memory_store(state, slot, Value(frozenset({old_tok}), length=4))
+        checker.memory_store(state, state.env['1'], Value(frozenset({new_tok})))
+        loaded = checker.memory_load(state, slot)
+        self.assertEqual(loaded.tokens, frozenset({new_tok}))
+        self.assertEqual(loaded.length, 4)
+        checker.memory_store(state, state.env['2'], Value(constant=5))
+        self.assertEqual(checker.memory_load(state, slot).length, 5)
+        checker.instruction(state, len_load, 'root', 1)
+        self.assertEqual(state.env['3'].constant, 5)
+        self.assertFalse(state.env['3'].poison)
+
+    def test_reviewed_backing_remap_follows_small_size_classes(self):
+        from checker import AllocatorHandle, NullPointer, interface_provider
+        checker = Checker({}, [], lambda _: '')
+        handle = Value(frozenset({Token('stack:alloc', (), (1, 1))}),
+                       constant=AllocatorHandle('debug', 'debug-allocator'))
+        provider = interface_provider(handle)
+        assert provider is not None
+        state = State(
+            kind={'stack:alloc': 'stack', 'heap:buf': 'heap'},
+            owner={'heap:buf': frozenset({'stack:alloc'})},
+            extent={'heap:buf': 'many'},
+            allocation_providers={'heap:buf': provider},
+            allocation_lengths={'heap:buf': 20},
+        )
+        mem = Value(frozenset({Token('heap:buf', (), (2, 1))}), length=20)
+        node = Instruction('1', 'call', '', [], result_type='?[*]u8')
+        same_class = checker.interface_remap(
+            clone_state(state), node, handle, provider,
+            [handle, mem, Value(constant=0), Value(constant=28), Value(constant=0)],
+            'root', reviewed_backing=True,
+        )
+        self.assertEqual(len(same_class), 1)
+        self.assertEqual(same_class[0][0].allocation_lengths['heap:buf'], 28)
+        self.assertEqual({t.region for t in same_class[0][1].tokens}, {'heap:buf'})
+
+        cross_class = checker.interface_remap(
+            clone_state(state), node, handle, provider,
+            [handle, mem, Value(constant=0), Value(constant=40), Value(constant=0)],
+            'root', reviewed_backing=True,
+        )
+        self.assertEqual(len(cross_class), 1)
+        self.assertIsInstance(cross_class[0][1].constant, NullPointer)
+        self.assertEqual(cross_class[0][0].allocation_lengths['heap:buf'], 20)
+
+    def test_concrete_element_load_ignores_empty_wildcard_cell(self):
+        from checker import load_cell
+        tok = Token('heap:item', (), (1, 1))
+        memory = {
+            ('heap:arr', (('elem', '?'),)): Value(),
+            ('heap:arr', (('elem', 0),)): Value(frozenset({tok}), length=8),
+        }
+        loaded = load_cell(memory, 'heap:arr', (('elem', 0),))
+        self.assertEqual(loaded.tokens, frozenset({tok}))
+        self.assertFalse(loaded.poison)
+        self.assertEqual(loaded.initialization, 'definite')
+        memory[('heap:arr', (('elem', '?'),))] = Value(poison=True, initialization='partial')
+        poisoned = load_cell(memory, 'heap:arr', (('elem', 0),))
+        self.assertTrue(poisoned.poison)
+
 
 if __name__ == '__main__':
     unittest.main()

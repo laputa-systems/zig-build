@@ -326,6 +326,44 @@ TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/check_parit
 
 `parity/reference.py` runs a subclass of the reference `Checker` that logs the same events and stops a root at the first family the port lacks. The driver compares the result and events of every root the reference finishes, under `PYTHONHASHSEED` 0 and 1, over the given exports and the synthetic exports in `checker/parity/fixtures/`, which exercise rules no captured root reaches. It prints parity by family and the out-of-scope roots by missing family, and for each mismatch the first differing event. It exits 1 on any mismatch.
 
+### Direct parameter returns
+
+For an unambiguous direct call the Zig checker can reuse the parameter
+selected by a callee consisting solely of arguments and a return. It
+looks up the caller's current value on every invocation. Version 19
+borrow markers preserve the value and a lifetime end invalidates the
+corresponding stack region. Recorded parameter positions account for
+omitted zero-bit arguments. Calls with effects, indirect targets or
+returned field projections still stop as unproven.
+
+This adapts the [Gig return summary](https://github.com/UBIDECO/gig/blob/bbb382f10a7083cca665469a4387e30e14e0767f/src/Gig/Check.zig#L1766-L1865)
+idea to the existing facts reader. Zig permits mutable aliases, so
+merging parameter sets cannot establish exclusive access. The checker
+keeps exact argument positions and caches no caller values. No Gig
+source, language changes or runtime are required.
+
+Use the version 19 compiler from [the pilot](pilot/v2.md) and the
+ReleaseSafe checker built above to replay the ordinary Zig example.
+
+```sh
+q=spike/ownership/checker
+"$compiler" build-obj -target x86_64-linux-musl -O Debug -fno-llvm \
+    -fno-emit-bin -fno-incremental --ownership-export -fstrip \
+    "$q/parity/inputs/pick.zig" > .work/tmp/pick.jsonl
+.work/tmp/ownership-checker/release/bin/ownership-checker check \
+    --export .work/tmp/pick.jsonl --all-roots --mode strict
+```
+
+`make ownership-checker-test` checks both modes against the checked-in
+export. It requires R3 for the escaping local, repeated call and sparse
+parameter cases. The effectful helper and its caller must stay unproven
+until the checker models their effects. The generic parity harness still
+treats calls and summaries as incomplete families. Check the complete
+result against the Python oracle for each newly supported root.
+The v19 compiler's `-fownership` emits a facts digest. Only the separate
+checker reports a verdict. Neither ownership flag supports incremental
+compilation.
+
 ## Compare summary configurations
 
 `Checker(..., summaries=...)` selects how callees are summarized. `patterns` is the default and applies the `ParameterReturn` and `OrderedEffects` shortcuts. `off` interprets every callee body in the caller's state. `general` infers one summary per instance and replays it where it applies, as [design.md](design.md) section "O7 general summaries" describes. Any other value raises `ValueError`.

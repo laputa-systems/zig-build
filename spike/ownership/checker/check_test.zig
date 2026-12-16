@@ -165,3 +165,37 @@ const merged_flow_results =
 test "the synthetic merged-flow roots check as the reference does" {
     try expectFixtureResults(@embedFile("parity/fixtures/merged-flow.jsonl"), merged_flow_results);
 }
+
+test "direct return origins follow the selected actual at each call and exclude writes" {
+    var input: std.Io.Reader = .fixed(@embedFile("parity/fixtures/pick.jsonl"));
+    var diagnostic: jsonl.Diagnostic = .{};
+    var f = try jsonl.read(testing.allocator, &input, &diagnostic);
+    defer f.deinit();
+    var tables = try value.Tables.init(testing.allocator, &f);
+    defer tables.deinit();
+    try testing.expectEqual(8, f.functions.len);
+    for ([_]bool{ false, true }) |strict| {
+        var run = control.Checker.init(testing.allocator, &tables, .{ .strict = strict }, null);
+        defer run.deinit();
+        for (f.functions, 0..) |function, i| {
+            const name = f.string(function.identity.defined.binding.?.qualified_name);
+            const result = try run.check(@intCast(i));
+            if (std.mem.eql(u8, name, "pick.bad") or std.mem.eql(u8, name, "pick.reuse") or
+                std.mem.eql(u8, name, "pick.sparse")) {
+                try testing.expectEqual(.rejected, result.verdict);
+                try testing.expectEqual(1, result.violations.len);
+                try testing.expectEqual(.R3, result.violations[0].rule);
+                try testing.expectEqual(1, result.callees.len);
+                try testing.expectEqual(0, result.unproven.len);
+            } else if (std.mem.eql(u8, name, "pick.good") or std.mem.eql(u8, name, "pick.choose") or
+                std.mem.eql(u8, name, "pick.pickAfterEmpty")) {
+                try testing.expectEqual(.accepted, result.verdict);
+            } else {
+                try testing.expectEqual(.unproven, result.verdict);
+                try testing.expectEqual(0, result.callees.len);
+                try testing.expectEqualStrings(if (std.mem.eql(u8, name, "pick.effect"))
+                    "port-missing:calls" else "port-missing:summaries", result.unproven[0]);
+            }
+        }
+    }
+}

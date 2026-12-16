@@ -1,9 +1,7 @@
 //! The result of checking one root, with the keys and canonical JSON of the
 //! reference's CheckResult. The reference writes it as
 //! json.dumps(result, sort_keys=True, separators=(',', ':'), ensure_ascii=True);
-//! write produces the same bytes. Keys that only the call path populates
-//! (contracts, contract_instances, missing, unresolved, discharged,
-//! trusted_only_instances) are present and empty.
+//! write produces the same bytes.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -84,6 +82,9 @@ pub const Requirement = struct {
 };
 
 pub const Result = struct {
+    callees: []const facts.DigestId = &.{},
+
+
     function: value_.FunctionIndex,
     verdict: Verdict,
     /// Sorted by Violation.order.
@@ -100,20 +101,45 @@ pub const Result = struct {
     /// Whether the root was interpreted: it visited an instruction or entered a block.
     interpreted: bool,
 
+    fn writeInstances(r: Result, tables: *const Tables, w: *Writer, root: ?[]const u8) Writer.Error!void {
+        var pending = root;
+        var comma = false;
+        for (r.callees) |id| {
+            const name = std.fmt.bytesToHex(tables.f.digest(id).*, .lower);
+            if (pending) |first| {
+                if (std.mem.lessThan(u8, first, &name)) {
+                    if (comma) try w.writeByte(',');
+                    try pyjson.writeString(w, first);
+                    pending = null;
+                    comma = true;
+                }
+            }
+            if (comma) try w.writeByte(',');
+            try pyjson.writeString(w, &name);
+            comma = true;
+        }
+        if (pending) |last| {
+            if (comma) try w.writeByte(',');
+            try pyjson.writeString(w, last);
+        }
+    }
+
     pub fn writeJson(r: Result, tables: *const Tables, w: *Writer) Writer.Error!void {
         var buffer: facts.FunctionNameBuffer = undefined;
         const name = tables.functionName(r.function, &buffer);
-        try w.print("{{\"alternatives\":{d},\"contract_instances\":[],\"contracts\":[],\"discharged\":[],\"function\":", .{r.alternatives});
+        try w.print("{{\"alternatives\":{d},\"contract_instances\":[],\"contracts\":[],\"discharged\":[", .{r.alternatives});
+        try r.writeInstances(tables, w, null);
+        try w.writeAll("],\"function\":");
         try pyjson.writeString(w, name);
-        try w.print(",\"interpreted_instance_count\":{d},\"interpreted_instances\":[", .{@intFromBool(r.interpreted)});
-        if (r.interpreted) try pyjson.writeString(w, name);
+        try w.print(",\"interpreted_instance_count\":{d},\"interpreted_instances\":[", .{r.callees.len + @intFromBool(r.interpreted)});
+        if (r.interpreted) try r.writeInstances(tables, w, name);
         try w.print("],\"iterations\":{d},\"merges\":[", .{r.iterations});
         for (r.merges, 0..) |site, index| {
             if (index != 0) try w.writeByte(',');
             try pyjson.writeString(w, site);
         }
         try w.writeAll("],\"missing\":[],\"reached_instances\":[");
-        try pyjson.writeString(w, name);
+        try r.writeInstances(tables, w, name);
         try w.writeAll("],\"requirements\":[");
         for (r.requirements, 0..) |requirement, index| {
             if (index != 0) try w.writeByte(',');

@@ -1,6 +1,6 @@
 //! The checker of one root: the walk over structured control, blocks, joins
 //! and select(), the instruction dispatch, and the result. It mirrors the
-//! reference Checker for a root that calls nothing; every family that is
+//! reference Checker for roots and direct parameter returns. Every family that is
 //! not ported ends the root with the unproven reason port-missing:FAMILY.
 
 const std = @import("std");
@@ -89,6 +89,7 @@ pub const Checker = struct {
     interpreted: bool = false,
     exits: std.ArrayList(Exit) = .empty,
     current: std.ArrayList(Inst) = .empty,
+    returns: std.AutoArrayHashMapUnmanaged(facts.DigestId, summaries.ParameterReturn) = .empty,
     missing: ?Family = null,
     merges: std.AutoArrayHashMapUnmanaged(value_.TextId, void) = .empty,
     iterations: u64 = 0,
@@ -125,6 +126,7 @@ pub const Checker = struct {
         c.exits = .empty;
         c.current = .empty;
         c.missing = null;
+        c.returns = .empty;
         c.merges = .empty;
         c.iterations = 0;
 
@@ -223,8 +225,55 @@ pub const Checker = struct {
 
     fn summaryApplies(c: *Checker, state: *const State) Allocator.Error!bool {
         if (c.visits + c.body.top.len > c.options.visit_budget) return false;
-        if (summaries.parameterReturn(&c.body)) return state.kind.count() <= region_limit;
+        if (summaries.parameterReturn(&c.body)) |summary| return summary.projected and state.kind.count() <= region_limit;
         return summaries.orderedEffects(&c.body, c.arena);
+    }
+
+    fn directReturn(c: *Checker, state: *State, ops: Operands) Error!*const Value {
+        if (ops.real.len < 2 or ops.real[0].value != .function) return c.portMissing(.calls);
+        const id = ops.real[0].value.function;
+        const summary = c.returns.get(id) orelse resolved: {
+            var target: ?value_.FunctionIndex = null;
+            for (c.tables.f.functions, 0..) |function, index| {
+                if (function.identity != .defined or function.identity.defined.id != id) continue;
+                if (target != null or index == c.root) return c.portMissing(.calls);
+                target = @intCast(index);
+            }
+            const body = Body.init(c.arena, c.tables.f, target orelse return c.portMissing(.calls)) catch |err| switch (err) {
+                error.NumberRange => return c.portMissing(.integers),
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            const origin = summaries.parameterReturn(&body) orelse return c.portMissing(.calls);
+            if (origin.projected or body.at(body.top.end() - 1).source == null) return c.portMissing(.calls);
+            break :resolved origin;
+        };
+        const parameters = summary.parameters;
+        const details = c.tables.f.instructions.items(.detail)[parameters.start..parameters.end()];
+        var result: *const Value = &Value.poisoned;
+        var bound: usize = 0;
+        for (ops.real[1..], 0..) |operand, index| {
+            const position = if (bound < details.len and details[bound] == .parameter_index)
+                details[bound].parameter_index
+            else
+                bound;
+            if (index < position or bound == details.len) {
+                if (operand.value != .constant or operand.value.constant != .null or
+                    !std.mem.eql(u8, operands_.typeName(c.tables.f, .{ .real = operand }), "void"))
+                    return c.portMissing(.calls);
+                continue;
+            }
+            if (index != position or operand.value != .ref) return c.portMissing(.calls);
+            const arg = try operands_.evaluate(c, state, .{ .real = operand });
+            if (arg.poison) return c.portMissing(.calls);
+            if (bound == summary.parameter) result = arg;
+            bound += 1;
+        }
+        if (bound != details.len) return c.portMissing(.calls);
+        for (0..details.len + 1) |_| {
+            if (!try c.visit()) return &Value.poisoned;
+        }
+        try c.returns.put(c.arena, id, summary);
+        return result;
     }
 
     fn finish(c: *Checker) (Allocator.Error || Writer.Error)!result_.Result {
@@ -255,9 +304,16 @@ pub const Checker = struct {
         }.lessThan);
         const requirements = try c.arena.alloc(result_.Requirement, keyed.len);
         for (requirements, keyed) |*slot, item| slot.* = item.requirement;
+        const callees = try c.arena.dupe(facts.DigestId, c.returns.keys());
+        std.mem.sort(facts.DigestId, callees, tables.f, struct {
+            fn lessThan(f: *const facts.Facts, a: facts.DigestId, b: facts.DigestId) bool {
+                return std.mem.lessThan(u8, f.digest(a), f.digest(b));
+            }
+        }.lessThan);
         const merges = try c.sortedMerges(c.merges.keys());
         return .{
             .function = c.root,
+            .callees = callees,
             .verdict = if (violations.len != 0) .rejected else if (unproven.len != 0) .unproven else .accepted,
             .violations = violations,
             .unproven = unproven,
@@ -649,7 +705,7 @@ pub const Checker = struct {
             .other => return c.portMissing(.@"other-tags"),
         };
         const family = families.ofTag(tag);
-        if (!family.ported()) return c.portMissing(family);
+        if (!family.ported() and family != .calls) return c.portMissing(family);
         const outputs = try c.dispatch(state, position, node, tag);
         try c.traceStates(outputs);
         return outputs;
@@ -725,6 +781,15 @@ pub const Checker = struct {
                 state.result = try operands_.get(c, state, ops, 1);
                 return c.single(state);
             },
+            .borrow => out = try operands_.get(c, state, ops, 0),
+            .lifetime_end => {
+                const address = try operands_.get(c, state, ops, 0);
+                for (address.tokens) |token| {
+                    if (state.kind.get(token.region) == .stack and !state.status.contains(token.region))
+                        try state.status.put(c.arena, token.region, state.loc);
+                }
+            },
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => out = try c.directReturn(state, ops),
             .ret, .ret_safe, .ret_load => {
                 const operand = try operands_.get(c, state, ops, 0);
                 state.result = if (tag == .ret_load) try memory.memoryLoad(c, state, operand) else operand;

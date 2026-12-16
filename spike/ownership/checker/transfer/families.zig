@@ -54,7 +54,7 @@ pub const Family = enum {
 pub fn ofTag(tag: AirTag) Family {
     return switch (tag) {
         .arg, .dbg_stmt, .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .dbg_empty_stmt, .save_err_return_trace_index, .set_err_return_trace, .err_return_trace => .bookkeeping,
-        .alloc, .ret_ptr, .store, .store_safe, .load => .memory,
+        .alloc, .ret_ptr, .store, .store_safe, .load, .borrow, .lifetime_end => .memory,
         .block, .dbg_inline_block, .br, .ret, .ret_safe, .ret_load, .unreach, .trap => .control,
         .cond_br, .switch_br => .branches,
         .loop, .loop_switch_br, .repeat => .loops,

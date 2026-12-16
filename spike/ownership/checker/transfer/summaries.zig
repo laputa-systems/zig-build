@@ -1,7 +1,3 @@
-//! Recognizers for the reference's function summaries, infer_parameter_return
-//! and infer_ordered_effects. The shortcuts themselves are not ported; a root
-//! they apply to ends with port-missing:summaries.
-
 const std = @import("std");
 const facts = @import("../facts.zig");
 const Body = @import("Body.zig");
@@ -31,32 +27,44 @@ fn returnsOneOperand(body: *const Body, position: u32) bool {
     return isReturn(air(body, position)) and node.arms.len == 0 and node.operands.len == 1;
 }
 
-/// infer_parameter_return(fn) is not None.
-pub fn parameterReturn(body: *const Body) bool {
+pub const ParameterReturn = struct {
+    parameter: u32,
+    parameters: facts.Range,
+    projected: bool,
+};
+
+pub fn parameterReturn(body: *const Body) ?ParameterReturn {
     const top = body.top;
-    if (top.len == 0) return false;
+    if (top.len == 0) return null;
     const terminator: u32 = top.end() - 1;
-    if (!returnsOneOperand(body, terminator)) return false;
-    var current = Body.ref(body.operands(terminator)[0]) orelse return false;
+    if (!returnsOneOperand(body, terminator)) return null;
+    var current = Body.ref(body.operands(terminator)[0]) orelse return null;
     var end = terminator;
     while (end > top.start and air(body, end - 1) != .arg) {
         end -= 1;
         const node = body.at(end);
         if (node.number != current or node.arms.len != 0 or node.source == null or node.result_type == null or node.operands.len != 1)
-            return false;
-        const address = Body.ref(body.operands(end)[0]) orelse return false;
-        const tag = air(body, end) orelse return false;
-        if (tag != .load and !fieldIndexTag(tag)) return false;
+            return null;
+        const address = Body.ref(body.operands(end)[0]) orelse return null;
+        const tag = air(body, end) orelse return null;
+        if (tag != .load and !fieldIndexTag(tag)) return null;
         current = address;
     }
-    var found = false;
+    var selected: ?u32 = null;
     for (top.start..end) |p| {
         const position: u32 = @intCast(p);
         const node = body.at(position);
-        if (air(body, position) != .arg or node.operands.len != 0 or node.arms.len != 0) return false;
-        found = found or node.number == current;
+        if (air(body, position) != .arg or node.operands.len != 0 or node.arms.len != 0) return null;
+        if (node.number == current) {
+            if (selected != null) return null;
+            selected = position - top.start;
+        }
     }
-    return found;
+    return .{
+        .parameter = selected orelse return null,
+        .parameters = .{ .start = top.start, .len = end - top.start },
+        .projected = end != terminator,
+    };
 }
 
 /// infer_ordered_effects(fn) is not None.

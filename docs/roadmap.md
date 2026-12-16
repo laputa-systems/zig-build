@@ -4,6 +4,22 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
+**2026-12-16, bounded Gig experiment only.** The owner reopened the BPOZ
+pilot on `spike/gig-ownership` from `spike/ownership` at `4bd1806`.
+The broader pause in `master` at `55e76ed` supersedes the historical queue
+below. ZXSH parity stays independent.
+
+**Hold O7b and O8a.** The [native checker](../spike/ownership/README.md#direct-parameter-returns)
+can now distinguish a returned caller argument from a returned local through
+a pure helper. It still leaves all 16 BPOZ client exports, 57 variants and
+three tree sizes unproven at calls. The five strict R4 wrong acceptances
+remain in the reference. Do not ship, change pins or advance to ZXSH.
+Any further work should first establish a reusable effect summary for a
+real client, including the reads and writes that invalidate its result.
+Keep the independent client, trust ceiling of 16 and strict controls.
+
+### Historical ownership queue
+
 - **Active 2026-12-06 at ownership O7 and O8.** O1–O6 are complete. Resume with `git fetch origin && git switch spike/ownership`. `spike/ownership` holds the qualified checker line and is merged up to stack revision `768c8fb`, where `make ownership-test` passes (375 and 34 tests), the version 17 and version 18 replays of both matrices match the baseline, and the Zig port matches the reference on 625 of 625 in-scope roots. Lanes branch from `spike/o7-stack-integration`. Zxsh stays paused at Z2.
 - **Stack qualified natively.** Export version 18 is the current line: Stage 1 SHA-256 `bca0c499389740775287e3c7e07cbb6ed4279721b27be62155fb0aa4f0168b8f`, patches through `0070-version-18-operands.patch`. It serializes every instruction operand and constant. Both live matrices passed `--check` on threadripper and reduce to the baseline records, and unsupported operands fell from 61,210 to 3,004 on the fixtures, 12,272 to 474 on the clients and 9,347 to 3,893 on zxsh. Version 17 (SHA-256 `d34da2f7f45cb958f302464ac43e5f34f871734889339e278a35226e4c817c02`, patches through `0069`) and version 16 (`2d7a36631b791c610e2651fc9f2951d17aa5d6666579786ca38142a7496a6ec3`) stay readable; the version 16 capture fails only `sqlite_dupe_valid`, which needs tagged-union stores. The baseline is the `677c734` native records with one amendment (delegated decision 18).
 - **Landed on the stack since.** Up to `8d92e33`: every structured contract is data bound by declaration hash, file digest, signature and target (`a8c5196`); width-aware integer folding and the `@memcpy` alias proof (`793b653`); `summary_diff.py` and `visit_profile.py` (`ebf4f2c`); the panic handler and `debug.print` as boundary contracts at every instance (`9202157`); the eight `sqlite` wrappers bound by identity (`024a76d`); the general summary engine behind `summaries=general`, which changes no verdict and reuses almost nothing yet (`1ad0adf`); the Zig checker core (`102c571`). After `8d92e33`: `mem.Allocator.VTable` is a declared interface with declared implementations, and `create` and `destroy` are interpreted (`a094d73`). The B-tree contracts and their interpreter are deleted and the map's bodies are interpreted (`5503b67`, design §4.6). The swiss contracts bind by identity under generic `key-table-*` effects, and the retained DebugAllocator teardown needs no capability (`9c25bb0`). `ArrayList(u8).deinit` is interpreted, with three general rules for zero-length copies, empty-slice pointers and `p + 0` (`5d14921`). A sqlite row loop and a branching counted loop now converge (`3f650b1`). Three reference defects the port found are fixed (`c2c56ea`): the reader rejects an instruction without the operands its transfer reads, from one arity table shared with the Zig reader, and `merge_states` keeps pending control flow. The old merge accepted a program with a real violation; no reviewed verdict depended on it. The Zig port also has branches, joins, loops, memory operations, vectors, atomics and function-table operands, at 625 of 625 in-scope roots on the version 17 clients (`c1f8f2c`). Trust stays at 23.

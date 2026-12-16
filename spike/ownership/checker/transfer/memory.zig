@@ -108,6 +108,7 @@ pub fn use(c: *Checker, state: *State, v: *const Value, write: bool) Error!void 
 
 fn suspendOverlapping(c: *Checker, state: *State, v: *const Value, token: Token) Error!void {
     var values: std.ArrayList(*const Value) = .empty;
+    try values.appendSlice(c.arena, c.caller_values);
     try values.appendSlice(c.arena, state.env.values());
     try values.appendSlice(c.arena, state.memory.values());
     const write_span = liveByteSpan(c, state, v);

@@ -10,12 +10,13 @@ The broader pause in `master` at `55e76ed` supersedes the historical queue
 below. ZXSH parity stays independent.
 
 **Hold O7b and O8a.** The [native checker](../spike/ownership/README.md#direct-parameter-returns)
-can now distinguish a returned caller argument from a returned local through
-a pure helper. It still leaves all 16 BPOZ client exports, 57 variants and
-three tree sizes unproven at calls. The five strict R4 wrong acceptances
-remain in the reference. Do not ship, change pins or advance to ZXSH.
-Any further work should first establish a reusable effect summary for a
-real client, including the reads and writes that invalidate its result.
+can replay straight-line effects and aggregate returns. The multi-leaf
+B-tree now passes the allocator constructor and stops at `put`. All 16
+client roots, 57 variants and three tree sizes remain unproven. The five
+strict R4 wrong acceptances remain in the reference. Do not ship, change
+pins or advance to ZXSH. Before extending the checker, establish whether
+a shared control-flow summary can cover the real client without adding
+trusted declarations or duplicating the interpreter.
 Keep the independent client, trust ceiling of 16 and strict controls.
 
 ### Historical ownership queue

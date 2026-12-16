@@ -1,6 +1,6 @@
 //! The checker of one root: the walk over structured control, blocks, joins
 //! and select(), the instruction dispatch, and the result. It mirrors the
-//! reference Checker for roots and direct parameter returns. Every family that is
+//! reference Checker for roots and straight-line direct calls. Every family that is
 //! not ported ends the root with the unproven reason port-missing:FAMILY.
 
 const std = @import("std");
@@ -89,7 +89,8 @@ pub const Checker = struct {
     interpreted: bool = false,
     exits: std.ArrayList(Exit) = .empty,
     current: std.ArrayList(Inst) = .empty,
-    returns: std.AutoArrayHashMapUnmanaged(facts.DigestId, summaries.ParameterReturn) = .empty,
+    caller_values: []const *const Value = &.{},
+    returns: std.AutoArrayHashMapUnmanaged(facts.DigestId, summaries.Linear) = .empty,
     missing: ?Family = null,
     merges: std.AutoArrayHashMapUnmanaged(value_.TextId, void) = .empty,
     iterations: u64 = 0,
@@ -225,7 +226,8 @@ pub const Checker = struct {
 
     fn summaryApplies(c: *Checker, state: *const State) Allocator.Error!bool {
         if (c.visits + c.body.top.len > c.options.visit_budget) return false;
-        if (summaries.parameterReturn(&c.body)) |summary| return summary.projected and state.kind.count() <= region_limit;
+        if (summaries.linear(c.body) != null) return false;
+        if (summaries.parameterReturn(&c.body)) return state.kind.count() <= region_limit;
         return summaries.orderedEffects(&c.body, c.arena);
     }
 
@@ -243,13 +245,11 @@ pub const Checker = struct {
                 error.NumberRange => return c.portMissing(.integers),
                 error.OutOfMemory => return error.OutOfMemory,
             };
-            const origin = summaries.parameterReturn(&body) orelse return c.portMissing(.calls);
-            if (origin.projected or body.at(body.top.end() - 1).source == null) return c.portMissing(.calls);
-            break :resolved origin;
+            break :resolved summaries.linear(body) orelse return c.portMissing(.calls);
         };
         const parameters = summary.parameters;
         const details = c.tables.f.instructions.items(.detail)[parameters.start..parameters.end()];
-        var result: *const Value = &Value.poisoned;
+        const args = try c.arena.alloc(*const Value, details.len);
         var bound: usize = 0;
         for (ops.real[1..], 0..) |operand, index| {
             const position = if (bound < details.len and details[bound] == .parameter_index)
@@ -265,15 +265,62 @@ pub const Checker = struct {
             if (index != position or operand.value != .ref) return c.portMissing(.calls);
             const arg = try operands_.evaluate(c, state, .{ .real = operand });
             if (arg.poison) return c.portMissing(.calls);
-            if (bound == summary.parameter) result = arg;
+            args[bound] = arg;
             bound += 1;
         }
         if (bound != details.len) return c.portMissing(.calls);
-        for (0..details.len + 1) |_| {
-            if (!try c.visit()) return &Value.poisoned;
-        }
+        const result = try c.applyLinear(state, summary, args);
         try c.returns.put(c.arena, id, summary);
         return result;
+    }
+
+    fn applyLinear(c: *Checker, state: *State, summary: summaries.Linear, args: []const *const Value) Error!*const Value {
+        const body = summary.body;
+        const caller = c.body;
+        const env = state.env;
+        const assumptions = state.assumptions;
+        const loc = state.loc;
+        c.caller_values = env.values();
+        state.env = .empty;
+        state.assumptions = .empty;
+        c.body = body;
+        c.root = body.function;
+        defer {
+            c.root = caller.function;
+            c.body = caller;
+            state.env = env;
+            state.assumptions = assumptions;
+            state.loc = loc;
+            c.caller_values = &.{};
+        }
+        var slot: ?value_.RegionId = null;
+        defer if (slot) |region| {
+            var i: usize = 0;
+            while (i < state.memory.count()) {
+                if (state.memory.keys()[i].region == region) state.memory.orderedRemoveAt(i) else i += 1;
+            }
+            _ = state.kind.orderedRemove(region);
+        };
+        for (body.top.start..body.top.end(), 0..) |p, index| {
+            if (!try c.visit()) return &Value.poisoned;
+            const pos: u32 = @intCast(p);
+            const node = body.at(pos);
+            if (index < args.len) {
+                try state.env.put(c.arena, node.number, args[index]);
+                continue;
+            }
+            if (pos == body.top.end() - 1) {
+                state.loc = try operands_.location(c, node.source);
+                const operand = try operands_.get(c, state, .{ .real = body.operands(pos) }, 0);
+                if (slot == null) return operand;
+                var result = (try memory.memoryLoad(c, state, operand)).*;
+                result.origin = null;
+                return value_.make(c.arena, result);
+            }
+            _ = try c.dispatch(state, pos, node, node.tag.air);
+            if (node.tag.air == .ret_ptr) slot = state.env.get(node.number).?.tokens[0].region;
+        }
+        unreachable;
     }
 
     fn finish(c: *Checker) (Allocator.Error || Writer.Error)!result_.Result {
@@ -705,7 +752,9 @@ pub const Checker = struct {
             .other => return c.portMissing(.@"other-tags"),
         };
         const family = families.ofTag(tag);
-        if (!family.ported() and family != .calls) return c.portMissing(family);
+        if (!family.ported() and family != .calls) {
+            if (!summaries.fieldIndexTag(tag) or summaries.linear(c.body) == null) return c.portMissing(family);
+        }
         const outputs = try c.dispatch(state, position, node, tag);
         try c.traceStates(outputs);
         return outputs;
@@ -780,6 +829,17 @@ pub const Checker = struct {
                 state.flow = .{ .br = target };
                 state.result = try operands_.get(c, state, ops, 1);
                 return c.single(state);
+            },
+            .struct_field_ptr_index_0, .struct_field_ptr_index_1, .struct_field_ptr_index_2, .struct_field_ptr_index_3 => {
+                const base = c.body.source(position, 0) orelse return c.portMissing(.fields);
+                if (!std.meta.eql(c.body.at(base).tag, facts.Tag{ .air = .ret_ptr })) return c.portMissing(.fields);
+                const address = try operands_.get(c, state, ops, 1);
+                if (address.poison or address.tokens.len != 1) return c.portMissing(.fields);
+                const token = try c.arena.dupe(value_.Token, address.tokens);
+                token[0].path = try c.tables.append(token[0].path, .{ .kind = .field, .index = .{ .number = summaries.fieldIndex(tag) } });
+                token[0].borrow = state.loc;
+                token[0].identity = .{ .frame = c.root, .inst = node.number };
+                out = try value_.make(c.arena, .{ .tokens = token });
             },
             .borrow => out = try operands_.get(c, state, ops, 0),
             .lifetime_end => {

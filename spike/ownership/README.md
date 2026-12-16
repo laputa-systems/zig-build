@@ -328,13 +328,14 @@ TMPDIR="$PWD/.work/tmp" python3.15 -B spike/ownership/checker/parity/check_parit
 
 ### Direct parameter returns
 
-For an unambiguous direct call the Zig checker can reuse the parameter
-selected by a callee consisting solely of arguments and a return. It
-looks up the caller's current value on every invocation. Version 19
-borrow markers preserve the value and a lifetime end invalidates the
-corresponding stack region. Recorded parameter positions account for
-omitted zero-bit arguments. Calls with effects, indirect targets or
-returned field projections still stop as unproven.
+For an unambiguous direct call the native checker validates a straight-line
+body once per root. Each invocation binds fresh arguments by position,
+including omitted zero-bit arguments, and replays loads, stores, borrows
+and pointer casts against the caller's memory. For aggregate returns it
+also handles a fresh return slot with consecutive field stores starting
+at zero. The slot cannot escape. A lifetime end invalidates the
+corresponding stack region. Indirect calls, conditional effects and
+nested calls remain unproven.
 
 This adapts the [Gig return summary](https://github.com/UBIDECO/gig/blob/bbb382f10a7083cca665469a4387e30e14e0767f/src/Gig/Check.zig#L1766-L1865)
 idea to the existing facts reader. Zig permits mutable aliases, so
@@ -343,7 +344,8 @@ keeps exact argument positions and caches no caller values. No Gig
 source, language changes or runtime are required.
 
 Use the version 19 compiler from [the pilot](pilot/v2.md) and the
-ReleaseSafe checker built above to replay the ordinary Zig example.
+ReleaseSafe checker built above to replay the ordinary Zig example. Repeat with `effects.zig` for
+ordered writes, aggregate returns and the conditional control.
 
 ```sh
 q=spike/ownership/checker

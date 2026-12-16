@@ -166,7 +166,7 @@ test "the synthetic merged-flow roots check as the reference does" {
     try expectFixtureResults(@embedFile("parity/fixtures/merged-flow.jsonl"), merged_flow_results);
 }
 
-test "direct return origins follow the selected actual at each call and exclude writes" {
+test "direct return origins follow the selected actual across reads and writes" {
     var input: std.Io.Reader = .fixed(@embedFile("parity/fixtures/pick.jsonl"));
     var diagnostic: jsonl.Diagnostic = .{};
     var f = try jsonl.read(testing.allocator, &input, &diagnostic);
@@ -191,10 +191,42 @@ test "direct return origins follow the selected actual at each call and exclude 
                 std.mem.eql(u8, name, "pick.pickAfterEmpty")) {
                 try testing.expectEqual(.accepted, result.verdict);
             } else {
+                try testing.expectEqual(.accepted, result.verdict);
+                const caller = std.mem.eql(u8, name, "pick.effect");
+                try testing.expectEqual(@as(usize, @intFromBool(caller)), result.callees.len);
+                try testing.expectEqual(@as(u64, if (caller) 12 else 5), result.visits);
+            }
+        }
+    }
+}
+
+test "cached effects read current storage and preserve pointer provenance in aggregate returns" {
+    var input: std.Io.Reader = .fixed(@embedFile("parity/fixtures/effects.jsonl"));
+    var diagnostic: jsonl.Diagnostic = .{};
+    var f = try jsonl.read(testing.allocator, &input, &diagnostic);
+    defer f.deinit();
+    var tables = try value.Tables.init(testing.allocator, &f);
+    defer tables.deinit();
+    try testing.expectEqual(8, f.functions.len);
+    for ([_]bool{ false, true }) |strict| {
+        var run = control.Checker.init(testing.allocator, &tables, .{ .strict = strict }, null);
+        defer run.deinit();
+        for (f.functions, 0..) |function, i| {
+            const name = f.string(function.identity.defined.binding.?.qualified_name);
+            const result = try run.check(@intCast(i));
+            if (std.mem.eql(u8, name, "effects.escaped") or std.mem.eql(u8, name, "effects.expose")) {
+                try testing.expectEqual(.rejected, result.verdict);
+                try testing.expectEqual(1, result.violations.len);
+                try testing.expectEqual(.R3, result.violations[0].rule);
+                try testing.expectEqual(1, result.callees.len);
+                try testing.expectEqual(0, result.unproven.len);
+            } else if (std.mem.eql(u8, name, "effects.uncertain") or std.mem.eql(u8, name, "effects.conditional")) {
                 try testing.expectEqual(.unproven, result.verdict);
                 try testing.expectEqual(0, result.callees.len);
-                try testing.expectEqualStrings(if (std.mem.eql(u8, name, "pick.effect"))
-                    "port-missing:calls" else "port-missing:summaries", result.unproven[0]);
+                try testing.expectEqualStrings(if (std.mem.eql(u8, name, "effects.uncertain"))
+                    "port-missing:calls" else "unknown-provenance", result.unproven[0]);
+            } else {
+                try testing.expectEqual(.accepted, result.verdict);
             }
         }
     }

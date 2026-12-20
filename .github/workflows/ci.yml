@@ -34,7 +34,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: laputa-systems/buildlib/setup@v0.15.0
+      - uses: laputa-systems/buildlib/setup@v0.16.1
         with:
           tools: cpython
           lock: .github/tools.lock.json

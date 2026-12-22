@@ -1,4 +1,4 @@
-##! Python-compatible indented JSON with explicit object key order.
+##! Indented JSON with explicit object key order.
 
 use python_json
 
@@ -60,7 +60,7 @@ export proc render_document(fields: List[Field]) -> Result[Str, Error] {
   Ok(render_fields(fields, 0)? + "\n")
 }
 
-## Write an ordered JSON document atomically with the mode Python's NamedTemporaryFile leaves.
+## Write an ordered JSON document atomically, readable only by its owner.
 export proc write_json(path: Path, fields: List[Field]) [fs, error] -> Result[Unit, Error] {
   let text = render_document(fields)?
   let staged = fs.temp_sibling(path)?

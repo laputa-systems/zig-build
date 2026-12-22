@@ -53,7 +53,7 @@ pure hex_bytes(hex: Str) -> Result[Bytes, Error] {
   bytes.from_ints(values)
 }
 
-## The content digest of a source tree, following qualify.py's format.
+## The content digest of a source tree.
 export proc tree_digest(source: Path) -> Result[Str, Error] {
   let entries = fs.walk(source, gitignore: false, hidden: true)? |> collect()
   let ordered = entries |> sort-by { |entry| entry.path.relative_to(source).display() } |> collect()

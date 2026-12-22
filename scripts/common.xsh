@@ -13,7 +13,7 @@ export pure work(root: Path) -> Path {
   root / ".work/tmp"
 }
 
-## Resolve a path as Python's Path.resolve(strict=False) does: symlinks where they exist.
+## Resolve a path that may not exist: symlinks are followed in the part that does.
 export proc resolve_loose(input: Path) [fs, error] -> Result[Path, Error] {
   if let Ok(found) = input.resolve() {
     return Ok(found)
@@ -46,7 +46,7 @@ export proc resolve_loose(input: Path) [fs, error] -> Result[Path, Error] {
   Ok(absolute)
 }
 
-## Make a fresh scratch directory named after Python's tempfile.mkdtemp(prefix, dir).
+## Make a fresh scratch directory in `dir` whose name starts with `prefix`.
 export proc mkdtemp(prefix: Str, dir: Path) [fs, env, error] -> Result[Path, Error] {
   var attempt = 0
   while attempt < 100 {

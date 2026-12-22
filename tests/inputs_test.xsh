@@ -1,4 +1,4 @@
-##! Port of every case from scripts/test_inputs.py.
+##! Pinned inputs, packaging, qualification and release checks.
 
 use build_lib
 use common

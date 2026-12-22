@@ -3,7 +3,7 @@
 use release_lib
 
 if args.len() != 2 {
-  eprint "zig-build: usage: release.py DIST QUALIFIED_LOCK"
+  eprint "zig-build: usage: release.xsh DIST QUALIFIED_LOCK"
   exit 1
 }
 

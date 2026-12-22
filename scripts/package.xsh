@@ -30,7 +30,7 @@ on SIGTERM [fs, process, error] {
 }
 
 proc print_usage() {
-  print "Usage: package.py OPERATION BUILD_DIR ARGUMENT"
+  print "Usage: package.xsh OPERATION BUILD_DIR ARGUMENT"
   print "Ctrl-C cancels an active child process or stops after the current file operation."
   print "A second Ctrl-C forces exit. The shell reports 130 after Ctrl-C and 143 after SIGTERM."
 }

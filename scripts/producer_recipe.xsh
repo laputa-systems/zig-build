@@ -3,7 +3,7 @@
 use producer_recipe_lib
 
 if args.len() != 1 {
-  eprint "usage: producer_recipe.py DOCKERFILE"
+  eprint "usage: producer_recipe.xsh DOCKERFILE"
   exit 2
 }
 

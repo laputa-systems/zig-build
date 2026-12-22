@@ -1,4 +1,4 @@
-##! Owned child processes, interrupts and Python-compatible command errors.
+##! Owned child processes, interrupts and command errors.
 
 use targets
 
@@ -8,41 +8,16 @@ export error ProcessFailure = Failed
 ## The command an entry script prints when it is interrupted.
 export const INTERRUPTED = "zig-build: interrupted. Retry to start a fresh run with the pinned inputs."
 
-## The exit status a process status reports as Python's Popen.returncode does.
+## The exit status, or the negated signal number when a signal ended the process.
 export proc status_code(status: Status) -> Result[Int, Error] {
   return Ok(0 - status.signal_number()?) when status.signaled()
   Ok(status.exit_code()?)
 }
 
-## The Python repr of a command list, with paths as PosixPath.
-export proc command_repr(command: List[Any]) -> Str {
-  var parts: List[Str] = []
-  for item in command {
-    match item {
-      path is Path => { parts += [f"PosixPath({targets.quoted(path.display())})"] }
-      text is Str => { parts += [targets.quoted(text)] }
-      else => { parts += [targets.quoted(json.encode(item) ?? "?")] }
-    }
-  }
-  "[" + parts.join(separator: ", ") + "]"
-}
-
-proc signal_name(number: Int) -> Str {
-  let found = process.signal(f"{number}")
-  match found {
-    Ok(named) => if named.name.starts_with("SIG") { named.name } else { f"SIG{named.name}" }
-    Err(_) => f"{number}"
-  }
-}
-
-## The Python subprocess.CalledProcessError text for a command and return code.
-export proc called_process_error(command: List[Any], code: Int) -> Error {
-  let shown = command_repr(command)
-  if code < 0 {
-    let number = 0 - code
-    return ProcessFailure.Failed(f"Command '{shown}' died with <Signals.{signal_name(number)}: {number}>.")
-  }
-  ProcessFailure.Failed(f"Command '{shown}' returned non-zero exit status {code}.")
+proc command_failure(command: List[Any], code: Int) -> Error {
+  let shown = command_strings(command).join(separator: " ")
+  let outcome = if code < 0 { f"ended by signal {0 - code}" } else { f"exit status {code}" }
+  ProcessFailure.Failed(f"{shown}: {outcome}")
 }
 
 proc command_strings(command: List[Any]) -> List[Str] {
@@ -107,7 +82,7 @@ proc wait_completion(child: ProcessHandle) -> Result[Status, Error] {
   Err(ProcessFailure.Failed("process wait ended unexpectedly"))
 }
 
-## Run one owned command to completion, returning Python's return code.
+## Run one owned command to completion, returning its `status_code`.
 export proc run_owned(
   command: List[Any],
   cwd: Path? = null,
@@ -123,7 +98,7 @@ export proc run_owned(
   let status = wait_completion(child)?
   let code = status_code(status)?
   if check and code != 0 {
-    return Err(called_process_error(command, code))
+    return Err(command_failure(command, code))
   }
   Ok(code)
 }
@@ -145,7 +120,7 @@ export proc check_output_bytes(
   let status = wait_completion(child)?
   let code = status_code(status)?
   if code != 0 {
-    return Err(called_process_error(command, code))
+    return Err(command_failure(command, code))
   }
   Ok(output_path.read_bytes()?)
 }
@@ -174,7 +149,7 @@ export proc check_quiet(
   let status = wait_completion(child)?
   let code = status_code(status)?
   if code != 0 {
-    return Err(called_process_error(command, code))
+    return Err(command_failure(command, code))
   }
   Ok(())
 }
@@ -199,7 +174,7 @@ export proc run_checked(
   let status = wait_completion(child)?
   let code = status_code(status)?
   if code != 0 {
-    return Err(called_process_error(command, code))
+    return Err(command_failure(command, code))
   }
   Ok(())
 }

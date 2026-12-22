@@ -30,7 +30,7 @@ on SIGTERM [fs, process, error] {
 }
 
 proc print_usage() {
-  print "Usage: build.py LLVM_RELEASE_DIR LLVM_PRODUCER_REVISION [--stage1-only]"
+  print "Usage: build.xsh LLVM_RELEASE_DIR LLVM_PRODUCER_REVISION ZIG_MAXRSS [--stage1-only]"
   print "Ctrl-C cancels an active child process or stops after the current file operation."
   print "A second Ctrl-C forces exit. The shell reports 130 after Ctrl-C and 143 after SIGTERM."
 }

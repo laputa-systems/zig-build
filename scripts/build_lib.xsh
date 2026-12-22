@@ -193,7 +193,7 @@ export proc open_sdk(
     let expected_size = match expected_size_text.parse_int() {
       Ok(number) => number
       Err(_) => {
-        return Err(BuildFailure.Failed(f"invalid literal for int() with base 10: {targets.quoted(expected_size_text)}"))
+        return Err(BuildFailure.Failed(f"archive size is not an integer: {targets.quoted(expected_size_text)}"))
       }
     }
     if found.sha256 != expected_sha256 or found.size != expected_size {

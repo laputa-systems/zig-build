@@ -46,7 +46,7 @@ runs:
         printf '.work/\n' >> source/.git/info/exclude
         tag="release-$PRODUCER"
         repo=laputa-systems/llvm-prebuilt-musl
-        version=$(awk -F'"' '/^const LLVM_VERSION = / {print $2}' source/scripts/build_lib.xsh)
+        version=$(awk -F'"' '/^export const LLVM_VERSION = / {print $2}' source/scripts/build_lib.xsh)
         [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         gh release download "$tag" --repo "$repo" --dir source/.work/tmp/llvm --pattern SHA256SUMS
         for product in llvm llvm-dev; do

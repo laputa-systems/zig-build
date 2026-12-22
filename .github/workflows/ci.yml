@@ -34,13 +34,11 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - uses: laputa-systems/buildlib/setup@v0.16.1
-        with:
-          tools: cpython
-          lock: .github/tools.lock.json
       - name: Read LLVM producer revision
         id: pin
-        run: python3 scripts/producer_pin.py
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: sh bootstrap/buildlib-tasks scripts/producer_pin.xsh
   build:
     name: Build (${{ matrix.target }})
     needs: pin

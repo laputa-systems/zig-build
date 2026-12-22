@@ -1,6 +1,6 @@
 export TMPDIR := $(CURDIR)/.work/tmp
-export BUILDLIB_CACHE := $(TMPDIR)/buildlib
-PYTHON := env -u BUILDLIB_SRC -u PYTHONPATH sh bootstrap/buildlib-run -- -B
+XSH ?= sh bootstrap/buildlib-tasks
+XSHT ?= sh bootstrap/xsht
 QUALIFIED_LOCK ?= $(CURDIR)/qualified.lock.json
 OUT_DIR ?= $(CURDIR)/dist/release
 TARGET ?= $(shell uname -m)-linux-musl
@@ -10,42 +10,42 @@ TARGET ?= $(shell uname -m)-linux-musl
 
 build:
 	mkdir -p "$(TMPDIR)"
-	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" "$(ZIG_MAXRSS)"
+	$(XSH) scripts/build.xsh "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" "$(ZIG_MAXRSS)"
 
 build-stage1:
 	mkdir -p "$(TMPDIR)"
-	$(PYTHON) scripts/build.py "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" "$(ZIG_MAXRSS)" --stage1-only
+	$(XSH) scripts/build.xsh "$(LLVM_RELEASE_DIR)" "$(LLVM_PRODUCER_REVISION)" "$(ZIG_MAXRSS)" --stage1-only
 
 fetch:
 	mkdir -p "$(TMPDIR)"
-	$(PYTHON) scripts/fetch.py
+	$(XSH) scripts/fetch.xsh
 
 lint:
 	mkdir -p "$(TMPDIR)"
-	PYTHONPYCACHEPREFIX="$(TMPDIR)/pycache" $(PYTHON) -m py_compile scripts/*.py
+	$(XSHT) check scripts tests
 	shellcheck -S warning tests/*.sh tests/qual/extracted/*.sh
 
 package:
-	$(PYTHON) scripts/package.py package "$(BUILD_DIR)" "$(OUT_DIR)"
+	$(XSH) scripts/package.xsh package "$(BUILD_DIR)" "$(OUT_DIR)"
 
 verify:
-	$(PYTHON) scripts/package.py verify "$(BUILD_DIR)" "$(OUT_DIR)"
+	$(XSH) scripts/package.xsh verify "$(BUILD_DIR)" "$(OUT_DIR)"
 
 qualify-extracted:
-	$(PYTHON) scripts/package.py qualify-extracted "$(BUILD_DIR)" "$(OUT_DIR)"
+	$(XSH) scripts/package.xsh qualify-extracted "$(BUILD_DIR)" "$(OUT_DIR)"
 
 qualify:
-	QUALIFY_DEBUGGER="$(DEBUGGER)" QUALIFY_TARGET="$(TARGET)" $(PYTHON) scripts/package.py qualify "$(BUILD_DIR)" "$(OUT_DIR)"
+	QUALIFY_DEBUGGER="$(DEBUGGER)" QUALIFY_TARGET="$(TARGET)" $(XSH) scripts/package.xsh qualify "$(BUILD_DIR)" "$(OUT_DIR)"
 
 repro:
-	$(PYTHON) scripts/package.py repro "$(BUILD_DIR)" "$(REPRO_BUILD_DIR)"
+	$(XSH) scripts/package.xsh repro "$(BUILD_DIR)" "$(REPRO_BUILD_DIR)"
 
 clean:
-	$(PYTHON) scripts/package.py clean "$(BUILD_DIR)" ""
+	$(XSH) scripts/package.xsh clean "$(BUILD_DIR)" ""
 
 test:
 	mkdir -p "$(TMPDIR)"
-	$(PYTHON) scripts/test_inputs.py
+	$(XSHT) test
 
 release-check:
-	$(PYTHON) scripts/release.py "$(DIST)" "$(QUALIFIED_LOCK)"
+	$(XSH) scripts/release.xsh "$(DIST)" "$(QUALIFIED_LOCK)"

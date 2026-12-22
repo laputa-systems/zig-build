@@ -46,7 +46,7 @@ runs:
         printf '.work/\n' >> source/.git/info/exclude
         tag="release-$PRODUCER"
         repo=laputa-systems/llvm-prebuilt-musl
-        version=$(awk -F'"' '/^LLVM_VERSION = / {print $2}' source/scripts/build.py)
+        version=$(awk -F'"' '/^const LLVM_VERSION = / {print $2}' source/scripts/build_lib.xsh)
         [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
         gh release download "$tag" --repo "$repo" --dir source/.work/tmp/llvm --pattern SHA256SUMS
         for product in llvm llvm-dev; do
@@ -68,7 +68,7 @@ runs:
         PRODUCER: ${{ inputs.producer_revision }}
       run: |
         gh api -H 'Accept: application/vnd.github.raw+json' "repos/laputa-systems/llvm-prebuilt-musl/contents/docker/build.Dockerfile?ref=$PRODUCER" > source/.work/tmp/build.Dockerfile
-        python3 source/scripts/producer_recipe.py source/.work/tmp/build.Dockerfile
+        TMPDIR="$PWD/source/.work/tmp" sh source/bootstrap/buildlib-tasks source/scripts/producer_recipe.xsh source/.work/tmp/build.Dockerfile
         docker build -f source/.work/tmp/build.Dockerfile -t zig-build-producer source/.work/tmp
         printf 'FROM zig-build-producer\nADD --checksum=sha256:720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub /etc/apk/keys/stuff-078fd572.rsa.pub\nRUN apk add --no-cache --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community curl=8.23.0-r0\n' |
           docker build -t zig-build-linux -

@@ -6,7 +6,7 @@ On macOS, the build uses the owned Darwin SDK's Clang and Clang++ for the C++ br
 
 On an arm64 Mac with Xcode SDK 27.2 installed, run `make fetch` followed by `make build-stage1 LLVM_RELEASE_DIR=/path/to/llvm-release LLVM_PRODUCER_REVISION=<full-producer-revision>`. The resulting path is printed as `stage1`; its compiler is checked for the permitted system dylibs and its exact version.
 
-Run `make fetch` to acquire the source archive, seed compiler, musl headers, and owned build tools. The buildlib bootstrap lock selects Python. The tools lock selects CMake and Gluon, whose archive supplies Ninja.
+Run `make fetch` to acquire the source archive, seed compiler, musl headers, and owned build tools. The XSH bootstrap lock selects the XSH runtime and the Buildlib module archive. The tools lock selects CMake and Gluon, whose archive supplies Ninja.
 
 Build and verify the x86-64 packages in the LLVM producer checkout. Then run the local Zig build with the producer's artifact directory and full commit ID.
 
@@ -21,7 +21,7 @@ The build checks that both producer manifests name the same clean revision, targ
 
 | Role | Input |
 | --- | --- |
-| Build the Zig executable | Official Zig 0.17.1 seed, owned Clang and LLD, CMake, Gluon/Ninja, and Python |
+| Build the Zig executable | Official Zig 0.17.1 seed, owned Clang and LLD, CMake, Gluon/Ninja, and the pinned XSH runtime |
 | Link into the Zig executable | Static LLVM, Clang, LLD, libc++, libunwind, compiler-rt, zlib, and musl from the LLVM producer |
 | Compile programs with the Zig executable | Target headers, libc, compiler-rt, and libc++ sources in the Zig release's resource tree |
 
@@ -31,9 +31,15 @@ For diagnosis, `make build-stage1` with the same arguments builds only stage 1. 
 
 Stage 1 uses the official seed. Stage 2 uses the stage 1 compiler and starts with freshly extracted and patched source, a fresh CMake build, and independent local and global Zig caches. Both stages use the same SDK and build flags. Stage 2 is the packaging input.
 
+## XSH bootstrap
+
+`bootstrap/buildlib-tasks` is Buildlib's consumer entry copied verbatim, and `bootstrap/buildlib-tasks.lock` pins the per-target XSH runtime URL, byte count, SHA-256 and source revision, the Buildlib `buildlib-xsh.zip` URL, size and digest, and every extracted module digest. `bootstrap/xsht` reuses that entry's acquisition and `bootstrap/xsht-runtime.lock` pins the matching `xsht` binary used by `make lint` and `make test`; both verify the cached runtime and archive before use and need no network on a warm cache under `${XDG_CACHE_HOME:-$HOME/.cache}/buildlib-xsh` (or `$RUNNER_TEMP/buildlib-xsh`).
+
+To update the bootstrap, copy Buildlib's `bootstrap/buildlib-tasks` verbatim and replace the runtime, archive and module rows in `bootstrap/buildlib-tasks.lock` with the released lock rows and `bootstrap/xsht-runtime.lock` with the matching `xsht` rows, changing the runtime revision on every row together; test each supported target and check the digests against the release's `SHA256SUMS` before committing. Never vendor or edit the module files.
+
 ## CPU floor
 
-Both stages build for the fleet CPU floor, set per target in `NATIVE_TARGETS` in `scripts/build.py`. Zig names a CPU as a model plus features, so `-Dcpu` uses Zig's spelling of the same floor that Clang spells with `-march` or `-mcpu`:
+Both stages build for the fleet CPU floor, set per target in `NATIVE_TARGETS` in `scripts/build_lib.xsh`. Zig names a CPU as a model plus features, so `-Dcpu` uses Zig's spelling of the same floor that Clang spells with `-march` or `-mcpu`:
 
 | Target | Zig `-Dcpu` | Clang flags for the C++ bridge |
 | --- | --- | --- |

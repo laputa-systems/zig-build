@@ -24,7 +24,9 @@ jobs:
           ref: ${{ github.sha }}
       - name: Read LLVM producer revision
         id: pin
-        run: python3 scripts/producer_pin.py
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: sh bootstrap/buildlib-tasks scripts/producer_pin.xsh
   qualify:
     name: Build (aarch64-apple-darwin)
     needs: pin

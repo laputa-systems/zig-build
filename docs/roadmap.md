@@ -4,13 +4,19 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-**Owner decision, 2026-12-22: one audit experiment may run; the rest of the ownership research stays paused.** The question is whether a checker finds memory bugs in our Zig that the existing tests miss. Its consumers are big-pile-of-zig's `stdx` and ZXSH.
+**Audit experiment finished 2026-12-22; the ownership research stays paused.** The owner allowed one experiment: can a checker find memory bugs in our Zig that the existing tests miss? The cases were 11 past fixes in big-pile-of-zig, covering about 14 bugs, chosen before any tool ran. Each tool then ran on current code.
 
-- **Cases.** Collect memory bugs already fixed in big-pile-of-zig's history. Each case is the revision before the fix, with the function or test that shows the bug. Choose the cases before running any checker.
-- **Runs.** Run the preserved version 19 exporter and checker, Zwanzig's Zig 0.17.1 release, and the ordinary tests under `DebugAllocator` on every case, then on current `stdx` and ZXSH. Count known bugs caught, new bugs confirmed by a failing test, and false alarms. Report a case a tool cannot analyze as such, not as a miss or a pass.
-- **Export study.** By reading only, list which exported facts the checker uses and which of them stock AIR already holds. Version 19 adds about 520 lines to existing compiler files and about 4,570 in new files; [Zean](https://github.com/okcontract/zean) adds about 60 to 70 and 983 on the same Zig revision.
-- **Limits.** No checker, exporter or compiler changes, no safety claim, and no gate in a consumer. New bugs are fixed in big-pile-of-zig.
-- **Outcome.** If the checkers catch nothing the existing tests miss, the pause stands. If ours does, propose O7b with ZXSH as the named consumer, and a separate decision on a smaller export hook. Both need the owner.
+| | Version 19 checker | Zwanzig 0.18.0 | Tests under `DebugAllocator` |
+| --- | --- | --- | --- |
+| Known bugs caught | 0 of the 10 fixes it could be given | 2, one of them still reported after the fix | 5 of the 5 fixes that shipped with a test |
+| New bugs in current code | 1, fixed in [#91](https://github.com/joshuarli/big-pile-of-zig/pull/91) | 1 in a product, fixed in [#88](https://github.com/joshuarli/big-pile-of-zig/pull/88), and 2 in tests | Not measured |
+| False alarms in current code | 0 of 2 rejections | Most of 52 findings; not every one was read in detail | Not measured |
+
+- **Version 19's new bug is real but latent.** ZXSH's `ParallelWorker.run` left a pointer to its stack in a structure that cleanup used later. Current `std` ignores that pointer, so nothing failed. Both rejections were this bug, under R3.
+- **Coverage is what limits version 19.** On current code it left unproven 1,597 of 1,728 functions in ZXSH's core and the libraries it calls, 620 of 895 in its linter, and 517 of 782 in the HTTP client. The leading reasons are unknown provenance, unsupported operations and exhausted budgets. Every function that held a known bug was unproven, or was accepted because the mistake was in its caller.
+- **Not covered.** Version 19 checked the ZXSH evaluator, types and linter, the `process`, `walk` and `http` libraries, and the parts of `stdx` the HTTP client uses. It did not check the rest. One fix, `4a700361a`, no longer applies to the exported revision, so version 19 never saw that bug.
+- **The exporter is larger than R1–R3 need.** By reading, stock AIR and the `InternPool` already hold every fact that decides those verdicts except where a stack slot's scope ends (`lifetime_end`). That one needs AstGen, ZIR and AIR support. Source spans, inline frames and cleanup markers serve diagnostics, and identities can be derived inside the compiler.
+- **Recommendation, needing the owner.** Keep O7b paused. If it resumes, make these cases its gate: it must catch bugs in them that it misses today, not only accept more pilot code. A smaller export hook would cut maintenance but not raise coverage, so it should wait for that decision.
 
 The 2026-12-16 decision governs everything else: O7–O14, exporter and checker changes, preview delivery and ownership gates have no active queue. Preserve branches, captures, receipts and acceptance limits; none are accepted merely by parking them. The historical next steps below are resumption evidence only. Resume them only on a new explicit owner decision naming a substantial Zig consumer and bounded scope. Ordinary Zig distribution, security and compatibility maintenance remain eligible; ZXSH parity and its existing compiler requirements remain active independently.
 

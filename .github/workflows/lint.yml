@@ -23,13 +23,11 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - name: Install the musl loader and jaq
+      - name: Install jaq
         env:
           GH_TOKEN: ${{ github.token }}
           JAQ_INSTALLER_REVISION: 1a1d72d1a595f9db3c9e74edb8fec3b5010e28e9
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq musl
           mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/producer-tools"
           for file in install-jaq.sh sha256.sh; do
             gh api -H 'Accept: application/vnd.github.raw+json' \

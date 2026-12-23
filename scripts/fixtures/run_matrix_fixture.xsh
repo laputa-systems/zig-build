@@ -8,7 +8,8 @@ match qualify.run_matrix(compiler: compiler, source: work, args: [], work: work 
       Ok(info) => info.mode.bit_and(0o777)
       Err(_) => -1
     }
-    print f"{measurement.exit_code} {mode}"
+    let tests_passed = measurement.summary.get("tests_passed") ?? 0
+    print f"{measurement.exit_code} {mode} {tests_passed}"
   }
   Err(failure) => {
     eprint f"zig-build: {failure.message}"

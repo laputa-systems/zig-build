@@ -64,7 +64,7 @@ runs:
       id: downloads
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: source/.work/inputs/downloads
+        path: source/.work/tmp/inputs/downloads
         key: downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('source/sources.lock.json') }}
 
     - name: Prepare Linux producer container
@@ -92,7 +92,7 @@ runs:
       if: steps.downloads.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: source/.work/inputs/downloads
+        path: source/.work/tmp/inputs/downloads
         key: ${{ steps.downloads.outputs.cache-primary-key }}
 
     - name: Build and package

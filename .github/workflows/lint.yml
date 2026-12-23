@@ -15,7 +15,7 @@ jobs:
   check:
     name: Lint and test
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -35,6 +35,20 @@ jobs:
           done
           sh "$RUNNER_TEMP/producer-tools/install-jaq.sh" "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Restore pinned downloads
+        id: downloads
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: .work/tmp/inputs/downloads
+          key: downloads-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('sources.lock.json') }}
+      - name: Fetch pinned inputs
+        run: make fetch
+      - name: Save pinned downloads
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: .work/tmp/inputs/downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
       - name: lint
         run: make lint
       - name: test

@@ -55,20 +55,17 @@ proc octal(value: Int) -> Str {
 
 proc build_command(command: List[Any], cwd: Path, environment: Map[Bytes], log: Path?, umask: Int?) -> Command {
   let words = command_strings(command)
-  let target = words[0]
-  let rest = words[1..]
-  let plan = if let out = log {
-    process.command_argv(target, [target, @rest], cwd:, env: environment, env_clear: true,
+  let argv = if let mask = umask {
+    ["sh", "-c", f"umask {octal(mask)}; exec \"$@\"", "zig-build", @words]
+  } else {
+    words
+  }
+  let target = if umask == null { words[0] } else { "/bin/sh" }
+  if let out = log {
+    process.command_argv(target, argv, cwd:, env: environment, env_clear: true,
                          stdout: out, stderr: out, new_session: true)
   } else {
-    process.command_argv(target, [target, @rest], cwd:, env: environment, env_clear: true, new_session: true)
-  }
-  if let mask = umask {
-    let script = f"umask {octal(mask)}; exec \"$@\""
-    let argv = ["sh", "-c", script, "zig-build", target, @rest]
-    process.command_argv("/bin/sh", argv, cwd:, env: environment, env_clear: true, new_session: true)
-  } else {
-    plan
+    process.command_argv(target, argv, cwd:, env: environment, env_clear: true, new_session: true)
   }
 }
 

@@ -53,11 +53,11 @@ test cancellation_propagates_sigterm { |ctx|
   run_cancellation_case(ctx, "sigterm", "TERM", 15, 143)?
 }
 
-test functional_matrix_sets_child_umask { |ctx|
+test functional_matrix_sets_child_umask_and_reads_its_summary { |ctx|
   let root = fs.cwd()?.resolve()?
   let work = test.temp_dir(ctx, name: "umask")?
   let compiler = work / "matrix-compiler"
-  compiler.write("#!/bin/sh\nmkdir compiled-fixture\n")
+  compiler.write("#!/bin/sh\nmkdir compiled-fixture\necho 'Build Summary: 3/4 steps succeeded (1 skipped); 5/6 tests passed (1 skipped)' >&2\n")
   compiler.chmod(0o700)?
   let out = work / "out.txt"
   let err = work / "err.txt"
@@ -69,7 +69,8 @@ test functional_matrix_sets_child_umask { |ctx|
   let status = process.run(plan)?
   assert status.ok, err.read_text() ?? ""
   let fields = out.read_text()?.trim().split(separator: " ")
-  assert fields.len() == 2, out.read_text()?
+  assert fields.len() == 3, out.read_text()?
   assert (fields[0].parse_int() ?? 1) == 0, out.read_text()?
   assert (fields[1].parse_int() ?? 0) == 0o755, out.read_text()?
+  assert (fields[2].parse_int() ?? 0) == 5, out.read_text()?
 }

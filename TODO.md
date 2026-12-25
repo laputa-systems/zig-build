@@ -1,5 +1,5 @@
 Prefix: ZIG
-Next: 5
+Next: 6
 
 # Open work
 ### ZIG-1 · P3 · Define numeric build-time and binary-size gates for the distributed Zig
@@ -19,4 +19,14 @@ Next: 5
 - **Recommendation:** Reduce the empty-program case under a hard RSS cap, find the looping stage (codegen or MachO link), fix it in a laputa-systems/zig fork with an upstream draft, then restore -fno-llvm coverage on aarch64 hosts.
 - **Fix with:** root-cause
 - **Effort:** M
+
+### ZIG-5 · P3 · Zig version output omits the maintainer footer, and --version fails
+
+- **Area:** Owned-tool CLI
+- **Where:** `patches/0008-identify-the-owned-compiler.patch`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools
+- **Problem:** `zig version` prints its version without the maintainer footer that the owned-tool contract asks for on a terminal, and `zig --version` exits 1.
+- **Recommendation:** Make `zig --version` print what `zig version` prints. On a terminal, end the version output with the maintainer footer once. Keep the redirected output as it is, because scripts read it. Test both on a PTY and redirected. Build scripts parse `zig version`.
+- **Acceptance:** A PTY test and a redirected test cover the version output, and the next release prints it.
+- **Fix with:** none
+- **Effort:** S
 

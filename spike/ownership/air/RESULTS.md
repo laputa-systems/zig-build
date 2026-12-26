@@ -8,17 +8,9 @@ The prototype interprets visible root callees in the caller's state and carries 
 
 ## Commands
 
-From the worktree, set the scratch variables and run the fixture command twice:
+The [recorded fixture commands](https://github.com/laputa-systems/zig-build/blob/b76d529fb1b37ec94e719cb172d54100a262bfff/spike/ownership/air/RESULTS.md#L11-L19) ran the fixture command twice and compared the logs. They require the historical checkout described in the [ownership README](../README.md); the current build no longer provides their Python bootstrap or build helpers.
 
-```sh
-export TMPDIR="$PWD/.work/tmp"
-export BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache"
-sh bootstrap/buildlib-run -- -B spike/ownership/run.py air > "$TMPDIR/airzig/final-proof-1.log" 2> "$TMPDIR/airzig/final-proof-1.err"
-sh bootstrap/buildlib-run -- -B spike/ownership/run.py air > "$TMPDIR/airzig/final-proof-2.log" 2> "$TMPDIR/airzig/final-proof-2.err"
-cmp "$TMPDIR/airzig/final-proof-1.log" "$TMPDIR/airzig/final-proof-2.log"
-```
-
-Compile and analyze the corpus test roots:
+To replay the corpus commands, set `TMPDIR` to the checkout's `.work/tmp` directory. Compile and analyze the corpus test roots:
 
 ```sh
 ZIG="$PWD/.work/tmp/airzig/out/bin/zig"
@@ -276,11 +268,7 @@ What still blocks the pair:
 
 Every corpus change is from `unproven` to accepted, identical under two hash seeds. The `clients` lane took 2 minutes 8 seconds, most of it dumping.
 
-The selected Python standard asks for pinned `ruff` and `ty` checks. This repository has no pins for either tool, and neither tool is available in the buildlib environment. Those checks were not run. The Python standard library regression suite passed; its command is:
-
-```sh
-BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B -m unittest discover -s spike/ownership/air -p 'test_*.py' -v
-```
+The selected Python standard asks for pinned `ruff` and `ty` checks. This repository has no pins for either tool, and neither tool was available in the Buildlib environment. Those checks were not run. The Python standard library regression suite passed using the [recorded command](https://github.com/laputa-systems/zig-build/blob/b76d529fb1b37ec94e719cb172d54100a262bfff/spike/ownership/air/RESULTS.md#L279-L283) in that historical checkout.
 
 ## Step A: domain invariants (O3c)
 

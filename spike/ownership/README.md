@@ -1,12 +1,8 @@
 # Ownership fixture corpus
 
-Run on Linux x86-64 from the repository root:
+The [fixture command at `b76d529`](https://github.com/laputa-systems/zig-build/blob/b76d529fb1b37ec94e719cb172d54100a262bfff/spike/ownership/README.md#L3-L7) ran on Linux x86-64 from the repository root. It requires that historical checkout: the Python bootstrap and the runner's Python build helpers were removed when the build moved to XSH. The current checkout has no qualified replacement for this paused experiment.
 
-```sh
-BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B spike/ownership/run.py fixtures
-```
-
-The buildlib bootstrap provides Python and buildlib. The runner fetches and verifies the official `zig-oracle-x86_64-linux` from `sources.lock.json` using the repository's fetch and unpack functions. It runs each program in Debug with its own local and global compiler caches. Each run writes its table and per-fixture combined output under `.work/tmp/ownership/run-*/`. The table is sorted by category and fixture name. A mismatch, invalid header, missing reciprocal pair, compiler error, or empty corpus fails the run.
+At that revision the Buildlib bootstrap provided Python and Buildlib. The runner fetched and verified the official `zig-oracle-x86_64-linux` from `sources.lock.json` using the repository's fetch and unpack functions. It ran each program in Debug with its own local and global compiler caches. Each run wrote its table and per-fixture combined output under `.work/tmp/ownership/run-*/`. The table was sorted by category and fixture name. A mismatch, invalid header, missing reciprocal pair, compiler error, or empty corpus failed the run.
 
 Every standalone fixture begins with four `// key: value` lines:
 
@@ -51,11 +47,7 @@ done
 
 The build took about 22 minutes. These patches apply only to the AIR prototype compiler. They do not belong in the repository's `patches/` directory. The patch prints qualified callee names so calls can be matched to AIR function headers.
 
-Dump and check all 48 fixtures in strict and default modes:
-
-```sh
-BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B spike/ownership/run.py air
-```
+The [AIR fixture command at `b76d529`](https://github.com/laputa-systems/zig-build/blob/b76d529fb1b37ec94e719cb172d54100a262bfff/spike/ownership/README.md#L54-L58) dumped and checked all 48 fixtures in strict and default modes. It requires the historical checkout named above.
 
 Every dump targets `x86_64-linux`, so a run on another host analyses the same AIR. The command uses `.work/tmp/airzig/out/bin/zig` by default. Add `--check` (`run.py air --check`) to exit 1 on any disagreement; without it the lane only measures. For a module, `runner.py module DUMP ROOT MODULE_DIR --records=PATH` writes one JSON record per function instance, and `--check` fails unless every selected function is accepted. Each record carries the verdict, rule or unproven reasons with source locations, trusted contracts, peak alternatives, forced merge sites, instruction visits and loop iterations. Set `OWNERSHIP_ZIG` to select another prototype compiler. The tables list the expected and observed verdicts, rule or unproven reasons, source locations for violations, and trusted contracts. Default mode changes the two strict-only disjoint expectations according to the owner decisions. A call whose qualified name does not match exactly one header is `unproven(unresolved-callee)`.
 
@@ -73,11 +65,7 @@ The interpreter evaluates visible root callees with the caller’s abstract stat
 
 ## BorrIR comparison
 
-Run from this worktree on Linux x86-64:
-
-```sh
-BUILDLIB_CACHE="$PWD/.work/tmp/buildlib-cache" TMPDIR="$PWD/.work/tmp" sh bootstrap/buildlib-run -- -B spike/ownership/run.py borrir
-```
+The [BorrIR command at `b76d529`](https://github.com/laputa-systems/zig-build/blob/b76d529fb1b37ec94e719cb172d54100a262bfff/spike/ownership/README.md#L76-L80) ran on Linux x86-64. It requires the historical checkout named above.
 
 The lane fetches the pinned BorrIR archive and official Zig compiler, verifies their digests, builds the BorrIR core and CLI with the recorded Rust compiler and locked dependencies, and runs the 14 core tests. It verifies the locally available owned SDK archive against its release manifest. The SDK omits `llvm-as` and `opt`, so its `clang -x ir -c` validates each module; the lane also requires it to reject `llvm/invalid/undefined.ll`. SDK archives must be present in the sibling `llvm-prebuilt-musl/dist/release` directory. Scratch artifacts go under `.work/tmp`.
 

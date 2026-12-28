@@ -7,6 +7,8 @@ workflows:
         - 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9'
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
+    '.github/workflows/fleet-policy.yml':
+        - 'actions/checkout@v7.0.1'
     '.github/workflows/lint.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

@@ -1,0 +1,19 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/zig-build",
+    "id": "ZIG-5"
+  },
+  "title": "Zig version output omits the maintainer footer, and --version fails",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`zig version` prints its version without the maintainer footer that the owned-tool contract asks for on a terminal, and `zig --version` exits 1. Where: `patches/0008-identify-the-owned-compiler.patch`; https://github.com/joshuarli/usr/blob/728d4a2b/dotfiles/base/.agents/standards/design-cli.md#owned-tools.",
+  "recommendation": "Make `zig --version` print what `zig version` prints. On a terminal, end the version output with the maintainer footer once. Keep the redirected output as it is, because scripts read it. Test both on a PTY and redirected. Build scripts parse `zig version`.",
+  "done_when": [
+    "A PTY test and a redirected test cover the version output, and the next release prints it."
+  ],
+  "scope": [
+    "patches/0008-identify-the-owned-compiler.patch"
+  ]
+}

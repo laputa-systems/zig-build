@@ -1,0 +1,16 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/zig-build",
+    "id": "ZIG-3"
+  },
+  "title": "Zig 0.17.1's self-hosted backend exhausts memory on aarch64 macOS",
+  "priority": "P3",
+  "state": "open",
+  "problem": "`zig build-exe main.zig -fno-llvm` with `pub fn main() void {}` grows past 2 GB within 5 s on m1-max (macOS 27.2.1, arm64) with the official 0.17.1 seed and the zig-build compiler alike; left running, memorystatus killed it at 80 GB of compressed memory and one run made the host reboot. provenance.sh therefore uses -fllvm off x86-64, so the non-LLVM backend is unqualified there. Where: tests/provenance.sh (backend selection); upstream src/codegen/aarch64.",
+  "recommendation": "Reduce the empty-program case under a hard RSS cap, find the looping stage (codegen or MachO link), fix it in a laputa-systems/zig fork with an upstream draft, then restore -fno-llvm coverage on aarch64 hosts.",
+  "scope": [
+    "tests/provenance.sh"
+  ]
+}

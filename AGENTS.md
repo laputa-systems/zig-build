@@ -12,4 +12,4 @@ See [packaging](docs/packaging.md) for archive creation, verification, and repro
 See [qualification](docs/qualification.md) for native matrix and oracle checks.
 See [release](docs/release.md) for the qualification lock and prerelease procedure.
 
-The backlog, [TODO.md](TODO.md), holds deferred items; file and close them with the `todo` CLI, not by hand.
+The backlog, [work/tickets](work/tickets), holds deferred items. File and close them with [usr intake](https://github.com/joshuarli/usr/blob/main/tools/work/README.md#ticket-intake), not by hand.

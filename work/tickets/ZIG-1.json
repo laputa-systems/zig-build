@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/zig-build",
+    "id": "ZIG-1"
+  },
+  "title": "Define numeric build-time and binary-size gates for the distributed Zig",
+  "priority": "P3",
+  "state": "open",
+  "problem": "The build-repo contract defines no numeric performance gates, so the campaign can only measure and log build time, binary size and startup rather than gate on them. A later regression in compile time or artifact size has no threshold to fail against, and each future change must re-derive a baseline. Where: docs/roadmap.md (item 17, Optimization); docs/evidence.md.",
+  "recommendation": "After the first verified prerelease, record median build time and binary size per target in docs/evidence.md and add explicit thresholds to the root Makefile.",
+  "scope": [
+    "docs/roadmap.md",
+    "docs/evidence.md"
+  ]
+}
